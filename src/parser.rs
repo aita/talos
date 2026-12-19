@@ -805,7 +805,8 @@ impl Parser {
                     let dt = self.data_type()?;
                     Some(Box::new(mk(ExprKind::Type(Box::new(dt)), l)))
                 } else {
-                    Some(Box::new(self.unary()?))
+                    // slice_size: a constant expression (11.4.14)
+                    Some(Box::new(self.expr()?))
                 };
                 self.expect("{")?;
                 let mut items = vec![self.expr()?];
@@ -1065,6 +1066,23 @@ impl Parser {
         Ok(ds)
     }
 
+    /// an integral number in an enum member range (6.19.2)
+    fn enum_range_number(&mut self) -> R<i64> {
+        let l = self.loc();
+        if let Tok::Num(s) = self.tok().clone() {
+            if !s.contains('.') {
+                let n = parse_number(l, &s)?;
+                if n.b.is_zero() {
+                    if let Some(v) = num_traits::ToPrimitive::to_i64(&n.a) {
+                        self.adv();
+                        return Ok(v);
+                    }
+                }
+            }
+        }
+        self.err(format!("expected an integral number in an enum member range, got '{}'", tok_text(self.tok())))
+    }
+
     fn data_type(&mut self) -> R<DataType> {
         match self.opt_dtype(false)? {
             Some(d) => Ok(d),
@@ -1111,11 +1129,38 @@ impl Parser {
                 let mut members = Vec::new();
                 loop {
                     let n = self.ident()?;
-                    if self.at("[") {
-                        return self.err("enum member ranges are not supported");
+                    // `name[N]` declares name0 .. name(N-1), `name[N:M]`
+                    // declares nameN .. nameM (6.19.2); the value applies
+                    // to the first name, the others count up from it
+                    let mut names = vec![];
+                    if self.accept("[") {
+                        let a = self.enum_range_number()?;
+                        let (lo, hi) = if self.accept(":") {
+                            (a, self.enum_range_number()?)
+                        } else {
+                            if a == 0 {
+                                return self.err(format!("enum member range '{}[0]' declares no names", n));
+                            }
+                            (0, a - 1)
+                        };
+                        self.expect("]")?;
+                        let step: i64 = if hi >= lo { 1 } else { -1 };
+                        let mut k = lo;
+                        loop {
+                            names.push(format!("{}{}", n, k));
+                            if k == hi {
+                                break;
+                            }
+                            k += step;
+                        }
+                    } else {
+                        names.push(n);
                     }
                     let v = if self.accept("=") { Some(self.expr()?) } else { None };
-                    members.push((n, v));
+                    let mut v = v;
+                    for n in names {
+                        members.push((n, v.take()));
+                    }
                     if !self.accept(",") {
                         break;
                     }
@@ -1157,7 +1202,9 @@ impl Parser {
                     loop {
                         let n = self.ident()?;
                         let ud = self.udims()?;
-                        fields.push(StructField { dt: dt.clone(), name: n, udims: ud });
+                        // a default member value (7.2.2)
+                        let init = if self.accept("=") { Some(self.expr()?) } else { None };
+                        fields.push(StructField { dt: dt.clone(), name: n, udims: ud, init });
                         if !self.accept(",") {
                             break;
                         }

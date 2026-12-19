@@ -643,7 +643,7 @@ impl Elab {
             wvars.push(v);
             let num = |n: i64| ast::mk(AK::Num(crate::parser::parse_number(l, &n.to_string()).unwrap()), l);
             let packed = if cp.w > 1 { vec![(num(cp.w as i64 - 1), num(0))] } else { vec![] };
-            fields.push(ast::StructField { dt: ast::DataType { kind: ast::TypeKind::Base("bit"), signed: Some(cp.s), packed, loc: l }, name: x.items[k].clone(), udims: vec![] });
+            fields.push(ast::StructField { dt: ast::DataType { kind: ast::TypeKind::Base("bit"), signed: Some(cp.s), packed, loc: l }, name: x.items[k].clone(), udims: vec![], init: None });
         }
         let uses_sets = x.bins.iter().any(|b| sel_has_set(&b.sel));
         if uses_sets || !x.funcs.is_empty() {

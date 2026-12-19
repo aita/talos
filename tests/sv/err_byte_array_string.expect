@@ -1,0 +1,1 @@
+tests/sv/err_byte_array_string.sv:3: a string literal can only be assigned to an unpacked array of 8-bit two-state elements (bytes)

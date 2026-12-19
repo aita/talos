@@ -64,6 +64,9 @@ pub struct StructInfo {
     /// significant bits, the member's value right-justified below it; a
     /// void member has a 0-bit type
     pub tag: Option<u32>,
+    /// the initial value of an unpacked struct with default member values
+    /// (7.2.2), None without defaults
+    pub defaults: Option<V>,
 }
 
 impl Ty {
@@ -884,6 +887,8 @@ impl Elab {
         let id = self.d.vars.len() as VarId;
         let init = if t.cont.is_some() {
             V::zero(64)
+        } else if let Some(d) = t.strukt.as_ref().and_then(|s| s.defaults.clone()) {
+            d
         } else if t.kind == VKind::Real {
             V::N(0f64.to_bits(), 0)
         } else if t.two || t.kind == VKind::Str {
@@ -996,8 +1001,11 @@ impl Elab {
                     // unpacked structs are laid out like packed ones (no padding semantics differ for simulation)
                 }
                 let mut ftys = Vec::new();
+                let mut fdefs: Vec<Option<V>> = Vec::new();
+                let mut any_default = false;
                 for f in fields {
                     if matches!(f.dt.kind, TypeKind::Base("void")) {
+                        fdefs.push(None);
                         if !f.udims.is_empty() {
                             return err(dt.loc, format!("void member {} cannot have unpacked dimensions", f.name));
                         }
@@ -1011,6 +1019,25 @@ impl Elab {
                     if ft.cont.is_some() {
                         return err(dt.loc, format!("struct field {}: dynamic arrays, queues and associative arrays inside structs are not supported", f.name));
                     }
+                    // a default member value (7.2.2): a constant expression,
+                    // not allowed in packed structs and unions
+                    let fd = match &f.init {
+                        Some(e) => {
+                            if *packed || *union {
+                                return err(e.loc, format!("member {}: default member values are only allowed in unpacked structs", f.name));
+                            }
+                            let r = self.assign_rhs_ty(sc, &ft, e)?;
+                            let c = self.ceval(&to_width(r, ft.w), e.loc)?;
+                            any_default = true;
+                            Some(c)
+                        }
+                        None => {
+                            let nested = ft.strukt.as_ref().and_then(|s| s.defaults.clone());
+                            any_default |= nested.is_some();
+                            nested
+                        }
+                    };
+                    fdefs.push(fd);
                     ftys.push((f.name.clone(), ft));
                 }
                 let tag = tagged.then(|| elab_tagged::tag_bits(ftys.len()));
@@ -1027,9 +1054,24 @@ impl Elab {
                     }
                 }
                 let two = out.iter().all(|f| f.2.two);
+                // the initial value of a variable of the struct type: the
+                // default member values, the other members at the default
+                // initial value of their type
+                let defaults = any_default.then(|| {
+                    let mut v = V::zero(total);
+                    for ((_, off, ft), fd) in out.iter().zip(&fdefs) {
+                        let fv = match fd {
+                            Some(c) => c.clone(),
+                            None if ft.two || ft.kind != VKind::Logic => V::zero(ft.w),
+                            None => V::xall(ft.w),
+                        };
+                        val::set_bits(&mut v, total, *off, ft.w, &fv);
+                    }
+                    v
+                });
                 let s = dt.signed.unwrap_or(false);
                 let anon = self.anon_name(sc, if *union { "u" } else { "s" });
-                Rc::new(Ty { w: total, s, two, kind: VKind::Logic, dims: vec![], elem: None, strukt: Some(Rc::new(StructInfo { name: anon, fields: out, union: *union, packed: *packed, tag })), enm: None, cont: None, un: vec![], cls: None, vif: None, tn: None })
+                Rc::new(Ty { w: total, s, two, kind: VKind::Logic, dims: vec![], elem: None, strukt: Some(Rc::new(StructInfo { name: anon, fields: out, union: *union, packed: *packed, tag, defaults })), enm: None, cont: None, un: vec![], cls: None, vif: None, tn: None })
             }
             TypeKind::ClassSpec(pkg, n, args) => self.class_spec_type(sc, pkg.as_deref(), n, args, dt.loc)?,
             TypeKind::Scoped(..) | TypeKind::Named(..) => {
@@ -3871,6 +3913,20 @@ impl Elab {
             }
             return Ok(());
         }
+        if let (AK::Str(st), []) = (&e.k, rest) {
+            // a string literal assigned to an unpacked array of bytes (5.9):
+            // one character per element from the left, padded with zeros
+            // or truncated on the right
+            if et.kind != VKind::Logic || et.w != 8 || !et.two || et.cls.is_some() || et.cont.is_some() || et.strukt.is_some() || et.enm.is_some() {
+                return err(e.loc, "a string literal can only be assigned to an unpacked array of 8-bit two-state elements (bytes)");
+            }
+            let bytes = st.as_bytes();
+            for k in 0..n {
+                let b = bytes.get(k).copied().unwrap_or(0);
+                out.push(Expr::konst(8, et.s, V::from_u64(8, b as u64)));
+            }
+            return Ok(());
+        }
         let items: Vec<PatItem> = match &e.k {
             AK::Pattern(items) => items.clone(),
             AK::Concat(xs) => xs.iter().cloned().map(PatItem::Pos).collect(),
@@ -4076,7 +4132,7 @@ impl Elab {
             }
         }
         match &rhs.k {
-            AK::Pattern(_) | AK::Concat(_) | AK::Repl(..) => {
+            AK::Pattern(_) | AK::Concat(_) | AK::Repl(..) | AK::Str(_) => {
                 let mut vals = Vec::new();
                 self.uarray_elems(sc, &var.udims, &t, rhs, &mut vals)?;
                 let lvs = idxs.iter().map(|ix| ix.iter().map(|i| Expr::int32(*i)).collect()).collect();

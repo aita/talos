@@ -203,6 +203,8 @@ pub struct StructField {
     pub dt: DataType,
     pub name: String,
     pub udims: Vec<UDim>,
+    /// the default member value of an unpacked struct member (7.2.2)
+    pub init: Option<Expr>,
 }
 
 #[derive(Debug, Clone)]
