@@ -193,6 +193,7 @@ pub fn main(args: &[String]) -> i32 {
 /// run the seeds of `o`, printing failures and a summary line to `log`
 pub fn run(o: &Options, log: &mut dyn Write) -> Result<Report, String> {
     let c = &o.common;
+    super::check_tools(&[&c.talos, Path::new(&o.iverilog), Path::new(&o.vvp)])?;
     let dir = work_dir(c.dir.as_deref(), "talos-fuzz-ref")?;
     let cases: Vec<(u64, bool)> = (c.first..c.first + c.n)
         .flat_map(|s| [(s, false), (s, true)])

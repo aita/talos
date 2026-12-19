@@ -93,8 +93,7 @@ impl Common {
     }
 }
 
-pub const COMMON_HELP: &str = "\
-  N_SEEDS, FIRST_SEED   seeds FIRST_SEED .. FIRST_SEED + N_SEEDS - 1
+pub const COMMON_HELP: &str = "  N_SEEDS, FIRST_SEED   seeds FIRST_SEED .. FIRST_SEED + N_SEEDS - 1
   -j, --jobs N          seeds run in parallel (default: number of CPUs)
   --keep                keep the files of failing cases (env KEEP=1 too)
   --dir DIR             work directory (default: a new private directory
@@ -185,6 +184,16 @@ pub fn run_cmd(cmd: &mut Command, timeout: Duration) -> Output {
         timed_out,
         text: String::from_utf8_lossy(&b).into_owned(),
     }
+}
+
+/// an error unless every program of `progs` can be run
+pub fn check_tools(progs: &[&Path]) -> Result<(), String> {
+    for p in progs {
+        if crate::util::which(&p.to_string_lossy()).is_none() {
+            return Err(format!("{}: not found or not executable", p.display()));
+        }
+    }
+    Ok(())
 }
 
 /// create directory `p` readable by the owner only; Ok(false) if it exists

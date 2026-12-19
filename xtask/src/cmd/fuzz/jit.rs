@@ -101,8 +101,9 @@ enum Outcome {
 /// run the seeds of `o`, printing failures and a summary line to `log`
 pub fn run(o: &Options, log: &mut dyn Write) -> Result<Report, String> {
     let c = &o.common;
-    let dir = work_dir(c.dir.as_deref(), "talos-fuzz-jit")?;
     let ref_talos = o.ref_talos.clone().unwrap_or_else(|| c.talos.clone());
+    super::check_tools(&[&c.talos, &ref_talos])?;
+    let dir = work_dir(c.dir.as_deref(), "talos-fuzz-jit")?;
     let seeds: Vec<u64> = (c.first..c.first + c.n).collect();
     let mut rep = Report::default();
     let one = |&s: &u64| -> Outcome {
