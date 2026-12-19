@@ -4684,6 +4684,7 @@ impl Elab {
         // one simulation tick: the finest precision of all modules
         self.prec = mods.iter().map(|m| m.ts.unwrap_or((0, 0)).1).min().unwrap_or(0);
         self.d.precision = self.prec;
+        self.d.specify.enabled = self.specify;
         let mods: Vec<Module> = mods;
         // packages first, in source order ($unit is first); imports in $unit
         // are resolved once all packages exist

@@ -328,6 +328,8 @@ pub struct SpecifyDesign {
     pub checks: Vec<TCheck>,
     /// global time precision of the design (for SDF scaling)
     pub precision: i32,
+    /// specify blocks were elaborated (-gspecify)
+    pub enabled: bool,
 }
 
 // ------------------------------------------------------------------ runtime
@@ -870,7 +872,11 @@ pub fn systask(k: &mut Kernel, name: &str, args: &[SysArg], scope: &str) -> Resu
                 _ => scope.split('.').next().unwrap_or("").to_string(),
             };
             if k.specify.is_none() {
-                let _ = writeln!(k.out, "SDF WARNING: {}: no specify blocks (enable them with -gspecify)", file);
+                if k.d.specify.enabled {
+                    let _ = writeln!(k.out, "SDF WARNING: {}: the design has no specify paths or timing checks to annotate", file);
+                } else {
+                    let _ = writeln!(k.out, "SDF WARNING: {}: no specify blocks (enable them with -gspecify)", file);
+                }
                 return Ok(Flow::Normal);
             }
             match std::fs::read_to_string(&file) {
