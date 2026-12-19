@@ -368,14 +368,8 @@ impl Elab {
                 e.s = *s;
                 e
             }
-            CKind::Assoc(AKey::Str) => {
-                if !ie.st && !matches!(&i.k, AK::Str(_)) {
-                    // integral key for a string-indexed array: use its bytes
-                }
-                let mut e = to_width(ie, STR_W);
-                e.st = true;
-                e
-            }
+            // (an integral key for a string-indexed array: its bytes)
+            CKind::Assoc(AKey::Str) => super::to_string(ie),
             CKind::Assoc(AKey::Wild) => {
                 if ie.real {
                     return err(i.loc, "real key for an associative array");
@@ -432,10 +426,8 @@ impl Elab {
         if et.kind == VKind::Real {
             return Ok(to_real(e));
         }
-        let mut r = to_width(e, et.w);
-        if et.kind == VKind::Str {
-            r.st = true;
-        } else if et.two {
+        let mut r = super::elab_str::to_target(e, et.kind == VKind::Str, et.w);
+        if et.kind != VKind::Str && et.two {
             let (w, s) = (r.w, r.s);
             r = Expr::new(EK::Sys("$__2state".into(), vec![r]), w, s);
         }

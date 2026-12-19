@@ -964,8 +964,36 @@ pub fn from_str(s: &str) -> (u32, V) {
     (w, v)
 }
 
-/// bytes of a value read as a string (leading NULs skipped)
+/// a byte string as a value of `w` bits: a string handle for `STR_W` bits
+/// (see strs.rs), else the bytes, the last one in the least significant
+/// byte, truncated on the left or zero-filled
+pub fn bytes_val(w: u32, b: &[u8]) -> V {
+    if w == crate::strs::STR_W {
+        crate::strs::val(b)
+    } else {
+        crate::strs::bytes_bits(b, w)
+    }
+}
+
+/// text as a value of `w` bits (see bytes_val)
+pub fn str_val(w: u32, s: &str) -> V {
+    bytes_val(w, s.as_bytes())
+}
+
+/// the bytes of a value read as a string (see to_str)
+pub fn to_bytes(w: u32, v: &V) -> Vec<u8> {
+    if w == crate::strs::STR_W {
+        return crate::strs::get(v.lo()).to_vec();
+    }
+    crate::strs::bits_bytes(w, v)
+}
+
+/// bytes of a value read as a string (NULs skipped); a value of `STR_W`
+/// bits is a string handle (see strs.rs)
 pub fn to_str(w: u32, v: &V) -> String {
+    if w == crate::strs::STR_W {
+        return crate::strs::text(v.lo());
+    }
     let nb = (w + 7) / 8;
     let mut out = Vec::new();
     for k in (0..nb).rev() {

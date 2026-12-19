@@ -1211,6 +1211,15 @@ fn get_value(k: &mut Kernel, o: Obj, out: &mut SVpiValue) -> bool {
         };
         out.format = fmt;
     }
+    // a string read in another format than vpiStringVal: the integral
+    // value of its characters
+    let (x, w) = if string && w == crate::strs::STR_W && fmt != vpiStringVal {
+        let h = x.lo();
+        let n = (8 * crate::strs::len(h) as u32).max(8);
+        (crate::strs::to_bits(h, n), n)
+    } else {
+        (x, w)
+    };
     let rv = if real { f64::from_bits(x.a_word(0)) } else { val::to_f64(w, s, &x) };
     // vectors read from a real variable: the rounded integer
     let (x, w) = if real && !matches!(fmt, vpiRealVal) { (val::from_f64(64, f64::from_bits(x.a_word(0))), 64) } else { (x, w) };
@@ -1362,6 +1371,11 @@ fn parse_radix(t: &[u8], w: u32, bits: u32) -> V {
 
 /// the value in `p` converted to an object of width w
 unsafe fn from_value(p: &SVpiValue, w: u32, s: bool, real: bool, string: bool) -> Option<V> {
+    if string && w == crate::strs::STR_W && p.format != vpiStringVal {
+        // a string given in another format: the characters of the value
+        let n = if p.format == vpiIntVal { 32 } else { 4096 };
+        return from_value(p, n, s, real, false).map(|x| crate::strs::from_bits(n, &x));
+    }
     let str_of = |ptr: *mut c_char| -> Option<Vec<u8>> {
         if ptr.is_null() {
             None
@@ -1413,12 +1427,11 @@ unsafe fn from_value(p: &SVpiValue, w: u32, s: bool, real: bool, string: bool) -
         }
         vpiStringVal => {
             let b = str_of(p.value.str_)?;
-            let (sw, sv) = val::from_str(&String::from_utf8_lossy(&b));
-            if b.is_empty() {
-                V::zero(w)
+            if string && w == crate::strs::STR_W {
+                // a string of any length
+                crate::strs::val(&b)
             } else {
-                let _ = string;
-                val::ext(&sv, sw, w, false)
+                crate::strs::bytes_bits(&b, w)
             }
         }
         vpiVectorVal => {

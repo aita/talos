@@ -914,7 +914,7 @@ impl Elab {
             }
             let t = if x.real {
                 el.resolve_type(sc, &ast::DataType { kind: TypeKind::Real, signed: None, packed: vec![], loc: e.loc })?
-            } else if x.st {
+            } else if super::is_str(&x) {
                 el.resolve_type(sc, &ast::DataType { kind: TypeKind::String, signed: None, packed: vec![], loc: e.loc })?
             } else {
                 Rc::new(Ty::bits(x.w.max(1), x.s, false))
@@ -1654,7 +1654,7 @@ impl Elab {
         };
         let t = if x.real {
             self.resolve_type(sc, &ast::DataType { kind: TypeKind::Real, signed: None, packed: vec![], loc: l })?
-        } else if x.st {
+        } else if super::is_str(&x) {
             self.resolve_type(sc, &ast::DataType { kind: TypeKind::String, signed: None, packed: vec![], loc: l })?
         } else {
             Rc::new(Ty::bits(x.w.max(1), x.s, false))

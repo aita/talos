@@ -232,7 +232,8 @@ impl<'a, E: Env> Ev<'a, E> {
     #[inline]
     pub fn eval(&mut self, e: &Expr) -> R<V> {
         let v = self.eval_x(e)?;
-        if e.cls.is_some() {
+        if e.cls.is_some() || (e.st && e.w == crate::strs::STR_W) {
+            // (a string handle is rooted the same way, see strs.rs)
             let h = v.lo();
             if h != 0 {
                 self.env.heap().gc.temps.push((h, None));
@@ -481,9 +482,8 @@ impl<'a, E: Env> Ev<'a, E> {
                 let pos = info.items.iter().position(|(_, v)| val::ceq(info.w, v, &x));
                 match m.as_str() {
                     "name" => {
-                        let s = pos.map(|p| info.items[p].0.clone()).unwrap_or_default();
-                        let (_, v) = val::from_str(&s);
-                        val::ext(&v, (8 * s.len() as u32).max(8), w, false)
+                        let s = pos.map(|p| info.items[p].0.as_str()).unwrap_or_default();
+                        val::str_val(w, s)
                     }
                     "next" | "prev" => {
                         let k = match n {
@@ -1129,8 +1129,7 @@ impl<'a, E: Env> Ev<'a, E> {
             "$sformatf" | "$psprintf" => {
                 let scope = val::to_str(args[0].w, &self.eval(&args[0])?);
                 let s = self.format(&args[1..], 'd', &scope)?;
-                let (sw, sv) = val::from_str(&s);
-                val::ext(&sv, sw, w, false)
+                val::str_val(w, &s)
             }
             "$__new_events" => self.new_events(w),
             "$__vifsel" => {
@@ -1293,18 +1292,17 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
             }
             "$__strcat" => {
-                // concatenation of string values (byte-wise, without the NUL padding)
-                let mut out = String::new();
+                // concatenation of string values (byte-wise, without NULs)
+                let mut out = Vec::new();
                 for a in args {
                     let x = self.eval(a)?;
-                    out.push_str(&val::to_str(a.w, &x));
+                    if a.st && a.w == crate::strs::STR_W {
+                        crate::strs::with(x.lo(), |b| out.extend_from_slice(b));
+                    } else {
+                        out.extend(crate::strs::bits_bytes(a.w, &x));
+                    }
                 }
-                let (sw, sv) = val::from_str(&out);
-                if sw > w {
-                    val::get_bits(&sv, sw, 0, w)
-                } else {
-                    val::ext(&sv, sw, w, false)
-                }
+                val::bytes_val(w, &out)
             }
             "$__ceq" => V::bool1(self.cont_equal(arg(0)?, arg(1)?)?),
             "$__cpack_val" => {
@@ -1314,28 +1312,30 @@ impl<'a, E: Env> Ev<'a, E> {
             "$__cpack_str" => {
                 let bits = self.stream_bits(arg(0)?)?;
                 let bytes: Vec<u8> = bits.chunks(8).map(|c| crate::cont::bits_value(c, 8).lo() as u8).filter(|c| *c != 0).collect();
-                let (sw, sv) = val::from_str(&String::from_utf8_lossy(&bytes));
-                if sw > w {
-                    val::get_bits(&sv, sw, 0, w)
-                } else {
-                    val::ext(&sv, sw, w, false)
-                }
+                val::bytes_val(w, &bytes)
             }
             "$__strrepl" => {
                 let n = to_i64(&self.eval(arg(0)?)?, args[0].w, args[0].s).unwrap_or(0).max(0) as usize;
                 let x = self.eval(arg(1)?)?;
-                let out = val::to_str(args[1].w, &x).repeat(n);
-                let (sw, sv) = val::from_str(&out);
-                if sw > w {
-                    val::get_bits(&sv, sw, 0, w)
-                } else {
-                    val::ext(&sv, sw, w, false)
-                }
+                let out = val::to_bytes(args[1].w, &x).repeat(n);
+                val::bytes_val(w, &out)
             }
             "$strlen" => {
                 let a = arg(0)?;
                 let x = self.eval(a)?;
-                V::from_u64(w, val::to_str(a.w, &x).len() as u64)
+                let n = if a.st && a.w == crate::strs::STR_W { crate::strs::len(x.lo()) } else { val::to_bytes(a.w, &x).len() };
+                V::from_u64(w, n as u64)
+            }
+            "$__bits2str" => {
+                let a = arg(0)?;
+                let x = self.eval(a)?;
+                crate::strs::from_bits(a.w, &x)
+            }
+            "$__str2bits" => crate::strs::to_bits(self.eval(arg(0)?)?.lo(), w),
+            "$__strcmp" => {
+                let (a, b) = (self.eval(arg(0)?)?.lo(), self.eval(arg(1)?)?.lo());
+                let (a, b) = (crate::strs::get(a), crate::strs::get(b));
+                V::from_i64(w, a.cmp(&b) as i64)
             }
             n if n.starts_with("$__h_") && !n.starts_with("$__h_proc") => return self.builtin_sys(e, n, args),
             _ => return self.env.sysfunc(name, args, w),
@@ -1554,7 +1554,7 @@ impl<'a, E: Env> Ev<'a, E> {
                                             // raw data of a string: its characters (as iverilog does for constants)
                                             'u' | 'U' | 'z' | 'Z' if x.st => val::to_str(x.w, &v),
                                             't' | 'T' if x.real => fmt::format_real('f', width, prec.or(Some(0)), real_of(&v)),
-                                            _ => fmt::format(conv, width, &v, x.w, x.s),
+                                            _ => fmt_value(conv, width, &v, x),
                                         }
                                     };
                                     if plus && matches!(conv, 'd' | 'D' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G') && piece.trim_start().starts_with(|c: char| c.is_ascii_digit()) {
@@ -2053,6 +2053,28 @@ pub fn trace_calls() -> bool {
     ON.with(|x| *x)
 }
 
+/// a value formatted with a conversion: a string with `%s` gives its
+/// characters, with a numeric conversion the integral value of its
+/// characters; a vector as wide as a string handle is taken for one with
+/// `%s` only if it names a string
+fn fmt_value(conv: char, width: Option<usize>, v: &V, x: &Expr) -> String {
+    use crate::strs::{self, STR_W};
+    if x.w == STR_W && !matches!(conv, 's' | 'S') {
+        if x.st {
+            let h = v.lo();
+            let n = (8 * strs::len(h) as u32).max(8);
+            return fmt::format(conv, width, &strs::to_bits(h, n), n, false);
+        }
+    } else if x.w == STR_W && !x.st && !strs::is_live(v.lo()) {
+        let s = String::from_utf8_lossy(&strs::bits_bytes(x.w, v)).into_owned();
+        return match width {
+            Some(n) if n > s.len() => format!("{:>n$}", s, n = n),
+            _ => s,
+        };
+    }
+    fmt::format(conv, width, v, x.w, x.s)
+}
+
 pub fn is_string_lit(e: &Expr) -> bool {
     e.st
 }
@@ -2344,65 +2366,64 @@ impl<'a, E: Env> Ev<'a, E> {
     pub fn string_method(&mut self, m: &str, args: &[Expr], w: u32) -> Result<V, String> {
         let ev = self;
         let sv = ev.eval(&args[0])?;
-        let s = val::to_str(args[0].w, &sv);
+        let b = val::to_bytes(args[0].w, &sv);
         let mut rest = Vec::new();
         for a in &args[1..] {
             let x = ev.eval(a)?;
             rest.push((x, a.clone()));
         }
         let num = |i: usize| -> i64 { rest.get(i).and_then(|(x, e)| to_i64(x, e.w, e.s)).unwrap_or(0) };
-        let mkstr = |t: &str| {
-            let (sw, sv) = val::from_str(t);
-            val::ext(&sv, sw, w, false)
-        };
+        let text = || String::from_utf8_lossy(&b).into_owned();
         Ok(match m {
-            "toupper" => mkstr(&s.to_uppercase()),
-            "tolower" => mkstr(&s.to_lowercase()),
+            // (ASCII letters only, byte by byte)
+            "toupper" => val::bytes_val(w, &b.to_ascii_uppercase()),
+            "tolower" => val::bytes_val(w, &b.to_ascii_lowercase()),
             "substr" => {
                 // 6.16.8: an out-of-range i or j gives ""
                 let (i, j) = (num(0), num(1));
-                if i < 0 || j < i || j >= s.len() as i64 {
-                    mkstr("")
+                if i < 0 || j < i || j >= b.len() as i64 {
+                    val::bytes_val(w, b"")
                 } else {
-                    mkstr(&String::from_utf8_lossy(&s.as_bytes()[i as usize..=j as usize]))
+                    val::bytes_val(w, &b[i as usize..=j as usize])
                 }
             }
             "getc" => {
                 // an x/z or out-of-range index reads 0
                 let i = rest.first().and_then(|(x, e)| to_i64(x, e.w, e.s)).unwrap_or(-1);
-                V::from_u64(w, if i < 0 { 0 } else { s.as_bytes().get(i as usize).copied().unwrap_or(0) as u64 })
+                V::from_u64(w, if i < 0 { 0 } else { b.get(i as usize).copied().unwrap_or(0) as u64 })
             }
             // the digits are accumulated modulo 2^64: a value too large for the
             // result keeps its low bits (IEEE 1800-2017 6.16.9)
             "atoi" => {
+                let s = text();
                 let t = s.trim_start();
                 let neg = t.starts_with('-');
                 let d = leading(t.trim_start_matches(['-', '+']), |c| c.is_ascii_digit() || c == '_');
                 let v = d.bytes().fold(0u64, |a, c| a.wrapping_mul(10).wrapping_add((c - b'0') as u64));
                 V::from_i64(w, if neg { v.wrapping_neg() } else { v } as i64)
             }
-            "atohex" => V::from_u64(w, radix_value(&leading(&s, |c| c.is_ascii_hexdigit() || c == '_'), 16)),
-            "atobin" => V::from_u64(w, radix_value(&leading(&s, |c| matches!(c, '0' | '1' | '_')), 2)),
-            "atooct" => V::from_u64(w, radix_value(&leading(&s, |c| matches!(c, '0'..='7' | '_')), 8)),
+            "atohex" => V::from_u64(w, radix_value(&leading(&text(), |c| c.is_ascii_hexdigit() || c == '_'), 16)),
+            "atobin" => V::from_u64(w, radix_value(&leading(&text(), |c| matches!(c, '0' | '1' | '_')), 2)),
+            "atooct" => V::from_u64(w, radix_value(&leading(&text(), |c| matches!(c, '0'..='7' | '_')), 8)),
             "atoreal" => {
-                let t = s.trim().replace('_', "");
+                let t = text().trim().replace('_', "");
                 let n = t.char_indices().take_while(|(i, c)| c.is_ascii_digit() || *c == '.' || (*i == 0 && (*c == '-' || *c == '+')) || *c == 'e' || *c == 'E').count();
                 V::from_u64(64, t[..n].parse::<f64>().unwrap_or(0.0).to_bits())
             }
             "putc" => {
-                let mut b = s.clone().into_bytes();
+                let mut b = b.clone();
                 // an x/z index writes nothing
                 let i = rest.first().and_then(|(x, e)| to_i64(x, e.w, e.s)).unwrap_or(-1);
                 let c = num(1);
-                if i >= 0 && (i as usize) < b.len() && c != 0 {
+                if i >= 0 && (i as usize) < b.len() && c as u8 != 0 {
                     b[i as usize] = c as u8;
                 }
-                mkstr(&String::from_utf8_lossy(&b))
+                val::bytes_val(w, &b)
             }
             "compare" | "icompare" => {
-                let o = rest.first().map(|(x, e)| val::to_str(e.w, x)).unwrap_or_default();
-                let (a, b) = if m == "icompare" { (s.to_lowercase(), o.to_lowercase()) } else { (s.clone(), o) };
-                V::from_i64(w, match a.cmp(&b) {
+                let o = rest.first().map(|(x, e)| val::to_bytes(e.w, x)).unwrap_or_default();
+                let (a, c) = if m == "icompare" { (b.to_ascii_lowercase(), o.to_ascii_lowercase()) } else { (b.clone(), o) };
+                V::from_i64(w, match a.cmp(&c) {
                     std::cmp::Ordering::Less => -1,
                     std::cmp::Ordering::Equal => 0,
                     std::cmp::Ordering::Greater => 1,

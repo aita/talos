@@ -28,6 +28,11 @@
 //!
 //! Sweeping frees the unmarked class-like objects and the containers their
 //! properties own.  Other containers are left to their owners.
+//!
+//! Strings (see strs.rs) are collected by the same marking: every handle
+//! word the marker is given, and the string-typed places it traces (class
+//! properties, container elements), mark the strings they name; the
+//! strings made during the simulation that are not marked are freed.
 
 use crate::heap::{Heap, Key, Obj};
 use crate::ir::{CTy, ClassRt, VKind};
@@ -69,7 +74,7 @@ impl Default for GcState {
 
 /// a container type of which values hold no handles
 fn plain(ct: &CTy) -> bool {
-    ct.econt.is_none() && ct.ecls.is_none() && ct.kcls.is_none() && !ct.eev && !ct.ehh
+    ct.econt.is_none() && ct.ecls.is_none() && ct.kcls.is_none() && !ct.eev && !ct.ehh && !ct.est
 }
 
 /// push every 64-bit word of a value of event type (an event or a fixed-size
@@ -84,12 +89,16 @@ pub fn ev_words(x: &crate::value::V, w: u32, mut f: impl FnMut(u64)) {
 /// (a struct member holding a handle need not be word aligned) as a possible
 /// handle
 pub fn any_handles(x: &crate::value::V, w: u32, mut f: impl FnMut(u64)) {
+    use crate::strs::STR_W;
     let nw = w.div_ceil(64).max(1) as usize;
+    // (windows reach STR_W bits below the top: a string handle there)
     if w <= 64 {
-        f(x.a_word(0));
+        for o in 0..=w.saturating_sub(STR_W) {
+            f(x.a_word(0) >> o);
+        }
         return;
     }
-    for o in 0..=(w - 64) as usize {
+    for o in 0..=(w - STR_W) as usize {
         let (i, b) = (o / 64, o % 64);
         let lo = x.a_word(i) >> b;
         f(if b == 0 || i + 1 >= nw { lo } else { lo | (x.a_word(i + 1) << (64 - b)) });
@@ -98,7 +107,7 @@ pub fn any_handles(x: &crate::value::V, w: u32, mut f: impl FnMut(u64)) {
 
 /// do two container types trace their values alike
 fn same_shape(a: &CTy, b: &CTy) -> bool {
-    if a.ecls.is_some() != b.ecls.is_some() || a.kcls.is_some() != b.kcls.is_some() || a.eev != b.eev || a.ehh != b.ehh {
+    if a.ecls.is_some() != b.ecls.is_some() || a.kcls.is_some() != b.kcls.is_some() || a.eev != b.eev || a.ehh != b.ehh || a.est != b.est {
         return false;
     }
     match (&a.econt, &b.econt) {
@@ -115,11 +124,13 @@ pub struct Marker<'a> {
     /// container types each container was traced with
     traced: HashMap<u64, Vec<Rc<CTy>>>,
     work: Vec<(u64, Option<Rc<CTy>>)>,
+    /// the strings reached
+    strs: crate::strs::Marks,
 }
 
 impl<'a> Marker<'a> {
     pub fn new(heap: &'a Heap, classes: &'a [ClassRt]) -> Marker<'a> {
-        let mut m = Marker { heap, classes, live: vec![false; heap.slots()], traced: HashMap::new(), work: Vec::new() };
+        let mut m = Marker { heap, classes, live: vec![false; heap.slots()], traced: HashMap::new(), work: Vec::new(), strs: crate::strs::Marks::new() };
         for (h, ct) in heap.gc.pins.iter().chain(heap.gc.temps.iter()) {
             m.root(*h, ct.as_ref());
         }
@@ -128,6 +139,7 @@ impl<'a> Marker<'a> {
 
     /// a handle held by a place of class type (ct = None) or of container type ct
     pub fn root(&mut self, h: u64, ct: Option<&Rc<CTy>>) {
+        self.strs.mark(h);
         if self.heap.slot_of(h).is_some() {
             self.work.push((h, ct.cloned()));
             if self.work.len() > 4096 {
@@ -142,7 +154,14 @@ impl<'a> Marker<'a> {
         }
     }
 
+    /// the strings held by a string-typed value of `w` bits (a string or a
+    /// fixed-size array of strings)
+    pub fn root_strs(&mut self, x: &crate::value::V, w: u32) {
+        self.strs.mark_any(x, w);
+    }
+
     fn push(&mut self, h: u64, ct: Option<&Rc<CTy>>) {
+        self.strs.mark(h);
         if self.heap.slot_of(h).is_some() {
             self.work.push((h, ct.cloned()));
         }
@@ -174,6 +193,8 @@ impl<'a> Marker<'a> {
                             ev_words(x, fd.w, |h| self.push(h, None));
                         } else if fd.cls.is_some() || fd.kind == VKind::Handle {
                             self.push(x.lo(), None);
+                        } else if fd.kind == VKind::Str {
+                            self.strs.mark_any(x, fd.w);
                         }
                     }
                 }
@@ -211,6 +232,14 @@ impl<'a> Marker<'a> {
                     _ => None,
                 };
                 let hh = ct.ehh.then_some(ct.ew);
+                if ct.est {
+                    let w = ct.ew;
+                    match o {
+                        Obj::Seq(q) => q.iter().for_each(|x| self.strs.mark_any(x, w)),
+                        Obj::Map(m, dflt) => m.values().chain(dflt.iter()).for_each(|x| self.strs.mark_any(x, w)),
+                        _ => {}
+                    }
+                }
                 match o {
                     Obj::Seq(q) => {
                         if let Some(et) = el {
@@ -249,10 +278,10 @@ impl<'a> Marker<'a> {
         }
     }
 
-    /// finish marking: the live flags by handle - 1
-    pub fn finish(mut self) -> Vec<bool> {
+    /// finish marking: the live flags by handle - 1, and the strings reached
+    pub fn finish(mut self) -> (Vec<bool>, crate::strs::Marks) {
         self.drain();
-        self.live
+        (self.live, self.strs)
     }
 }
 

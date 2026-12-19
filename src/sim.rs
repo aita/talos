@@ -963,6 +963,9 @@ pub struct Stats {
     pub gc_runs: u64,
     pub gc_freed: u64,
     pub gc_live: u64,
+    /// strings freed by the collections, strings live after the last one
+    pub str_freed: u64,
+    pub str_live: u64,
 }
 
 pub struct SimOptions {
@@ -3143,6 +3146,12 @@ impl Kernel {
                         m.root(self.slab[meta.base + e * meta.stride + k], None);
                     }
                 }
+            } else if v.kind == VKind::Str {
+                let meta = &self.meta[vi];
+                for e in 0..meta.elems {
+                    let x = V::from_words(v.w, &self.slab[meta.base + e * meta.stride..][..meta.nw], &[]);
+                    m.root_strs(&x, v.w);
+                }
             }
         }
         // automatic variables of suspended threads and of their callers' frames
@@ -3159,6 +3168,10 @@ impl Kernel {
             } else if var.kind == VKind::Event {
                 for x in vals {
                     crate::gc::ev_words(x, var.w, |h| m.root(h, None));
+                }
+            } else if var.kind == VKind::Str {
+                for x in vals {
+                    m.root_strs(x, var.w);
                 }
             }
         };
@@ -3190,6 +3203,8 @@ impl Kernel {
                     m.root(x.lo(), None);
                 } else if desc.ehh {
                     crate::gc::any_handles(x, desc.ew, |h| m.root(h, None));
+                } else if desc.est {
+                    m.root_strs(x, desc.ew);
                 }
             }
             None => handle_vals(m, t.var, std::slice::from_ref(x)),
@@ -3206,6 +3221,41 @@ impl Kernel {
                 }
             }
         }
+        for (_, _, ws, _) in self.ev_nbas.values() {
+            for (t, x) in ws {
+                target(&mut m, t, x);
+            }
+        }
+        // values captured by pending deferred assertion reports (a struct
+        // holding strings or handles)
+        for (_, _, st, _) in &self.deferred_q {
+            let mut st = st;
+            while let Stmt::Line(_, b) = st {
+                st = b;
+            }
+            let args: Vec<&Expr> = match st {
+                Stmt::Sys(_, a, _, _) => a.iter().filter_map(|a| if let SysArg::E(e) = a { Some(e) } else { None }).collect(),
+                Stmt::Task(_, a, _) => a.iter().collect(),
+                _ => Vec::new(),
+            };
+            for e in args {
+                if let EK::Const(x) = &e.k {
+                    crate::gc::any_handles(x, e.w, |h| m.root(h, None));
+                }
+            }
+        }
+        // automatic variables captured by threads forked in functions
+        for cells in &self.fn_fork_pending {
+            for (v, c) in cells {
+                handle_vals(&mut m, *v, &c.borrow());
+            }
+        }
+        // values of continuous assignments to string variables waiting for their delay
+        for xs in self.ca_pend.values() {
+            for x in xs {
+                m.root(x.lo(), None);
+            }
+        }
         if let Some(c) = &self.cover {
             c.gc_roots(&d, &mut |h, ct| m.root(h, ct));
         }
@@ -3213,12 +3263,15 @@ impl Kernel {
         if let Some(s) = &self.sva {
             s.gc_roots(&d, &mut |h| m.root(h, None));
         }
-        let live = m.finish();
+        let (live, strs) = m.finish();
+        strs.sweep();
         let freed = self.heap.sweep(&live, &d.classes);
         self.heap.gc_done(freed);
         self.stats.gc_runs = self.heap.gc.runs;
         self.stats.gc_freed = self.heap.gc.freed;
         self.stats.gc_live = self.heap.gc.live as u64;
+        let (_, sf, sl) = crate::strs::stats();
+        (self.stats.str_freed, self.stats.str_live) = (sf, sl as u64);
     }
 
     /// the thread running now (None in static processes)
@@ -3838,6 +3891,15 @@ fn eval_const(e: &Expr) -> V {
     match &e.k {
         EK::Const(v) => v.clone(),
         _ => V::zero(e.w.max(1)),
+    }
+}
+
+/// text read into a variable: a string, or the bytes of `w` bits
+fn text_val(string: bool, w: u32, b: &[u8]) -> V {
+    if string {
+        crate::strs::val(&b.iter().copied().filter(|c| *c != 0).collect::<Vec<u8>>())
+    } else {
+        crate::strs::bytes_bits(b, w)
     }
 }
 
@@ -4507,7 +4569,8 @@ impl Env for Kernel {
                         let rest = &p[prefix.len()..];
                         if let Some(target) = args.get(1) {
                             let lv = expr_as_lv(target).ok_or("bad $value$plusargs target")?;
-                            let tw = self.d.vars[lv_var(&lv) as usize].w;
+                            let tv = &self.d.vars[lv_var(&lv) as usize];
+                            let (tw, tstr) = (tv.w, tv.kind == VKind::Str);
                             let x = match conv {
                                 'd' | 'h' | 'x' | 'o' | 'b' => {
                                     let conv = if conv == 'x' { 'h' } else { conv };
@@ -4523,10 +4586,7 @@ impl Env for Kernel {
                                         }
                                     }
                                 }
-                                's' => {
-                                    let (sw, sv) = val::from_str(rest);
-                                    val::ext(&sv, sw, tw, false)
-                                }
+                                's' => text_val(tstr, tw, rest.as_bytes()),
                                 _ => V::zero(tw),
                             };
                             let mut ev = Ev::new(self);
@@ -4619,7 +4679,7 @@ impl Env for Kernel {
                         None => continue,
                     };
                     let var = &self.d.vars[lv_var(&lv) as usize];
-                    let (tw, real) = (var.w, var.kind == VKind::Real);
+                    let (tw, real, tstr) = (var.w, var.kind == VKind::Real, var.kind == VKind::Str);
                     let x = match it {
                         crate::scan::Item::Num(v, w, neg) => {
                             if real {
@@ -4628,10 +4688,7 @@ impl Env for Kernel {
                                 val::ext(&v, w, tw, neg)
                             }
                         }
-                        crate::scan::Item::Str(s) => {
-                            let (sw, sv) = val::from_str(&s);
-                            val::ext(&sv, sw, tw, false)
-                        }
+                        crate::scan::Item::Str(s) => text_val(tstr, tw, s.as_bytes()),
                         crate::scan::Item::Real(f) => {
                             if real {
                                 V::N(f.to_bits(), 0)
@@ -4658,10 +4715,12 @@ impl Env for Kernel {
                 let lv = expr_as_lv(&args[0]).ok_or("bad $fgets target")?;
                 let mut ev = Ev::new(self);
                 let fd = ev.eval(&args[1])?.lo() as u32;
-                let tw = self.d.vars[lv_var(&lv) as usize].w;
+                let tv = &self.d.vars[lv_var(&lv) as usize];
+                let (tw, tstr) = (tv.w, tv.kind == VKind::Str);
                 let line = match self.read_files.get_mut(&fd) {
                     Some((b, p)) if *p < b.len() => {
-                        let max = (tw / 8).max(1) as usize;
+                        // a string holds a whole line
+                        let max = if tstr { usize::MAX } else { (tw / 8).max(1) as usize };
                         let start = *p;
                         while *p < b.len() && *p - start < max {
                             *p += 1;
@@ -4673,9 +4732,8 @@ impl Env for Kernel {
                     }
                     _ => return Ok(V::zero(w)),
                 };
-                let (sw, sv) = val::from_str(&String::from_utf8_lossy(&line));
                 let mut ev = Ev::new(self);
-                ev.assign_val(&lv, val::ext(&sv, sw, tw, false), tw)?;
+                ev.assign_val(&lv, text_val(tstr, tw, &line), tw)?;
                 Ok(V::from_u64(w, line.len() as u64))
             }
             "$fread" => {
@@ -5143,7 +5201,7 @@ impl Env for Kernel {
             // no expression is being evaluated: the shadow stack is empty
             self.heap.gc.temps.clear();
         }
-        if self.heap.since_gc >= self.heap.gc.next {
+        if self.heap.since_gc >= self.heap.gc.next || crate::strs::due() {
             self.gc();
         }
     }
@@ -5155,6 +5213,8 @@ impl Env for Kernel {
 impl Kernel {
     /// run the whole simulation
     pub fn simulate(&mut self) -> Result<(), String> {
+        // the strings made so far (constants of the design) are permanent
+        crate::strs::seal();
         if self.vpi_on {
             crate::vpi::start_of_simulation(self);
         }

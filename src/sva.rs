@@ -1399,6 +1399,22 @@ impl Sva {
     /// threads (every valuation of the arenas: unreachable ones only keep
     /// garbage alive until the next compaction)
     pub fn gc_roots(&self, d: &Design, f: &mut dyn FnMut(u64)) {
+        // sampled values and histories: a word may be a string handle
+        // (strings are the only objects sampled values keep alive)
+        let mut g = |x: u64| {
+            if crate::strs::maybe(x) {
+                f(x)
+            }
+        };
+        for x in &self.sampled.snap.buf {
+            g(*x);
+        }
+        for x in self.sampled.hist.iter().flatten() {
+            match x {
+                V::N(a, _) => g(*a),
+                V::W(a, _) => a.iter().for_each(|w| g(*w)),
+            }
+        }
         for (rt, lay) in self.rts.iter().zip(&self.lays) {
             if lay.handles {
                 for vals in &rt.arena.vals {
@@ -1654,7 +1670,7 @@ impl Layout {
         for &v in &def.locals {
             let var = &d.vars[v as usize];
             first.push(slots.len() as u32);
-            handles |= var.kind == VKind::Handle || var.kind == VKind::Event || var.hh;
+            handles |= var.kind == VKind::Handle || var.kind == VKind::Event || var.kind == VKind::Str || var.hh;
             for e in 0..var.elems() {
                 slots.push((v, e, var.ct.clone()));
             }
@@ -1711,7 +1727,7 @@ impl Layout {
                         enc_roots(a, &mut 0, ct, f);
                     }
                 }
-                None if var.kind == VKind::Handle => f(x.lo()),
+                None if var.kind == VKind::Handle || var.kind == VKind::Str => f(x.lo()),
                 None if var.hh => crate::gc::any_handles(x, var.w, &mut *f),
                 None if var.kind == VKind::Event => crate::gc::ev_words(x, var.w, &mut *f),
                 None => {}
@@ -1879,7 +1895,7 @@ fn enc_roots(w: &[u64], p: &mut usize, ct: &CTy, f: &mut dyn FnMut(u64)) {
         }
         None => {
             let x = dec_val(w, p);
-            if ct.ecls.is_some() || ct.eev {
+            if ct.ecls.is_some() || ct.eev || ct.est {
                 f(x.lo());
             } else if ct.ehh {
                 crate::gc::any_handles(&x, ct.ew, &mut *f);

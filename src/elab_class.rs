@@ -1227,7 +1227,7 @@ impl Elab {
                 }
                 "set_randstate" => {
                     let x = match args.first() {
-                        Some(x) => to_width(self.expr(sc, x)?, STR_W),
+                        Some(x) => super::to_string(self.expr(sc, x)?),
                         None => return err(l, "set_randstate needs a state"),
                     };
                     let e = sys("$__h_setrs", vec![be, x], 32, true);
@@ -1399,7 +1399,7 @@ impl Elab {
                 e
             }
             (Builtin::Process, "set_randstate") => {
-                let x = to_width(self.expr(sc, arg(0)?)?, STR_W);
+                let x = super::to_string(self.expr(sc, arg(0)?)?);
                 let e = sys("$__h_psetrs", vec![h, x], 32, true);
                 return Ok(Inv::S(self.discard(sc, e, l)));
             }
@@ -1550,7 +1550,7 @@ impl Elab {
         } else if t.kind == VKind::Real {
             (CastTo::Any, to_real(src))
         } else {
-            (CastTo::Any, to_width(src, t.w))
+            (CastTo::Any, super::elab_str::to_target(src, t.kind == VKind::Str, t.w))
         };
         Ok(Expr::new(EK::DynCast(Box::new(lv), Box::new(src), to), 32, true))
     }

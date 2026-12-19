@@ -22,6 +22,7 @@ mod parser;
 mod scan;
 mod sim;
 mod specify;
+mod strs;
 mod switch;
 mod sva;
 mod value;

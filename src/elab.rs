@@ -17,7 +17,7 @@ use std::rc::Rc;
 #[path = "elab_cont.rs"]
 mod elab_cont;
 
-pub const STR_W: u32 = 16384;
+pub use crate::strs::STR_W;
 
 #[path = "elab_sva.rs"]
 mod elab_sva;
@@ -42,6 +42,9 @@ mod elab_let;
 mod elab_typeop;
 #[path = "elab_unique.rs"]
 mod elab_unique;
+#[path = "elab_str.rs"]
+pub(crate) mod elab_str;
+use elab_str::{is_str, to_string};
 use elab_class::prop_expr;
 
 #[derive(Debug)]
@@ -76,7 +79,7 @@ pub struct StructInfo {
 }
 
 impl Ty {
-    /// a value of this type holds handles (events, class handles) inside its
+    /// a value of this type holds handles (events, class handles, strings) inside its
     /// bits at arbitrary offsets: a struct with such members, or an array
     /// of them (plain events and class handles are not meant: their
     /// variables are scanned by kind)
@@ -120,6 +123,7 @@ impl Ty {
     }
     fn has_handles(&self) -> bool {
         self.kind == VKind::Event
+            || self.kind == VKind::Str
             || self.cls.is_some()
             || self.strukt.as_ref().is_some_and(|s| s.fields.iter().any(|f| f.2.has_handles()))
             || self.elem.as_ref().is_some_and(|e| e.has_handles())
@@ -663,8 +667,6 @@ pub struct Elab {
     drivers: HashMap<VarId, Vec<(bool, Region, Loc)>>,
     /// a defparam that names a local parameter
     local_defparam: Option<String>,
-    /// width of the vector $sformat / $swrite is writing (when wider than a string)
-    sformat_w: u32,
     defparam_locs: HashMap<String, Loc>,
     /// `uwire` nets
     uwires: std::collections::HashSet<VarId>,
@@ -741,6 +743,11 @@ pub fn fin(e: Expr, w: u32, s: bool) -> Expr {
     if e.real {
         return e;
     }
+    if is_str(&e) {
+        // a string is not widened: in an integral context of another width
+        // it is converted
+        return if w == STR_W { e } else { elab_str::str_bits(e, w, s) };
+    }
     match e.k {
         EK::Bin(op, a, b) if is_ctx_bop(op) => {
             let a = fin(*a, w, s);
@@ -792,6 +799,9 @@ pub fn self_det(e: Expr) -> Expr {
 pub fn to_width(e: Expr, w: u32) -> Expr {
     if e.real {
         return Expr::new(EK::FromReal(Box::new(e)), w, false);
+    }
+    if is_str(&e) && w != STR_W {
+        return elab_str::str_bits(e, w, false);
     }
     let cw = w.max(e.w);
     let s = e.s;
@@ -922,7 +932,6 @@ impl Elab {
             tag_writes: Vec::new(),
             drivers: HashMap::new(),
             local_defparam: None,
-            sformat_w: 0,
             defparam_locs: HashMap::new(),
             uwires: Default::default(),
         }
@@ -1599,6 +1608,7 @@ impl Elab {
                         let (w, s) = (ta.w, ta.s);
                         Expr::new(EK::Bin(bop, Box::new(ta), Box::new(self_det(tb))), w, s)
                     }
+                    BOp::Eq | BOp::Ne | BOp::Ceq | BOp::Cne | BOp::Weq | BOp::Wne | BOp::Lt | BOp::Le | BOp::Gt | BOp::Ge if is_str(&ta) || is_str(&tb) => elab_str::str_compare(bop, ta, tb),
                     BOp::Eq | BOp::Ne | BOp::Ceq | BOp::Cne | BOp::Weq | BOp::Wne | BOp::Lt | BOp::Le | BOp::Gt | BOp::Ge => {
                         let w = ta.w.max(tb.w);
                         let s = ta.s && tb.s;
@@ -1645,6 +1655,10 @@ impl Elab {
                         x.real = true;
                         break 'cx x;
                     }
+                    if is_str(&tt) || is_str(&tf) {
+                        // a string operand: the other one is converted to a string
+                        break 'cx elab_str::str_cond(c, to_string(tt), to_string(tf));
+                    }
                     let w = tt.w.max(tf.w);
                     let s = tt.s && tf.s;
                     let st = tt.st || tf.st;
@@ -1682,7 +1696,6 @@ impl Elab {
                         return err(p.loc, "a queue/dynamic array in a concatenation is only supported when assigned to a queue/dynamic array");
                     }
                     st &= x.st;
-                    // string concatenation: strip a string variable to its used bytes is not possible statically
                     ps.push(self_det(x));
                 }
                 let w: u32 = ps.iter().map(|p| p.w).sum();
@@ -1692,16 +1705,17 @@ impl Elab {
                     }
                     return err(l, "empty concatenation");
                 }
-                if st && ps.iter().any(|p| p.w == STR_W) {
-                    // concatenation involving string variables: byte-wise
+                if ps.iter().any(is_str) {
+                    // concatenation involving strings: byte-wise, a string
+                    // (IEEE 1800-2017 11.4.12.2); the other operands give their
+                    // bytes without NULs
                     let mut x = Expr::new(EK::Sys("$__strcat".into(), ps), STR_W, false);
                     x.st = true;
                     return Ok(x);
                 }
                 let mut x = Expr::new(EK::Concat(ps), w, false);
                 if st {
-                    // (string literals only: a vector of any width; assigning
-                    // it to a string keeps the low STR_W bits)
+                    // string literals only: an integral value
                     x.st = true;
                 }
                 x
@@ -1709,7 +1723,7 @@ impl Elab {
             AK::Repl(n, parts) => {
                 let inner = self.expr(sc, &ast::mk(AK::Concat(parts.clone()), l))?;
                 // a replication of string literals only is a vector, not a string
-                let lit_only = inner.st && inner.w < STR_W && matches!(self.const_int(sc, n), Ok(k) if k >= 1);
+                let lit_only = inner.st && !is_str(&inner) && matches!(self.const_int(sc, n), Ok(k) if k >= 1);
                 if inner.st && !lit_only {
                     // string replication: the count need not be constant
                     let cnt = self_det(self.expr(sc, n)?);
@@ -1827,7 +1841,11 @@ impl Elab {
                             }
                             return Ok(x);
                         }
-                        let ta = if ta.cls.is_some() || ta.st || t.kind == VKind::Str { self_det(ta) } else { to_width(ta, t.w) };
+                        if t.kind == VKind::Str {
+                            return Ok(to_string(ta));
+                        }
+                        let ta = if is_str(&ta) { elab_str::str_bits(ta, t.w, false) } else { ta };
+                        let ta = if ta.cls.is_some() || ta.st { self_det(ta) } else { to_width(ta, t.w) };
                         let s0 = ta.s;
                         let e1 = if ta.w == t.w && !matches!(ta.k, EK::Bin(..) | EK::Un(..) | EK::Cond(..)) { ta } else { Expr::new(EK::Ext(Box::new(ta)), t.w, s0) };
                         let e2 = if e1.s == t.s { e1 } else { Expr::new(EK::Ext(Box::new(e1)), t.w, t.s) };
@@ -1872,6 +1890,42 @@ impl Elab {
                             tmp.push((v, None));
                         }
                     }
+                }
+                if is_str(&ta) || tmp.iter().any(|(a, b)| is_str(a) || b.as_ref().is_some_and(is_str)) {
+                    // strings: the other operands are converted to strings
+                    // (ranges compare the characters)
+                    let ta = to_string(ta);
+                    if tmp.iter().all(|(_, b)| b.is_none()) {
+                        // equal strings have equal handles
+                        let items = tmp.into_iter().map(|(a, _)| InsideItem::Val(to_string(a))).collect();
+                        let mut r = Expr::new(EK::Inside(Box::new(ta.clone()), items), 1, false);
+                        for c in conts {
+                            let t = Expr::new(EK::Sys("$__in_cont".into(), vec![ta.clone(), c]), 1, false);
+                            r = Expr::new(EK::Bin(BOp::LOr, Box::new(r), Box::new(t)), 1, false);
+                        }
+                        return Ok(r);
+                    }
+                    let mut r: Option<Expr> = None;
+                    for (a, b) in tmp {
+                        let t = match b {
+                            Some(b) => {
+                                let lo = elab_str::str_compare(BOp::Ge, ta.clone(), a);
+                                let hi = elab_str::str_compare(BOp::Le, ta.clone(), b);
+                                Expr::new(EK::Bin(BOp::LAnd, Box::new(lo), Box::new(hi)), 1, false)
+                            }
+                            None => elab_str::str_compare(BOp::Eq, ta.clone(), a),
+                        };
+                        r = Some(match r {
+                            Some(r) => Expr::new(EK::Bin(BOp::LOr, Box::new(r), Box::new(t)), 1, false),
+                            None => t,
+                        });
+                    }
+                    let mut r = r.unwrap_or_else(|| Expr::konst(1, false, V::zero(1)));
+                    for c in conts {
+                        let t = Expr::new(EK::Sys("$__in_cont".into(), vec![ta.clone(), c]), 1, false);
+                        r = Expr::new(EK::Bin(BOp::LOr, Box::new(r), Box::new(t)), 1, false);
+                    }
+                    return Ok(r);
                 }
                 let s = ta.s && tmp.iter().all(|(a, b)| a.s && b.as_ref().map(|b| b.s).unwrap_or(true));
                 let ta2 = ta.clone();
@@ -2712,7 +2766,7 @@ impl Elab {
                 let (pw, pv) = val::from_str(&sc.borrow().path);
                 let mut args = vec![Expr::new(EK::Const(pv), pw.max(1), false)];
                 args.extend(a(self)?);
-                let mut x = Expr::new(EK::Sys(name.into(), args), STR_W.max(std::mem::take(&mut self.sformat_w)), false);
+                let mut x = Expr::new(EK::Sys(name.into(), args), STR_W, false);
                 x.st = true;
                 x
             }
@@ -3334,6 +3388,15 @@ impl Elab {
 
     /// selects: returns the expression and its type (for further indexing / member access)
     fn select(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<(Expr, Rc<Ty>)> {
+        let (mut x, t) = self.select_in(sc, e)?;
+        // a string member of a struct, element of an array of strings ...
+        if t.kind == VKind::Str && t.dims.is_empty() && t.elem.is_none() && x.w == STR_W && !x.real && x.ct.is_none() {
+            x.st = true;
+        }
+        Ok((x, t))
+    }
+
+    fn select_in(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<(Expr, Rc<Ty>)> {
         let l = e.loc;
         match &e.k {
             AK::Id(name) => match lookup(sc, name) {
@@ -3549,6 +3612,8 @@ impl Elab {
                     t.kind = VKind::Real;
                 }
                 if x.st {
+                    // (a string literal is taken for a string)
+                    t = Ty::bits(STR_W, false, true);
                     t.kind = VKind::Str;
                 }
                 Rc::new(t)
@@ -4187,11 +4252,7 @@ impl Elab {
         if t.kind == VKind::Real {
             return Ok(to_real(r));
         }
-        let mut r = to_width(r, t.w);
-        if t.kind == VKind::Str {
-            r.st = true;
-        }
-        Ok(r)
+        Ok(elab_str::to_target(r, t.kind == VKind::Str, t.w))
     }
 
     /// the enum type of `e` as far as it is known without elaboration:
@@ -5161,6 +5222,10 @@ impl Elab {
                     ast::CaseKind::Casex => CaseKind::Casex,
                     ast::CaseKind::Inside => CaseKind::Inside,
                 };
+                // a string case expression or item: all are compared as
+                // strings (equal strings have equal handles)
+                let strc = is_str(&te) || titems.iter().any(|(ls, _)| ls.as_ref().is_some_and(|ls| ls.iter().any(|(a, b)| is_str(a) || b.as_ref().is_some_and(is_str))));
+                let conv = |e: Expr| if strc { to_string(e) } else { fin(e, w, s) };
                 let mut default = Stmt::Null;
                 let mut its = Vec::new();
                 for (labels, body) in titems {
@@ -5171,15 +5236,15 @@ impl Elab {
                             let ls = ls
                                 .into_iter()
                                 .map(|(a, b)| match b {
-                                    Some(b) => InsideItem::Range(fin(a, w, s), fin(b, w, s)),
-                                    None => InsideItem::Val(fin(a, w, s)),
+                                    Some(b) => InsideItem::Range(conv(a), conv(b)),
+                                    None => InsideItem::Val(conv(a)),
                                 })
                                 .collect();
                             its.push((ls, b));
                         }
                     }
                 }
-                Stmt::Case(k, fin(te, w, s), its, Box::new(default))
+                Stmt::Case(k, conv(te), its, Box::new(default))
             }
             SK::For(init, c, step, body) => {
                 let mut i = Vec::new();
@@ -5660,6 +5725,23 @@ impl Elab {
                 return self.foreach(sc, arr, &outer, &inner, l);
             }
         }
+        if self.array_base(sc, arr)?.is_none() && vars.len() == 1 {
+            // the characters of a string: 0 .. len() - 1
+            let (se, st) = self.select(sc, arr)?;
+            if st.kind == VKind::Str && st.dims.is_empty() {
+                let Some(n) = &vars[0] else { return Ok(Stmt::Null) };
+                let bsc = new_scope(Some(sc), &sc.borrow().path.clone());
+                let id = self.make_var(&bsc, n, &Rc::new(Ty::bits(32, true, true)), vec![], false, l);
+                self.declare(&bsc, n, Sym::Var(id), l)?;
+                let b = self.stmt(&bsc, body)?;
+                let (ve, _) = self.var_expr(id);
+                let len = Expr::new(EK::Sys("$strlen".into(), vec![se]), 32, true);
+                let cond = Expr::new(EK::Bin(BOp::Lt, Box::new(ve.clone()), Box::new(len)), 1, false);
+                let inc = Expr::new(EK::Bin(BOp::Add, Box::new(ve), Box::new(Expr::int32(1))), 32, true);
+                let s = Stmt::For(Box::new(Stmt::Assign(LV::Var(id), Expr::int32(0))), Some(cond), Box::new(Stmt::Assign(LV::Var(id), inc)), Box::new(b));
+                return Ok(Stmt::Line(l, Box::new(s)));
+            }
+        }
         // dimensions: unpacked dims of an array var, then packed dims
         let dims: Vec<(i64, i64)> = match self.array_base(sc, arr)? {
             Some(v) => {
@@ -5722,14 +5804,7 @@ impl Elab {
                 _ => return err(l, format!("{} needs an output argument", name)),
             };
             let rhs = ast::mk(AK::SysCall("$sformatf".into(), args[1..].to_vec()), l);
-            // a vector wider than a string holds the whole result
-            self.sformat_w = match self.expr(sc, &target) {
-                Ok(t) if !t.st && !t.real => t.w,
-                _ => 0,
-            };
-            let r = self.stmt(sc, &ast::Stmt { s: SK::Assign(target, rhs, false, None), loc: l });
-            self.sformat_w = 0;
-            return r;
+            return self.stmt(sc, &ast::Stmt { s: SK::Assign(target, rhs, false, None), loc: l });
         }
         let mut a = Vec::new();
         for (k, x) in args.iter().enumerate() {
@@ -5948,7 +6023,10 @@ impl Elab {
         let t = match (explicit, vt) {
             (Some(t), _) | (None, Some(t)) => t,
             (None, None) => {
-                if v.real {
+                if is_str(&v) {
+                    // the value is of type string (IEEE 1800-2017 6.20.2)
+                    Rc::new(Ty { w: STR_W, s: false, two: true, kind: VKind::Str, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: None, vif: None, tn: None })
+                } else if v.real {
                     Rc::new(Ty { w: 64, s: true, two: true, kind: VKind::Real, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: None, vif: None, tn: None })
                 } else {
                     let s = match &p.dt {
@@ -5969,7 +6047,7 @@ impl Elab {
             // '0 / '1 / 'x / 'z fill the parameter's width
             fin(v, t.w, t.s)
         } else {
-            to_width(v, t.w)
+            elab_str::to_target(v, t.kind == VKind::Str, t.w)
         };
         let x = self.ceval(&e, p.loc)?;
         // a parameter of a two-state type holds no x/z bits
@@ -7185,7 +7263,7 @@ impl Elab {
                 }
                 let (lv, t) = self.lval_implicit(sc, &e, i.loc)?;
                 let (pe, _) = self.var_expr(pv);
-                let r = if t.kind == VKind::Real { to_real(pe) } else { to_width(pe, t.w) };
+                let r = if t.kind == VKind::Real { to_real(pe) } else { elab_str::to_target(pe, t.kind == VKind::Str, t.w) };
                 self.cont_assign(sc, lv, r, i.loc);
             }
         }
@@ -7249,7 +7327,7 @@ impl Elab {
             x.k = EK::Elem(v, ix.iter().map(|i| Expr::int32(*i)).collect());
             x
         };
-        let conv = |x: Expr, t: &Ty, w: u32| if t.kind == VKind::Real { to_real(x) } else { to_width(x, w) };
+        let conv = |x: Expr, t: &Ty, w: u32| if t.kind == VKind::Real { to_real(x) } else { elab_str::to_target(x, t.kind == VKind::Str, w) };
         for (px, ax) in pix.iter().zip(aix.iter()) {
             if d == "input" {
                 let r = conv(elem(self, av, ax), &pt, pvar.w);

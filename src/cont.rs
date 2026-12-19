@@ -87,10 +87,7 @@ pub fn key_val(ct: &CTy, k: &Key) -> (V, u32) {
             }
             (x, *w)
         }
-        (Key::Str(s), _) => {
-            let (w, v) = val::from_str(s);
-            (val::ext(&v, w, STR_W, false), STR_W)
-        }
+        (Key::Str(s), _) => (crate::strs::val(s.as_bytes()), STR_W),
     }
 }
 
@@ -522,8 +519,7 @@ impl<'a, E: Env> Ev<'a, E> {
                     let mut x = bits_value(chunk, ew as u32);
                     if ct.est {
                         let c = x.lo() as u8;
-                        let (sw, sv) = val::from_str(&(c as char).to_string());
-                        x = val::ext(&sv, sw, STR_W, false);
+                        x = crate::strs::val(if c == 0 { &[] } else { std::slice::from_ref(&c) });
                     }
                     q.push_back(x);
                 }

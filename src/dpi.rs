@@ -288,8 +288,9 @@ fn encode(t: DTy, v: &V, w: u32, out: &mut [u8], strs: &mut Vec<CString>) {
         DTy::LongInt | DTy::Real | DTy::Chandle => put(out, v.a_word(0), 8),
         DTy::ShortReal => put(out, (f64::from_bits(v.a_word(0)) as f32).to_bits() as u64, 4),
         DTy::Str => {
-            let s = val::to_str(w, v);
-            let c = CString::new(s.replace('\0', "")).unwrap_or_default();
+            let mut b = val::to_bytes(w, v);
+            b.retain(|c| *c != 0);
+            let c = CString::new(b).unwrap_or_default();
             put(out, c.as_ptr() as u64, 8);
             strs.push(c);
         }
@@ -328,18 +329,13 @@ fn decode(t: DTy, b: &[u8], w: u32) -> V {
         DTy::ShortReal => V::from_u64(w, (f32::from_bits(le(b, 4) as u32) as f64).to_bits()),
         DTy::Str => {
             let p = le(b, 8) as *const c_char;
-            let s = if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() };
-            if s.is_empty() {
-                return V::zero(w);
+            let s: &[u8] = if p.is_null() { b"" } else { unsafe { CStr::from_ptr(p) }.to_bytes() };
+            if w == crate::strs::STR_W {
+                // a string of any length
+                return crate::strs::val(s);
             }
-            let (sw, sv) = val::from_str(&s);
-            if sw > w {
-                // too long: keep the leading characters
-                let keep = (w / 8) as usize;
-                let (kw, kv) = val::from_str(&s[..s.char_indices().nth(keep).map_or(s.len(), |c| c.0).min(keep)]);
-                return val::ext(&kv, kw, w, false);
-            }
-            val::ext(&sv, sw, w, false)
+            // a vector: the leading characters that fit
+            val::bytes_val(w, &s[..s.len().min((w / 8) as usize)])
         }
         DTy::Bit => V::from_u64(w, (b[0] & 1) as u64),
         DTy::Logic => V::from_words(w, &[(b[0] & 1) as u64], &[((b[0] >> 1) & 1) as u64]),

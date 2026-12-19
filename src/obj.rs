@@ -581,8 +581,7 @@ fn splitmix(s: u64) -> u64 {
 
 /// the string of get_randstate(): "TRS" and 16 hex digits
 fn rand_state_str(st: u64, w: u32) -> V {
-    let (sw, sv) = val::from_str(&format!("TRS{:016x}", st));
-    val::ext(&sv, sw, w, false)
+    val::str_val(w, &format!("TRS{:016x}", st))
 }
 
 fn parse_rand_state(s: &str) -> R<u64> {
