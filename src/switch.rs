@@ -146,6 +146,60 @@ pub fn combine(a: Rg, b: Rg) -> Rg {
     }
 }
 
+/// combine two driven values on a wired-logic net (`and`: wand / triand,
+/// else wor / trior; IEEE 1800-2017 28.12.4): levels weaker than what the
+/// other value guarantees are eliminated as for a wire, and where a 0 and
+/// a 1 of equal strength meet, the wired function decides (0 for and, 1 for
+/// or) instead of giving x
+pub fn combine_wired(a: Rg, b: Rg, and: bool) -> Rg {
+    let (x, y) = match (a, b) {
+        (None, x) | (x, None) => return x,
+        (Some(a), Some(b)) => match (trim(a, guarantee(b)), trim(b, guarantee(a))) {
+            (Some(x), Some(y)) => (x, y),
+            (x, None) | (None, x) => return x,
+        },
+    };
+    // the strongest 0 / 1 level of a value (0: none)
+    let s0 = |r: (i8, i8)| if r.0 < 0 { -r.0 } else { 0 };
+    let s1 = |r: (i8, i8)| if r.1 > 0 { r.1 } else { 0 };
+    // the levels of r on the losing side (1 for and) up to strength t removed
+    let cut = |r: (i8, i8), t: i8| -> Rg {
+        // (mirror the 0 side onto the 1 side for or)
+        let (lo, hi) = if and { r } else { (-r.1, -r.0) };
+        let out = if hi <= 0 || t == 0 {
+            Some((lo, hi))
+        } else if hi <= t {
+            // the 1 side is gone: the 0 side is left (if any)
+            if lo < 0 {
+                Some((lo, -(t.min(-lo))))
+            } else {
+                None
+            }
+        } else if lo > 0 && lo <= t {
+            Some((t + 1, hi))
+        } else {
+            Some((lo, hi))
+        };
+        out.map(|(lo, hi)| if and { (lo, hi) } else { (-hi, -lo) })
+    };
+    // the strength up to which the other value's dominating side (0 for
+    // and) removes this one's losing side: only an other value that is
+    // certainly on the dominating side does (0 and x is 0, 1 and x is x)
+    let t = |o: (i8, i8)| {
+        let (d, l) = if and { (s0(o), s1(o)) } else { (s1(o), s0(o)) };
+        if l > 0 {
+            0
+        } else {
+            d
+        }
+    };
+    let (x2, y2) = (cut(x, t(y)), cut(y, t(x)));
+    match (x2, y2) {
+        (Some(p), Some(q)) => Some((p.0.min(q.0), p.1.max(q.1))),
+        (p, None) | (None, p) => p,
+    }
+}
+
 /// strength reduction of a resistive device (Table 28-8)
 pub fn reduce(s: i8) -> i8 {
     let m = match s.abs() {
@@ -381,31 +435,7 @@ fn resolve_s(w: u32, code: i64, prev: &V, drv: &[(i64, V)]) -> Vec<Rg> {
             }
         }
         let r = match code {
-            1 | 2 if rs.iter().any(|r| r.is_some()) => {
-                // wired and / or: a 0 (1) of any driver wins
-                let (mut m0, mut m1, mut mx) = (0i8, 0i8, 0i8);
-                let (mut any0, mut any1, mut anyx) = (false, false, false);
-                for (lo, hi) in rs.iter().flatten() {
-                    if *hi <= 0 {
-                        any0 = true;
-                        m0 = m0.max(-lo);
-                    } else if *lo >= 0 {
-                        any1 = true;
-                        m1 = m1.max(*hi);
-                    } else {
-                        anyx = true;
-                        mx = mx.max(-lo).max(*hi);
-                    }
-                }
-                let (dom, other) = if code == 1 { ((any0, m0, -1), (any1, m1, 1)) } else { ((any1, m1, 1), (any0, m0, -1)) };
-                if dom.0 {
-                    Some((dom.1 * dom.2, dom.1 * dom.2))
-                } else if anyx {
-                    Some((-mx, mx))
-                } else {
-                    Some((other.1 * other.2, other.1 * other.2))
-                }
-            }
+            1 | 2 => rs.into_iter().fold(None, |r, x| combine_wired(r, x, code == 1)),
             _ => {
                 let mut r = match code {
                     3 => Some((-5, -5)),

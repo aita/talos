@@ -58,8 +58,9 @@ with a `note:`).
   supported; nonblocking assignment of a whole container is not supported.
 - **Built-in classes cannot be extended**, and containers cannot be put into
   mailboxes.
-- **`wand`/`wor` (`triand`/`trior`) strength rules** are simplified compared
-  with IEEE 1364/1800 net resolution.
+- **`force`/`release` of an element of an unpacked array of nets**, and of a
+  bit or part select with a variable index, are not supported (an element
+  index that is out of range or unknown in a constant select is a no-op).
 - **Concurrent assertions**: unsupported SVA features are skipped with a note
   rather than checked.
 - **Local variables in sequences and properties** (16.10): local variables
