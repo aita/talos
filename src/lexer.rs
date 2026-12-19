@@ -185,6 +185,9 @@ pub struct Lexer {
     /// `timescale changes: (index of the next token, (unit, precision) as
     /// powers of ten of a second); None = `resetall
     pub ts_marks: Vec<(usize, Option<(i32, i32)>)>,
+    /// `unconnected_drive changes (IEEE 1800-2017 22.9): (index of the next
+    /// token, Some(true) pull1 / Some(false) pull0 / None no pull)
+    pub ud_marks: Vec<(usize, Option<bool>)>,
     /// default language version (--std) and the one of .v files (--std-v)
     pub std: Std,
     pub std_v: Option<Std>,
@@ -248,6 +251,7 @@ impl Lexer {
             incdirs: Vec::new(),
             toks: Vec::new(),
             ts_marks: Vec::new(),
+            ud_marks: Vec::new(),
             std: Std::Sv2017,
             std_v: None,
             file_std: Std::Sv2017,
@@ -835,6 +839,7 @@ impl Lexer {
                     return Err(self.err(st, "`resetall inside a design element"));
                 }
                 self.ts_marks.push((self.toks.len(), None));
+                self.ud_marks.push((self.toks.len(), None));
             }
             "line" => {
                 // `line number "filename" level (IEEE 1800-2017 22.12)
@@ -857,7 +862,27 @@ impl Lexer {
                     st.i += 1;
                 }
             }
-            "default_nettype" | "celldefine" | "endcelldefine" | "unconnected_drive" | "nounconnected_drive" => {
+            "unconnected_drive" => {
+                // `unconnected_drive pull1 | pull0 (IEEE 1800-2017 22.9)
+                let a = st.i;
+                while st.i < st.src.len() && st.src[st.i] != b'\n' {
+                    st.i += 1;
+                }
+                let text = self.expand_simple(&st.text(a, st.i));
+                let arg = text.split("//").next().unwrap_or("").trim().to_string();
+                match arg.as_str() {
+                    "pull1" => self.ud_marks.push((self.toks.len(), Some(true))),
+                    "pull0" => self.ud_marks.push((self.toks.len(), Some(false))),
+                    _ => return Err(self.err(st, format!("`unconnected_drive needs pull0 or pull1, not `{}`", arg))),
+                }
+            }
+            "nounconnected_drive" => {
+                while st.i < st.src.len() && st.src[st.i] != b'\n' {
+                    st.i += 1;
+                }
+                self.ud_marks.push((self.toks.len(), None));
+            }
+            "default_nettype" | "celldefine" | "endcelldefine" => {
                 while st.i < st.src.len() && st.src[st.i] != b'\n' {
                     st.i += 1;
                 }

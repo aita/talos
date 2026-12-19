@@ -67,9 +67,10 @@ fn instantiated(mods: &[ast::Module]) -> std::collections::HashSet<String> {
 
 /// timescale marks of the lexer: token index, `timescale
 type TsMarks = Vec<(usize, Option<(i32, i32)>)>;
+type UdMarks = Vec<(usize, Option<bool>)>;
 
 /// preprocess and tokenize `files`
-fn lex_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<lexer::Token>, Vec<String>, TsMarks), String> {
+fn lex_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<lexer::Token>, Vec<String>, TsMarks, UdMarks), String> {
     let mut lx = lexer::Lexer::new();
     lx.incdirs = o.incdirs.clone();
     lx.set_std(o.std.as_deref(), o.std_v.as_deref())?;
@@ -80,12 +81,13 @@ fn lex_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<lexer::Token>, Vec<String
         lx.lex_top_file(f).map_err(|e| format!("{}:{}: {}", e.file, e.line, e.msg))?;
     }
     let ts_marks = std::mem::take(&mut lx.ts_marks);
+    let ud_marks = std::mem::take(&mut lx.ud_marks);
     let (toks, names) = lx.finish();
-    Ok((toks, names, ts_marks))
+    Ok((toks, names, ts_marks, ud_marks))
 }
 
 fn parse_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<ast::Module>, Vec<String>), String> {
-    let (toks, names, ts_marks) = lex_all(o, files)?;
+    let (toks, names, ts_marks, ud_marks) = lex_all(o, files)?;
     if std::env::var_os("TALOS_PP").is_some() {
         // debugging aid: the preprocessed token stream, one source line per line
         let mut last = (u16::MAX, 0);
@@ -106,6 +108,7 @@ fn parse_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<ast::Module>, Vec<Strin
     }
     let mut p = parser::Parser::new(toks);
     p.ts_marks = ts_marks;
+    p.ud_marks = ud_marks;
     p.mtm = o.mtm;
     if let Some(ts) = o.timescale {
         // the default `timescale: in effect from the first token
@@ -169,11 +172,12 @@ fn load(o: &Opts) -> Result<ir::Design, String> {
 /// `talos preprocess`: the preprocessed source, re-readable by talos and
 /// other tools (`line directives keep the source locations)
 fn preprocess(o: &Opts) -> Result<String, String> {
-    let (toks, names, ts_marks) = lex_all(o, &o.files)?;
+    let (toks, names, ts_marks, ud_marks) = lex_all(o, &o.files)?;
     let mut out = String::new();
     // current output position: file, line (None: emit a `line directive)
     let mut cur: Option<(u16, u32)> = None;
     let mut marks = ts_marks.iter().peekable();
+    let mut uds = ud_marks.iter().peekable();
     let mut first_on_line = true;
     if let Some((u, p)) = o.timescale {
         out.push_str(&format!("`timescale {}/{}\n", time_unit(u), time_unit(p)));
@@ -195,6 +199,22 @@ fn preprocess(o: &Opts) -> Result<String, String> {
                 cur = None;
             }
             marks.next();
+        }
+        while let Some((at, ud)) = uds.peek() {
+            if *at > k {
+                break;
+            }
+            if !first_on_line {
+                out.push('\n');
+            }
+            out.push_str(match ud {
+                Some(true) => "`unconnected_drive pull1\n",
+                Some(false) => "`unconnected_drive pull0\n",
+                None => "`nounconnected_drive\n",
+            });
+            first_on_line = true;
+            cur = None;
+            uds.next();
         }
         match cur {
             Some((f, l)) if f == t.file && t.line >= l && t.line - l <= 8 => {

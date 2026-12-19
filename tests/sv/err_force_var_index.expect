@@ -1,0 +1,1 @@
+tests/sv/err_force_var_index.sv:7: force target cannot be an array element with a variable index

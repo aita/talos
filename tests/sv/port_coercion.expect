@@ -1,0 +1,5 @@
+p1=z1 p2=10 bus=z0zz q=1z rr=1 ov=z10z
+tb=10 u1.a=z u1.b=1 u2.a=1 u2.b=0
+both on: tb=1x WeX
+t2 only: tb=11 We1
+off: tb=1z

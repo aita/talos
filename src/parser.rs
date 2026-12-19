@@ -137,6 +137,8 @@ pub struct Parser {
     class_tparams: std::collections::HashMap<String, HashSet<String>>,
     /// `timescale changes from the lexer
     pub ts_marks: Vec<(usize, Option<(i32, i32)>)>,
+    /// `unconnected_drive changes from the lexer
+    pub ud_marks: Vec<(usize, Option<bool>)>,
     /// counter for the names of internal variables and blocks
     uniq: u32,
     /// which value of a min:typ:max expression is used: 0 min, 1 typ, 2 max
@@ -222,6 +224,7 @@ impl Parser {
             type_params: HashSet::new(),
             class_tparams: Default::default(),
             ts_marks: Vec::new(),
+            ud_marks: Vec::new(),
             fwd_types: Vec::new(),
             implicit_conns: Vec::new(),
             defined_types: HashSet::new(),
@@ -2745,9 +2748,18 @@ impl Parser {
                 Ok(vec![Item::Nettype(name, dt, with, l)])
             }
             Tok::Kw("interconnect") | Tok::Id(_) if self.at("interconnect") || self.id_kw(0, "interconnect") => {
-                // a generic interconnect net (6.6.8): elaborated as a wire
+                // a generic interconnect net (6.6.8): parsed as a wire, its
+                // (default) net type marks it typeless for elaboration
                 self.toks[self.i].t = Tok::Kw("wire");
-                self.module_item()
+                let mut its = self.module_item()?;
+                for it in &mut its {
+                    if let Item::Decl(d) = it {
+                        if matches!(d.dt.kind, TypeKind::Base("wire")) {
+                            d.dt.kind = TypeKind::Base("interconnect");
+                        }
+                    }
+                }
+                Ok(its)
             }
             Tok::Id(_) if self.id_kw(0, "let") && self.is_id(1) => Ok(vec![Item::Let(std::rc::Rc::new(self.let_decl()?))]),
             Tok::Kw(k @ ("timeunit" | "timeprecision")) => {
@@ -3802,7 +3814,7 @@ impl Parser {
             }
         }
         let udp = Udp { name: name.clone(), ports: ports.clone(), sequential, init, rows, loc: l };
-        Ok(Module { kind: UnitKind::Primitive, name, params: vec![], ports: vec![], items: vec![], loc: l, ts: self.ts_at(start), udp: Some(udp) })
+        Ok(Module { kind: UnitKind::Primitive, name, params: vec![], ports: vec![], items: vec![], loc: l, ts: self.ts_at(start), udp: Some(udp), pull: None, unit_pos: None })
     }
 
     /// the `timescale in effect at token index i
@@ -3816,6 +3828,19 @@ impl Parser {
             }
         }
         ts
+    }
+
+    /// the `unconnected_drive in effect at token index i (Some(true): pull1)
+    fn ud_at(&self, i: usize) -> Option<bool> {
+        let mut ud = None;
+        for (k, d) in &self.ud_marks {
+            if *k <= i {
+                ud = *d;
+            } else {
+                break;
+            }
+        }
+        ud
     }
 
     fn unit(&mut self, kind: UnitKind) -> R<Module> {
@@ -3928,7 +3953,7 @@ impl Parser {
                 ts = Some((nu, p.unwrap_or(if u.is_some() && ts.is_none() { nu } else { cp }).min(nu)));
             }
         }
-        Ok(Module { kind, name, params, ports, items, loc: l, ts, udp: None })
+        Ok(Module { kind, name, params, ports, items, loc: l, ts, udp: None, pull: self.ud_at(start), unit_pos: None })
     }
 
     /// Parse a whole compilation (all files). Items outside any module form the
@@ -3942,6 +3967,8 @@ impl Parser {
         let mut unit_names: HashSet<String> = HashSet::new();
         let mut unit_subs: HashSet<String> = HashSet::new();
         let mut early_refs: Vec<(String, Loc)> = Vec::new();
+        // compilation-unit items so far (all runs of them)
+        let mut unit_seen = 0;
         // the compilation-unit scope
         self.scopes = vec![Default::default()];
         self.type_uses.clear();
@@ -3960,15 +3987,15 @@ impl Parser {
             let i0 = self.i;
             let design_unit = self.at("module") || self.word_k(0, "macromodule") || self.at("program") || (self.at("interface") && !self.word_k(1, "class"));
             if self.at("module") || self.word_k(0, "macromodule") {
-                mods.push(self.unit(UnitKind::Module)?);
+                mods.push(Module { unit_pos: Some(unit_seen), ..self.unit(UnitKind::Module)? });
             } else if self.at("interface") && !self.word_k(1, "class") {
-                mods.push(self.unit(UnitKind::Interface)?);
+                mods.push(Module { unit_pos: Some(unit_seen), ..self.unit(UnitKind::Interface)? });
             } else if self.at("package") {
                 // the compilation-unit items so far come before the package
                 // (one "$unit" module per run of items, in source order)
                 if !unit_items.is_empty() {
                     let items = std::mem::take(&mut unit_items);
-                    mods.push(Module { kind: UnitKind::Package, name: "$unit".into(), params: vec![], ports: vec![], items, loc: l0, ts: self.ts_at(0), udp: None });
+                    mods.push(Module { kind: UnitKind::Package, name: "$unit".into(), params: vec![], ports: vec![], items, loc: l0, ts: self.ts_at(0), udp: None, pull: None, unit_pos: None });
                 }
                 let m = self.unit(UnitKind::Package)?;
                 // typedefs declared in a package are type names after pkg:: or import
@@ -3976,7 +4003,7 @@ impl Parser {
             } else if self.at("primitive") {
                 mods.push(self.primitive()?);
             } else if self.at("program") {
-                mods.push(self.unit(UnitKind::Program)?);
+                mods.push(Module { unit_pos: Some(unit_seen), ..self.unit(UnitKind::Program)? });
             } else {
                 let its = self.module_item()?;
                 static_lifetime_check(&its)?;
@@ -3990,6 +4017,7 @@ impl Parser {
                         _ => {}
                     }
                 }
+                unit_seen += its.len();
                 unit_items.extend(its);
             }
             if design_unit {
@@ -4011,7 +4039,7 @@ impl Parser {
             return Err(ParseError { loc: *l, msg: format!("$unit::{} is referenced before its declaration", n) });
         }
         if !unit_items.is_empty() {
-            mods.push(Module { kind: UnitKind::Package, name: "$unit".into(), params: vec![], ports: vec![], items: unit_items, loc: l0, ts: self.ts_at(0), udp: None });
+            mods.push(Module { kind: UnitKind::Package, name: "$unit".into(), params: vec![], ports: vec![], items: unit_items, loc: l0, ts: self.ts_at(0), udp: None, pull: None, unit_pos: None });
         }
         if let Some(e) = self.redecl.take() {
             return Err(e);

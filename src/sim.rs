@@ -18,6 +18,8 @@ use std::rc::Rc;
 mod wave;
 #[path = "dumpports.rs"]
 mod dumpports;
+#[path = "sim_force.rs"]
+mod sim_force;
 
 pub type ProcId = u32;
 pub type ThreadId = u32;
@@ -4241,6 +4243,10 @@ impl Kernel {
             _ => return Ok(()),
         };
         let v = t.var;
+        if self.d.vars[v as usize].is_array() {
+            self.force_elem_exec(k, fs.kind == ForceKind::Release, &t);
+            return Ok(());
+        }
         let w = self.d.vars[v as usize].w;
         if !self.force_state.contains_key(&v) {
             let under = self.get(v, 0);
@@ -4295,6 +4301,8 @@ impl Kernel {
             if active {
                 self.force_update(v);
             }
+        } else if let LV::Elem(..) = root {
+            self.force_elem_apply(k);
         }
     }
 }
@@ -4367,7 +4375,7 @@ impl Kernel {
                 return;
             }
             let under = self.get(v, off);
-            self.elem_force.insert(key, ElemForce { fbits: vec![false; w as usize], fval: V::zero(w), under });
+            self.elem_force.insert(key, ElemForce { fbits: vec![false; w as usize], fval: V::zero(w), under, owner: vec![None; w as usize] });
         }
         let reverts = self.release_reverts(v);
         let cur = self.get(v, off);
@@ -4378,6 +4386,7 @@ impl Kernel {
             for i in a..b {
                 if ef.fbits[i] {
                     ef.fbits[i] = false;
+                    ef.owner[i] = None;
                     if reverts {
                         val::set_bits(&mut y, w, i as i64, 1, &val::get_bits(&ef.under, w, i as i64, 1));
                     }
@@ -4390,6 +4399,7 @@ impl Kernel {
             val::set_bits(&mut ef.fval, w, lo, n, x);
             for i in a..b {
                 ef.fbits[i] = true;
+                ef.owner[i] = Some((VPI_FORCE, 0));
             }
             val::set_bits(&mut y, w, lo, n, x);
         }
@@ -4492,6 +4502,9 @@ impl Kernel {
 struct ElemForce {
     /// per bit: forced
     fbits: Vec<bool>,
+    /// per forced bit: the force statement that forced it and the lsb of
+    /// its target (VPI_FORCE: forced through VPI, the value is in fval)
+    owner: Vec<Option<(u32, i64)>>,
     /// the forced values (of the forced bits)
     fval: V,
     /// the value written by ordinary assignments / drivers

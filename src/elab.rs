@@ -28,6 +28,10 @@ mod elab_cover;
 mod elab_specify;
 #[path = "elab_switch.rs"]
 mod elab_switch;
+#[path = "elab_port.rs"]
+mod elab_port;
+#[path = "elab_order.rs"]
+mod elab_order;
 #[path = "elab_class.rs"]
 mod elab_class;
 #[path = "elab_dpi.rs"]
@@ -320,6 +324,9 @@ pub(crate) struct Scope {
     vars: Vec<VarId>,
     /// time unit and precision (powers of ten of a second)
     ts: (i32, i32),
+    /// names of compilation-unit data objects declared after this module
+    /// in the source: not visible through its `$unit` import (see elab_order)
+    unit_hide: Option<Rc<std::collections::HashSet<String>>>,
 }
 
 thread_local! {
@@ -363,8 +370,9 @@ fn lookup_here_ord(s: &Scope, name: &str, want: &dyn Fn(&Sym) -> bool, ordered: 
                 continue;
             }
         }
-        if let Some(x) = imp.borrow().tbl.get(name) {
-            if want(x) {
+        let ib = imp.borrow();
+        if let Some(x) = ib.tbl.get(name) {
+            if want(x) && !s.unit_hide.as_ref().is_some_and(|h| ib.path.is_empty() && h.contains(name)) {
                 return Some(x.clone());
             }
         }
@@ -384,6 +392,7 @@ fn new_scope(parent: Option<&ScopeRef>, path: &str) -> ScopeRef {
         decl_pos: HashMap::new(),
         vars: Vec::new(),
         ts: parent.map(|p| p.borrow().ts).unwrap_or((0, 0)),
+        unit_hide: None,
     }))
 }
 
@@ -649,6 +658,12 @@ pub struct Elab {
     /// switch primitives other than plain `tran` between whole nets:
     /// kind, terminals (net, lsb, width), control
     switches: Vec<(crate::switch::SwKind, (VarId, u32), (VarId, u32), u32, Option<Expr>)>,
+    /// net port connections that port coercion may turn into trans
+    port_conns: Vec<elab_port::PortConn>,
+    /// generic interconnect nets not yet typed by a port connection (6.6.8)
+    interconnects: std::collections::HashSet<VarId>,
+    /// declaration order of the compilation unit's data objects
+    unit_order: elab_order::UnitOrder,
     /// DPI imports and exports being elaborated
     dpi: elab_dpi::DpiCtx,
     /// the object of the method call whose arguments are being bound
@@ -924,6 +939,9 @@ impl Elab {
             cur_program: None,
             specify: false,
             switches: Vec::new(),
+            port_conns: Vec::new(),
+            interconnects: Default::default(),
+            unit_order: Default::default(),
             dpi: Default::default(),
             bind_this: None,
             out_post: Vec::new(),
@@ -3009,6 +3027,9 @@ impl Elab {
     }
 
     fn type_of_arg(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<(u32, Vec<(i64, i64)>, usize)> {
+        if let Some(id) = self.relaxed_value(sc, x) {
+            return self.type_of_arg(sc, &id);
+        }
         match &x.k {
             AK::Type(dt) => {
                 let t = self.resolve_type(sc, dt)?;
@@ -3101,7 +3122,7 @@ impl Elab {
                 // itself names it for `disable`)
                 Some(Sym::Block(_)) => self.block_scope_of(sc, n),
                 Some(_) => None,
-                None => self.tops.get(n).cloned().or_else(|| self.block_scope_of(sc, n)),
+                None => self.tops.get(n).cloned().or_else(|| self.block_scope_of(sc, n)).or_else(|| self.upward_scope(sc, n)),
             },
             AK::Index(b, i) => {
                 if let AK::Id(n) = &b.k {
@@ -6129,6 +6150,8 @@ impl Elab {
                     sc.borrow_mut().imports.push(x);
                 }
             }
+            let hide = self.unit_hidden(m);
+            sc.borrow_mut().unit_hide = hide;
         }
         sc.borrow_mut().ts = m.ts.unwrap_or((0, 0));
         self.d.time_units.push((sc.borrow().path.clone(), sc.borrow().ts));
@@ -6448,6 +6471,7 @@ impl Elab {
             }
         }
         // phase A: declarations
+        let mut late_params = Vec::new();
         for (pos, it) in items.iter().enumerate() {
             match it {
                 Item::Param(p) if !p.udims.is_empty() && !p.is_type => {
@@ -6461,14 +6485,18 @@ impl Elab {
                 Item::Param(p) => {
                     if !sc.borrow().tbl.contains_key(&p.name) {
                         let dp = self.defparam_for(sc, p)?;
-                        let s = self.param_value(sc, p, dp.as_ref().or(ov.get(&p.name)))?;
-                        self.declare(sc, &p.name, s, p.loc)?;
+                        match self.param_value(sc, p, dp.as_ref().or(ov.get(&p.name))) {
+                            Ok(s) => self.declare(sc, &p.name, s, p.loc)?,
+                            // may name a later declaration (see elab_order)
+                            Err(_) if self.relaxed_order => late_params.push(p),
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
                 Item::Import(p, n) => self.import(sc, p, n.as_deref(), Loc::default(), Some(pos))?,
                 Item::Typedef(n, dt, ud) => {
                     self.typedef(sc, n, dt, ud)?;
-                    sc.borrow_mut().decl_pos.insert(n.clone(), pos);
+                    self.note_decl_pos(sc, n, pos);
                 }
                 Item::Nettype(n, dt, with, l) => self.nettype_decl(sc, n, dt, with.as_ref(), *l)?,
                 Item::Let(d) => self.let_declare(sc, d)?,
@@ -6500,7 +6528,7 @@ impl Elab {
                         }
                     }
                     let v = self.declare_local(sc, &d)?;
-                    sc.borrow_mut().decl_pos.insert(d.name.clone(), pos);
+                    self.note_decl_pos(sc, &d.name, pos);
                     self.note_net_kind(v, &d.dt);
                     self.note_nettype_net(sc, v, &d.dt);
                     if let (Some(e), true) = (&d.init, self.var_ty[v as usize].vif.is_some() && !self.d.vars[v as usize].is_array() && d.kind != DKind::Net) {
@@ -6567,6 +6595,7 @@ impl Elab {
                 _ => {}
             }
         }
+        self.late_params(sc, late_params, ov)?;
         // defparams of this scope apply to the instances elaborated below
         for it in items {
             if let Item::Defparam(lhs, rhs, l) = it {
@@ -7223,6 +7252,7 @@ impl Elab {
         };
         // ports named in the connections (an explicitly empty `.p()` too)
         let named: std::collections::HashSet<String> = conns.iter().map(|(n, _)| n.clone()).collect();
+        let connected: std::collections::HashSet<String> = conns.iter().filter(|(_, e)| e.is_some()).map(|(n, _)| n.clone()).collect();
         for (pname, e) in conns {
             let e = match e {
                 Some(e) => e,
@@ -7236,6 +7266,9 @@ impl Elab {
                 Some(v) => v,
                 None => continue, // interface
             };
+            if split.is_none() {
+                self.interconnect_type(sc, &e, pv);
+            }
             if self.d.vars[pv as usize].is_array() {
                 self.array_port(sc, &csc, d, pv, &pname, &e, split.is_some(), i.loc)?;
                 continue;
@@ -7250,9 +7283,8 @@ impl Elab {
                 }
                 let t = self.var_ty[pv as usize].clone();
                 let r = self.assign_rhs(sc, &LV::Var(pv), &t, &e)?;
-                let name = format!("{}.{}", hname(sc, &i.iname), pname);
-                let _ = name;
                 self.cont_assign(&csc, LV::Var(pv), r, i.loc);
+                self.note_input_conn(sc, &e, pv);
             } else {
                 if d == "output" {
                     self.output_enum_check(sc, &csc, &m, &pname, &e, i)?;
@@ -7266,9 +7298,13 @@ impl Elab {
                 let (lv, t) = self.lval_implicit(sc, &e, i.loc)?;
                 let (pe, _) = self.var_expr(pv);
                 let r = if t.kind == VKind::Real { to_real(pe) } else { elab_str::to_target(pe, t.kind == VKind::Str, t.w) };
-                self.cont_assign(sc, lv, r, i.loc);
+                self.cont_assign(sc, lv.clone(), r, i.loc);
+                if d == "output" {
+                    self.note_port_conn(pv, &lv, false);
+                }
             }
         }
+        self.pull_unconnected(&m, &csc, &ports, &connected, i.loc)?;
         // default values of the input ports left out of the connections
         // (omitted trailing ordered ports included; an explicitly empty
         // `.p()` leaves the port unconnected, IEEE 1800-2017 23.2.2.4)
@@ -7520,6 +7556,7 @@ impl Elab {
         // from the start so that every package sees it. An import in $unit
         // of a package not declared yet is resolved once all packages exist.
         let mut unit_imports = Vec::new();
+        self.unit_order_init(&mods);
         if let Some(u) = mods.iter().find(|m| m.name == "$unit") {
             self.elab_package(&Module { items: vec![], ..u.clone() })?;
         }
@@ -8086,15 +8123,24 @@ impl Elab {
         while let LV::Slice { base, idx, .. } = root {
             match idx {
                 Some(i) if unknown(i) => noop = true,
-                Some(_) => return err(l, format!("{} of a variable bit select is not supported", kind)),
+                // (IEEE 1800-2017 10.6.2: constant bit and part selects)
+                Some(_) => return err(l, format!("{} target cannot be a bit or part select with a variable index", kind)),
                 None => {}
             }
             root = base;
         }
         match root {
             LV::Var(v) if !self.d.vars[*v as usize].is_array() => Ok(if noop { None } else { Some(*v) }),
-            LV::Elem(v, idx) if matches!(kind, "force" | "release") && self.d.vars[*v as usize].is_net && idx.iter().all(|i| matches!(i.k, EK::Const(_))) && crate::ir::const_elem(&self.d, *v, idx).is_none() => Ok(None),
-            LV::Elem(v, _) if self.d.vars[*v as usize].is_net && matches!(kind, "force" | "release") => err(l, format!("{} of an element of a net array is not supported", kind)),
+            // an element of an unpacked array of nets or variables, with
+            // constant indices (a no-op when out of range or unknown)
+            LV::Elem(v, idx) if matches!(kind, "force" | "release") && idx.iter().all(|i| matches!(i.k, EK::Const(_))) => {
+                let var = &self.d.vars[*v as usize];
+                if var.ct.is_some() || var.kind != VKind::Logic || self.var_ty[*v as usize].cont.is_some() {
+                    return err(l, format!("{} of an element of this array type is not supported", kind));
+                }
+                Ok(if noop || crate::ir::const_elem(&self.d, *v, idx).is_none() { None } else { Some(*v) })
+            }
+            LV::Elem(..) if matches!(kind, "force" | "release") => err(l, format!("{} target cannot be an array element with a variable index", kind)),
             _ => err(l, format!("{} target must be a variable, a net or a constant part select of one", kind)),
         }
     }
@@ -8188,6 +8234,11 @@ impl Elab {
     }
 
     fn note_net_kind(&mut self, v: VarId, dt: &ast::DataType) {
+        if let TypeKind::Base("interconnect") = dt.kind {
+            if dt.packed.is_empty() && !self.d.vars[v as usize].is_array() {
+                self.interconnects.insert(v);
+            }
+        }
         if let TypeKind::Base("uwire") = dt.kind {
             self.uwires.insert(v);
         }
@@ -8544,6 +8595,7 @@ impl Elab {
     }
 
     fn resolve_nets_inner(&mut self) -> R<()> {
+        self.coerce_ports();
         if !self.switches.is_empty() || !self.trans.is_empty() {
             // every switch (plain tran included) joins the switch networks
             for (a, b) in std::mem::take(&mut self.trans) {

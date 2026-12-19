@@ -918,6 +918,12 @@ pub struct Module {
     pub ts: Option<(i32, i32)>,
     /// user-defined primitive (kind == Primitive)
     pub udp: Option<Udp>,
+    /// `unconnected_drive in effect at the module (IEEE 1800-2017 22.9):
+    /// Some(true) pulls unconnected input ports up, Some(false) down
+    pub pull: Option<bool>,
+    /// a design element at the top level of the source: the number of
+    /// compilation-unit items before it (IEEE 1800-2017 3.12.1)
+    pub unit_pos: Option<usize>,
 }
 
 pub fn mk(k: ExprKind, loc: Loc) -> Expr {

@@ -1,0 +1,1 @@
+tests/sv/err_force_var_select.sv:6: force target cannot be a bit or part select with a variable index

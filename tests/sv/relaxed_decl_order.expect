@@ -1,0 +1,3 @@
+A=7 B=6 C=3 D=3
+bits amb=32 req=16 req_t-var=32
+outer_v=7
