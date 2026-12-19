@@ -505,6 +505,8 @@ pub struct Elab {
     /// input ports of the module being elaborated that are connected to a
     /// whole variable: bound to that variable when the types match
     port_alias: HashMap<String, VarId>,
+    /// names of force / release targets (see declare_port)
+    forced_names: std::collections::HashSet<String>,
     /// the element of an instance array being elaborated: (slice, number of
     /// instances); a connection n times as wide as its port is split
     inst_split: Option<(i64, i64)>,
@@ -806,6 +808,7 @@ impl Elab {
             unbounded: Default::default(),
             depth: 0,
             port_alias: HashMap::new(),
+            forced_names: Default::default(),
             inst_split: None,
             sva: elab_sva::SvaCtx::default(),
             clk: elab_clocking::ClkCtx::default(),
@@ -6032,7 +6035,11 @@ impl Elab {
             if let Some(&pv) = self.port_alias.get(&p.name) {
                 let pt = &self.var_ty[pv as usize];
                 let var = &self.d.vars[pv as usize];
-                if pt.w == t.w && pt.s == t.s && pt.two == t.two && pt.kind == t.kind && t.kind == VKind::Logic && t.dims == pt.dims && t.strukt.is_none() && t.enm.is_none() && !var.is_array() {
+                // (an input port connected to a variable is a net driven by
+                // it: forcing and releasing the port must not act on the
+                // variable, IEEE 1800-2017 23.3.3, 10.6.2)
+                let forced = !var.is_net && p.dir != Some("output") && self.forced_names.contains(&p.name);
+                if !forced && pt.w == t.w && pt.s == t.s && pt.two == t.two && pt.kind == t.kind && t.kind == VKind::Logic && t.dims == pt.dims && t.strukt.is_none() && t.enm.is_none() && !var.is_array() {
                     // the port is the connected variable itself: no copy process
                     self.d.aliases.push((hname(sc, &p.name), pv));
                     return self.declare(sc, &p.name, Sym::Var(pv), p.loc);
@@ -6909,6 +6916,7 @@ impl Elab {
 
     pub fn elaborate(&mut self, mods: Vec<Module>, top: Option<&str>, files: Vec<String>) -> R<()> {
         self.d.files = files;
+        self.forced_names = crate::check::forced_names(&mods);
         {
             // pseudo variable standing for the heap (waits on class properties etc.)
             let hs = new_scope(None, "");

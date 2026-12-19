@@ -1572,6 +1572,51 @@ pub(crate) fn stmt_decl_names(s: &Stmt, out: &mut HashSet<String>) {
     });
 }
 
+/// the names (last components of the hierarchical names) of the targets of
+/// `force` and `release` statements anywhere in the design
+pub fn forced_names(mods: &[Module]) -> HashSet<String> {
+    fn target(e: &Expr, out: &mut HashSet<String>) {
+        match &e.k {
+            ExprKind::Id(n) | ExprKind::Member(_, n) => {
+                out.insert(n.clone());
+            }
+            ExprKind::Index(b, _) | ExprKind::Range(b, ..) | ExprKind::IdxRange(b, ..) => target(b, out),
+            ExprKind::Concat(l) => l.iter().for_each(|x| target(x, out)),
+            _ => {}
+        }
+    }
+    fn stmt(s: &Stmt, out: &mut HashSet<String>) {
+        visit_stmts(s, &mut |st| {
+            if let StmtKind::Force("force" | "release", t, _) = &st.s {
+                target(t, out);
+            }
+        });
+    }
+    fn items(its: &[Item], out: &mut HashSet<String>) {
+        for it in its {
+            match it {
+                Item::Always(_, s) | Item::Initial(s) | Item::Final(s) => stmt(s, out),
+                Item::Func(f) => f.body.iter().for_each(|s| stmt(s, out)),
+                Item::GenFor(g) => items(&g.items, out),
+                Item::GenIf(_, a, b) => {
+                    items(&a.items, out);
+                    if let Some(b) = b {
+                        items(&b.items, out);
+                    }
+                }
+                Item::GenCase(_, arms) => arms.iter().for_each(|(_, b)| items(&b.items, out)),
+                Item::GenBlock(b) => items(&b.items, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    for m in mods {
+        items(&m.items, &mut out);
+    }
+    out
+}
+
 /// calls `f` on `s` and every statement nested in it
 fn visit_stmts(s: &Stmt, f: &mut dyn FnMut(&Stmt)) {
     f(s);
