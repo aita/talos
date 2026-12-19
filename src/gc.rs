@@ -75,7 +75,7 @@ impl Default for GcState {
 
 /// a container type of which values hold no handles
 fn plain(ct: &CTy) -> bool {
-    ct.econt.is_none() && ct.ecls.is_none() && ct.kcls.is_none() && !ct.eev && !ct.ehh && !ct.est
+    ct.econt.is_none() && ct.ecls.is_none() && ct.kcls.is_none() && !ct.eev && !ct.ehh && !ct.est && !ct.khh
 }
 
 /// push every 64-bit word of a value of event type (an event or a fixed-size
@@ -106,9 +106,27 @@ pub fn any_handles(x: &crate::value::V, w: u32, mut f: impl FnMut(u64)) {
     }
 }
 
+/// the bits of a key of an associative array (bytes of a byte-string key,
+/// big-endian)
+fn key_bits(k: &Key) -> (crate::value::V, u32) {
+    use crate::value::{self as val, V};
+    match k {
+        Key::Int(i) => (V::N(*i as u64, 0), 64),
+        Key::Str(s) => {
+            let n = s.chars().count() as u32;
+            let w = (n * 8).max(8);
+            let mut x = V::zero(w);
+            for (i, c) in s.chars().enumerate() {
+                val::set_bits(&mut x, w, ((n - 1 - i as u32) * 8) as i64, 8, &V::from_u64(8, c as u32 as u64 & 0xff));
+            }
+            (x, w)
+        }
+    }
+}
+
 /// do two container types trace their values alike
 fn same_shape(a: &CTy, b: &CTy) -> bool {
-    if a.ecls.is_some() != b.ecls.is_some() || a.kcls.is_some() != b.kcls.is_some() || a.eev != b.eev || a.ehh != b.ehh || a.est != b.est {
+    if a.ecls.is_some() != b.ecls.is_some() || a.kcls.is_some() != b.kcls.is_some() || a.eev != b.eev || a.ehh != b.ehh || a.est != b.est || a.khh != b.khh {
         return false;
     }
     match (&a.econt, &b.econt) {
@@ -273,6 +291,17 @@ impl<'a> Marker<'a> {
                                 if let Key::Int(k) = k {
                                     self.push(*k as u64, None);
                                 }
+                            }
+                        }
+                        if ct.khh {
+                            // keys that are structs holding class handles or
+                            // strings: their bits (a wide key, or the contents
+                            // of a key holding containers, is a byte string;
+                            // see cont::key_of and sdyn::ckey) are scanned
+                            for k in m.keys() {
+                                let (x, w) = key_bits(k);
+                                self.strs.mark_any(&x, w);
+                                any_handles(&x, w, |h| self.push(h, None));
                             }
                         }
                     }

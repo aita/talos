@@ -14,7 +14,7 @@ fn int_expr(k: EK) -> Expr {
 
 /// the runtime type of a stream of bits (a queue of single bits)
 pub(super) fn bit_queue_ct() -> Rc<CTy> {
-    Rc::new(CTy { kind: CKind::Queue(None), ew: 1, es: false, ereal: false, est: false, einit: V::zero(1), econt: None, ecls: None, eev: false, ehh: false, eevo: Vec::new(), eenm: None, kcls: None, epf: None, edeep: false, kdesc: None, kdeep: false })
+    Rc::new(CTy { kind: CKind::Queue(None), ew: 1, es: false, ereal: false, est: false, einit: V::zero(1), econt: None, ecls: None, eev: false, ehh: false, eevo: Vec::new(), eenm: None, kcls: None, epf: None, edeep: false, kdesc: None, kdeep: false, khh: false })
 }
 
 /// is `e` a stream of containers

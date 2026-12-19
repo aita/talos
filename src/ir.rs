@@ -77,6 +77,9 @@ pub struct CTy {
     /// the key type holds containers: keys are compared by contents
     /// (see sdyn.rs)
     pub kdeep: bool,
+    /// the key type is a struct or array holding class handles or strings
+    /// (not a class handle itself): the collector scans the key bits
+    pub khh: bool,
 }
 
 impl CTy {

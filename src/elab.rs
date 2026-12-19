@@ -1411,8 +1411,9 @@ impl Elab {
             (st && k.cls.is_none()).then(|| Rc::from(d))
         });
         let kdeep = key.as_ref().is_some_and(|k| k.has_conts());
+        let khh = key.as_ref().is_some_and(|k| k.cls.is_none() && k.kind != VKind::Str && k.has_handles());
         let ct = match &et.cont {
-            Some(c) => CTy { kind, ew: 64, es: false, ereal: false, est: false, einit: V::zero(64), econt: Some(c.ct.clone()), ecls: None, eev: false, ehh: false, eevo: vec![], eenm: None, kcls, epf: None, edeep: false, kdesc, kdeep },
+            Some(c) => CTy { kind, ew: 64, es: false, ereal: false, est: false, einit: V::zero(64), econt: Some(c.ct.clone()), ecls: None, eev: false, ehh: false, eevo: vec![], eenm: None, kcls, epf: None, edeep: false, kdesc, kdeep, khh },
             None => {
                 let einit = if let Some(d) = et.strukt.as_ref().and_then(|s| s.defaults.clone()) {
                     d
@@ -1424,7 +1425,7 @@ impl Elab {
                     V::xall(et.w)
                 };
                 let eev = et.kind == VKind::Event && et.elem.is_none();
-                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eev, ehh: et.hh() || (et.kind == VKind::Event && et.elem.is_some()), eevo: et.ev_offs(), eenm: et.enm.clone(), kcls, epf: { let (d, st) = pfmt_str(&et); (st || is_arr(&et)).then(|| Rc::from(d)) }, edeep: et.has_conts(), kdesc, kdeep }
+                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eev, ehh: et.hh() || (et.kind == VKind::Event && et.elem.is_some()), eevo: et.ev_offs(), eenm: et.enm.clone(), kcls, epf: { let (d, st) = pfmt_str(&et); (st || is_arr(&et)).then(|| Rc::from(d)) }, edeep: et.has_conts(), kdesc, kdeep, khh }
             }
         };
         let info = CInfo { ct: Rc::new(ct), elem: et, key };

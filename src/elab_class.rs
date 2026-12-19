@@ -1953,6 +1953,7 @@ impl Elab {
                         edeep: false,
                         kdesc: None,
                         kdeep: false,
+                        khh: false,
                     });
                     let elem = match (&t.elem, t.dims.as_slice()) {
                         (Some(e), [d]) if t.cont.is_none() && t.strukt.is_none() && e.w * dim_len(*d) as u32 == t.w => Some((e.w, dim_len(*d) as u32, e.s, e.enm.clone())),
