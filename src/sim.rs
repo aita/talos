@@ -1814,7 +1814,8 @@ impl Env for Kernel {
         }
         let o = m.base + off * m.stride;
         let nw = m.nw;
-        let two = self.d.vars[v as usize].two_state;
+        // bit 2 of jit_flags: written by compiled code, which assumes a zero b plane
+        let two = self.d.vars[v as usize].two_state || self.jit_flags[v as usize] & 4 != 0;
         let x = if two && x.has_xz() { x.two_state() } else { x };
         match x {
             V::N(a, b) if nw == 1 => {

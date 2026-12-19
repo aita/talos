@@ -375,17 +375,33 @@ struct Cg<'a, 'b> {
     /// return targets of inlined functions
     rets: Vec<Block>,
     /// scalars used by this process, kept in SSA variables while it runs
-    promoted: HashMap<VarId, Variable>,
+    /// key: (variable, element); scalars use element 0, array elements are
+    /// promoted only when every access in the compiled unit has a constant index
+    promoted: HashMap<(VarId, u32), Variable>,
     /// promoted variables the process may assign (written back at the end)
-    written: Vec<VarId>,
+    written: Vec<(VarId, u32)>,
 }
 
 /// bytes per shadow entry: value (2 words), valid flag, padding
 const SHADOW_STRIDE: i64 = 32;
 
+/// processes inlined into one aggregate function at most
+const JIT_CHUNK: usize = 32;
+
 impl<'a, 'b> Cg<'a, 'b> {
     fn fl() -> MemFlags {
         MemFlags::trusted()
+    }
+    /// the constant a value was built from, if it is an integer constant
+    fn iconst_of(&self, v: Value) -> Option<i64> {
+        use cranelift_codegen::ir::{InstructionData, ValueDef};
+        match self.b.func.dfg.value_def(v) {
+            ValueDef::Result(inst, _) => match self.b.func.dfg.insts[inst] {
+                InstructionData::UnaryImm { imm, .. } => Some(imm.into()),
+                _ => None,
+            },
+            _ => None,
+        }
     }
     fn c(&mut self, v: i64) -> Value {
         self.b.ins().iconst(I64, v)
@@ -587,7 +603,7 @@ impl<'a, 'b> Cg<'a, 'b> {
         }
     }
     fn read_var(&mut self, v: VarId) -> Value {
-        if let Some(&pv) = self.promoted.get(&v) {
+        if let Some(&pv) = self.promoted.get(&(v, 0)) {
             return self.b.use_var(pv);
         }
         let w = self.d.vars[v as usize].w;
@@ -607,6 +623,12 @@ impl<'a, 'b> Cg<'a, 'b> {
             EK::Var(v) => self.read_var(*v),
             EK::Elem(v, idx) => {
                 let vw = self.d.vars[*v as usize].w;
+                if let Some(k) = const_elem(self.d, *v, idx) {
+                    if let Some(&pv) = self.promoted.get(&(*v, k)) {
+                        let x = self.b.use_var(pv);
+                        return self.fit(x, vw, w, false);
+                    }
+                }
                 let (ok, off) = self.elem_off(*v, idx);
                 let a = self.word_addr(*v, Some(off));
                 let x = self.load_w(vw, a, 0);
@@ -762,7 +784,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                     if let Some(&var) = ins.get(k) {
                         let vw = self.d.vars[var as usize].w;
                         let v = self.fit(v, x.w, vw, x.s);
-                        if let Some(&pv) = self.promoted.get(&var) {
+                        if let Some(&pv) = self.promoted.get(&(var, 0)) {
                             self.b.def_var(pv, v);
                         } else {
                             let a = self.word_addr(var, None);
@@ -997,6 +1019,21 @@ impl<'a, 'b> Cg<'a, 'b> {
         match l {
             LV::Var(x) => self.write(*x, None, m, v, nba),
             LV::Elem(x, idx) => {
+                if !nba {
+                    if let Some(k) = const_elem(self.d, *x, idx) {
+                        if let Some(&pv) = self.promoted.get(&(*x, k)) {
+                            let vw = self.d.vars[*x as usize].w;
+                            let m = self.mask(m, vw);
+                            let v = self.b.ins().band(v, m);
+                            let cur = self.b.use_var(pv);
+                            let nm = self.b.ins().bnot(m);
+                            let kept = self.b.ins().band(cur, nm);
+                            let nv = self.b.ins().bor(kept, v);
+                            self.b.def_var(pv, nv);
+                            return;
+                        }
+                    }
+                }
                 let (ok, off) = self.elem_off(*x, idx);
                 let (then, cont) = (self.block(), self.block());
                 self.b.ins().brif(ok, then, &[], cont, &[]);
@@ -1025,10 +1062,11 @@ impl<'a, 'b> Cg<'a, 'b> {
     /// masked write of element `off` (None = scalar) of variable x
     fn write(&mut self, x: VarId, off: Option<Value>, m: Value, v: Value, nba: bool) {
         let vw = self.d.vars[x as usize].w;
+        let full = vw <= 64 && self.iconst_of(m).map_or(false, |c| (c as u64) & val::mask(vw) == val::mask(vw));
         let m = self.mask(m, vw);
         let v = self.b.ins().band(v, m);
         if !nba && off.is_none() {
-            if let Some(&pv) = self.promoted.get(&x) {
+            if let Some(&pv) = self.promoted.get(&(x, 0)) {
                 let cur = self.b.use_var(pv);
                 let nm = self.b.ins().bnot(m);
                 let kept = self.b.ins().band(cur, nm);
@@ -1048,6 +1086,15 @@ impl<'a, 'b> Cg<'a, 'b> {
         }
         if nba && off.is_some() {
             self.b.ins().call(self.h.log, &[self.ctx, xv, offv, m, v]);
+            return;
+        }
+        if nba && full {
+            // whole-variable write in a clock domain: the shadow takes the value as is
+            let sh = self.b.ins().load(I64, Self::fl(), self.ctx, OFF_SHADOW);
+            let sh = self.b.ins().iadd_imm(sh, x as i64 * SHADOW_STRIDE);
+            self.store_w(vw, v, sh, 0);
+            let one = self.c(1);
+            self.b.ins().store(Self::fl(), one, sh, 16);
             return;
         }
         if nba {
@@ -1070,40 +1117,31 @@ impl<'a, 'b> Cg<'a, 'b> {
         self.slab_write(x, off, offv, m, v)
     }
 
-    /// blocking masked write to the slab with change detection and notification
+    /// blocking masked write to the slab with change detection and notification.
+    /// The JIT runs only in 2-state mode, where the kernel guarantees that the
+    /// b plane of every variable is zero, so only the a plane is touched.
     fn slab_write(&mut self, x: VarId, off: Option<Value>, offv: Value, m: Value, v: Value) {
         let vw = self.d.vars[x as usize].w;
-        let boff = if vw > 64 { 16 } else { 8 };
         let xv = self.c(x as i64);
         let a = self.word_addr(x, off);
         let oa = self.load_w(vw, a, 0);
-        let ob = self.load_w(vw, a, boff);
         let nm = self.b.ins().bnot(m);
         let kept = self.b.ins().band(oa, nm);
         let na = self.b.ins().bor(kept, v);
-        let nb = self.b.ins().band(ob, nm);
-        let ca = self.b.ins().icmp(IntCC::NotEqual, na, oa);
-        let cb = self.b.ins().icmp(IntCC::NotEqual, nb, ob);
-        let ch = self.b.ins().bor(ca, cb);
-        let (wr, notify, cont) = (self.block(), self.block(), self.block());
-        self.b.ins().brif(ch, wr, &[], cont, &[]);
-        self.b.switch_to_block(wr);
-        self.store_w(vw, na, a, 0);
-        self.store_w(vw, nb, a, boff);
         let flags = self.b.ins().load(I64, Self::fl(), self.ctx, OFF_FLAGS);
         let f = self.b.ins().uload8(I64, Self::fl(), flags, x as i32);
         let fm = self.b.ins().load(I64, Self::fl(), self.ctx, OFF_FMASK);
         let t = self.b.ins().band(f, fm);
-        self.b.ins().brif(t, notify, &[], cont, &[]);
+        let (watched, notify, cont) = (self.block(), self.block(), self.block());
+        // unobserved variable (the common case): plain store
+        self.store_w(vw, na, a, 0);
+        self.b.ins().brif(t, watched, &[], cont, &[]);
+        self.b.switch_to_block(watched);
+        let ch = self.b.ins().icmp(IntCC::NotEqual, na, oa);
+        self.b.ins().brif(ch, notify, &[], cont, &[]);
         self.b.switch_to_block(notify);
-        let o1 = self.lsb(oa, vw);
-        let o2 = self.lsb(ob, vw);
-        let o2 = self.b.ins().ishl_imm(o2, 1);
-        let old2 = self.b.ins().bor(o1, o2);
-        let n1 = self.lsb(na, vw);
-        let n2 = self.lsb(nb, vw);
-        let n2 = self.b.ins().ishl_imm(n2, 1);
-        let new2 = self.b.ins().bor(n1, n2);
+        let old2 = self.lsb(oa, vw);
+        let new2 = self.lsb(na, vw);
         self.b.ins().call(self.h.changed, &[self.ctx, xv, offv, old2, new2]);
         self.b.ins().jump(cont, &[]);
         self.b.switch_to_block(cont);
@@ -1125,7 +1163,8 @@ impl<'a, 'b> Cg<'a, 'b> {
         }
         fn lv_ok(cg: &Cg, l: &LV) -> bool {
             match l {
-                LV::Var(v) => cg.promoted.contains_key(v),
+                LV::Var(v) => cg.promoted.contains_key(&(*v, 0)),
+                LV::Elem(v, i) => const_elem(cg.d, *v, i).map_or(false, |k| cg.promoted.contains_key(&(*v, k))),
                 LV::Slice { base, idx, .. } => lv_ok(cg, base) && idx.as_ref().map_or(true, pure),
                 _ => false,
             }
@@ -1139,41 +1178,49 @@ impl<'a, 'b> Cg<'a, 'b> {
         }
     }
 
-    fn assigned(&self, s: &Stmt, out: &mut Vec<VarId>) {
-        fn lv(l: &LV, out: &mut Vec<VarId>) {
+    fn assigned(&self, s: &Stmt, out: &mut Vec<(VarId, u32)>) {
+        let d = self.d;
+        fn lv(d: &Design, l: &LV, out: &mut Vec<(VarId, u32)>) {
             match l {
-                LV::Var(v) => out.push(*v),
-                LV::Slice { base, .. } => lv(base, out),
+                LV::Var(v) => out.push((*v, 0)),
+                LV::Elem(v, i) => {
+                    if let Some(k) = const_elem(d, *v, i) {
+                        out.push((*v, k))
+                    }
+                }
+                LV::Slice { base, .. } => lv(d, base, out),
                 _ => {}
             }
         }
         match s {
             Stmt::Line(_, x) => self.assigned(x, out),
             Stmt::Block(_, l) => l.iter().for_each(|x| self.assigned(x, out)),
-            Stmt::Assign(l, _) => lv(l, out),
+            Stmt::Assign(l, _) => lv(d, l, out),
             _ => {}
         }
     }
 
     fn load_promoted(&mut self) {
-        let mut l: Vec<(VarId, Variable)> = self.promoted.iter().map(|(a, b)| (*a, *b)).collect();
+        let mut l: Vec<((VarId, u32), Variable)> = self.promoted.iter().map(|(a, b)| (*a, *b)).collect();
         l.sort_by_key(|x| x.0);
-        for (v, pv) in l {
+        for ((v, k), pv) in l {
             let w = self.d.vars[v as usize].w;
-            let a = self.word_addr(v, None);
+            let off = if self.d.vars[v as usize].is_array() { Some(self.c(k as i64)) } else { None };
+            let a = self.word_addr(v, off);
             let x = self.load_w(w, a, 0);
             self.b.def_var(pv, x);
         }
     }
 
     fn flush_promoted(&mut self) {
-        let l: Vec<(VarId, Variable)> = self.written.iter().filter_map(|v| self.promoted.get(v).map(|p| (*v, *p))).collect();
-        for (v, pv) in l {
+        let l: Vec<((VarId, u32), Variable)> = self.written.iter().filter_map(|v| self.promoted.get(v).map(|p| (*v, *p))).collect();
+        for ((v, k), pv) in l {
             let w = self.d.vars[v as usize].w;
             let x = self.b.use_var(pv);
-            let z = self.c(0);
+            let z = self.c(k as i64);
             let m = self.cw(w, -1);
-            self.slab_write(v, None, z, m, x);
+            let off = if self.d.vars[v as usize].is_array() { Some(z) } else { None };
+            self.slab_write(v, off, z, m, x);
         }
     }
 
@@ -1488,6 +1535,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     // code generation
     let mut fb = settings::builder();
     fb.set("opt_level", "speed").unwrap();
+    fb.set("enable_verifier", "false").unwrap();
     let isa = cranelift_native::builder().map_err(|e| e.to_string())?.finish(settings::Flags::new(fb)).map_err(|e| e.to_string())?;
     let mut jb = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     jb.symbol("rt_changed", rt_changed as *const u8);
@@ -1517,9 +1565,16 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     // can live in an SSA variable; assigned ones are written back at the end
     let promotable: Vec<bool> = d.vars.iter().map(|v| !v.is_array() && var_ok(v)).collect();
     let mut fctx = FunctionBuilderContext::new();
+    let t_start = std::time::Instant::now();
+    let timing = std::env::var("TALOS_JIT_TIME").is_ok();
     let mut ids: HashMap<usize, FuncId> = HashMap::new();
     for i in 0..nprocs {
         if !ok[i] {
+            continue;
+        }
+        if in_domain[i] {
+            // domain members exist only inlined into their domain's run function
+            report.push(format!("compiled: p{} {} line {} (clock domain)", i, d.procs[i].name, d.procs[i].loc.line));
             continue;
         }
         let mut cx = module.make_context();
@@ -1538,17 +1593,8 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             b.switch_to_block(entry);
             let cp = b.block_params(entry)[0];
             let slab = b.ins().load(I64, MemFlags::trusted(), cp, OFF_SLAB);
-            let mut promoted = HashMap::new();
-            for v in stmt_refs(&d, &d.procs[i].body) {
-                if promotable[v as usize] {
-                    promoted.insert(v, b.declare_var(ty(d.vars[v as usize].w)));
-                }
-            }
-            let mut wr = Vec::new();
-            stmt_writes(&d.procs[i].body, &mut wr, &d);
-            let mut written: Vec<VarId> = wr.iter().map(|x| x.var).filter(|v| promoted.contains_key(v)).collect();
-            written.sort_unstable();
-            written.dedup();
+            let (keys, written) = promo_keys(&d, &[&d.procs[i].body], &promotable);
+            let promoted: HashMap<(VarId, u32), Variable> = keys.iter().map(|k| (*k, b.declare_var(ty(d.vars[k.0 as usize].w)))).collect();
             let mut cg = Cg { b, d: &d, base: &base, ctx: cp, slab, h, in_ff: in_domain[i], loops: Vec::new(), rets: Vec::new(), promoted, written };
             cg.load_promoted();
             cg.s(&d.procs[i].body);
@@ -1572,7 +1618,8 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
 
     // aggregate functions: domain run (all members), domain commit (shadow ->
     // slab), settle (all settled processes in level order)
-    let mut agg = |module: &mut JITModule, name: &str, calls: &[usize], commit: &[VarId]| -> Result<FuncId, String> {
+    // process bodies are inlined so values flow between processes in registers
+    let mut agg = |module: &mut JITModule, name: &str, calls: &[usize], commit: &[VarId], in_ff: bool, subs: &[FuncId]| -> Result<FuncId, String> {
         let mut cx = module.make_context();
         cx.func.signature.params.push(AbiParam::new(I64));
         let h = Helpers {
@@ -1582,7 +1629,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             exec: module.declare_func_in_func(h_exec, &mut cx.func),
             pow: module.declare_func_in_func(h_pow, &mut cx.func),
         };
-        let frefs: Vec<FuncRef> = calls.iter().map(|i| module.declare_func_in_func(ids[i], &mut cx.func)).collect();
+        let sub_refs: Vec<FuncRef> = subs.iter().map(|f| module.declare_func_in_func(*f, &mut cx.func)).collect();
         {
             let mut b = FunctionBuilder::new(&mut cx.func, &mut fctx);
             let entry = b.create_block();
@@ -1590,7 +1637,10 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             b.switch_to_block(entry);
             let cp = b.block_params(entry)[0];
             let slab = b.ins().load(I64, MemFlags::trusted(), cp, OFF_SLAB);
-            let mut cg = Cg { b, d: &d, base: &base, ctx: cp, slab, h, in_ff: false, loops: Vec::new(), rets: Vec::new(), promoted: HashMap::new(), written: Vec::new() };
+            let bodies: Vec<&Stmt> = calls.iter().map(|&i| &d.procs[i].body).collect();
+            let (keys, written) = promo_keys(&d, &bodies, &promotable);
+            let promoted: HashMap<(VarId, u32), Variable> = keys.iter().map(|k| (*k, b.declare_var(ty(d.vars[k.0 as usize].w)))).collect();
+            let mut cg = Cg { b, d: &d, base: &base, ctx: cp, slab, h, in_ff, loops: Vec::new(), rets: Vec::new(), promoted, written };
             for &v in commit {
                 let vw = d.vars[v as usize].w;
                 let sh = cg.b.ins().load(I64, Cg::fl(), cp, OFF_SHADOW);
@@ -1607,19 +1657,48 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
                 cg.b.ins().jump(next, &[]);
                 cg.b.switch_to_block(next);
             }
-            for f in frefs {
-                cg.b.ins().call(f, &[cp]);
+            for f in &sub_refs {
+                cg.b.ins().call(*f, &[cp]);
+            }
+            if !bodies.is_empty() {
+                cg.load_promoted();
+                for body in &bodies {
+                    cg.s(body);
+                }
+                cg.flush_promoted();
             }
             cg.b.ins().return_(&[]);
             cg.b.seal_all_blocks();
             cg.b.finalize(module.isa().frontend_config());
+        }
+        if std::env::var("TALOS_JIT_DUMP").map_or(false, |x| x == name) {
+            eprintln!("{}", cx.func.display());
         }
         let id = module.declare_function(name, Linkage::Local, &cx.func.signature).map_err(|e| e.to_string())?;
         module.define_function(id, &mut cx).map_err(|e| format!("cranelift ({}): {:?}", name, e))?;
         module.clear_context(&mut cx);
         Ok(id)
     };
-    let settle_id = agg(&mut module, "settle", &order, &[])?;
+    if timing {
+        eprintln!("jit: processes {:.3}s", t_start.elapsed().as_secs_f64());
+    }
+    // large units are split into chunks: Cranelift compile time grows faster
+    // than linearly with function size
+    let mut chunked = |module: &mut JITModule, name: &str, calls: &[usize], commit: &[VarId], in_ff: bool| -> Result<FuncId, String> {
+        let jit_chunk = std::env::var("TALOS_JIT_CHUNK").ok().and_then(|x| x.parse().ok()).unwrap_or(JIT_CHUNK);
+        if calls.len() <= jit_chunk {
+            return agg(module, name, calls, commit, in_ff, &[]);
+        }
+        let mut subs = Vec::new();
+        for (k, c) in calls.chunks(jit_chunk).enumerate() {
+            subs.push(agg(module, &format!("{}_{}", name, k), c, &[], in_ff, &[])?);
+        }
+        agg(module, name, &[], commit, in_ff, &subs)
+    };
+    let settle_id = chunked(&mut module, "settle", &order, &[], false)?;
+    if timing {
+        eprintln!("jit: settle {:.3}s", t_start.elapsed().as_secs_f64());
+    }
     let mut dom_ids = Vec::new();
     for di in 0..dom_key.len() {
         let mut nba_vars = Vec::new();
@@ -1632,11 +1711,14 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
                 }
             }
         }
-        let run = agg(&mut module, &format!("d{}_run", di), &dom_members[di], &[])?;
-        let commit = agg(&mut module, &format!("d{}_commit", di), &[], &nba_vars)?;
+        let run = chunked(&mut module, &format!("d{}_run", di), &dom_members[di], &[], true)?;
+        let commit = chunked(&mut module, &format!("d{}_commit", di), &[], &nba_vars, false)?;
         dom_ids.push((run, commit));
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
+    if timing {
+        eprintln!("jit: total {:.3}s", t_start.elapsed().as_secs_f64());
+    }
     let get = |module: &JITModule, id: FuncId| -> Fun { unsafe { std::mem::transmute::<*const u8, Fun>(module.get_finalized_function(id)) } };
     let procs: Vec<Option<Fun>> = (0..nprocs).map(|i| if ok[i] && !in_domain[i] { Some(get(&module, ids[&i])) } else { None }).collect();
     let settle = get(&module, settle_id);
@@ -1654,6 +1736,17 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         for w in ws.iter_mut() {
             if (w.proc as usize) < nprocs && settled[w.proc as usize] {
                 w.internal = true;
+            }
+        }
+    }
+    // compiled code keeps only the a plane of what it writes: the kernel must
+    // never store x/z into those variables
+    for i in 0..nprocs {
+        if ok[i] {
+            let mut wr = Vec::new();
+            stmt_writes(&d.procs[i].body, &mut wr, &d);
+            for w in wr {
+                k.jit_flags[w.var as usize] |= 4;
             }
         }
     }
@@ -1898,4 +1991,47 @@ fn stmt_refs(d: &Design, st: &Stmt) -> Vec<VarId> {
     own.sort_unstable();
     own.dedup();
     own
+}
+
+/// promotion candidates of a compiled unit: scalars it references, and array
+/// elements when every access to that array in the unit uses a constant index;
+/// returns (keys, keys possibly written)
+fn promo_keys(d: &Design, bodies: &[&Stmt], promotable: &[bool]) -> (Vec<(VarId, u32)>, Vec<(VarId, u32)>) {
+    let mut keys = Vec::new();
+    let mut acc = Vec::new();
+    let mut wr = Vec::new();
+    for b in bodies {
+        for v in stmt_refs(d, b) {
+            if promotable[v as usize] {
+                keys.push((v, 0));
+            }
+        }
+        stmt_reads(b, &mut acc, d);
+        stmt_writes(b, &mut wr, d);
+    }
+    let mut dynamic: std::collections::HashSet<VarId> = std::collections::HashSet::new();
+    let mut elems = Vec::new();
+    for s in acc.iter().chain(wr.iter()) {
+        let var = &d.vars[s.var as usize];
+        if !var.is_array() || !var_ok(var) {
+            continue;
+        }
+        match s.elem {
+            Some(k) => elems.push((s.var, k)),
+            None => {
+                dynamic.insert(s.var);
+            }
+        }
+    }
+    keys.extend(elems.into_iter().filter(|(v, _)| !dynamic.contains(v)));
+    keys.sort_unstable();
+    keys.dedup();
+    let mut written: Vec<(VarId, u32)> = wr
+        .iter()
+        .map(|s| (s.var, if d.vars[s.var as usize].is_array() { s.elem.unwrap_or(u32::MAX) } else { 0 }))
+        .filter(|k| keys.binary_search(k).is_ok())
+        .collect();
+    written.sort_unstable();
+    written.dedup();
+    (keys, written)
 }
