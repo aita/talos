@@ -1545,7 +1545,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
                 }
             }
             let mut wr = Vec::new();
-            stmt_writes(&d.procs[i].body, &mut wr, &d.funcs);
+            stmt_writes(&d.procs[i].body, &mut wr, &d);
             let mut written: Vec<VarId> = wr.iter().map(|x| x.var).filter(|v| promoted.contains_key(v)).collect();
             written.sort_unstable();
             written.dedup();

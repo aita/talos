@@ -334,115 +334,132 @@ pub fn has_timing_f(s: &Stmt, funcs: &[Func]) -> bool {
 }
 
 /// Variables read by an expression, with element precision for constant array indices.
-pub fn expr_reads(e: &Expr, out: &mut Vec<Sens>, funcs: &[Func]) {
+/// Element offset of an array access with constant indices (None if any
+/// index is not a constant or is out of range).
+pub fn const_elem(des: &Design, v: VarId, idx: &[Expr]) -> Option<u32> {
+    let var = des.vars.get(v as usize)?;
+    if idx.len() != var.udims.len() || idx.is_empty() {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(idx.len());
+    for i in idx {
+        match &i.k {
+            EK::Const(c) => vals.push(c.clone()),
+            _ => return None,
+        }
+    }
+    crate::eval::elem_offset(var, &vals, idx).map(|o| o as u32)
+}
+
+pub fn expr_reads(e: &Expr, out: &mut Vec<Sens>, des: &Design) {
     match &e.k {
         EK::Const(_) => {}
         EK::Var(v) => out.push(Sens { var: *v, edge: Edge::Any, elem: None }),
         EK::Elem(v, idx) => {
             for i in idx {
-                expr_reads(i, out, funcs);
+                expr_reads(i, out, des);
             }
-            out.push(Sens { var: *v, edge: Edge::Any, elem: None });
+            out.push(Sens { var: *v, edge: Edge::Any, elem: const_elem(des, *v, idx) });
         }
         EK::Slice { base, idx, .. } => {
-            expr_reads(base, out, funcs);
+            expr_reads(base, out, des);
             if let Some(i) = idx {
-                expr_reads(i, out, funcs);
+                expr_reads(i, out, des);
             }
         }
-        EK::Un(_, a) | EK::Ext(a) | EK::Repl(_, a) | EK::ToReal(a) | EK::FromReal(a) => expr_reads(a, out, funcs),
+        EK::Un(_, a) | EK::Ext(a) | EK::Repl(_, a) | EK::ToReal(a) | EK::FromReal(a) => expr_reads(a, out, des),
         EK::Bin(_, a, b) => {
-            expr_reads(a, out, funcs);
-            expr_reads(b, out, funcs);
+            expr_reads(a, out, des);
+            expr_reads(b, out, des);
         }
         EK::Cond(a, b, c) => {
-            expr_reads(a, out, funcs);
-            expr_reads(b, out, funcs);
-            expr_reads(c, out, funcs);
+            expr_reads(a, out, des);
+            expr_reads(b, out, des);
+            expr_reads(c, out, des);
         }
         EK::Concat(l) | EK::Sys(_, l) => {
             for x in l {
-                expr_reads(x, out, funcs);
+                expr_reads(x, out, des);
             }
         }
         EK::Call(f, args) => {
             for x in args {
-                expr_reads(x, out, funcs);
+                expr_reads(x, out, des);
             }
             // a function reads globals referenced in its body
-            if let Some(func) = funcs.get(*f as usize) {
+            if let Some(func) = des.funcs.get(*f as usize) {
                 let mut inner = Vec::new();
-                stmt_reads_depth(&func.body, &mut inner, funcs, 1);
+                stmt_reads_depth(&func.body, &mut inner, des, 1);
                 let own: Vec<VarId> = func.args.iter().map(|a| a.1).chain(func.locals.iter().copied()).chain(func.ret).collect();
                 out.extend(inner.into_iter().filter(|s| !own.contains(&s.var)));
             }
         }
         EK::Inside(a, items) => {
-            expr_reads(a, out, funcs);
+            expr_reads(a, out, des);
             for it in items {
                 match it {
-                    InsideItem::Val(x) => expr_reads(x, out, funcs),
+                    InsideItem::Val(x) => expr_reads(x, out, des),
                     InsideItem::Range(x, y) => {
-                        expr_reads(x, out, funcs);
-                        expr_reads(y, out, funcs);
+                        expr_reads(x, out, des);
+                        expr_reads(y, out, des);
                     }
                 }
             }
         }
         EK::EnumMethod(_, _, a, b) => {
-            expr_reads(a, out, funcs);
+            expr_reads(a, out, des);
             if let Some(b) = b {
-                expr_reads(b, out, funcs);
+                expr_reads(b, out, des);
             }
         }
     }
 }
 
-fn lv_reads(lv: &LV, out: &mut Vec<Sens>, funcs: &[Func]) {
+fn lv_reads(lv: &LV, out: &mut Vec<Sens>, des: &Design) {
     match lv {
         LV::Var(_) => {}
         LV::Elem(_, idx) => {
             for i in idx {
-                expr_reads(i, out, funcs)
+                expr_reads(i, out, des)
             }
         }
         LV::Slice { base, idx, .. } => {
-            lv_reads(base, out, funcs);
+            lv_reads(base, out, des);
             if let Some(i) = idx {
-                expr_reads(i, out, funcs);
+                expr_reads(i, out, des);
             }
         }
         LV::Concat(l) => {
             for (x, _) in l {
-                lv_reads(x, out, funcs)
+                lv_reads(x, out, des)
             }
         }
     }
 }
 
-pub fn stmt_reads(s: &Stmt, out: &mut Vec<Sens>, funcs: &[Func]) {
-    stmt_reads_depth(s, out, funcs, 0)
+pub fn stmt_reads(s: &Stmt, out: &mut Vec<Sens>, des: &Design) {
+    stmt_reads_depth(s, out, des, 0)
 }
 
-fn stmt_reads_depth(s: &Stmt, out: &mut Vec<Sens>, funcs: &[Func], depth: u32) {
+fn stmt_reads_depth(s: &Stmt, out: &mut Vec<Sens>, des: &Design, depth: u32) {
     if depth > 16 {
         return;
     }
-    let mut r = |e: &Expr, out: &mut Vec<Sens>| expr_reads(e, out, funcs);
+    let mut r = |e: &Expr, out: &mut Vec<Sens>| expr_reads(e, out, des);
     match s {
         Stmt::Block(_, l) => {
             for x in l {
-                stmt_reads_depth(x, out, funcs, depth)
+                stmt_reads_depth(x, out, des, depth)
             }
         }
         Stmt::Assign(lv, e) | Stmt::Nba(lv, e, _) => {
             r(e, out);
-            lv_reads(lv, out, funcs);
+            lv_reads(lv, out, des);
         }
         Stmt::If(c, a, b) => {
             r(c, out);
-            stmt_reads_depth(a, out, funcs, depth);
-            stmt_reads_depth(b, out, funcs, depth);
+            stmt_reads_depth(a, out, des, depth);
+            stmt_reads_depth(b, out, des, depth);
         }
         Stmt::Case(_, sel, items, d) => {
             r(sel, out);
@@ -456,23 +473,23 @@ fn stmt_reads_depth(s: &Stmt, out: &mut Vec<Sens>, funcs: &[Func], depth: u32) {
                         }
                     }
                 }
-                stmt_reads_depth(body, out, funcs, depth);
+                stmt_reads_depth(body, out, des, depth);
             }
-            stmt_reads_depth(d, out, funcs, depth);
+            stmt_reads_depth(d, out, des, depth);
         }
         Stmt::For(a, c, b, body) => {
-            stmt_reads_depth(a, out, funcs, depth);
+            stmt_reads_depth(a, out, des, depth);
             if let Some(c) = c {
                 r(c, out);
             }
-            stmt_reads_depth(b, out, funcs, depth);
-            stmt_reads_depth(body, out, funcs, depth);
+            stmt_reads_depth(b, out, des, depth);
+            stmt_reads_depth(body, out, des, depth);
         }
         Stmt::While(c, b) | Stmt::DoWhile(b, c) | Stmt::Repeat(c, b) | Stmt::Wait(c, b) => {
             r(c, out);
-            stmt_reads_depth(b, out, funcs, depth);
+            stmt_reads_depth(b, out, des, depth);
         }
-        Stmt::Forever(b) | Stmt::Line(_, b) | Stmt::Timed(_, b) => stmt_reads_depth(b, out, funcs, depth),
+        Stmt::Forever(b) | Stmt::Line(_, b) | Stmt::Timed(_, b) => stmt_reads_depth(b, out, des, depth),
         Stmt::Sys(_, args, _, _) => {
             for a in args {
                 if let SysArg::E(e) = a {
@@ -485,11 +502,11 @@ fn stmt_reads_depth(s: &Stmt, out: &mut Vec<Sens>, funcs: &[Func], depth: u32) {
                 r(e, out);
             }
             for (lv, _) in outs {
-                lv_reads(lv, out, funcs);
+                lv_reads(lv, out, des);
             }
-            if let Some(func) = funcs.get(*f as usize) {
+            if let Some(func) = des.funcs.get(*f as usize) {
                 let mut inner = Vec::new();
-                stmt_reads_depth(&func.body, &mut inner, funcs, depth + 1);
+                stmt_reads_depth(&func.body, &mut inner, des, depth + 1);
                 let own: Vec<VarId> = func.args.iter().map(|a| a.1).chain(func.locals.iter().copied()).collect();
                 out.extend(inner.into_iter().filter(|s| !own.contains(&s.var)));
             }
@@ -497,7 +514,7 @@ fn stmt_reads_depth(s: &Stmt, out: &mut Vec<Sens>, funcs: &[Func], depth: u32) {
         Stmt::Return(Some(e)) => r(e, out),
         Stmt::Fork(_, l) => {
             for x in l {
-                stmt_reads_depth(x, out, funcs, depth)
+                stmt_reads_depth(x, out, des, depth)
             }
         }
         _ => {}
@@ -505,52 +522,52 @@ fn stmt_reads_depth(s: &Stmt, out: &mut Vec<Sens>, funcs: &[Func], depth: u32) {
 }
 
 /// Variables (and constant elements) written by a statement.
-pub fn stmt_writes(s: &Stmt, out: &mut Vec<Sens>, funcs: &[Func]) {
-    fn lv_w(lv: &LV, out: &mut Vec<Sens>) {
+pub fn stmt_writes(s: &Stmt, out: &mut Vec<Sens>, des: &Design) {
+    fn lv_w(lv: &LV, out: &mut Vec<Sens>, des: &Design) {
         match lv {
             LV::Var(v) => out.push(Sens { var: *v, edge: Edge::Any, elem: None }),
-            LV::Elem(v, _) => out.push(Sens { var: *v, edge: Edge::Any, elem: None }),
-            LV::Slice { base, .. } => lv_w(base, out),
+            LV::Elem(v, idx) => out.push(Sens { var: *v, edge: Edge::Any, elem: const_elem(des, *v, idx) }),
+            LV::Slice { base, .. } => lv_w(base, out, des),
             LV::Concat(l) => {
                 for (x, _) in l {
-                    lv_w(x, out)
+                    lv_w(x, out, des)
                 }
             }
         }
     }
-    fn go(s: &Stmt, out: &mut Vec<Sens>, funcs: &[Func], depth: u32) {
+    fn go(s: &Stmt, out: &mut Vec<Sens>, des: &Design, depth: u32) {
         match s {
             Stmt::Block(_, l) | Stmt::Fork(_, l) => {
                 for x in l {
-                    go(x, out, funcs, depth)
+                    go(x, out, des, depth)
                 }
             }
-            Stmt::Assign(lv, _) | Stmt::Nba(lv, _, _) => lv_w(lv, out),
+            Stmt::Assign(lv, _) | Stmt::Nba(lv, _, _) => lv_w(lv, out, des),
             Stmt::If(_, a, b) => {
-                go(a, out, funcs, depth);
-                go(b, out, funcs, depth)
+                go(a, out, des, depth);
+                go(b, out, des, depth)
             }
             Stmt::Case(_, _, items, d) => {
                 for (_, b) in items {
-                    go(b, out, funcs, depth)
+                    go(b, out, des, depth)
                 }
-                go(d, out, funcs, depth)
+                go(d, out, des, depth)
             }
             Stmt::For(a, _, b, c) => {
-                go(a, out, funcs, depth);
-                go(b, out, funcs, depth);
-                go(c, out, funcs, depth)
+                go(a, out, des, depth);
+                go(b, out, des, depth);
+                go(c, out, des, depth)
             }
             Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Repeat(_, b) | Stmt::Forever(b) | Stmt::Line(_, b) | Stmt::Timed(_, b) | Stmt::Wait(_, b) => {
-                go(b, out, funcs, depth)
+                go(b, out, des, depth)
             }
             Stmt::Task(f, _, outs) => {
                 for (lv, _) in outs {
-                    lv_w(lv, out)
+                    lv_w(lv, out, des)
                 }
                 if depth < 16 {
-                    if let Some(func) = funcs.get(*f as usize) {
-                        go(&func.body, out, funcs, depth + 1)
+                    if let Some(func) = des.funcs.get(*f as usize) {
+                        go(&func.body, out, des, depth + 1)
                     }
                 }
             }
@@ -558,7 +575,7 @@ pub fn stmt_writes(s: &Stmt, out: &mut Vec<Sens>, funcs: &[Func]) {
             _ => {}
         }
     }
-    go(s, out, funcs, 0)
+    go(s, out, des, 0)
 }
 
 pub fn normalize_sens(mut l: Vec<Sens>) -> Vec<Sens> {
@@ -600,12 +617,12 @@ pub fn comb_levels(d: &Design) -> Vec<Option<u32>> {
 pub fn comb_analysis(d: &Design) -> (Vec<Option<u32>>, Vec<bool>) {
     let n = d.procs.len();
     let comb: Vec<bool> = d.procs.iter().map(is_comb).collect();
-    // readers[var] = comb processes sensitive to var
-    let mut readers: Vec<Vec<usize>> = vec![Vec::new(); d.vars.len()];
+    // readers[var] = comb processes sensitive to var (and the element, if precise)
+    let mut readers: Vec<Vec<(usize, Option<u32>)>> = vec![Vec::new(); d.vars.len()];
     for (i, p) in d.procs.iter().enumerate() {
         if comb[i] {
             for s in p.sens.as_ref().unwrap() {
-                readers[s.var as usize].push(i);
+                readers[s.var as usize].push((i, s.elem));
             }
         }
     }
@@ -615,8 +632,12 @@ pub fn comb_analysis(d: &Design) -> (Vec<Option<u32>>, Vec<bool>) {
             continue;
         }
         let mut w = Vec::new();
-        stmt_writes(&p.body, &mut w, &d.funcs);
-        let mut out: Vec<usize> = w.iter().flat_map(|s| readers[s.var as usize].iter().copied()).filter(|&j| j != i).collect();
+        stmt_writes(&p.body, &mut w, d);
+        let mut out: Vec<usize> = w
+            .iter()
+            .flat_map(|s| readers[s.var as usize].iter().filter(move |(_, e)| e.is_none() || s.elem.is_none() || *e == s.elem).map(|(j, _)| *j))
+            .filter(|&j| j != i)
+            .collect();
         out.sort_unstable();
         out.dedup();
         succ[i] = out;

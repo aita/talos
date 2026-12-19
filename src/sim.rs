@@ -1180,9 +1180,9 @@ impl Kernel {
                     let mut vars = Vec::new();
                     for t in terms.iter() {
                         let mut r = Vec::new();
-                        expr_reads(&t.e, &mut r, &self.d.funcs);
+                        expr_reads(&t.e, &mut r, &self.d);
                         if let Some(c) = &t.iff {
-                            expr_reads(c, &mut r, &self.d.funcs);
+                            expr_reads(c, &mut r, &self.d);
                         }
                         for s in r {
                             if !vars.contains(&s.var) {
@@ -1209,7 +1209,7 @@ impl Kernel {
                     }
                     let gen = self.threads[tid as usize].gen;
                     let mut r = Vec::new();
-                    expr_reads(c, &mut r, &self.d.funcs);
+                    expr_reads(c, &mut r, &self.d);
                     for s in r {
                         self.dyn_waiters[s.var as usize].push(DynWaiter { tid, gen });
                         self.jit_flags[s.var as usize] |= 1;

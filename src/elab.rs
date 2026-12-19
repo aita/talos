@@ -202,6 +202,9 @@ pub struct Elab {
     tmp_count: u32,
     /// instance depth guard
     depth: u32,
+    /// input ports of the module being elaborated that are connected to a
+    /// whole variable: bound to that variable when the types match
+    port_alias: HashMap<String, VarId>,
 }
 
 fn bop_of(op: &str) -> Option<BOp> {
@@ -357,6 +360,7 @@ impl Elab {
             nblocks: 0,
             tmp_count: 0,
             depth: 0,
+            port_alias: HashMap::new(),
         }
     }
 
@@ -1783,9 +1787,9 @@ impl Elab {
             SK::Timed(ast::Timing::Event(ast::EventSpec::Star), b) => {
                 let body = self.stmt(sc, b)?;
                 let mut reads = Vec::new();
-                stmt_reads(&body, &mut reads, &self.d.funcs);
+                stmt_reads(&body, &mut reads, &self.d);
                 let mut writes = Vec::new();
-                stmt_writes(&body, &mut writes, &self.d.funcs);
+                stmt_writes(&body, &mut writes, &self.d);
                 let reads = normalize_sens(reads);
                 let terms = reads
                     .into_iter()
@@ -2194,6 +2198,16 @@ impl Elab {
         let dt = p.dt.clone().unwrap_or(ast::DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: p.loc });
         let t = self.resolve_type(sc, &dt)?;
         let ud = self.udims(sc, &p.udims)?;
+        if p.dir == Some("input") && ud.is_empty() {
+            if let Some(&pv) = self.port_alias.get(&p.name) {
+                let pt = &self.var_ty[pv as usize];
+                let var = &self.d.vars[pv as usize];
+                if pt.w == t.w && pt.s == t.s && pt.two == t.two && pt.kind == t.kind && t.kind == VKind::Logic && t.dims == pt.dims && t.strukt.is_none() && t.enm.is_none() && !var.is_array() {
+                    // the port is the connected variable itself: no copy process
+                    return self.declare(sc, &p.name, Sym::Var(pv), p.loc);
+                }
+            }
+        }
         let is_net = p.kind == DKind::Net;
         let v = self.make_var(sc, &p.name, &t, ud, is_net, p.loc);
         self.declare(sc, &p.name, Sym::Var(v), p.loc)
@@ -2463,10 +2477,10 @@ impl Elab {
 
     fn cont_assign(&mut self, sc: &ScopeRef, lv: LV, r: Expr, l: Loc) {
         let mut reads = Vec::new();
-        expr_reads(&r, &mut reads, &self.d.funcs);
+        expr_reads(&r, &mut reads, &self.d);
         let body = Stmt::Assign(lv, r);
         let mut lr = Vec::new();
-        stmt_reads(&body, &mut lr, &self.d.funcs);
+        stmt_reads(&body, &mut lr, &self.d);
         let sens = normalize_sens(lr);
         let name = format!("{}.assign", sc.borrow().path);
         self.add_proc(Proc { kind: PK::Assign, body, name, loc: l, sens: Some(sens), run_at_start: true });
@@ -2482,10 +2496,10 @@ impl Elab {
         let timing = has_timing_f(&b, &self.d.funcs);
         if (kind == "always_comb" || kind == "always_latch") && !timing {
             let mut all = Vec::new();
-            stmt_reads(&b, &mut all, &self.d.funcs);
+            stmt_reads(&b, &mut all, &self.d);
             let all = normalize_sens(all);
             let mut writes = Vec::new();
-            stmt_writes(&b, &mut writes, &self.d.funcs);
+            stmt_writes(&b, &mut writes, &self.d);
             let sens: Vec<Sens> = all.iter().filter(|s| !writes.iter().any(|w| w.var == s.var)).cloned().collect();
             let sens = if sens.is_empty() { all } else { sens };
             self.add_proc(Proc { kind: if kind == "always_comb" { PK::Comb } else { PK::Latch }, body: b, name, loc: body.loc, sens: Some(sens), run_at_start: true });
@@ -2597,7 +2611,16 @@ impl Elab {
                 }
             }
         }
-        let ports = self.elab_module(&m, &csc, &overrides, ifp, i.loc)?;
+        let mut alias = HashMap::new();
+        for (n, e) in &conns {
+            if let Some(Some(pv)) = e.as_ref().map(|e| self.whole_var(sc, e)) {
+                alias.insert(n.clone(), pv);
+            }
+        }
+        let saved = std::mem::replace(&mut self.port_alias, alias);
+        let ports = self.elab_module(&m, &csc, &overrides, ifp, i.loc);
+        self.port_alias = saved;
+        let ports = ports?;
         for (pname, e) in conns {
             let e = match e {
                 Some(e) => e,
@@ -2615,6 +2638,9 @@ impl Elab {
                 return err(i.loc, format!("unpacked array port {} is not supported", pname));
             }
             if d == "input" {
+                if self.whole_var(sc, &e) == Some(pv) {
+                    continue; // aliased
+                }
                 let t = self.var_ty[pv as usize].clone();
                 let r = self.assign_rhs(sc, &LV::Var(pv), &t, &e)?;
                 let name = format!("{}.{}", hname(sc, &i.iname), pname);
@@ -2640,6 +2666,17 @@ impl Elab {
             }
         }
         Ok(())
+    }
+
+    /// the variable a connection expression names as a whole, if it is a plain identifier
+    fn whole_var(&self, sc: &ScopeRef, e: &ast::Expr) -> Option<VarId> {
+        match &e.k {
+            AK::Id(n) => match lookup(sc, n) {
+                Some(Sym::Var(v)) if !self.d.vars[v as usize].is_array() => Some(v),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     fn split_conn(&mut self, sc: &ScopeRef, e: &ast::Expr, k: i64, n: i64, _port: &str) -> ast::Expr {
