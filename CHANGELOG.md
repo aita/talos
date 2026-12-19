@@ -148,6 +148,9 @@ All notable changes to Talos are documented here. The format follows
   every write: building one element by element takes linear time (20000
   `push_back` calls: 31 s before, 0.1 s now). Copies of the struct stay
   independent.
+- A sub-array or slice of a fixed-size unpacked array passed to a `ref`
+  argument is an alias of the actual (13.5.2), also across delays in the
+  task, rather than copied in and out.
 - A size cast of a struct holding containers is an error (it is not an
   integral value).
 

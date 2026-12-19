@@ -1,5 +1,6 @@
 // Sub-arrays, slices and elements of containers of fixed-size arrays as
-// output, inout and ref arguments (copied in and out); whole-array
+// output, inout and ref arguments (copied in and out, but a sub-array or
+// slice passed by ref is an alias); whole-array
 // assignment from a sub-array or slice; containers whose elements are
 // fixed-size arrays of reals.
 module t;

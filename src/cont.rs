@@ -844,6 +844,27 @@ impl<'a, E: Env> Ev<'a, E> {
     }
 
     pub fn assign_formal(&mut self, lv: &LV, fv: VarId, a: AV) -> R<()> {
+        if let (AV::O(Obj::Seq(q)), LV::Elem(av, idx)) = (&a, lv) {
+            if self.env.var(fv).is_array() {
+                // a sub-array or slice passed by reference that the formal
+                // could not alias: copied back from its first element on, in
+                // storage order (see elab_ref.rs)
+                let mut iv = Vec::with_capacity(idx.len());
+                for i in idx {
+                    iv.push(self.eval(i)?);
+                }
+                let (fvar, avar) = (self.env.var(fv).clone(), self.env.var(*av).clone());
+                if let Some(off) = elem_offset(&avar, &iv, idx) {
+                    for (k, x) in q.iter().enumerate() {
+                        let o = off + crate::eval::decl_off(&fvar, k);
+                        if o < avar.elems() {
+                            self.env.put(*av, o, x.clone());
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
         if let (AV::O(Obj::Seq(q)), LV::Var(av)) = (&a, lv) {
             if self.env.var(fv).is_array() {
                 // a fixed-size array formal copied out to the actual array

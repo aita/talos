@@ -4601,10 +4601,14 @@ impl Env for Kernel {
                     }
                     am
                 } else {
-                    if fv.is_array() || t.off >= am[3] {
+                    // an element, or the first of the elements of a
+                    // sub-array or slice that an array formal aliases (see
+                    // elab_ref.rs)
+                    let n = fv.elems();
+                    if t.off + n > am[3] {
                         return None;
                     }
-                    [am[0] + t.off * am[2], am[1], am[2], 1]
+                    [am[0] + t.off * am[2], am[1], am[2], n]
                 };
                 if new[1] != orig[1] {
                     return None;

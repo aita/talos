@@ -49,12 +49,18 @@ with a `note:`).
   covergroups (functional coverage) `$coverage_control` still applies to
   every covergroup instance whatever its scope arguments. Code coverage is
   in the `--coverage` report but not in coverage databases.
-- **Sub-array arguments are copied.** A whole unpacked array passed by
-  `ref` is an alias of the actual, but a sub-array or slice of an unpacked
-  array (or an element of a container of fixed-size arrays) passed to an
-  `output`, `inout` or `ref` argument is copied in and out, so writes
-  through the formal are not seen by other processes until the call
-  returns.
+- **Container elements passed by reference are copied.** A sub-array or
+  slice of a fixed-size unpacked array passed to a `ref` argument is an
+  alias of its elements, but an element of a dynamic array, queue or
+  associative array (`ref int x` bound to `q[i]`, or `ref int f[4]` bound
+  to an element of `int q[$][4]`) is copied in when the call starts and
+  out when it returns, so writes through the formal are not seen by other
+  processes until then, and the element is not followed when the
+  container is resized meanwhile (7.10.3, 13.5.2). So is a sub-array or
+  slice whose elements are not in the formal's storage order (a formal
+  declared `[0:2]` bound to a slice of an array declared `[7:0]`, or the
+  reverse), a part of an array that is a class property or a struct
+  member, and one whose index is out of range when the call starts.
 - **Array methods on multi-dimensional fixed-size arrays** are not
   supported. (On arrays whose elements are containers, the methods that
   compare elements need a `with` clause, as 7.12 requires: containers have

@@ -51,6 +51,8 @@ pub(crate) mod elab_str;
 use elab_str::{is_str, to_string};
 #[path = "elab_sdyn.rs"]
 mod elab_sdyn;
+#[path = "elab_ref.rs"]
+mod elab_ref;
 use elab_class::prop_expr;
 
 #[derive(Debug)]
@@ -2166,6 +2168,9 @@ impl Elab {
                     None => return err(l, format!("missing argument {} of {}", k + 1, func.name)),
                 };
                 let mut pre: Option<Stmt> = None;
+                // a sub-array or slice passed by reference: the formal
+                // aliases it (see ref_region); the first element's index list
+                let mut alias: Option<(VarId, Vec<Expr>)> = None;
                 let av = match self.whole_array(&xs, &x)? {
                     Some(av) => av,
                     None if *dir == "input" || *dir == "const ref" => {
@@ -2196,14 +2201,23 @@ impl Elab {
                                 _ => return err(x.loc, format!("argument {} of {} must be an unpacked array", k + 1, func.name)),
                             }
                         }
+                        if def.args.get(k).is_some_and(|fa| fa.refk == 1) && func.refs.contains(v) {
+                            alias = self.ref_region(&xs, &x, *v)?;
+                        }
                         let bsc = new_scope(Some(&xs), &xs.borrow().path.clone());
                         bsc.borrow_mut().tbl.insert(name.clone(), Sym::Var(tmp));
+                        if alias.is_some() {
+                            // (the copy in is only used when the formal cannot
+                            // alias the actual at run time: an index out of range)
+                            tmp
+                        } else {
                         let back = ast::Stmt { s: SK::Assign(x.clone(), ast::mk(AK::Id(name), x.loc), false, None), loc: x.loc };
                         match self.stmt(&bsc, &back) {
                             Ok(st) => self.out_post.push(st),
                             Err(_) => return err(x.loc, format!("argument {} of {} must be an unpacked array", k + 1, func.name)),
                         }
                         tmp
+                        }
                     }
                 };
                 if self.d.vars[av as usize].elems() != n {
@@ -2229,7 +2243,10 @@ impl Elab {
                     ins.push(e);
                 }
                 if *dir == "output" || *dir == "inout" {
-                    outs.push((LV::Var(av), *v));
+                    outs.push(match alias.take() {
+                        Some((rv, first)) => (LV::Elem(rv, first), *v),
+                        None => (LV::Var(av), *v),
+                    });
                 }
                 continue;
             }
