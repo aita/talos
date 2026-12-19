@@ -131,9 +131,6 @@ which removes the regular-expression and backdoor helpers.
 
 ## DPI-C
 
-- Exported *tasks* take sized unpacked array arguments (`int a[4]`) but not
-  open arrays (`int a[]`): an open-array handle exists only while the import
-  that created it runs.
 - Design exports are written as a small ELF shared object (no C compiler
   needed) on x86-64 Linux. On other platforms, and with
   `TALOS_DPI_EXPORT_CC=1`, they are compiled with the system C compiler at

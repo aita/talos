@@ -360,10 +360,10 @@ impl Elab {
         let mut args = Vec::new();
         for (a, (dir, v)) in def.args.iter().zip(func.args.iter()) {
             // unpacked arrays: one dimension, sized (a C array) or open (an
-            // svOpenArrayHandle C got from an import), in exported functions
+            // svOpenArrayHandle C got from an import that is still running:
+            // 35.5.6.1, H.12)
             let arr = match a.udims.as_slice() {
                 [] => DArr::None,
-                [UDim::Dyn] if is_task => return err(l, format!("DPI export {}: open array argument {} of a task is not supported (use a sized array)", name, a.name)),
                 [UDim::Dyn] => DArr::Open,
                 [UDim::Range(..) | UDim::Size(_)] => match self.d.vars[*v as usize].udims.first() {
                     Some(&(x, y)) if self.d.vars[*v as usize].udims.len() == 1 => DArr::Fixed(x, y),
@@ -430,6 +430,8 @@ impl Elab {
                 let mut outs = Vec::new();
                 for (a, &sv) in e.args.iter().zip(e.stage.iter()) {
                     if a.dir != "output" {
+                        // an open array is staged in a dynamic array, which
+                        // the formal takes as it is
                         if matches!(a.arr, DArr::Fixed(..)) {
                             // an unpacked array formal takes a dynamic array of its elements
                             let et = self.var_ty[a.var as usize].clone();

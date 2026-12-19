@@ -1431,7 +1431,9 @@ pub unsafe extern "C" fn talos_dpi_export(idx: c_int, p: *mut *mut c_void) -> c_
         if DISABLED.with(|d| d.get()) != 0 {
             return 1;
         }
-        // on a coroutine: the simulation thread runs the export
+        // on a coroutine: the simulation thread runs the export (after
+        // what C printed so far)
+        flush_c();
         let scope = cur_scope();
         if tx.send(Req::Call(idx as usize, SendBox(p), scope)).is_err() {
             return 0;
@@ -1458,6 +1460,7 @@ pub unsafe extern "C" fn talos_dpi_export(idx: c_int, p: *mut *mut c_void) -> c_
         return 0;
     }
     let k = &mut *kp;
+    flush_c();
     if let Err(e) = run_export(k, j, p) {
         PENDING_ERR.with(|x| {
             let mut x = x.borrow_mut();
@@ -1467,6 +1470,43 @@ pub unsafe extern "C" fn talos_dpi_export(idx: c_int, p: *mut *mut c_void) -> c_
         });
     }
     0
+}
+
+/// the elements of a one-dimensional open array handle C passes to an
+/// export (in increasing index order; the handle comes from an import
+/// that is still running, 35.5.6.1)
+unsafe fn oa_read(oa: *const OpenArray, a: &DArg, w: u32) -> Result<Vec<V>, String> {
+    let mut elems = Vec::new();
+    if !oa.is_null() && (*oa).nd == 1 {
+        let es = (*oa).elem_size as usize;
+        if es != elem_size(a.ty) {
+            return Err("open array of another element type".into());
+        }
+        let n = (((*oa).ul[0] as i64 - (*oa).ur[0] as i64).unsigned_abs() + 1) as usize;
+        for c in 0..n {
+            elems.push(decode(a.ty, std::slice::from_raw_parts(((*oa).data as *const u8).add(c * es), es), w));
+        }
+        // the formal holds the elements left to right (7.6), as for imports
+        if (*oa).ul[0] > (*oa).ur[0] {
+            elems.reverse();
+        }
+    }
+    Ok(elems)
+}
+
+/// write the elements of an open array formal of an export back into
+/// the handle C passed (at most as many as the handle holds)
+unsafe fn oa_write(oa: *const OpenArray, a: &DArg, w: u32, q: &[V], strs: &mut Vec<CString>) {
+    if oa.is_null() || (*oa).nd != 1 || (*oa).elem_size as usize != elem_size(a.ty) {
+        return;
+    }
+    let es = (*oa).elem_size as usize;
+    let n = (((*oa).ul[0] as i64 - (*oa).ur[0] as i64).unsigned_abs() + 1) as usize;
+    let desc = (*oa).ul[0] > (*oa).ur[0];
+    for (c, x) in q.iter().take(n).enumerate() {
+        let c = if desc { n - 1 - c } else { c };
+        encode(a.ty, x, w, std::slice::from_raw_parts_mut(((*oa).data as *mut u8).add(c * es), es), strs);
+    }
 }
 
 /// run export entry j on the simulation thread with C arguments p
@@ -1496,19 +1536,7 @@ unsafe fn run_export(k: &mut Kernel, j: usize, p: *mut *mut c_void) -> Result<()
                 if a.dir == "output" {
                     continue;
                 }
-                let oa = ptr as *const OpenArray;
-                let mut elems = Vec::new();
-                if !oa.is_null() && (*oa).nd == 1 {
-                    let es = (*oa).elem_size as usize;
-                    if es != elem_size(a.ty) {
-                        return Err(format!("DPI export {}: argument {}: open array of another element type", e.sv_name, a.name));
-                    }
-                    let n = (((*oa).ul[0] as i64 - (*oa).ur[0] as i64).unsigned_abs() + 1) as usize;
-                    let w = elem_w(k, a);
-                    for c in 0..n {
-                        elems.push(decode(a.ty, std::slice::from_raw_parts(((*oa).data as *const u8).add(c * es), es), w));
-                    }
-                }
+                let elems = oa_read(ptr as *const OpenArray, a, elem_w(k, a)).map_err(|m| format!("DPI export {}: argument {}: {}", e.sv_name, a.name, m))?;
                 vals.push(crate::cont::AV::O(crate::heap::Obj::Seq(elems.into())));
                 continue;
             }
@@ -1548,15 +1576,8 @@ unsafe fn run_export(k: &mut Kernel, j: usize, p: *mut *mut c_void) -> Result<()
                 }
             }
             (DArr::Open, Some(crate::cont::AV::O(crate::heap::Obj::Seq(q)))) => {
-                let oa = ptr as *const OpenArray;
-                if (*oa).nd == 1 && (*oa).elem_size as usize == elem_size(a.ty) {
-                    let es = (*oa).elem_size as usize;
-                    let n = (((*oa).ul[0] as i64 - (*oa).ur[0] as i64).unsigned_abs() + 1) as usize;
-                    let w = elem_w(k, a);
-                    for (c, x) in q.iter().take(n).enumerate() {
-                        encode(a.ty, x, w, std::slice::from_raw_parts_mut(((*oa).data as *mut u8).add(c * es), es), &mut strs);
-                    }
-                }
+                let q: Vec<V> = q.into_iter().collect();
+                oa_write(ptr as *const OpenArray, a, elem_w(k, a), &q, &mut strs);
             }
             (DArr::None, Some(crate::cont::AV::V(v))) => {
                 let w = k.d.vars[a.var as usize].w;
@@ -1720,6 +1741,16 @@ fn co_args(k: &mut Kernel, cv: VarId) -> Result<(), String> {
     let e = &d.dpi.exports[j];
     for (i, (a, &sv)) in e.args.iter().zip(e.stage.iter()).enumerate() {
         let w = k.d.vars[sv as usize].w;
+        if a.arr == DArr::Open {
+            // an open array handle: staged in a dynamic array
+            let elems = if a.dir == "output" {
+                Vec::new()
+            } else {
+                unsafe { oa_read(*p.add(i + 1) as *const OpenArray, a, elem_w(k, a)) }.map_err(|m| format!("DPI export {}: argument {}: {}", e.sv_name, a.name, m))?
+            };
+            set_cont_elems(k, sv, elems);
+            continue;
+        }
         if let DArr::Fixed(l, r) = a.arr {
             // a C array: element c is the element at offset c
             let n = ((l - r).unsigned_abs() + 1) as usize;
@@ -1759,6 +1790,11 @@ fn co_resume(k: &mut Kernel, cv: VarId) -> Result<(), String> {
             continue;
         }
         let w = k.d.vars[sv as usize].w;
+        if a.arr == DArr::Open {
+            let q = cont_elems(k, sv);
+            unsafe { oa_write(*p.0.add(i + 1) as *const OpenArray, a, elem_w(k, a), &q, &mut strs) };
+            continue;
+        }
         if let DArr::Fixed(l, r) = a.arr {
             let n = ((l - r).unsigned_abs() + 1) as usize;
             let es = elem_size(a.ty);
