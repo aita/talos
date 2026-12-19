@@ -2809,6 +2809,10 @@ impl Elab {
                 self.local_param(&fsc, d)?;
                 continue;
             }
+            if d.kind == DKind::Import {
+                self.local_import(&fsc, d)?;
+                continue;
+            }
             let v = self.declare_local(&fsc, d)?;
             if d.is_static {
                 if let Some(e) = &d.init {
@@ -2888,6 +2892,12 @@ impl Elab {
             self.typedef_decls.insert(Rc::as_ptr(&t), (t.clone(), dt.clone(), sc.clone()));
         }
         self.declare(sc, n, Sym::Type(t), dt.loc)
+    }
+
+    /// a package import in a block or function
+    fn local_import(&mut self, sc: &ScopeRef, d: &ast::Decl) -> R<()> {
+        let (p, n) = d.name.split_once("::").unwrap();
+        self.import(sc, p, (n != "*").then_some(n), d.loc, None)
     }
 
     /// a parameter declared in a block or function: a named constant
@@ -3729,6 +3739,10 @@ impl Elab {
                         self.local_param(&bsc, d)?;
                         continue;
                     }
+                    if d.kind == DKind::Import {
+                        self.local_import(&bsc, d)?;
+                        continue;
+                    }
                     if let Some(s) = self.cover_local_decl(&bsc, d)? {
                         out.push(s);
                         continue;
@@ -4182,6 +4196,10 @@ impl Elab {
                     }
                     if d.kind == DKind::Param {
                         self.local_param(&bsc, d)?;
+                        continue;
+                    }
+                    if d.kind == DKind::Import {
+                        self.local_import(&bsc, d)?;
                         continue;
                     }
                     let v = self.declare_local(&bsc, d)?;
@@ -4662,6 +4680,8 @@ impl Elab {
         }
         self.elab_items(&sc, &m.items, &HashMap::new(), &mut HashMap::new())?;
         if m.name == "$unit" {
+            // `$unit::name` names its members
+            self.packages.insert(m.name.clone(), sc.clone());
             self.unit = Some(sc);
         }
         Ok(())
@@ -5590,22 +5610,27 @@ impl Elab {
         self.d.precision = self.prec;
         self.d.specify.enabled = self.specify;
         let mods: Vec<Module> = mods;
-        // packages first, in source order ($unit is first); imports in $unit
-        // are resolved once all packages exist
+        // packages and the compilation-unit items ($unit, one module per run
+        // of items between packages) in source order; the $unit scope exists
+        // from the start so that every package sees it. An import in $unit
+        // of a package not declared yet is resolved once all packages exist.
         let mut unit_imports = Vec::new();
+        if let Some(u) = mods.iter().find(|m| m.name == "$unit") {
+            self.elab_package(&Module { items: vec![], ..u.clone() })?;
+        }
         for m in &mods {
             if m.kind == UnitKind::Package {
                 if m.name == "$unit" {
-                    let mut u = m.clone();
-                    u.items.retain(|it| {
-                        if let Item::Import(p, n) = it {
-                            unit_imports.push((p.clone(), n.clone()));
-                            false
-                        } else {
-                            true
+                    let usc = self.unit.clone().unwrap();
+                    let mut items = Vec::new();
+                    for it in &m.items {
+                        match it {
+                            Item::Import(p, n) if !self.packages.contains_key(p) => unit_imports.push((p.clone(), n.clone())),
+                            Item::Import(p, n) => self.import(&usc, p, n.as_deref(), Loc::default(), None)?,
+                            _ => items.push(it.clone()),
                         }
-                    });
-                    self.elab_package(&u)?;
+                    }
+                    self.elab_items(&usc, &items, &HashMap::new(), &mut HashMap::new())?;
                 } else {
                     self.elab_package(m)?;
                 }

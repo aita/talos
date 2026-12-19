@@ -459,6 +459,11 @@ impl Lexer {
                 let j = st.ident_end(st.i + 1);
                 let s = st.text(st.i, j);
                 st.i = j;
+                if s == "$unit" {
+                    // the compilation-unit scope, as in `$unit::name`
+                    self.push_plain(st, s);
+                    continue;
+                }
                 self.push(st, Tok::Sys(s));
             } else if c.is_ascii_digit() {
                 let mut j = st.i;

@@ -200,7 +200,7 @@ impl Parser {
             toks,
             i: 0,
             typedefs: ["mailbox", "semaphore", "process", "chandle"].iter().map(|s| s.to_string()).collect(),
-            packages: ["std".to_string()].into_iter().collect(),
+            packages: ["std".to_string(), "$unit".to_string()].into_iter().collect(),
             interfaces: HashSet::new(),
             type_params: HashSet::new(),
             class_tparams: Default::default(),
@@ -1277,6 +1277,20 @@ impl Parser {
         Ok(out)
     }
 
+    /// package imports among the declarations of a block or function
+    fn local_imports(&mut self) -> R<Vec<Decl>> {
+        let l = self.loc();
+        let mut out = Vec::new();
+        for it in self.import()? {
+            if let Item::Import(p, n) = it {
+                let name = format!("{}::{}", p, n.as_deref().unwrap_or("*"));
+                let dt = DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: l };
+                out.push(Decl { kind: DKind::Import, dt, name, udims: vec![], init: None, loc: l, is_const: false, automatic: false, is_static: false, drive: Default::default() });
+            }
+        }
+        Ok(out)
+    }
+
     fn is_decl_start(&self) -> bool {
         if self.at_virtual_if() {
             return true;
@@ -1500,6 +1514,12 @@ impl Parser {
             Tok::Time(_) => self.primary(),
             Tok::Id(s) => {
                 self.adv();
+                if self.at("::") && self.is_id(1) {
+                    // #pkg::name
+                    self.adv();
+                    let n = self.ident()?;
+                    return Ok(mk(ExprKind::Scoped(s, n), l));
+                }
                 Ok(mk(ExprKind::Id(s), l))
             }
             _ => self.err("bad delay"),
@@ -1518,6 +1538,14 @@ impl Parser {
             let l = self.loc();
             let n = self.ident()?;
             let mut e = mk(ExprKind::Id(n), l);
+            if self.at("::") && self.is_id(1) {
+                // @pkg::event
+                self.adv();
+                let m = self.ident()?;
+                if let ExprKind::Id(p) = e.k {
+                    e = mk(ExprKind::Scoped(p, m), l);
+                }
+            }
             while self.at(".") && self.is_id(1) {
                 self.adv();
                 let m = self.ident()?;
@@ -2039,6 +2067,10 @@ impl Parser {
             }
             if (self.at("parameter") || self.at("localparam")) && stmts.is_empty() {
                 decls.extend(self.local_params()?);
+                continue;
+            }
+            if self.at("import") && stmts.is_empty() {
+                decls.extend(self.local_imports()?);
                 continue;
             }
             if self.is_decl_start() && stmts.is_empty() {
@@ -2753,6 +2785,7 @@ impl Parser {
                     }
                 }
                 Tok::Kw("parameter" | "localparam") if stmts.is_empty() => decls.extend(self.local_params()?),
+                Tok::Kw("import") if stmts.is_empty() => decls.extend(self.local_imports()?),
                 _ => {
                     if self.is_decl_start() && stmts.is_empty() {
                         decls.extend(self.decl()?);
@@ -3171,6 +3204,12 @@ impl Parser {
             } else if self.at("interface") && !self.word_k(1, "class") {
                 mods.push(self.unit(UnitKind::Interface)?);
             } else if self.at("package") {
+                // the compilation-unit items so far come before the package
+                // (one "$unit" module per run of items, in source order)
+                if !unit_items.is_empty() {
+                    let items = std::mem::take(&mut unit_items);
+                    mods.push(Module { kind: UnitKind::Package, name: "$unit".into(), params: vec![], ports: vec![], items, loc: l0, ts: self.ts_at(0), udp: None });
+                }
                 let m = self.unit(UnitKind::Package)?;
                 // typedefs declared in a package are type names after pkg:: or import
                 mods.push(m);
@@ -3183,10 +3222,7 @@ impl Parser {
             }
         }
         if !unit_items.is_empty() {
-            mods.insert(
-                0,
-                Module { kind: UnitKind::Package, name: "$unit".into(), params: vec![], ports: vec![], items: unit_items, loc: l0, ts: self.ts_at(0), udp: None },
-            );
+            mods.push(Module { kind: UnitKind::Package, name: "$unit".into(), params: vec![], ports: vec![], items: unit_items, loc: l0, ts: self.ts_at(0), udp: None });
         }
         // a forward typedef is completed by a definition (IEEE 1800-2017 6.18)
         for (n, l) in &self.fwd_types {

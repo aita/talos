@@ -233,6 +233,8 @@ pub enum DKind {
     Typedef,
     /// a parameter / localparam in a function or block (init = its value)
     Param,
+    /// a package import in a function or block: name = "pkg::item" or "pkg::*"
+    Import,
 }
 
 /// drive strength (strength of a 0, strength of a 1: 0 = highz .. 7 = supply)
