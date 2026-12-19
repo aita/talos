@@ -170,10 +170,11 @@ pub(super) fn blocking(s: u64) -> i32 {
     }
 }
 
-/// `vpi_iterate(vpiStmt, s)`: the statements of a block
+/// `vpi_iterate(vpiStmt, s)`: the statements of a block (internal `$__*`
+/// system tasks added by elaboration are not user statements)
 pub(super) fn block_stmts(s: u64, o: u32) -> Option<Vec<Obj>> {
     match strip(node(s)).0 {
-        Stmt::Block(_, l) | Stmt::Fork(_, l) => Some(l.iter().map(|x| Obj::Stmt { s: x as *const Stmt as u64, o }).collect()),
+        Stmt::Block(_, l) | Stmt::Fork(_, l) => Some(l.iter().filter(|x| !matches!(strip(x).0, Stmt::Sys(n, ..) if n.starts_with("$__"))).map(|x| Obj::Stmt { s: x as *const Stmt as u64, o }).collect()),
         _ => None,
     }
 }
