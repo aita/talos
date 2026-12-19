@@ -192,7 +192,7 @@ impl Elab {
             AK::TScoped(t, n) => self.tscoped_lookup(sc, t, n, x.loc)?,
             AK::Member(b, n) => match self.scope_of(sc, b)? {
                 Some(s) => s.borrow().tbl.get(n).cloned(),
-                None => None,
+                None => self.static_member(sc, b, n)?,
             },
             _ => None,
         };
@@ -461,6 +461,27 @@ impl Elab {
             e
         };
         let l = rhs.loc;
+        if let AK::Cast(c, inner) = &rhs.k {
+            if let ast::Cast::Type(dt) = &**c {
+                let ct = self.resolve_type(sc, dt)?;
+                if let Some(ci) = ct.cont.clone() {
+                    if self.cont_arg(sc, inner)?.is_none() && self.whole_array(sc, inner)?.is_none() && !ci.ct.is_assoc() {
+                        // a bit-stream cast of an integral value to a dynamic
+                        // array or queue type (IEEE 1800-2017 6.24.3): its
+                        // bits fill the elements from the left
+                        let s = self.stream_cont(sc, false, 1, std::slice::from_ref(&**inner), l)?;
+                        let e = self.stream_to(s, &ct, l)?;
+                        if Rc::ptr_eq(&ci.ct, &info.ct) || (ci.ct.ew == info.ct.ew && ci.ct.econt.is_none() && info.ct.econt.is_none() && !ci.ct.ereal && !info.ct.ereal) {
+                            if Rc::ptr_eq(&ci.ct, &info.ct) {
+                                return Ok(e);
+                            }
+                            return Ok(mk(EK::CLit(vec![CItem::Splice(e)])));
+                        }
+                        return err(l, "a cast to a container type of a different element type");
+                    }
+                }
+            }
+        }
         match &rhs.k {
             AK::Stream(left, slice, items) => {
                 // the stream as a bit queue, unpacked into the elements of the target

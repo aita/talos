@@ -2469,7 +2469,7 @@ impl Elab {
                     if dim > 1 {
                         let (lft, rgt) = match inner.get(dim as usize - 2) {
                             Some(d) => *d,
-                            None => return err(l, format!("{}: no dimension {}", name, dim)),
+                            None => return Ok(Expr::konst(32, true, V::xall(32))),
                         };
                         return Ok(Expr::int32(match name {
                             "$size" => dim_len((lft, rgt)),
@@ -2481,12 +2481,12 @@ impl Elab {
                         }));
                     }
                     if dim != 1 {
-                        return err(l, format!("{}: no dimension {}", name, dim));
+                        return Ok(Expr::konst(32, true, V::xall(32)));
                     }
                     return self.cont_query(name, ce, l);
                 }
                 let dim = match args_e.get(1) {
-                    Some(d) => self.const_int(sc, d)? as usize,
+                    Some(d) => self.const_int(sc, d)?,
                     None => 1,
                 };
                 let (_, dims, nun) = self.type_of_arg(sc, x)?;
@@ -2496,9 +2496,10 @@ impl Elab {
                 if name == "$unpacked_dimensions" {
                     return Ok(Expr::int32(nun as i64));
                 }
-                let (lft, rgt) = match dims.get(dim.saturating_sub(1)) {
-                    Some(d) => *d,
-                    None => return err(l, format!("{}: no dimension {}", name, dim)),
+                let (lft, rgt) = match dims.get((dim as usize).wrapping_sub(1)) {
+                    Some(d) if dim >= 1 => *d,
+                    // a dimension out of range: 'x (IEEE 1800-2017 20.7)
+                    _ => return Ok(Expr::konst(32, true, V::xall(32))),
                 };
                 Expr::int32(match name {
                     "$size" => dim_len((lft, rgt)),
@@ -2772,6 +2773,14 @@ impl Elab {
                 Ok((t.w, packed_dims_all(&t), 0))
             }
             AK::Id(n) => match lookup(sc, n) {
+                Some(Sym::Type(t)) if !t.un.is_empty() && t.cont.is_none() && t.un.iter().all(|u| matches!(u, UD::Fixed(..))) => {
+                    // a typedef with unpacked dimensions
+                    let mut dims: Vec<(i64, i64)> = t.un.iter().map(|u| if let UD::Fixed(a, b) = u { (*a, *b) } else { (0, 0) }).collect();
+                    let nun = dims.len();
+                    let n: i64 = dims.iter().map(|d| dim_len(*d)).product();
+                    dims.extend(packed_dims_all(&t));
+                    Ok((t.w * n as u32, dims, nun))
+                }
                 Some(Sym::Type(t)) => Ok((t.w, packed_dims_all(&t), 0)),
                 Some(Sym::Var(v)) => {
                     let var = &self.d.vars[v as usize];
@@ -2788,10 +2797,45 @@ impl Elab {
                 }
             },
             _ => {
+                if let Some((v, mut dims)) = self.ushape(sc, x)? {
+                    // a sub-array or slice of an unpacked array
+                    let nun = dims.len();
+                    let n: i64 = dims.iter().map(|d| dim_len(*d)).product();
+                    let t = self.var_ty[v as usize].clone();
+                    dims.extend(packed_dims_all(&t));
+                    return Ok((self.d.vars[v as usize].w * n as u32, dims, nun));
+                }
                 let (e, t) = self.select_or_expr(sc, x)?;
                 Ok((e.w, packed_dims_all(&t), 0))
             }
         }
+    }
+
+    /// the unpacked dimensions left by a select of an unpacked array
+    /// variable (a sub-array `a[i]` or a slice `a[i:j]`, `a[i+:w]`), if
+    /// it is still an unpacked array
+    fn ushape(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Option<(VarId, Vec<(i64, i64)>)>> {
+        let r = match &x.k {
+            AK::Id(_) | AK::Scoped(..) | AK::Member(..) => self.whole_array(sc, x)?.filter(|v| self.var_ty[*v as usize].cont.is_none()).map(|v| (v, self.d.vars[v as usize].udims.clone())),
+            AK::Index(b, _) => self.ushape(sc, b)?.map(|(v, d)| (v, d[1..].to_vec())),
+            AK::Range(b, i, j) => match self.ushape(sc, b)? {
+                Some((v, mut d)) => {
+                    d[0] = (self.const_int(sc, i)?, self.const_int(sc, j)?);
+                    Some((v, d))
+                }
+                None => None,
+            },
+            AK::IdxRange(b, _, w, _) => match self.ushape(sc, b)? {
+                Some((v, mut d)) => {
+                    let n = self.const_int(sc, w)?;
+                    d[0] = if d[0].0 <= d[0].1 { (0, n - 1) } else { (n - 1, 0) };
+                    Some((v, d))
+                }
+                None => None,
+            },
+            _ => None,
+        };
+        Ok(r.filter(|(_, d)| !d.is_empty()))
     }
 
     fn select_or_expr(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<(Expr, Rc<Ty>)> {
@@ -2815,6 +2859,10 @@ impl Elab {
             },
             AK::Index(b, i) => {
                 if let AK::Id(n) = &b.k {
+                    if matches!(lookup(sc, n), Some(Sym::Var(_))) {
+                        // an element of an array variable
+                        return Ok(None);
+                    }
                     let k = self.const_int(sc, i)?;
                     let key = format!("{}[{}]", n, k);
                     match lookup(sc, &key) {
@@ -3244,16 +3292,7 @@ impl Elab {
             AK::TScoped(t, n) => self.tscoped_lookup(sc, t, n, b.loc)?,
             AK::Member(bb, n) => match self.scope_of(sc, bb)? {
                 Some(s) => s.borrow().tbl.get(n).cloned(),
-                // a static array property through an object: o.a[i]
-                None => match self.class_obj(sc, bb) {
-                    Ok(Some((_, c, _))) => {
-                        self.class_members(c, b.loc)?;
-                        self.check_access(sc, c, n, b.loc)?;
-                        let s = self.classes[c as usize].scope.borrow().tbl.get(n).cloned();
-                        s.filter(|s| matches!(s, Sym::Var(_)))
-                    }
-                    _ => None,
-                },
+                None => self.static_member(sc, bb, n)?,
             },
             AK::Index(bb, _) => {
                 // multi-dimensional: a[i][j]
@@ -4058,6 +4097,16 @@ impl Elab {
         let rest = &dims[1..];
         let n = dim_len((lft, rgt)) as usize;
         let step: i64 = if lft >= rgt { -1 } else { 1 };
+        if let (AK::Str(s), true) = (&e.k, rest.is_empty() && et.w == 8 && et.kind == VKind::Logic && et.cont.is_none() && et.cls.is_none()) {
+            // a string literal into an unpacked array of bytes (IEEE
+            // 1800-2017 5.9): one character per element from the left,
+            // truncated or padded with zeros on the right
+            let b = s.as_bytes();
+            for k in 0..n {
+                out.push(Expr::konst(8, et.s, V::from_u64(8, b.get(k).copied().unwrap_or(0) as u64)));
+            }
+            return Ok(());
+        }
         // a whole array, sub-array or slice of the same shape
         if let Some(rg) = self.array_region(sc, e)? {
             let shape = dims.iter().map(|x| dim_len(*x)).collect::<Vec<_>>();
@@ -6501,7 +6550,8 @@ impl Elab {
                 None => continue, // interface
             };
             if self.d.vars[pv as usize].is_array() {
-                return err(i.loc, format!("unpacked array port {} is not supported", pname));
+                self.array_port(sc, &csc, d, pv, &pname, &e, split.is_some(), i.loc)?;
+                continue;
             }
             let e = match split {
                 Some((k, n)) => self.split_conn(sc, &e, k, n, self.d.vars[pv as usize].w as i64),
@@ -6534,10 +6584,60 @@ impl Elab {
                 if !named.contains(&p.name) {
                     if let Some(Sym::Var(v)) = lookup(&csc, &p.name) {
                         let t = self.var_ty[v as usize].clone();
+                        if self.d.vars[v as usize].is_array() && t.cont.is_none() {
+                            // an unpacked array port: one default per element
+                            let udims = self.d.vars[v as usize].udims.clone();
+                            let mut vals = Vec::new();
+                            self.uarray_elems(&csc, &udims, &t, def, &mut vals)?;
+                            for (ix, r) in all_indices(&udims).into_iter().zip(vals) {
+                                self.cont_assign(&csc, LV::Elem(v, ix.iter().map(|i| Expr::int32(*i)).collect()), r, i.loc);
+                            }
+                            continue;
+                        }
                         let r = self.assign_rhs(&csc, &LV::Var(v), &t, def)?;
                         self.cont_assign(&csc, LV::Var(v), r, i.loc);
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// the connection of an unpacked array port `pv` (IEEE 1800-2017
+    /// 23.3.3.6): the actual is an unpacked array with as many elements,
+    /// connected element by element in row-major order by continuous
+    /// assignments (into the port for an input, out of it otherwise)
+    #[allow(clippy::too_many_arguments)]
+    fn array_port(&mut self, sc: &ScopeRef, csc: &ScopeRef, d: &str, pv: VarId, pname: &str, e: &ast::Expr, split: bool, l: Loc) -> R<()> {
+        let pvar = self.d.vars[pv as usize].clone();
+        let n = pvar.elems();
+        let av = match self.whole_array(sc, e)? {
+            Some(av) if !split => av,
+            _ => return err(e.loc, format!("the unpacked array port {} needs an unpacked array of {} elements", pname, n)),
+        };
+        let avar = self.d.vars[av as usize].clone();
+        if avar.elems() != n {
+            return err(e.loc, format!("unpacked array port {} of {} elements connected to {} of {} elements", pname, n, avar.name, avar.elems()));
+        }
+        let (pt, at) = (self.var_ty[pv as usize].clone(), self.var_ty[av as usize].clone());
+        let plain = |t: &Ty| t.cont.is_none() && t.cls.is_none() && t.vif.is_none() && matches!(t.kind, VKind::Logic | VKind::Real);
+        if !plain(&pt) || !plain(&at) || pvar.ct.is_some() || avar.ct.is_some() {
+            return err(e.loc, format!("unpacked array port {} of this type is not supported", pname));
+        }
+        let (pix, aix) = (all_indices(&pvar.udims), all_indices(&avar.udims));
+        let elem = |el: &Self, v: VarId, ix: &[i64]| {
+            let (mut x, _) = el.var_expr(v);
+            x.k = EK::Elem(v, ix.iter().map(|i| Expr::int32(*i)).collect());
+            x
+        };
+        let conv = |x: Expr, t: &Ty, w: u32| if t.kind == VKind::Real { to_real(x) } else { to_width(x, w) };
+        for (px, ax) in pix.iter().zip(aix.iter()) {
+            if d == "input" {
+                let r = conv(elem(self, av, ax), &pt, pvar.w);
+                self.cont_assign(csc, LV::Elem(pv, px.iter().map(|i| Expr::int32(*i)).collect()), r, l);
+            } else {
+                let r = conv(elem(self, pv, px), &at, avar.w);
+                self.cont_assign(sc, LV::Elem(av, ax.iter().map(|i| Expr::int32(*i)).collect()), r, l);
             }
         }
         Ok(())

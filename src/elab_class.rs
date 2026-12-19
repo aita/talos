@@ -1003,6 +1003,24 @@ impl Elab {
         }
     }
 
+    /// `b.n` where `b` is a class object and `n` a static property (a
+    /// variable of the class scope)
+    pub(super) fn static_member(&mut self, sc: &ScopeRef, b: &ast::Expr, n: &str) -> R<Option<Sym>> {
+        let c = match self.class_obj(sc, b) {
+            Ok(Some((_, c, _))) => c,
+            _ => return Ok(None),
+        };
+        self.class_members(c, b.loc)?;
+        let sym = self.classes[c as usize].scope.borrow().tbl.get(n).cloned();
+        Ok(match sym {
+            Some(Sym::Var(v)) => {
+                self.check_access(sc, c, n, b.loc)?;
+                Some(Sym::Var(v))
+            }
+            _ => None,
+        })
+    }
+
     /// `b.f` as an assignment target where `b` is a class object
     pub(super) fn class_member_lv(&mut self, sc: &ScopeRef, b: &ast::Expr, f: &str, l: Loc) -> R<Option<(LV, Rc<Ty>)>> {
         let (be, c, _) = match self.class_obj(sc, b)? {
