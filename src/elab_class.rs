@@ -1467,6 +1467,26 @@ impl Elab {
         Ok(e)
     }
 
+    /// a typed constructor call `C::new`, `C#(...)::new(args)` (8.8): the
+    /// class named before `::new`, None if `f` is not of that form
+    pub(super) fn typed_new_class(&mut self, sc: &ScopeRef, f: &ast::Expr) -> R<Option<u32>> {
+        let dt = match &f.k {
+            AK::Scoped(p, n) if n == "new" => {
+                if self.packages.contains_key(p) && !matches!(lookup(sc, p), Some(Sym::Class(_) | Sym::ClassGen(_) | Sym::Type(_))) {
+                    return Ok(None);
+                }
+                ast::DataType { kind: TypeKind::Named(None, p.clone()), signed: None, packed: vec![], loc: f.loc }
+            }
+            AK::TScoped(t, n) if n == "new" => (**t).clone(),
+            _ => return Ok(None),
+        };
+        let t = self.resolve_type(sc, &dt)?;
+        match t.cls {
+            Some(c) => Ok(Some(c)),
+            None => err(f.loc, "::new needs a class type"),
+        }
+    }
+
     /// `new h`: a shallow copy
     pub(super) fn new_copy(&mut self, sc: &ScopeRef, src: &ast::Expr, l: Loc) -> R<Expr> {
         let e = self.expr(sc, src)?;

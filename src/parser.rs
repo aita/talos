@@ -861,6 +861,18 @@ impl Parser {
                 self.adv();
                 mk(ExprKind::Null, l)
             }
+            Tok::Kw("type") if self.at_k(1, "(") => {
+                // a type reference (6.23) in an expression: compared with
+                // another one, or the type of a cast `type(e)'(x)`
+                let dt = self.data_type()?;
+                if self.at("'") && self.at_k(1, "(") {
+                    self.i += 2;
+                    let e = self.expr()?;
+                    self.expect(")")?;
+                    return Ok(mk(ExprKind::Cast(Box::new(Cast::Type(dt)), Box::new(e)), l));
+                }
+                mk(ExprKind::Type(Box::new(dt)), l)
+            }
             Tok::Id(_) => {
                 let base = self.scoped_name()?;
                 if self.at("'") && self.at_k(1, "(") && matches!(base.k, ExprKind::Id(_) | ExprKind::Scoped(..)) {
@@ -1229,7 +1241,17 @@ impl Parser {
                 Ok(Some(mkdt(TypeKind::Event, None, vec![])))
             }
             Tok::Kw("type") if self.at_k(1, "(") => {
-                self.err("type(expr) is not supported")
+                // type reference (6.23): type(data_type) or type(expression)
+                self.i += 2;
+                let il = self.loc();
+                let inner = if self.at_type_start() && !self.is_value_id() {
+                    let dt = self.data_type()?;
+                    mk(ExprKind::Type(Box::new(dt)), il)
+                } else {
+                    self.expr()?
+                };
+                self.expect(")")?;
+                Ok(Some(mkdt(TypeKind::TypeOf(Box::new(inner)), None, vec![])))
             }
             Tok::Id(s) if self.is_type_name(&s) && self.at_k(1, "#") => {
                 self.adv();
@@ -1420,6 +1442,53 @@ impl Parser {
         Ok(out)
     }
 
+    /// `let name [(ports)] = expression;` (11.12)
+    fn let_decl(&mut self) -> R<LetDecl> {
+        let l = self.loc();
+        self.adv();
+        let name = self.ident()?;
+        let mut ports = Vec::new();
+        if self.accept("(") {
+            while !self.at(")") {
+                // untyped formals: a name alone; otherwise a type (or
+                // `untyped`) before the name
+                let dt = if self.id_kw(0, "untyped") && self.is_id(1) {
+                    self.adv();
+                    None
+                } else if self.is_id(0) && (self.at_k(1, ",") || self.at_k(1, ")") || self.at_k(1, "=") || self.at_k(1, "[")) {
+                    None
+                } else {
+                    self.opt_dtype(true)?
+                };
+                let pn = self.ident()?;
+                let ud = self.udims()?;
+                if !ud.is_empty() {
+                    return self.err(format!("let argument {}: unpacked dimensions are not supported", pn));
+                }
+                let default = if self.accept("=") { Some(self.expr()?) } else { None };
+                ports.push(LetPort { dt, name: pn, default });
+                if !self.accept(",") {
+                    break;
+                }
+            }
+            self.expect(")")?;
+        }
+        self.expect("=")?;
+        let body = self.expr()?;
+        self.expect(";")?;
+        Ok(LetDecl { name, ports, body, loc: l })
+    }
+
+    /// a `let` among the declarations of a block or function
+    fn local_let(&mut self) -> R<Decl> {
+        let d = self.let_decl()?;
+        let l = d.loc;
+        let dt = DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: l };
+        let name = d.name.clone();
+        let init = Some(Expr { k: ExprKind::LetDef(std::rc::Rc::new(d)), loc: l });
+        Ok(Decl { kind: DKind::Let, dt, name, udims: vec![], init, loc: l, is_const: false, automatic: false, is_static: false, drive: Default::default() })
+    }
+
     /// package imports among the declarations of a block or function
     fn local_imports(&mut self) -> R<Vec<Decl>> {
         let l = self.loc();
@@ -1444,6 +1513,7 @@ impl Parser {
                 | "static" | "var" | "enum" | "struct" | "union" | "string" | "const" | "real" | "realtime"
                 | "shortreal" | "event" | "chandle",
             ) => true,
+            Tok::Kw("type") => self.at_k(1, "("),
             Tok::Id(s) if self.is_type_name(s) && (self.at_k(1, "#") || self.at_k(1, "::")) => match self.scoped_chain_end(0) {
                 Some(e) => self.is_id(e) || self.at_k(e, "[") && self.id_at(e - 1).map_or(false, |n| self.typedefs.contains(n)),
                 None => false,
@@ -1783,9 +1853,13 @@ impl Parser {
         }
         let t = self.tok().clone();
         match t {
-            Tok::Kw("unique" | "priority" | "unique0") => {
+            Tok::Kw(q @ ("unique" | "priority" | "unique0")) => {
                 self.adv();
-                self.stmt()
+                let s = self.stmt()?;
+                Ok(match s.s {
+                    StmtKind::If(..) | StmtKind::Case(..) | StmtKind::CaseMatches(..) => mks(StmtKind::Qualified(q, Box::new(s))),
+                    _ => s,
+                })
             }
             Tok::Kw("begin") => self.block(),
             _ if self.word_k(0, "randcase") => {
@@ -2240,6 +2314,10 @@ impl Parser {
                 decls.extend(self.local_imports()?);
                 continue;
             }
+            if self.id_kw(0, "let") && self.is_id(1) && stmts.is_empty() {
+                decls.push(self.local_let()?);
+                continue;
+            }
             if self.is_decl_start() && stmts.is_empty() {
                 decls.extend(self.decl()?);
             } else {
@@ -2459,6 +2537,7 @@ impl Parser {
                 self.toks[self.i].t = Tok::Kw("wire");
                 self.module_item()
             }
+            Tok::Id(_) if self.id_kw(0, "let") && self.is_id(1) => Ok(vec![Item::Let(std::rc::Rc::new(self.let_decl()?))]),
             Tok::Kw(k @ ("timeunit" | "timeprecision")) => {
                 self.adv();
                 let a = self.time_lit()?;
@@ -2977,6 +3056,7 @@ impl Parser {
                 }
                 Tok::Kw("parameter" | "localparam") if stmts.is_empty() => decls.extend(self.local_params()?),
                 Tok::Kw("import") if stmts.is_empty() => decls.extend(self.local_imports()?),
+                Tok::Id(_) if self.id_kw(0, "let") && self.is_id(1) && stmts.is_empty() => decls.push(self.local_let()?),
                 _ => {
                     if self.is_decl_start() && stmts.is_empty() {
                         decls.extend(self.decl()?);

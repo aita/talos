@@ -1,0 +1,11 @@
+5.500000 15 5 -3 4
+4
+-56
+T matches
+T differs
+case equality
+n is logic [3:0]
+p is p_t
+byte is not int
+case matched
+c is not int

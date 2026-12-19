@@ -3348,6 +3348,16 @@ impl Kernel {
                 let owner = self.defer_owner;
                 self.deferred_q.push((owner, *fin, st, a));
             }
+            "$__unique_viol" => {
+                // a matured violation report of a unique / unique0 /
+                // priority if or case statement (12.4.2.1)
+                let text = |i: usize| match args.get(i) {
+                    Some(SysArg::E(e)) => val::to_str(e.w, &eval_const(e)),
+                    _ => String::new(),
+                };
+                let file = self.d.files.get(loc.file as usize).cloned().unwrap_or_default();
+                let _ = writeln!(self.out, "WARNING: {}:{}: '{}' statement violated in {}: {}", file, loc.line, text(0), scope, text(1));
+            }
             "$__assert_fail" => {
                 self.errors += 1;
                 let file = self.d.files.get(loc.file as usize).cloned().unwrap_or_default();

@@ -36,6 +36,12 @@ mod elab_dpi;
 mod elab_tagged;
 #[path = "elab_clocking.rs"]
 mod elab_clocking;
+#[path = "elab_let.rs"]
+mod elab_let;
+#[path = "elab_typeop.rs"]
+mod elab_typeop;
+#[path = "elab_unique.rs"]
+mod elab_unique;
 use elab_class::prop_expr;
 
 #[derive(Debug)]
@@ -270,6 +276,8 @@ enum Sym {
     Prop(u32, Rc<Ty>),
     /// a constraint block of a class
     Cons(String),
+    /// a `let` declaration and the scope it is declared in
+    Let(Rc<ast::LetDecl>, std::rc::Weak<RefCell<Scope>>),
 }
 
 struct FEntry {
@@ -467,6 +475,8 @@ pub struct Elab {
     /// to it was first elaborated
     vif_used: HashMap<String, (usize, Loc)>,
     packages: HashMap<String, ScopeRef>,
+    /// nesting depth of let expansions (a let used in its own body)
+    let_depth: u32,
     unit: Option<ScopeRef>,
     tops: HashMap<String, ScopeRef>,
     var_ty: Vec<Rc<Ty>>,
@@ -767,6 +777,7 @@ impl Elab {
             vif_of_path: HashMap::new(),
             vif_used: HashMap::new(),
             packages: HashMap::new(),
+            let_depth: 0,
             unit: None,
             tops: HashMap::new(),
             var_ty: Vec::new(),
@@ -1101,6 +1112,13 @@ impl Elab {
                     _ => return err(dt.loc, format!("unknown type {}", n)),
                 }
             }
+            TypeKind::TypeOf(e) => {
+                let t = self.type_of_ref(sc, e)?;
+                if dims.is_empty() {
+                    return Ok(t);
+                }
+                return err(dt.loc, "packed dimensions after a type reference are not supported");
+            }
             TypeKind::VirtualIf(n) => {
                 if self.ifaces_def(n).is_none() {
                     return err(dt.loc, format!("unknown interface {}", n));
@@ -1304,6 +1322,14 @@ impl Elab {
 
     pub fn expr(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<Expr> {
         let l = e.loc;
+        if let Some(x) = self.let_expand(sc, e)? {
+            return self.let_expr(sc, &x);
+        }
+        if let AK::Binop(op, a, b) = &e.k {
+            if let Some(x) = self.type_compare(sc, op, a, b, l)? {
+                return Ok(x);
+            }
+        }
         Ok(match &e.k {
             AK::Num(n) => match n.fill {
                 Some(c) => Expr::new(EK::Sys(format!("$__fill{}", c), vec![]), 1, false),
@@ -1333,6 +1359,11 @@ impl Elab {
             AK::CondPred(_) => return err(l, "a pattern match (`matches`) or `&&&` is only allowed in the condition of an if statement or a conditional expression"),
             AK::NamedArg(n, _) => return err(l, format!("named argument .{}() not allowed here", n)),
             AK::Omitted => return err(l, "omitted argument"),
+            AK::LetDef(d) => return err(l, format!("let declaration {} used as a value", d.name)),
+            AK::Scoped(_, n) | AK::TScoped(_, n) if n == "new" && self.typed_new_class(sc, e)?.is_some() => {
+                let c = self.typed_new_class(sc, e)?.unwrap();
+                self.new_expr(sc, c, &[], l)?
+            }
             AK::Id(_) | AK::Scoped(..) | AK::TScoped(..) | AK::Index(..) | AK::Range(..) | AK::IdxRange(..) | AK::Member(..) => self.select(sc, e)?.0,
             AK::Unop(op, a) => {
                 let ta = self.expr(sc, a)?;
@@ -1566,7 +1597,10 @@ impl Elab {
             }
             AK::Call(f, args) => match self.cover_static_call(sc, f, l)? {
                 Some(e) => e,
-                None => self.call_expr(sc, f, args, l)?,
+                None => match self.typed_new_class(sc, f)? {
+                    Some(c) => self.new_expr(sc, c, args, l)?,
+                    None => self.call_expr(sc, f, args, l)?,
+                },
             },
             AK::MethodCall(obj, m, args) => self.method_call(sc, obj, m, args, l)?,
             AK::SysCall(name, args) => self.sysfunc(sc, l, name, args)?,
@@ -2018,6 +2052,38 @@ impl Elab {
         let (x, t) = self.select(sc, obj)?;
         if t.cont.is_some() {
             return self.cont_method(sc, x, &t, m, args, with, l);
+        }
+        // ordering methods (7.12.2) of a fixed-size unpacked array held in a
+        // class property or struct member: the elements are copied to a
+        // dynamic array, reordered there and copied back
+        if let (true, None, [(a, b)], Some(et)) = (matches!(m, "reverse" | "sort" | "rsort" | "shuffle"), with, t.dims.as_slice(), &t.elem) {
+            let in_obj = match &obj.k {
+                AK::Id(n) => matches!(lookup(sc, n), Some(Sym::Prop(..))),
+                AK::Member(..) => true,
+                _ => false,
+            };
+            if in_obj && et.kind == VKind::Logic && et.cont.is_none() && et.cls.is_none() {
+                if !args.is_empty() {
+                    return err(l, format!("{} takes no arguments", m));
+                }
+                let idxs: Vec<i64> = if a <= b { (*a..=*b).collect() } else { (*b..=*a).rev().collect() };
+                let dt = self.cont_ty(&UD::Dyn, et.clone(), l)?;
+                let bsc = new_scope(Some(sc), &sc.borrow().path.clone());
+                let tv = self.tmp_var(&bsc, "$ord", &dt, l);
+                let tn = format!("$ord{}", self.tmp_count);
+                bsc.borrow_mut().tbl.insert(tn.clone(), Sym::Var(tv));
+                let num = |i: i64| ast::mk(AK::Num(crate::parser::parse_number(l, &i.to_string()).unwrap()), l);
+                let elem = |i: i64| ast::mk(AK::Index(Box::new(obj.clone()), Box::new(num(i))), l);
+                let tid = ast::mk(AK::Id(tn.clone()), l);
+                let st = |s: SK| ast::Stmt { s, loc: l };
+                let mut body = vec![st(SK::Assign(tid.clone(), ast::mk(AK::Pattern(idxs.iter().map(|i| PatItem::Pos(elem(*i))).collect()), l), false, None))];
+                body.push(st(SK::MethodCall(tid.clone(), m.to_string(), vec![])));
+                for (k, i) in idxs.iter().enumerate() {
+                    body.push(st(SK::Assign(elem(*i), ast::mk(AK::Index(Box::new(tid.clone()), Box::new(num(k as i64))), l), false, None)));
+                }
+                let s = self.stmt(&bsc, &st(SK::Block(None, vec![], body)))?;
+                return Ok(Expr::new(EK::Seq(Box::new(s), Box::new(Expr::konst(1, false, V::zero(1)))), 1, false));
+            }
         }
         // reduction methods of a fixed-size unpacked array held in a class
         // property or struct member (stored like a packed array): folded
@@ -2875,6 +2941,7 @@ impl Elab {
             Sym::Class(_) | Sym::ClassGen(_) => err(l, format!("class {} used as a value", name)),
             Sym::Prop(..) => err(l, format!("property {} used outside an object context", name)),
             Sym::Cons(_) => err(l, format!("constraint {} used as a value", name)),
+            Sym::Let(..) => err(l, format!("let {} used as a value with selects", name)),
         }
     }
 
@@ -3239,6 +3306,10 @@ impl Elab {
             }
             if d.kind == DKind::Import {
                 self.local_import(&fsc, d)?;
+                continue;
+            }
+            if let (DKind::Let, Some(ast::Expr { k: AK::LetDef(ld), .. })) = (d.kind, &d.init) {
+                self.let_declare(&fsc, ld)?;
                 continue;
             }
             let v = self.declare_local(&fsc, d)?;
@@ -4353,6 +4424,10 @@ impl Elab {
                         self.local_import(&bsc, d)?;
                         continue;
                     }
+                    if let (DKind::Let, Some(ast::Expr { k: AK::LetDef(ld), .. })) = (d.kind, &d.init) {
+                        self.let_declare(&bsc, ld)?;
+                        continue;
+                    }
                     if let Some(s) = self.cover_local_decl(&bsc, d)? {
                         out.push(s);
                         continue;
@@ -4568,7 +4643,8 @@ impl Elab {
                 Stmt::Block(None, pre)
             }
             SK::If(ast::Expr { k: AK::CondPred(items), .. }, t, e) => self.if_matches(sc, items, t, e.as_deref(), l)?,
-            SK::CaseMatches(kind, e, items) => self.case_matches(sc, *kind, e, items, l)?,
+            SK::CaseMatches(kind, e, items) => self.case_matches(sc, *kind, e, items, l, None)?,
+            SK::Qualified(q, s) => self.qualified_stmt(sc, q, s, l)?,
             SK::If(c, t, e) => {
                 let c = self.expr(sc, c)?;
                 let c = if c.real { c } else { self_det(c) };
@@ -4579,6 +4655,7 @@ impl Elab {
                 };
                 Stmt::If(c, Box::new(t), Box::new(e))
             }
+            SK::Case(_, ast::Expr { k: AK::Type(dt), .. }, items) => self.type_case(sc, dt, items, l)?,
             SK::Case(kind, e, items) => {
                 let te = self.expr(sc, e)?;
                 let mut titems = Vec::new();
@@ -4862,6 +4939,10 @@ impl Elab {
                     }
                     if d.kind == DKind::Import {
                         self.local_import(&bsc, d)?;
+                        continue;
+                    }
+                    if let (DKind::Let, Some(ast::Expr { k: AK::LetDef(ld), .. })) = (d.kind, &d.init) {
+                        self.let_declare(&bsc, ld)?;
                         continue;
                     }
                     let v = self.declare_local(&bsc, d)?;
@@ -5744,6 +5825,7 @@ impl Elab {
                 Item::Import(p, n) => self.import(sc, p, n.as_deref(), Loc::default(), Some(pos))?,
                 Item::Typedef(n, dt, ud) => self.typedef(sc, n, dt, ud)?,
                 Item::Nettype(n, dt, with, l) => self.nettype_decl(sc, n, dt, with.as_ref(), *l)?,
+                Item::Let(d) => self.let_declare(sc, d)?,
                 Item::Port(p) => {
                     if !sc.borrow().tbl.contains_key(&p.name) {
                         let decl_here = items.iter().any(|i| matches!(i, Item::Decl(d) if d.name == p.name));

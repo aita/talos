@@ -1,0 +1,1 @@
+tests/sv/err_let_args.sv:4: let sum takes 2 argument(s), 3 given

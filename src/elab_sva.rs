@@ -273,6 +273,24 @@ pub(super) fn map_ast(e: &ast::Expr, f: &mut dyn FnMut(&ast::Expr) -> R<Option<a
             };
             AK::Cast(Box::new(c), Box::new(map_ast(x, f)?))
         }
+        AK::Pattern(items) => AK::Pattern(
+            items
+                .iter()
+                .map(|i| {
+                    Ok(match i {
+                        PatItem::Pos(x) => PatItem::Pos(map_ast(x, f)?),
+                        PatItem::Named(n, x) => PatItem::Named(n.clone(), map_ast(x, f)?),
+                        PatItem::Keyed(k, x) => PatItem::Keyed(map_ast(k, f)?, map_ast(x, f)?),
+                        PatItem::Default(x) => PatItem::Default(map_ast(x, f)?),
+                    })
+                })
+                .collect::<R<_>>()?,
+        ),
+        AK::Stream(d, sz, l) => AK::Stream(*d, sz.as_ref().map(|x| b(x)).transpose()?, l.iter().map(|x| map_ast(x, f)).collect::<R<_>>()?),
+        AK::With(a, x) => AK::With(b(a)?, b(x)?),
+        AK::IncDec(a, o, p) => AK::IncDec(b(a)?, o, *p),
+        AK::AssignX(a, x) => AK::AssignX(b(a)?, b(x)?),
+        AK::NamedArg(n, x) => AK::NamedArg(n.clone(), x.as_ref().map(|x| b(x)).transpose()?),
         other => other.clone(),
     };
     Ok(ast::Expr { k, loc: e.loc })

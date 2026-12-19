@@ -100,6 +100,9 @@ pub enum ExprKind {
     /// items, each an expression or `expression matches pattern`; only the
     /// condition of an `if` or of `?:`
     CondPred(Vec<(Expr, Option<Pat>)>),
+    /// a `let` declaration among the declarations of a block or function
+    /// (the init of a `DKind::Let` declaration)
+    LetDef(std::rc::Rc<LetDecl>),
 }
 
 /// a pattern (IEEE 1800-2017 12.6)
@@ -135,6 +138,23 @@ pub enum Cons {
     Foreach(Expr, Vec<Option<String>>, Vec<Cons>),
     Before(Vec<Expr>, Vec<Expr>),
     Unique(Vec<Expr>),
+}
+
+/// a `let` declaration (IEEE 1800-2017 11.12)
+#[derive(Debug, Clone)]
+pub struct LetDecl {
+    pub name: String,
+    pub ports: Vec<LetPort>,
+    pub body: Expr,
+    pub loc: Loc,
+}
+
+/// a formal argument of a `let`: type (None = untyped), name, default
+#[derive(Debug, Clone)]
+pub struct LetPort {
+    pub dt: Option<DataType>,
+    pub name: String,
+    pub default: Option<Expr>,
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +248,9 @@ pub enum TypeKind {
     Scoped(Box<DataType>, String),
     /// `virtual [interface] name[.modport]`: interface name
     VirtualIf(String),
+    /// a type reference `type(expression)` / `type(data_type)` (6.23); a
+    /// data type is an `ExprKind::Type` expression
+    TypeOf(Box<Expr>),
 }
 
 #[derive(Debug, Clone)]
@@ -266,6 +289,8 @@ pub enum DKind {
     Param,
     /// a package import in a function or block: name = "pkg::item" or "pkg::*"
     Import,
+    /// a `let` declaration in a function or block (init = `ExprKind::LetDef`)
+    Let,
 }
 
 /// drive strength (strength of a 0, strength of a 1: 0 = highz .. 7 = supply)
@@ -347,6 +372,9 @@ pub enum StmtKind {
     Assert(Expr, Option<Box<Stmt>>, Option<Box<Stmt>>, &'static str, Option<String>),
     /// concurrent assertion in procedural code
     ConcAssert(Box<ConcAssert>),
+    /// an if or case statement with a `unique`, `unique0` or `priority`
+    /// qualifier (12.4.2, 12.5.3)
+    Qualified(&'static str, Box<Stmt>),
 }
 
 #[derive(Debug, Clone)]
@@ -553,6 +581,8 @@ pub enum Item {
     DpiImport(std::rc::Rc<DpiImport>),
     /// `export "DPI-C" [c_name =] function / task name;`
     DpiExport { c_name: String, name: String, is_task: bool, loc: Loc },
+    /// `let` declaration (11.12)
+    Let(std::rc::Rc<LetDecl>),
 }
 
 // ------------------------------------------------------------------ specify blocks (IEEE 1800-2017 §30, §31)

@@ -1,0 +1,17 @@
+WARNING: tests/sv/unique_priority.sv:14: 'unique if' statement violated in top: more than one condition is true
+WARNING: tests/sv/unique_priority.sv:14: 'unique if' statement violated in top: no condition is true and there is no else
+u0 a
+WARNING: tests/sv/unique_priority.sv:32: 'unique0 if' statement violated in top: more than one condition is true
+low
+1?
+default
+WARNING: tests/sv/unique_priority.sv:36: 'unique case' statement violated in top: more than one case item matches
+f=20 0
+WARNING: tests/sv/unique_priority.sv:19: 'priority case' statement violated in top.f: no case item matches and there is no default
+val 5
+WARNING: tests/sv/unique_priority.sv:54: 'unique case' statement violated in top: more than one case item matches
+WARNING: tests/sv/unique_priority.sv:59: 'priority case' statement violated in top: no case item matches and there is no default
+WARNING: tests/sv/unique_priority.sv:68: 'unique0 if' statement violated in top: more than one condition is true
+WARNING: tests/sv/unique_priority.sv:70: 'unique0 if' statement violated in top: more than one condition is true
+WARNING: tests/sv/unique_priority.sv:72: 'priority if' statement violated in top: no condition is true and there is no else
+done

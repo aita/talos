@@ -146,7 +146,7 @@ impl Elab {
         }
     }
 
-    fn tmp_var(&mut self, sc: &ScopeRef, prefix: &str, t: &Rc<Ty>, l: Loc) -> VarId {
+    pub(super) fn tmp_var(&mut self, sc: &ScopeRef, prefix: &str, t: &Rc<Ty>, l: Loc) -> VarId {
         self.tmp_count += 1;
         let n = format!("{}{}", prefix, self.tmp_count);
         self.make_var(sc, &n, t, vec![], false, l)
@@ -291,7 +291,8 @@ impl Elab {
     }
 
     /// `case (e) matches` (12.6.1)
-    pub(super) fn case_matches(&mut self, sc: &ScopeRef, kind: ast::CaseKind, e: &ast::Expr, items: &[(Option<(Pat, Option<ast::Expr>)>, ast::Stmt)], l: Loc) -> R<Stmt> {
+    /// (`q`: a unique / unique0 / priority qualifier, 12.6.1)
+    pub(super) fn case_matches(&mut self, sc: &ScopeRef, kind: ast::CaseKind, e: &ast::Expr, items: &[(Option<(Pat, Option<ast::Expr>)>, ast::Stmt)], l: Loc, q: Option<&'static str>) -> R<Stmt> {
         let ck = match kind {
             ast::CaseKind::Casez => CaseKind::Casez,
             ast::CaseKind::Casex => CaseKind::Casex,
@@ -326,8 +327,12 @@ impl Elab {
                 }
             }
         }
+        let has_default = default.is_some();
         let default = default.unwrap_or(Stmt::Null);
         let mut out = vec![pre];
+        if let Some(q) = q {
+            out.extend(self.unique_match_checks(sc, q, &chain, has_default, l));
+        }
         if !guarded {
             let mut s = default;
             for (c, mut binds, _, b) in chain.into_iter().rev() {

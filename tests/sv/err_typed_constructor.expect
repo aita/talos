@@ -1,0 +1,1 @@
+tests/sv/err_typed_constructor.sv:6: a handle of class base cannot be assigned to a handle of class derived (use $cast)

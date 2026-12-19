@@ -132,6 +132,7 @@ fn rewrite(s: Stmt, in_loop: bool, ret: &(String, Option<String>), top: &str) ->
         StmtKind::Forever(b) => StmtKind::Forever(rwb(b, true)),
         StmtKind::Timed(t, b) => StmtKind::Timed(t, rwb(b, in_loop)),
         StmtKind::Wait(c, b) => StmtKind::Wait(c, rwb(b, in_loop)),
+        StmtKind::Qualified(q, b) => StmtKind::Qualified(q, rwb(b, in_loop)),
         StmtKind::Assert(c, p, f, k, lb) => StmtKind::Assert(c, p.map(|s| rwb(s, in_loop)), f.map(|s| rwb(s, in_loop)), k, lb),
         other => other,
     };
