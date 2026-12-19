@@ -539,6 +539,10 @@ pub struct Elab {
     /// defparam overrides by hierarchical parameter name
     defparams: HashMap<String, OverrideVal>,
     used_defparams: std::collections::HashSet<String>,
+    /// defparams of a scope naming one of its own parameters by a simple
+    /// name, by hierarchical parameter name: their values are evaluated
+    /// when the parameter is
+    own_defparams: HashMap<String, ast::Expr>,
     /// nets joined by `tran` switches
     trans: Vec<(VarId, VarId)>,
     /// nets whose strength variable is written by a resolution process
@@ -816,6 +820,7 @@ impl Elab {
             gate_str: HashMap::new(),
             defparams: HashMap::new(),
             used_defparams: Default::default(),
+            own_defparams: HashMap::new(),
             trans: Vec::new(),
             str_done: Default::default(),
             lib_files: Default::default(),
@@ -5863,8 +5868,9 @@ impl Elab {
         }
         // (a parameter value may call a function of the module)
         self.declare_funcs(sc, &m.items)?;
+        self.note_own_defparams(sc, &m.items, &m.params);
         for p in &m.params {
-            let dp = self.defparam_for(sc, p);
+            let dp = self.defparam_for(sc, p)?;
             let s = self.param_value(sc, p, dp.as_ref().or(ov.get(&p.name)))?;
             self.declare(sc, &p.name, s, p.loc)?;
         }
@@ -6091,6 +6097,7 @@ impl Elab {
         // functions and tasks first: a constant function may be called (in a
         // parameter value, say) before its declaration (IEEE 1800-2017 13.4.3)
         self.declare_funcs(sc, items)?;
+        self.note_own_defparams(sc, items, &[]);
         // phase A: declarations
         for (pos, it) in items.iter().enumerate() {
             match it {
@@ -6104,7 +6111,7 @@ impl Elab {
                 }
                 Item::Param(p) => {
                     if !sc.borrow().tbl.contains_key(&p.name) {
-                        let dp = self.defparam_for(sc, p);
+                        let dp = self.defparam_for(sc, p)?;
                         let s = self.param_value(sc, p, dp.as_ref().or(ov.get(&p.name)))?;
                         self.declare(sc, &p.name, s, p.loc)?;
                     }
@@ -6219,13 +6226,11 @@ impl Elab {
                 let first = path.split(['.', '[']).next().unwrap_or("");
                 let abs = self.tops.contains_key(first) && lookup(sc, first).is_none() && !items.iter().any(|i| matches!(i, Item::Inst(x) if x.iname == first));
                 let key = if abs { path } else { hname(sc, &path) };
-                let v = match &rhs.k {
-                    AK::Type(dt) => OverrideVal::Type(self.resolve_type(sc, dt)?),
-                    _ => {
-                        let x = self.expr(sc, rhs)?;
-                        OverrideVal::Val(if x.real { x } else { self_det(x) })
-                    }
-                };
+                if self.used_defparams.contains(&key) && matches!(lhs.k, AK::Id(_)) {
+                    // (a parameter of this scope: already applied)
+                    continue;
+                }
+                let v = self.defparam_value(sc, rhs)?;
                 self.defparam_locs.insert(key.clone(), *l);
                 self.defparams.insert(key, v);
             }
@@ -7306,22 +7311,51 @@ impl Elab {
         Ok(())
     }
 
-    fn defparam_for(&mut self, sc: &ScopeRef, p: &ast::Param) -> Option<OverrideVal> {
-        if p.local && !self.defparams.is_empty() {
-            let key = hname(sc, &p.name);
-            if self.defparams.contains_key(&key) {
-                self.local_defparam = Some(key);
-            }
-        }
-        if p.local || self.defparams.is_empty() {
-            return None;
+    fn defparam_for(&mut self, sc: &ScopeRef, p: &ast::Param) -> R<Option<OverrideVal>> {
+        if self.defparams.is_empty() && self.own_defparams.is_empty() {
+            return Ok(None);
         }
         let key = hname(sc, &p.name);
-        let v = self.defparams.get(&key).cloned();
+        if p.local {
+            if self.defparams.contains_key(&key) || self.own_defparams.contains_key(&key) {
+                self.local_defparam = Some(key);
+            }
+            return Ok(None);
+        }
+        let mut v = self.defparams.get(&key).cloned();
+        if v.is_none() {
+            if let Some(rhs) = self.own_defparams.remove(&key) {
+                v = Some(self.defparam_value(sc, &rhs)?);
+            }
+        }
         if v.is_some() {
             self.used_defparams.insert(key);
         }
-        v
+        Ok(v)
+    }
+
+    /// the value a defparam assigns
+    fn defparam_value(&mut self, sc: &ScopeRef, rhs: &ast::Expr) -> R<OverrideVal> {
+        Ok(match &rhs.k {
+            AK::Type(dt) => OverrideVal::Type(self.resolve_type(sc, dt)?),
+            _ => {
+                let x = self.expr(sc, rhs)?;
+                OverrideVal::Val(if x.real { x } else { self_det(x) })
+            }
+        })
+    }
+
+    /// defparams of the scope's items that name a parameter of the scope
+    /// itself (a simple identifier, IEEE 1800-2017 23.10.1)
+    fn note_own_defparams(&mut self, sc: &ScopeRef, items: &[Item], hdr: &[ast::Param]) {
+        for it in items {
+            if let Item::Defparam(ast::Expr { k: AK::Id(n), .. }, rhs, _) = it {
+                let own = hdr.iter().any(|p| p.name == *n) || items.iter().any(|i| matches!(i, Item::Param(p) if p.name == *n));
+                if own {
+                    self.own_defparams.insert(hname(sc, n), rhs.clone());
+                }
+            }
+        }
     }
 
     fn note_net_kind(&mut self, v: VarId, dt: &ast::DataType) {
