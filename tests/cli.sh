@@ -110,6 +110,8 @@ printf 'package p; int x; endpackage\nclass C; rand int a; constraint c { a > 0;
 printf 'class C; function void f(); a = 1; endfunction endclass\n' > nomod_bad.sv
 expect "check: classes and packages only" 0 '^ok: ' $TALOS check nomod.sv
 expect "check: classes only, error found" 1 'undeclared' $TALOS check nomod_bad.sv
+printf 'package q; function int g(); return undeclared_v; endfunction endpackage\nfunction int f(); return 1; endfunction\n' > nomod_fn_bad.sv
+expect "check: package function, error found" 1 'undeclared' $TALOS check nomod_fn_bad.sv
 expect "run: no top-level module" 1 'no top-level module' $TALOS run nomod.sv
 printf 'module m; parameter P = 1:2:3; initial $display("P=%%0d", P); endmodule\n' > mtm.sv
 expect "-Tmax selects the maximum" 0 'P=3' $TALOS run -Tmax mtm.sv

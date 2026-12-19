@@ -5691,6 +5691,27 @@ impl Elab {
         }
         if tops.is_empty() {
             self.check_all_methods = true;
+            // nothing calls the package and compilation-unit subroutines:
+            // check every body
+            let mut pk: Vec<(String, ScopeRef)> = self.packages.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            pk.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, sc) in pk {
+                let mut fs: Vec<(String, Rc<RefCell<FEntry>>)> = sc
+                    .borrow()
+                    .tbl
+                    .iter()
+                    .filter_map(|(k, x)| match x {
+                        Sym::Func(f) if f.borrow().cls.is_none() && Rc::ptr_eq(&f.borrow().scope, &sc) => Some((k.clone(), f.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                fs.sort_by(|a, b| a.0.cmp(&b.0));
+                for (_, fe) in fs {
+                    if self.dpi.import_of(&fe.borrow().def).is_none() {
+                        self.func_ir(&fe)?;
+                    }
+                }
+            }
         }
         // create the top scopes first so that cross-top hierarchical references resolve
         let mut scs = Vec::new();
