@@ -1,0 +1,16 @@
+t=5 v=1
+t=15 v=2
+v=3 wakeups=3
+watch 3 8
+two: b=5
+two: a=6
+w=6
+two: b=3
+two: a=5
+arr='{1, 5, 4, 4}
+two: b=6
+two: a=5
+arr='{1, 5, 4, 3} w=7
+rec v=4
+bump 11 v=11
+q='{3, 4}

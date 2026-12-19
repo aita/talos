@@ -123,7 +123,24 @@ pub trait Env {
     fn disable_fork(&mut self) -> Result<(), String> {
         Err("disable fork outside a process".into())
     }
+    /// pass by reference (IEEE 1800-2017 13.5.2): make formal `f` an alias
+    /// of target `t` (`whole`: the actual is a whole variable), or with
+    /// None give it back its own storage; returns the previous state, None
+    /// when `f` cannot alias `t` (the argument is then copied in and out)
+    fn ref_set(&mut self, _f: VarId, _t: Option<(&Target, bool)>) -> Option<RefState> {
+        None
+    }
+    /// undo ref_set
+    fn ref_restore(&mut self, _f: VarId, _s: RefState) {}
+    /// the binding of reference formal `f`
+    fn ref_state(&self, _f: VarId) -> Option<RefState> {
+        None
+    }
 }
+
+/// the binding of a formal passed by reference: its storage (base, words,
+/// stride, elements) and the variable and element offset it aliases
+pub type RefState = ([usize; 4], Option<(VarId, usize)>);
 
 pub type R<T> = Result<T, String>;
 
@@ -535,7 +552,8 @@ impl<'a, E: Env> Ev<'a, E> {
         for a in ins {
             vals.push(self.eval_arg(a)?);
         }
-        if outs.is_empty() {
+        let crefs = self.const_refs(f, ins);
+        if outs.is_empty() && crefs.is_empty() {
             return self.call_vals(f, vals, cont);
         }
         let outs: Vec<(LV, VarId)> = outs
@@ -548,7 +566,27 @@ impl<'a, E: Env> Ev<'a, E> {
                 _ => None,
             })
             .collect();
-        self.call_vals_outs(f, vals, cont, &outs)
+        self.call_vals_refs(f, vals, cont, &outs, &crefs)
+    }
+
+    /// the actuals of the `const ref` formals of `f` that are variables or
+    /// elements of arrays (from the input arguments `ins`)
+    pub fn const_refs(&mut self, f: FuncId, ins: &[Expr]) -> Vec<(LV, VarId)> {
+        let func = self.env.func(f);
+        if func.refs.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for ((dir, v), e) in func.args.iter().filter(|a| a.0 != "output").zip(ins) {
+            if *dir == "input" && func.refs.contains(v) {
+                match &e.k {
+                    EK::Var(x) => out.push((LV::Var(*x), *v)),
+                    EK::Elem(x, i) => out.push((LV::Elem(*x, i.clone()), *v)),
+                    _ => {}
+                }
+            }
+        }
+        out
     }
 
     /// call a function with evaluated arguments
@@ -605,6 +643,11 @@ impl<'a, E: Env> Ev<'a, E> {
     /// call a function with evaluated arguments; `outs`: output / inout
     /// targets and their formals
     pub fn call_vals_outs(&mut self, f: FuncId, vals: Vec<crate::cont::AV>, cont: bool, outs: &[(LV, VarId)]) -> R<crate::cont::AV> {
+        self.call_vals_refs(f, vals, cont, outs, &[])
+    }
+
+    /// call_vals_outs; `crefs`: actuals of `const ref` formals
+    fn call_vals_refs(&mut self, f: FuncId, vals: Vec<crate::cont::AV>, cont: bool, outs: &[(LV, VarId)], crefs: &[(LV, VarId)]) -> R<crate::cont::AV> {
         let func = self.env.func(f).clone();
         if trace_calls() {
             eprintln!("call {} depth {}", func.name, *self.env.call_depth());
@@ -617,6 +660,8 @@ impl<'a, E: Env> Ev<'a, E> {
             }
         }
         // automatic functions: save locals for re-entrancy
+        let states = self.ref_states(&func, outs, crefs)?;
+        let prev = self.ref_own(&func);
         let saved = if func.automatic { Some(self.save_frame(&func)) } else { None };
         let pins = self.pin_frame(saved.as_ref());
         let mark = self.temps_mark();
@@ -625,11 +670,14 @@ impl<'a, E: Env> Ev<'a, E> {
                 self.init_local(*l);
             }
         }
+        let bound = self.ref_bind(states);
         let mut vals = vals.into_iter();
         for (dir, v) in &func.args {
             if *dir != "output" {
                 if let Some(x) = vals.next() {
-                    self.put_arg(*v, x)?;
+                    if !bound.contains(v) {
+                        self.put_arg(*v, x)?;
+                    }
                 }
             }
         }
@@ -637,6 +685,10 @@ impl<'a, E: Env> Ev<'a, E> {
         // the temporaries of the body are dead (the caller pushes the result)
         self.env.heap().gc.temps.truncate(mark);
         self.env.heap().gc.pins.truncate(pins);
+        if let Err(e) = fl {
+            self.ref_leave(&func, prev);
+            return Err(e);
+        }
         let fl = fl?;
         let r = match func.ret {
             Some(rv) if cont => {
@@ -651,20 +703,87 @@ impl<'a, E: Env> Ev<'a, E> {
         };
         let mut outv = Vec::with_capacity(outs.len());
         for (_, fv) in outs {
-            outv.push(self.read_formal(*fv));
+            if !bound.contains(fv) {
+                outv.push(self.read_formal(*fv));
+            }
         }
+        self.ref_unbind(&func);
         if let Some(saved) = saved {
             self.env.frame_end(f);
             self.restore_frame(saved);
         }
+        self.ref_leave(&func, prev);
         *self.env.call_depth() -= 1;
         if fl == Flow::Finish {
             return Err("$finish inside a function".into());
         }
-        for ((lv, fv), v) in outs.iter().zip(outv) {
+        for ((lv, fv), v) in outs.iter().filter(|o| !bound.contains(&o.1)).zip(outv) {
             self.assign_formal(lv, *fv, v)?;
         }
         Ok(r)
+    }
+
+    /// on entry to `func`: its reference formals use their own storage (for
+    /// the frame saved by a recursive call); returns their previous bindings
+    fn ref_own(&mut self, func: &Func) -> Vec<(VarId, RefState)> {
+        let mut prev = Vec::new();
+        for &f in &func.refs {
+            if let Some(s) = self.env.ref_set(f, None) {
+                prev.push((f, s));
+            }
+        }
+        prev
+    }
+
+    /// the bindings of the reference formals of `func` to those of their
+    /// actuals they can alias (resolved with the caller's bindings)
+    fn ref_states(&mut self, func: &Func, outs: &[(LV, VarId)], crefs: &[(LV, VarId)]) -> R<Vec<(VarId, RefState)>> {
+        let mut out = Vec::new();
+        if func.refs.is_empty() {
+            return Ok(out);
+        }
+        for (lv, fv) in outs.iter().chain(crefs) {
+            if !func.refs.contains(fv) || !matches!(lv, LV::Var(_) | LV::Elem(..)) {
+                continue;
+            }
+            let mut ts = Vec::new();
+            self.resolve(lv, &mut ts)?;
+            if ts.len() == 1 {
+                if let Some(prev) = self.env.ref_set(*fv, Some((&ts[0], matches!(lv, LV::Var(_))))) {
+                    if let Some(new) = self.env.ref_state(*fv) {
+                        out.push((*fv, new));
+                    }
+                    self.env.ref_restore(*fv, prev);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// apply bindings from ref_states; returns the formals bound
+    fn ref_bind(&mut self, states: Vec<(VarId, RefState)>) -> Vec<VarId> {
+        let mut bound = Vec::with_capacity(states.len());
+        for (f, s) in states {
+            self.env.ref_restore(f, s);
+            bound.push(f);
+        }
+        bound
+    }
+
+    /// on return from `func`: the reference formals get back their own
+    /// storage (for the caller's frame restored next)
+    fn ref_unbind(&mut self, func: &Func) {
+        for &f in &func.refs {
+            self.env.ref_set(f, None);
+        }
+    }
+
+    /// after the frame of `func` is restored: the bindings of the caller
+    fn ref_leave(&mut self, func: &Func, prev: Vec<(VarId, RefState)>) {
+        self.ref_unbind(func);
+        for (f, s) in prev.into_iter().rev() {
+            self.env.ref_restore(f, s);
+        }
     }
 
     /// the caller's frame saved by a recursive call is a root while the
@@ -1728,26 +1847,37 @@ impl<'a, E: Env> Ev<'a, E> {
         for a in ins {
             vals.push(self.eval_arg(a)?);
         }
-        self.task_vals(f, vals, outs)
+        let crefs = self.const_refs(f, ins);
+        self.task_vals_refs(f, vals, outs, &crefs)
     }
 
     /// call a task with evaluated inputs
     pub fn task_vals(&mut self, f: FuncId, vals: Vec<crate::cont::AV>, outs: &[(LV, VarId)]) -> R<Flow> {
+        self.task_vals_refs(f, vals, outs, &[])
+    }
+
+    /// task_vals; `crefs`: actuals of `const ref` formals
+    fn task_vals_refs(&mut self, f: FuncId, vals: Vec<crate::cont::AV>, outs: &[(LV, VarId)], crefs: &[(LV, VarId)]) -> R<Flow> {
         let func = self.env.func(f).clone();
         if trace_calls() {
             eprintln!("call {} (void) at {}", func.name, self.env.time());
         }
+        let states = self.ref_states(&func, outs, crefs)?;
+        let prev = self.ref_own(&func);
         let saved = if func.automatic { Some(self.save_frame(&func)) } else { None };
         if func.automatic {
             for l in func.locals.iter().chain(func.args.iter().filter(|a| a.0 == "output").map(|a| &a.1)) {
                 self.init_local(*l);
             }
         }
+        let bound = self.ref_bind(states);
         let mut vals = vals.into_iter();
         for (dir, v) in &func.args {
             if *dir != "output" {
                 if let Some(x) = vals.next() {
-                    self.put_arg(*v, x)?;
+                    if !bound.contains(v) {
+                        self.put_arg(*v, x)?;
+                    }
                 }
             }
         }
@@ -1757,16 +1887,25 @@ impl<'a, E: Env> Ev<'a, E> {
         let fl = self.exec(&func.body);
         self.env.heap().gc.temps.truncate(mark);
         self.env.heap().gc.pins.truncate(pins);
-        let fl = fl?;
+        let fl = fl;
         let mut outv = Vec::new();
         for (_, fv) in outs {
-            outv.push(self.read_formal(*fv));
+            if !bound.contains(fv) {
+                outv.push(self.read_formal(*fv));
+            }
         }
+        if let Err(e) = fl {
+            self.ref_leave(&func, prev);
+            return Err(e);
+        }
+        let fl = fl?;
+        self.ref_unbind(&func);
         if let Some(saved) = saved {
             self.env.frame_end(f);
             self.restore_frame(saved);
         }
-        for ((lv, fv), v) in outs.iter().zip(outv) {
+        self.ref_leave(&func, prev);
+        for ((lv, fv), v) in outs.iter().filter(|o| !bound.contains(&o.1)).zip(outv) {
             self.assign_formal(lv, *fv, v)?;
         }
         Ok(if fl == Flow::Finish { Flow::Finish } else { Flow::Normal })

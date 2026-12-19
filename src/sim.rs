@@ -554,6 +554,9 @@ struct Call {
     /// this activation (recursion), or None when the thread did not own them
     saved: Option<Vec<(VarId, Cell)>>,
     frame: Vec<VarId>,
+    /// reference formals of the task and their bindings (None: copied in
+    /// and out)
+    refs: Vec<(VarId, Option<eval::RefState>)>,
 }
 
 struct Thread {
@@ -716,6 +719,11 @@ struct Monitor {
 pub struct Kernel {
     pub d: Rc<Design>,
     meta: Vec<VarMeta>,
+    /// reference formals bound to an actual: the variable and element
+    /// offset they alias (their storage, `meta`, is the actual's)
+    ref_tgt: HashMap<VarId, (VarId, usize)>,
+    /// the own storage of the reference formals that were ever bound
+    ref_orig: HashMap<VarId, [usize; 4]>,
     pub slab: Vec<u64>,
     code: Rc<Vec<Op>>,
     /// the code of the threads of pending event-controlled non-blocking
@@ -964,6 +972,8 @@ impl Kernel {
         let nprocs = d.procs.len();
         let mut k = Kernel {
             meta,
+            ref_tgt: HashMap::new(),
+            ref_orig: HashMap::new(),
             slab,
             code: Rc::new(code),
             ev_nba_pc,
@@ -2258,10 +2268,17 @@ impl Kernel {
         if has_autos {
             self.swap_in(tid);
         }
+        if self.threads[tid as usize].calls.iter().any(|c| !c.refs.is_empty()) {
+            self.ref_apply(tid);
+        }
         self.running = true;
         self.defer_flush(1 << 63 | (self.threads[tid as usize].gen as u64) << 32 | tid as u64);
         let r = self.run_thread_inner(tid);
         self.running = false;
+        // the bindings of reference formals hold only while the thread runs
+        if !self.ref_tgt.is_empty() {
+            self.ref_reset();
+        }
         // a finished thread still writes back: its cells may be shared with others
         if !self.threads[tid as usize].autos.is_empty() {
             self.swap_out(tid);
@@ -2618,6 +2635,33 @@ impl Kernel {
                             vals
                         }
                     };
+                    // reference formals: aliases of their actuals (IEEE
+                    // 1800-2017 13.5.2); the frame below uses their own storage
+                    let mut refs = Vec::new();
+                    if !self.d.funcs[*f as usize].refs.is_empty() {
+                        let frefs = self.d.funcs[*f as usize].refs.clone();
+                        let crefs = Ev::new(self).const_refs(*f, &ins[..]);
+                        for (lv, fv) in outs.iter().chain(crefs.iter()) {
+                            if !frefs.contains(fv) {
+                                continue;
+                            }
+                            let mut st = None;
+                            if matches!(lv, LV::Var(_) | LV::Elem(..)) {
+                                let mut ts = Vec::new();
+                                Ev::new(self).resolve(lv, &mut ts)?;
+                                if ts.len() == 1 {
+                                    if let Some(prev) = self.ref_set(*fv, Some((&ts[0], matches!(lv, LV::Var(_))))) {
+                                        st = self.ref_state(*fv);
+                                        self.ref_restore(*fv, prev);
+                                    }
+                                }
+                            }
+                            refs.push((*fv, st));
+                        }
+                        for &rf in &frefs {
+                            self.ref_set(rf, None);
+                        }
+                    }
                     // automatic task: a fresh frame owned by this thread
                     let mut frame = Vec::new();
                     let mut saved = None;
@@ -2630,6 +2674,7 @@ impl Kernel {
                             // a static task: only its automatic block variables
                             func.autos.clone()
                         };
+                        frame.retain(|v| !refs.iter().any(|(f, st)| f == v && st.is_some()));
                         let mut old = Vec::new();
                         for &v in &frame {
                             let c = self.new_cell(v);
@@ -2656,16 +2701,23 @@ impl Kernel {
                             saved = Some(old);
                         }
                     }
+                    for (rf, st) in &refs {
+                        if let Some(st) = st {
+                            self.ref_restore(*rf, *st);
+                        }
+                    }
                     let mut vals = vals.into_iter();
                     for (dir, v) in args {
                         if dir != "output" {
                             if let Some(x) = vals.next() {
-                                Ev::new(self).put_arg(v, x)?;
+                                if !refs.iter().any(|(f, st)| *f == v && st.is_some()) {
+                                    Ev::new(self).put_arg(v, x)?;
+                                }
                             }
                         }
                     }
                     let cdepth = self.threads[tid as usize].counters.len();
-                    self.threads[tid as usize].calls.push(Call { ret: pc + 1, cdepth, outs: outs.clone(), saved, frame });
+                    self.threads[tid as usize].calls.push(Call { ret: pc + 1, cdepth, outs: outs.clone(), saved, frame, refs });
                     pc = *entry;
                 }
                 Op::Ret => {
@@ -2686,11 +2738,19 @@ impl Kernel {
                     let call = self.threads[tid as usize].calls.pop().ok_or("return outside a task")?;
                     // repeat counters left by a `return` from inside a repeat loop
                     self.threads[tid as usize].counters.truncate(call.cdepth);
+                    let bound = |fv: &VarId| call.refs.iter().any(|(f, st)| f == fv && st.is_some());
                     let mut outv = Vec::with_capacity(call.outs.len());
                     if copy_outs {
                         for (_, fv) in call.outs.iter() {
-                            outv.push(Ev::new(self).read_formal(*fv));
+                            if !bound(fv) {
+                                outv.push(Ev::new(self).read_formal(*fv));
+                            }
                         }
+                    }
+                    // the reference formals get back their own storage (the
+                    // caller's frame is restored next)
+                    for (f, _) in &call.refs {
+                        self.ref_set(*f, None);
                     }
                     // leave the frame: restore the caller's cells (recursion) or give the variables up
                     let old = call.saved.unwrap_or_default();
@@ -2720,7 +2780,10 @@ impl Kernel {
                             _ => {}
                         }
                     }
-                    for ((lv, fv), x) in call.outs.iter().zip(outv) {
+                    if !call.refs.is_empty() {
+                        self.ref_apply(tid);
+                    }
+                    for ((lv, fv), x) in call.outs.iter().filter(|o| !bound(&o.1)).zip(outv) {
                         Ev::new(self).assign_formal(lv, *fv, x)?;
                     }
                     Ok(call.ret)
@@ -3511,6 +3574,7 @@ pub(crate) fn is_negedge(o: (bool, bool), n: (bool, bool)) -> bool {
 impl Kernel {
     #[inline]
     fn put_raw(&mut self, v: VarId, off: usize, x: V) {
+        let (v, off) = if self.ref_tgt.is_empty() { (v, off) } else { self.ref_alias(v, off) };
         let m = &self.meta[v as usize];
         if off >= m.elems {
             return;
@@ -3546,6 +3610,52 @@ impl Kernel {
                     self.notify(v, off, ((oa0 & 1) != 0, (ob0 & 1) != 0), ((a0 & 1) != 0, (b0 & 1) != 0));
                 }
             }
+        }
+    }
+
+    /// the variable and element a write to `v` goes to (`v` may be a
+    /// reference formal bound to an actual)
+    fn ref_alias(&self, v: VarId, off: usize) -> (VarId, usize) {
+        match self.ref_tgt.get(&v) {
+            Some(&(a, o)) => (a, o + off),
+            None => (v, off),
+        }
+    }
+
+    fn meta_of(&self, v: VarId) -> [usize; 4] {
+        let m = &self.meta[v as usize];
+        [m.base, m.nw, m.stride, m.elems]
+    }
+
+    fn set_meta(&mut self, v: VarId, m: [usize; 4]) {
+        self.meta[v as usize] = VarMeta { base: m[0], nw: m[1], stride: m[2], elems: m[3] };
+    }
+
+    /// the bindings of the reference formals of the calls of thread `tid`
+    /// (applied while it runs)
+    fn ref_apply(&mut self, tid: ThreadId) {
+        let calls = &self.threads[tid as usize].calls;
+        let mut todo = Vec::new();
+        for c in calls {
+            for (f, b) in &c.refs {
+                todo.push((*f, *b));
+            }
+        }
+        for (f, b) in todo {
+            match b {
+                Some(s) => self.ref_restore(f, s),
+                None => {
+                    self.ref_set(f, None);
+                }
+            }
+        }
+    }
+
+    /// every reference formal gets back its own storage
+    fn ref_reset(&mut self) {
+        let bound: Vec<VarId> = self.ref_tgt.keys().copied().collect();
+        for f in bound {
+            self.ref_set(f, None);
         }
     }
 
@@ -3779,6 +3889,64 @@ struct ForceState {
 }
 
 impl Env for Kernel {
+    fn ref_set(&mut self, f: VarId, t: Option<(&Target, bool)>) -> Option<eval::RefState> {
+        let prev = (self.meta_of(f), self.ref_tgt.get(&f).copied());
+        let orig = *self.ref_orig.entry(f).or_insert(prev.0);
+        match t {
+            None => {
+                self.set_meta(f, orig);
+                self.ref_tgt.remove(&f);
+            }
+            Some((t, whole)) => {
+                if !t.valid || !t.full || t.lo != 0 || t.cel.is_some() {
+                    return None;
+                }
+                let (fv, av) = (&self.d.vars[f as usize], &self.d.vars[t.var as usize]);
+                if fv.w != av.w || fv.kind != av.kind || self.forced[t.var as usize] {
+                    return None;
+                }
+                if let Some(&(a, _)) = self.ref_tgt.get(&t.var) {
+                    // the actual is itself a bound reference formal
+                    if self.forced[a as usize] {
+                        return None;
+                    }
+                }
+                let am = self.meta_of(t.var);
+                let new = if whole {
+                    if fv.elems() != av.elems() || t.off != 0 {
+                        return None;
+                    }
+                    am
+                } else {
+                    if fv.is_array() || t.off >= am[3] {
+                        return None;
+                    }
+                    [am[0] + t.off * am[2], am[1], am[2], 1]
+                };
+                if new[1] != orig[1] {
+                    return None;
+                }
+                let off = if whole { 0 } else { t.off };
+                let tgt = match self.ref_tgt.get(&t.var) {
+                    Some(&(a, o)) => (a, o + off),
+                    None => (t.var, off),
+                };
+                self.set_meta(f, new);
+                self.ref_tgt.insert(f, tgt);
+            }
+        }
+        Some(prev)
+    }
+    fn ref_state(&self, f: VarId) -> Option<eval::RefState> {
+        Some((self.meta_of(f), self.ref_tgt.get(&f).copied()))
+    }
+    fn ref_restore(&mut self, f: VarId, s: eval::RefState) {
+        self.set_meta(f, s.0);
+        match s.1 {
+            Some(t) => self.ref_tgt.insert(f, t),
+            None => self.ref_tgt.remove(&f),
+        };
+    }
     fn nba_ev(&mut self, targets: Vec<(Target, V)>, terms: &[EvTerm], count: u64) -> Result<(), String> {
         self.nba_ev_start(targets, terms, count)
     }
@@ -3804,6 +3972,7 @@ impl Env for Kernel {
     }
     #[inline]
     fn put(&mut self, v: VarId, off: usize, x: V) {
+        let (v, off) = if self.ref_tgt.is_empty() { (v, off) } else { self.ref_alias(v, off) };
         if self.forced[v as usize] {
             return self.put_forced(v, x);
         }

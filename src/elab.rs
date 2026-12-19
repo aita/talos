@@ -2752,7 +2752,7 @@ impl Elab {
             Some(c) => format!("{}::{}", self.classes[c as usize].name, def.name),
             None => def.name.clone(),
         };
-        self.d.funcs.push(Func { name: fname, ret: None, args: vec![], locals: vec![], body: Stmt::Null, is_task: def.is_task, automatic: def.automatic, autos: vec![] });
+        self.d.funcs.push(Func { name: fname, ret: None, args: vec![], locals: vec![], body: Stmt::Null, is_task: def.is_task, automatic: def.automatic, autos: vec![], refs: vec![] });
         fe.borrow_mut().id = Some(id);
         if mcls.is_none() && self.dpi.import_of(&def).is_none() {
             self.d.func_scopes.push((fsc.borrow().path.clone(), id));
@@ -2798,6 +2798,9 @@ impl Elab {
             if a.refk == 2 {
                 // a `const ref` argument is read only (IEEE 1800-2017 13.5.2)
                 self.const_vars.insert(v);
+            }
+            if a.refk > 0 && def.automatic {
+                self.d.funcs[id as usize].refs.push(v);
             }
             self.declare(&fsc, &a.name, Sym::Var(v), def.loc)?;
             args.push((a.dir, v));
