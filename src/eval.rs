@@ -996,13 +996,10 @@ impl<'a, E: Env> Ev<'a, E> {
             }
             "$onehot" | "$onehot0" => {
                 let a = arg(0)?;
-                let x = self.eval(a)?;
-                if x.has_xz() {
-                    V::bool1(false)
-                } else {
-                    let c = val::popcount(a.w, &x);
-                    V::bool1(if name == "$onehot" { c == 1 } else { c <= 1 })
-                }
+                // $countbits(e, '1) == 1 / <= 1 (IEEE 1800-2017 20.9): x and z
+                // bits are not ones
+                let c = val::popcount(a.w, &self.eval(a)?);
+                V::bool1(if name == "$onehot" { c == 1 } else { c <= 1 })
             }
             "$isunknown" => V::bool1(self.eval(arg(0)?)?.has_xz()),
             "$clog2" => {

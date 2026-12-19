@@ -1865,13 +1865,12 @@ impl<'a, 'b> Cg<'a, 'b> {
                     P::known(self.fit(p, 64, w, false))
                 }
                 "$onehot" | "$onehot0" => {
+                    // count the bits that are 1 (not x or z), as $countbits(e, '1)
                     let x = self.e(&args[0]);
-                    let p = self.b.ins().popcnt(x.a);
+                    let k = self.andn_o(x.a, x.b);
+                    let p = self.b.ins().popcnt(k);
                     let cc = if n == "$onehot" { IntCC::Equal } else { IntCC::UnsignedLessThanOrEqual };
-                    let mut t = self.b.ins().icmp_imm_s(cc, p, 1);
-                    if let Some(f) = self.xf(x, args[0].w) {
-                        t = self.b.ins().band_not(t, f);
-                    }
+                    let t = self.b.ins().icmp_imm_s(cc, p, 1);
                     P::known(self.b2i(t))
                 }
                 "$clog2" => {
