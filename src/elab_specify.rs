@@ -136,7 +136,8 @@ impl Elab {
                         Some(Sym::Var(v)) => v,
                         _ => return err(p.loc, format!("module path destination {} is not a port of {}", name, m.name)),
                     };
-                    let pd = PathDesc { srcs: srcs.clone(), edge, cond: cond.clone(), ifnone: p.ifnone, delays };
+                    let cond_key = p.cond.as_ref().and_then(crate::specify::cond_key);
+                    let pd = PathDesc { srcs: srcs.clone(), edge, cond: cond.clone(), cond_key, ifnone: p.ifnone, delays };
                     match outs.iter_mut().find(|o| o.0 == v) {
                         Some(o) => o.2.push(pd),
                         None => outs.push((v, name, vec![pd])),

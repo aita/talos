@@ -86,8 +86,155 @@ pub struct PathDesc {
     pub srcs: Vec<(Expr, String)>,
     pub edge: Edge,
     pub cond: Option<Expr>,
+    /// canonical text of the condition, to match SDF COND entries
+    pub cond_key: Option<String>,
     pub ifnone: bool,
     pub delays: Delays6,
+}
+
+/// canonical form of a literal: its value in binary without leading zeros
+fn num_key(n: &crate::ast::Num) -> String {
+    let w = n.width.max(1) as u64;
+    let mut s = String::new();
+    for i in (0..w).rev() {
+        let (a, b) = (n.a.bit(i), n.b.bit(i));
+        s.push(match (a, b) {
+            (false, false) => '0',
+            (true, false) => '1',
+            (true, true) => 'x',
+            (false, true) => 'z',
+        });
+    }
+    let t = s.trim_start_matches('0');
+    format!("#{}", if t.is_empty() { "0" } else { t })
+}
+
+/// Canonical text of a module path condition (fully parenthesized, literals
+/// by value, so that `F == 1'h0` and the SDF `F == 1'b0` agree); None for
+/// expressions an SDF condition cannot name.
+pub fn cond_key(e: &crate::ast::Expr) -> Option<String> {
+    use crate::ast::ExprKind as K;
+    Some(match &e.k {
+        K::Id(n) => n.trim_start_matches('\\').trim_end().to_string(),
+        K::Num(n) => num_key(n),
+        K::Index(a, i) => format!("{}[{}]", cond_key(a)?, cond_key(i)?),
+        K::Unop(op, a) => format!("({}{})", op, cond_key(a)?),
+        K::Binop(op, a, b) => format!("({}{}{})", cond_key(a)?, op, cond_key(b)?),
+        _ => return None,
+    })
+}
+
+/// Canonical text (as `cond_key`) of an SDF condition expression.
+pub fn sdf_cond_key(text: &str) -> Option<String> {
+    // tokens: identifiers (with escapes), literals, operators, parentheses
+    let b: Vec<char> = text.chars().collect();
+    let mut toks: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '(' || c == ')' || c == '[' || c == ']' {
+            toks.push(c.to_string());
+            i += 1;
+        } else if c.is_ascii_alphanumeric() || c == '_' || c == '\\' || c == '\'' || c == '$' {
+            let mut t = String::new();
+            while i < b.len() {
+                let c = b[i];
+                if c == '\\' && i + 1 < b.len() {
+                    t.push(b[i + 1]);
+                    i += 2;
+                } else if c.is_ascii_alphanumeric() || c == '_' || c == '\'' || c == '$' {
+                    t.push(c);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            toks.push(t);
+        } else {
+            let three: String = b[i..(i + 3).min(b.len())].iter().collect();
+            let two: String = b[i..(i + 2).min(b.len())].iter().collect();
+            let op = if three == "===" || three == "!==" {
+                three
+            } else if ["==", "!=", "&&", "||", "~&", "~|", "~^", "^~"].contains(&two.as_str()) {
+                two
+            } else {
+                c.to_string()
+            };
+            i += op.chars().count();
+            toks.push(op);
+        }
+    }
+    struct P {
+        t: Vec<String>,
+        i: usize,
+    }
+    fn prec(op: &str) -> Option<u8> {
+        Some(match op {
+            "||" => 1,
+            "&&" => 2,
+            "|" | "~|" => 3,
+            "^" | "~^" | "^~" => 4,
+            "&" | "~&" => 5,
+            "==" | "!=" | "===" | "!==" => 6,
+            _ => return None,
+        })
+    }
+    impl P {
+        fn primary(&mut self) -> Option<String> {
+            let t = self.t.get(self.i)?.clone();
+            self.i += 1;
+            match t.as_str() {
+                "(" => {
+                    let e = self.bin(0)?;
+                    if self.t.get(self.i).map(|s| s.as_str()) != Some(")") {
+                        return None;
+                    }
+                    self.i += 1;
+                    Some(e)
+                }
+                "!" | "~" | "&" | "|" | "^" | "~&" | "~|" | "~^" => Some(format!("({}{})", t, self.primary()?)),
+                _ => {
+                    let c = t.chars().next()?;
+                    let mut k = if c.is_ascii_digit() || c == '\'' {
+                        num_key(&crate::parser::parse_number(crate::ast::Loc::default(), &t).ok()?)
+                    } else {
+                        t
+                    };
+                    if self.t.get(self.i).map(|s| s.as_str()) == Some("[") {
+                        self.i += 1;
+                        let ix = self.bin(0)?;
+                        if self.t.get(self.i).map(|s| s.as_str()) != Some("]") {
+                            return None;
+                        }
+                        self.i += 1;
+                        k = format!("{}[{}]", k, ix);
+                    }
+                    Some(k)
+                }
+            }
+        }
+        fn bin(&mut self, min: u8) -> Option<String> {
+            let mut lhs = self.primary()?;
+            while let Some(op) = self.t.get(self.i).cloned() {
+                let p = match prec(&op) {
+                    Some(p) if p > min => p,
+                    _ => break,
+                };
+                self.i += 1;
+                let rhs = self.bin(p)?;
+                lhs = format!("({}{}{})", lhs, op, rhs);
+            }
+            Some(lhs)
+        }
+    }
+    let mut p = P { t: toks, i: 0 };
+    let k = p.bin(0)?;
+    if p.i != p.t.len() {
+        return None;
+    }
+    Some(k)
 }
 
 /// a module output with path delays
@@ -827,6 +974,34 @@ mod sdf {
         }
     }
 
+    /// which paths an IOPATH entry annotates
+    enum PathSel {
+        Any,
+        /// COND: the paths with this condition (canonical text)
+        Cond(String),
+        /// CONDELSE: the ifnone paths
+        Else,
+    }
+
+    /// the text of an S-expression (an SDF condition)
+    fn text_of(s: &S) -> String {
+        match s {
+            S::Atom(a) => a.clone(),
+            S::List(l) => format!("({})", l.iter().map(text_of).collect::<Vec<_>>().join(" ")),
+        }
+    }
+
+    /// `expand` with absent values
+    fn expand_opt(d: &[Option<u64>]) -> [Option<u64>; 6] {
+        match d.len() {
+            0 => [None; 6],
+            1 => [d[0]; 6],
+            2 => [d[0], d[1], d[0], d[0], d[1], d[1]],
+            3 => [d[0], d[1], d[2], d[0], d[2], d[1]],
+            _ => [d[0], d[1], d[2], d[3], d[4], d[5]],
+        }
+    }
+
     /// an rvalue `(v)`, `(min:typ:max)` or `()`: the typical value
     fn rvalue(s: &S) -> Option<f64> {
         let l = match s {
@@ -934,7 +1109,34 @@ mod sdf {
                         for ab in items(spec) {
                             // ABSOLUTE replaces, INCREMENT adds
                             let incr = head(ab).as_deref() == Some("INCREMENT");
-                            for io in items(ab).iter().filter(|x| head(x).as_deref() == Some("IOPATH")) {
+                            // IOPATH, COND [label] expr IOPATH, CONDELSE IOPATH
+                            for ent in items(ab) {
+                                let (io, sel) = match head(ent).as_deref() {
+                                    Some("IOPATH") => (ent, PathSel::Any),
+                                    Some("COND") => {
+                                        let a = items(ent);
+                                        let io = match a.last() {
+                                            Some(x) if head(x).as_deref() == Some("IOPATH") => x,
+                                            _ => continue,
+                                        };
+                                        let mut parts = &a[..a.len() - 1];
+                                        if let Some(S::Atom(q)) = parts.first() {
+                                            if q.starts_with('"') {
+                                                parts = &parts[1..];
+                                            }
+                                        }
+                                        let text: Vec<String> = parts.iter().map(text_of).collect();
+                                        match sdf_cond_key(&text.join(" ")) {
+                                            Some(key) => (io, PathSel::Cond(key)),
+                                            None => continue,
+                                        }
+                                    }
+                                    Some("CONDELSE") => match items(ent).last() {
+                                        Some(x) if head(x).as_deref() == Some("IOPATH") => (x, PathSel::Else),
+                                        _ => continue,
+                                    },
+                                    _ => continue,
+                                };
                                 let a = items(io);
                                 if a.len() < 3 {
                                     continue;
@@ -947,8 +1149,9 @@ mod sdf {
                                     Some(x) => x.split('[').next().unwrap().to_string(),
                                     None => continue,
                                 };
-                                let vals: Vec<u64> = a[2..].iter().map(|v| rvalue(v).map(ticks).unwrap_or(0)).collect();
-                                let nd = expand(&vals);
+                                // an empty value `()` leaves that transition's delay as it is
+                                let vals: Vec<Option<u64>> = a[2..].iter().map(|v| rvalue(v).map(ticks)).collect();
+                                let nd = expand_opt(&vals);
                                 for (oi, po) in d.specify.outs.iter().enumerate() {
                                     if po.name != dst || !matches(&po.inst, &po.cell) {
                                         continue;
@@ -958,11 +1161,18 @@ mod sdf {
                                             None => true,
                                             Some(m) => (m == crate::ast::TC_POS && p.edge == Edge::Pos) || (m == crate::ast::TC_NEG && p.edge == Edge::Neg) || m == crate::ast::TC_ANY,
                                         };
-                                        if edge_ok && p.srcs.iter().any(|s| s.1 == src) {
+                                        let sel_ok = match &sel {
+                                            PathSel::Any => true,
+                                            PathSel::Cond(key) => p.cond_key.as_ref() == Some(key),
+                                            PathSel::Else => p.ifnone,
+                                        };
+                                        if sel_ok && edge_ok && p.srcs.iter().any(|s| s.1 == src) {
                                             let rt = k.specify.as_mut().unwrap();
                                             let cur = &mut rt.outs[oi].delays[pi];
                                             for t in 0..6 {
-                                                cur[t] = if incr { cur[t] + nd[t] } else { nd[t] };
+                                                if let Some(v) = nd[t] {
+                                                    cur[t] = if incr { cur[t] + v } else { v };
+                                                }
                                             }
                                         }
                                     }

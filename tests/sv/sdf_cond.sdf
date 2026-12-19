@@ -1,0 +1,11 @@
+(DELAYFILE
+ (SDFVERSION "3.0") (DESIGN "top") (DIVIDER /) (TIMESCALE 1ps)
+ (CELL (CELLTYPE "ccell") (INSTANCE u0)
+  (DELAY (ABSOLUTE
+   (COND "enabled" (E == 1'b1) (IOPATH A Z (3) (5)))
+   (COND !E && F (IOPATH A Z (7) ()))
+   (CONDELSE (IOPATH A Z (13) (17))))))
+ (CELL (CELLTYPE "ccell") (INSTANCE u1)
+  (DELAY (ABSOLUTE
+   (COND E==1'h1 (IOPATH A Z (21) (23))))))
+)
