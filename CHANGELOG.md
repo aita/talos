@@ -285,7 +285,7 @@ All notable changes to Talos are documented here. The format follows
   assignment whose source does not change is no longer overwritten at the
   next clock edge (the internal FIFO port of verilog-axi `axi_vfifo`).
 
-## [0.1.0] - 2026-12-17
+## [0.1.0] - 2026-12-19
 
 First release. Platform: Linux x86_64.
 
