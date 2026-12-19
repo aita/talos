@@ -61,6 +61,9 @@ with a `note:`).
   `chandle` is always treated as a type name.
 - **Timing**: specify blocks, timing checks and `$sdf_annotate` are only
   active with `--specify`.
+- **`` `__LINE__ `` in a multi-line macro call**: the standard does not say
+  which line it is; Talos reports the line of the closing parenthesis, as
+  iverilog and Verilator do.
 
 ## UVM
 

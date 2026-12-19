@@ -3937,6 +3937,34 @@ impl Elab {
                                 let tm = self.timing(sc, tm)?;
                                 set_nba_timing(&mut s, &tm);
                             }
+                            if let (false, Some(tm)) = (*nb, delay) {
+                                // `a = #d b` of a whole array: b is evaluated now into a
+                                // temporary array, which is assigned to a after the delay
+                                let tm = self.timing(sc, tm)?;
+                                let t = self.var_ty[v as usize].clone();
+                                let udims = self.d.vars[v as usize].udims.clone();
+                                self.tmp_count += 1;
+                                let tmp = self.make_var(sc, &format!("$atmp{}", self.tmp_count), &t, udims.clone(), false, l);
+                                retarget_elems(&mut s, v, tmp);
+                                let mut copy = Vec::new();
+                                for ix in all_indices(&udims) {
+                                    let ixe: Vec<Expr> = ix.iter().map(|i| Expr::int32(*i)).collect();
+                                    let (mut e, _) = self.var_expr(tmp);
+                                    e.k = EK::Elem(tmp, ixe.clone());
+                                    copy.push(Stmt::Assign(LV::Elem(v, ixe), e));
+                                }
+                                let copy = Stmt::Block(None, copy);
+                                let tail = match tm {
+                                    Timing::Repeat(n, terms) => vec![
+                                        Stmt::Repeat(n, Box::new(Stmt::Timed(Timing::Event(terms), Box::new(Stmt::Null)))),
+                                        copy,
+                                    ],
+                                    tm => vec![Stmt::Timed(tm, Box::new(copy))],
+                                };
+                                let mut all = vec![s];
+                                all.extend(tail);
+                                return Ok(Stmt::Line(l, Box::new(Stmt::Block(None, all))));
+                            }
                             return Ok(Stmt::Line(l, Box::new(s)));
                         }
                     }
@@ -7272,6 +7300,16 @@ fn mk_slice(be: Expr, ie: Expr, mul: i64, c: i64, w: u32, s: bool) -> Expr {
         }
     }
     Expr::new(EK::Slice { base: Box::new(be), idx: Some(Box::new(ie)), mul, c }, w, s)
+}
+
+/// redirect the element writes of the whole-array assignment `s` from `from` to `to`
+fn retarget_elems(s: &mut Stmt, from: VarId, to: VarId) {
+    match s {
+        Stmt::Assign(LV::Elem(v, _), _) if *v == from => *v = to,
+        Stmt::Block(_, l) => l.iter_mut().for_each(|x| retarget_elems(x, from, to)),
+        Stmt::Line(_, b) => retarget_elems(b, from, to),
+        _ => {}
+    }
 }
 
 /// give the nonblocking assignments of `s` (a whole-array assignment) the

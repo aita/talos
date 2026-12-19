@@ -3306,10 +3306,15 @@ impl Kernel {
                 // closing a file cancels its $fmonitor and $fstrobe tasks
                 self.fmonitors.retain(|(f, _)| !fd_closes(*f, fd));
                 self.strobe_q.retain(|(.., f)| f.map_or(true, |f| !fd_closes(f, fd)));
-                if let Some(mut f) = self.files.remove(&fd) {
-                    let _ = f.flush();
+                if fd & 0x8000_0000 != 0 {
+                    if let Some(mut f) = self.files.remove(&fd) {
+                        let _ = f.flush();
+                    }
+                    self.read_files.remove(&fd);
+                } else {
+                    // a multichannel descriptor closes every channel whose bit is set (21.3.1)
+                    self.mcd_close(fd);
                 }
-                self.read_files.remove(&fd);
             }
             "$fflush" => {
                 let _ = self.out.flush();

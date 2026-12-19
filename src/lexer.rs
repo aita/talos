@@ -251,7 +251,7 @@ impl Lexer {
     pub fn lex_source(&mut self, name: &str, src: &str, dir: Option<PathBuf>) -> Result<(), LexError> {
         let fid = self.files.len() as u16;
         self.files.push(name.to_string());
-        let mut st = Scan { src: src.as_bytes().to_vec(), i: 0, line: 1, fid, dir, cond: Vec::new(), fixed_line: None };
+        let mut st = Scan { src: src.as_bytes().to_vec(), i: 0, line: 1, fid, dir, cond: Vec::new(), fixed_line: None, end_line: None };
         self.scan(&mut st)?;
         if !st.cond.is_empty() {
             return Err(LexError { file: name.to_string(), line: st.line, msg: "unterminated `ifdef".into() });
@@ -861,7 +861,7 @@ impl Lexer {
                 }
             }
             "__LINE__" => {
-                let l = st.fixed_line.unwrap_or(st.line).to_string();
+                let l = st.end_line.or(st.fixed_line).unwrap_or(st.line).to_string();
                 self.push(st, Tok::Num(l));
             }
             "__FILE__" => {
@@ -959,6 +959,9 @@ impl Lexer {
                 // lex the expansion in place (same line)
                 // tokens of the expansion get the line of the macro use
                 let line = use_line;
+                // `__LINE__ in the expansion of a call spanning several lines is the
+                // line of its closing parenthesis (as iverilog and Verilator do)
+                let end_line = st.end_line.unwrap_or(0).max(st.line);
                 let mut sub = Scan {
                     src: body.into_bytes(),
                     i: 0,
@@ -967,6 +970,7 @@ impl Lexer {
                     dir: st.dir.clone(),
                     cond: Vec::new(),
                     fixed_line: Some(line),
+                    end_line: Some(end_line),
                 };
                 self.scan(&mut sub)?;
             }
@@ -995,6 +999,8 @@ struct Scan {
     cond: Vec<Cond>,
     /// inside a macro expansion: the line of the macro use
     fixed_line: Option<u32>,
+    /// inside a macro expansion: the last line of the macro call (`__LINE__)
+    end_line: Option<u32>,
 }
 
 impl Scan {
