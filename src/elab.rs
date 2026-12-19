@@ -36,6 +36,10 @@ mod elab_port;
 mod elab_order;
 #[path = "elab_aparam.rs"]
 mod elab_aparam;
+#[path = "elab_sevtask.rs"]
+mod elab_sevtask;
+#[path = "elab_bind.rs"]
+mod elab_bind;
 #[path = "elab_class.rs"]
 mod elab_class;
 #[path = "elab_dpi.rs"]
@@ -689,6 +693,10 @@ pub struct Elab {
     /// ANSI ports whose type names a later declaration of the body
     /// (declared after the body's parameters; relaxed declaration order)
     late_header_ports: Vec<ast::Port>,
+    /// bind directives (23.11): instances added to every instance of a
+    /// module, and to the scope of an instance path (see elab_bind)
+    bind_mods: HashMap<String, Vec<ast::Inst>>,
+    bind_paths: HashMap<String, Vec<ast::Inst>>,
     /// switch primitives other than plain `tran` between whole nets:
     /// kind, terminals (net, lsb, width), control
     switches: Vec<(crate::switch::SwKind, (VarId, u32), (VarId, u32), u32, Option<Expr>)>,
@@ -932,6 +940,8 @@ impl Elab {
             in_fork: 0,
             relaxed_order: false,
             late_header_ports: Vec::new(),
+            bind_mods: HashMap::new(),
+            bind_paths: HashMap::new(),
             vif_used: HashMap::new(),
             packages: HashMap::new(),
             let_depth: 0,
@@ -6425,7 +6435,11 @@ impl Elab {
             self.cur_program = Some(self.d.n_programs);
             self.d.n_programs += 1;
         }
-        let r = self.specify_predeclare(sc, m).and_then(|_| self.elab_items(sc, &m.items, &dirs, &mut ov));
+        let path = sc.borrow().path.clone();
+        self.register_binds(Some(&path), &m.items);
+        let bound = self.bound_insts(&m.name, &path);
+        let items: std::borrow::Cow<[Item]> = if bound.is_empty() { (&m.items[..]).into() } else { m.items.iter().cloned().chain(bound).collect::<Vec<_>>().into() };
+        let r = self.specify_predeclare(sc, m).and_then(|_| self.elab_items(sc, &items, &dirs, &mut ov));
         self.cur_program = saved_prog;
         self.cover.unit = saved_unit;
         r?;
@@ -6945,6 +6959,7 @@ impl Elab {
                 }
                 Item::Ignored("forward class typedef" | "forward typedef", _) => {}
                 Item::Ignored(what, l) => self.d.notes.push(format!("line {}: {} ignored", l.line, what)),
+                Item::ElabTask(name, args, l) => self.elab_task(sc, name, args, *l)?,
                 Item::Covergroup(cg) => self.cover_body(sc, cg)?,
                 Item::Assertion(a) => match self.sva_assert(sc, a) {
                     // unsupported assertion features: skip the assertion with a note
@@ -7817,6 +7832,11 @@ impl Elab {
                         }
                     }
                     Item::GenBlock(b) => scan(&b.items, out),
+                    Item::Bind(_, _, l, _) => {
+                        for i in l {
+                            out.insert(i.mname.clone());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -7877,6 +7897,9 @@ impl Elab {
             self.path_scopes.insert(sc.borrow().path.clone(), sc.clone());
             scs.push(sc);
         }
+        for m in mods.iter().filter(|m| m.name == "$unit") {
+            self.register_binds(None, &m.items);
+        }
         // command-line parameter overrides act like defparams of the tops
         for (n, v) in std::mem::take(&mut self.cli_params) {
             let x = match cli_param_value(&v) {
@@ -7895,6 +7918,7 @@ impl Elab {
             let ports = self.elab_module(m, sc, &[], HashMap::new(), m.loc)?;
             let _ = ports;
         }
+        self.binds_done()?;
         for k in self.defparams.keys() {
             if !self.used_defparams.contains(k) {
                 self.d.notes.push(format!("defparam {} does not name a parameter", k));

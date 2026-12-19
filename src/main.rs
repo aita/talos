@@ -471,6 +471,9 @@ fn run(o: &Opts) -> Result<i32, String> {
             vpi::enable();
         }
     }
+    for m in &d.elab_msgs {
+        println!("{}", m);
+    }
     for n in &d.notes {
         eprintln!("note: {}", n);
     }

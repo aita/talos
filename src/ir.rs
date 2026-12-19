@@ -675,6 +675,9 @@ pub struct Design {
     /// extra hierarchical names of variables (ports bound to the connected variable)
     pub aliases: Vec<(String, VarId)>,
     pub notes: Vec<String>,
+    /// messages of elaboration `$warning` / `$info` tasks (20.11), printed
+    /// before the simulation starts
+    pub elab_msgs: Vec<String>,
     /// concurrent assertions and sampled-value functions
     pub sva: crate::sva::SvaDesign,
     /// global time precision (power of ten of a second): one simulation tick

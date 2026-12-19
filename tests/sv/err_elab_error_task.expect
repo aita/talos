@@ -1,0 +1,1 @@
+tests/sv/err_elab_error_task.sv:5: $error in top.u1.g_bad: W=1 must be at least 2

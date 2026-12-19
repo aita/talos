@@ -2756,6 +2756,48 @@ impl Parser {
                 Ok(out)
             }
             Tok::Kw("typedef") => Ok(vec![self.typedef()?]),
+            Tok::Id(_) if self.id_kw(0, "bind") => {
+                // bind directive (IEEE 1800-2017 23.11)
+                self.adv();
+                let target = self.bind_path()?;
+                let mut only = Vec::new();
+                if self.accept(":") {
+                    loop {
+                        only.push(self.bind_path()?);
+                        if !self.accept(",") {
+                            break;
+                        }
+                    }
+                }
+                let insts = match self.instance()? {
+                    Item::Inst(i) => vec![i],
+                    Item::GenBlock(b) => b.items.into_iter().filter_map(|i| if let Item::Inst(i) = i { Some(i) } else { None }).collect(),
+                    _ => return Err(ParseError { loc: l, msg: "bad bind instantiation".into() }),
+                };
+                Ok(vec![Item::Bind(target, only, insts, l)])
+            }
+            Tok::Sys(ref n) if matches!(n.as_str(), "$fatal" | "$error" | "$warning" | "$info") => {
+                // an elaboration severity task (IEEE 1800-2017 20.11)
+                let name = match n.as_str() {
+                    "$fatal" => "$fatal",
+                    "$error" => "$error",
+                    "$warning" => "$warning",
+                    _ => "$info",
+                };
+                self.adv();
+                let mut args = Vec::new();
+                if self.accept("(") && !self.accept(")") {
+                    loop {
+                        args.push(self.expr()?);
+                        if !self.accept(",") {
+                            break;
+                        }
+                    }
+                    self.expect(")")?;
+                }
+                self.expect(";")?;
+                Ok(vec![Item::ElabTask(name, args, l)])
+            }
             Tok::Kw("nettype") | Tok::Id(_) if self.at("nettype") || self.id_kw(0, "nettype") => {
                 // user-defined nettype (IEEE 1800-2017 6.6.7)
                 self.adv();
@@ -3176,6 +3218,29 @@ impl Parser {
         }
         self.expect(";")?;
         Ok(out)
+    }
+
+    /// a hierarchical instance path of a bind directive (`top.u_a[1].u_b`)
+    fn bind_path(&mut self) -> R<String> {
+        let mut p = self.ident()?;
+        loop {
+            if self.accept("[") {
+                let l = self.loc();
+                match self.tok().clone() {
+                    Tok::Num(n) => {
+                        self.adv();
+                        p.push_str(&format!("[{}]", n));
+                    }
+                    _ => return Err(ParseError { loc: l, msg: "a bind target index must be a number".into() }),
+                }
+                self.expect("]")?;
+            } else if self.accept(".") {
+                p.push('.');
+                p.push_str(&self.ident()?);
+            } else {
+                return Ok(p);
+            }
+        }
     }
 
     fn instance(&mut self) -> R<Item> {

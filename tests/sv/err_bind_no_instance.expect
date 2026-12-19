@@ -1,0 +1,1 @@
+tests/sv/err_bind_no_instance.sv:6: bind target top.u_missing is not an instance

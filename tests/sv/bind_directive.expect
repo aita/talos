@@ -1,0 +1,6 @@
+top.u_a.i_mon K=2 q=0 d=3
+top.u_b.i_mon K=2 q=0 d=4
+top.u_a.i_chk2 q=3
+top.u_b.i_chk q=4
+top.u_a.i_mon K=2 q=3 d=3
+top.u_b.i_mon K=2 q=4 d=4

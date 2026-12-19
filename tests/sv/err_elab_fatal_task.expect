@@ -1,0 +1,1 @@
+tests/sv/err_elab_fatal_task.sv:5: $fatal in top.genblk1: N is 0

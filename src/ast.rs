@@ -618,6 +618,13 @@ pub enum Item {
     DpiExport { c_name: String, name: String, is_task: bool, loc: Loc },
     /// `let` declaration (11.12)
     Let(std::rc::Rc<LetDecl>),
+    /// elaboration severity task (`$fatal` / `$error` / `$warning` /
+    /// `$info` as a module or generate item, 20.11): name, arguments
+    ElabTask(&'static str, Vec<Expr>, Loc),
+    /// `bind target [: instance, ...] instantiation;` (23.11): target (a
+    /// module name or an instance path), the instances of the target
+    /// module it is limited to, the instances to add
+    Bind(String, Vec<String>, Vec<Inst>, Loc),
 }
 
 // ------------------------------------------------------------------ specify blocks (IEEE 1800-2017 §30, §31)
