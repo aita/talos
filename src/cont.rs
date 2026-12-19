@@ -284,6 +284,21 @@ impl<'a, E: Env> Ev<'a, E> {
 
     /// assign a container value to an lvalue
     pub fn store_cont(&mut self, lv: &LV, o: Obj, ct: &CTy) -> R<()> {
+        // a fixed-size unpacked array (an output argument bound to one): element-wise
+        if let LV::Var(v) = lv {
+            let var = self.env.var(*v);
+            if var.is_array() && var.ct.is_none() && !ct.is_assoc() && ct.econt.is_none() {
+                let (n, w, ew) = (var.elems(), var.w, ct.ew);
+                if let Obj::Seq(q) = &o {
+                    for (k, x) in q.iter().take(n).enumerate() {
+                        let x = if w == ew || ct.ereal { x.clone() } else { val::ext(x, ew, w, ct.es) };
+                        self.env.put(*v, k, x);
+                    }
+                }
+                self.env.heap().release(o, ct);
+                return Ok(());
+            }
+        }
         match self.lv_slot(lv)? {
             Some(s) => self.slot_store(&s, o, ct),
             None => self.env.heap().release(o, ct),

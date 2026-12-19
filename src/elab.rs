@@ -30,6 +30,8 @@ mod elab_specify;
 mod elab_switch;
 #[path = "elab_class.rs"]
 mod elab_class;
+#[path = "elab_dpi.rs"]
+mod elab_dpi;
 use elab_class::prop_expr;
 
 #[derive(Debug)]
@@ -326,6 +328,8 @@ pub struct Elab {
     /// switch primitives other than plain `tran` between whole nets:
     /// kind, terminals (net, lsb, width), control
     switches: Vec<(crate::switch::SwKind, (VarId, u32), (VarId, u32), u32, Option<Expr>)>,
+    /// DPI imports and exports being elaborated
+    dpi: elab_dpi::DpiCtx,
 }
 
 fn bop_of(op: &str) -> Option<BOp> {
@@ -506,6 +510,7 @@ impl Elab {
             cur_program: None,
             specify: false,
             switches: Vec::new(),
+            dpi: Default::default(),
         }
     }
 
@@ -674,6 +679,12 @@ impl Elab {
                         self.fold(b, &un, dt.loc)?
                     }
                     Some(Sym::Type(t)) => t,
+                    // built-in types parsed as names: chandle (an opaque C
+                    // pointer) and shortreal (a real here, a float in DPI)
+                    None if pkg.is_none() && n == "chandle" => Rc::new(Ty::bits(64, false, true)),
+                    None if pkg.is_none() && n == "shortreal" => {
+                        Rc::new(Ty { w: 64, s: true, two: true, kind: VKind::Real, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: None })
+                    }
                     _ => return err(dt.loc, format!("unknown type {}", n)),
                 }
             }
@@ -1187,8 +1198,14 @@ impl Elab {
             Some(r) => r,
             None => return err(l, format!("void function {} used in an expression", func.name)),
         };
-        let a = self.bind_args(sc, &fe, &func, args, 0, l)?;
-        Ok(self.ret_expr(EK::Call(fid, a.0), ret))
+        let (mut ins, outs) = self.bind_args(sc, &fe, &func, args, 0, l)?;
+        // output / inout arguments: descriptors after the inputs (see Ev::call_av)
+        for (lv, fv) in outs {
+            let fe = self.var_expr(fv).0;
+            let (w, s) = (fe.w, fe.s);
+            ins.push(Expr::new(EK::AssignE(Box::new(lv), Box::new(fe), None), w, s));
+        }
+        Ok(self.ret_expr(EK::Call(fid, ins), ret))
     }
 
     /// a call expression typed by the function's return variable
@@ -1215,6 +1232,10 @@ impl Elab {
         let mut ins = Vec::new();
         let mut outs = Vec::new();
         for (k, (dir, v)) in func.args.iter().skip(skip).enumerate() {
+            if let Some(e) = self.dpi_range_arg(sc, &def, k, args)? {
+                ins.push(e);
+                continue;
+            }
             let a = args.get(k).cloned().flatten();
             let a = match a {
                 Some(a) => Some((a, sc.clone())),
@@ -1837,6 +1858,9 @@ impl Elab {
     }
 
     fn func_ir_inner(&mut self, def: &Rc<ast::Func>, fscope: &ScopeRef, fsc: &ScopeRef, id: FuncId, mcls: Option<u32>, mstatic: bool) -> R<()> {
+        if let Some(di) = self.dpi.import_of(def) {
+            return self.dpi_import_ir(&di, def, fscope, fsc, id);
+        }
         let (fscope, fsc) = (fscope.clone(), fsc.clone());
         // a method's first argument is the object handle `this`
         let mut args = Vec::new();
@@ -3217,6 +3241,7 @@ impl Elab {
                     let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(f.clone()), scope: sc.clone(), id: None, cls: None, is_static: false, slot: None, pure_: false }));
                     self.declare(sc, &f.name, Sym::Func(fe), f.loc)?;
                 }
+                Item::DpiImport(di) => self.dpi_import_decl(sc, di)?,
                 Item::PropDecl(pd) => self.sva_decl(sc, pd),
                 Item::Clocking { name, ev, default, loc } => self.sva_clocking(sc, name, ev, *default, *loc)?,
                 Item::DefaultDisable(e, _) => self.sva_default_disable(sc, e),
@@ -3331,6 +3356,12 @@ impl Elab {
                     r => r?,
                 },
                 _ => {}
+            }
+        }
+        // DPI exports: once the scope is complete
+        for it in items {
+            if let Item::DpiExport { c_name, name, is_task, loc } = it {
+                self.dpi_export(sc, c_name, name, *is_task, *loc)?;
             }
         }
         // register this scope for $dumpvars
@@ -3762,6 +3793,7 @@ impl Elab {
             }
         }
         self.resolve_nets();
+        self.dpi_finalize()?;
         self.finalize_classes()?;
         self.record_var_decls();
         self.d.top = tops.iter().map(|m| m.name.clone()).collect::<Vec<_>>().join(",");

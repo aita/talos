@@ -1,0 +1,18 @@
+0 quick 41
+C master 1 (top.m1) at 5: wrote 100 read 100
+C master 2 (top.m2) at 15: wrote 200 read 101
+C master 1 (top.m1) at 15: wrote 101 read 101
+C master 1 (top.m1) at 25: wrote 102 read 201
+25 top.m1: sum 402
+C master 2 (top.m2) at 25: wrote 201 read 201
+C master 2 (top.m2) at 35: wrote 202 read 202
+35 top.m2: sum 504
+C nest 3 at 100
+C nest 2 at 102
+C nest 1 at 104
+C nest 0 at 106
+106 nest done
+C nest 1 at 106
+107 fork quick 3
+C nest 0 at 108
+108 end

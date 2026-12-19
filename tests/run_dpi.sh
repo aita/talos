@@ -1,0 +1,56 @@
+#!/bin/bash
+# DPI-C tests: each tests/dpi/NAME.sv is run with NAME.c compiled into a
+# shared library (cc -shared -fPIC -Icontrib/dpi) and loaded with --sv-lib;
+# stdout must match NAME.expect. The prototypes written by --dpi-header must
+# compile with the C file (cc -include). Run with FLAGS="--jit" etc.
+#
+# With VERILATOR=1, every test whose first line does not say "talos-only" is
+# also built with Verilator (which defines VERILATOR: the 4-state parts are
+# left out) and its output compared with talos run with -DVERILATOR.
+# Verilator's "TOP." prefix on hierarchical names is removed before comparing.
+cd "$(dirname "$0")/.."
+TALOS=${TALOS:-./target/release/talos}
+case "$TALOS" in /*) ;; *) TALOS=$(pwd)/$TALOS ;; esac
+OUT=${OUT:-/tmp/talos-dpi}; mkdir -p "$OUT"
+CC=${CC:-cc}
+pass=0; fail=0; failed=()
+ok() { pass=$((pass+1)); }
+bad() { fail=$((fail+1)); failed+=("$1"); }
+for f in tests/dpi/*.sv; do
+  n=$(basename "$f" .sv)
+  if ! $CC -shared -fPIC -Icontrib/dpi -o "$OUT/$n.so" "tests/dpi/$n.c" 2> "$OUT/$n.cc.err"; then bad "$n (cc)"; continue; fi
+  # the generated prototypes agree with the C definitions
+  if $TALOS check --dpi-header "$OUT/${n}_dpi.h" "$f" > /dev/null 2>&1 \
+     && $CC -fsyntax-only -Icontrib/dpi -include "$OUT/${n}_dpi.h" "tests/dpi/$n.c" 2> "$OUT/$n.hdr.err"; then ok; else bad "$n (header)"; fi
+  (cd "$OUT" && timeout 20 $TALOS run $FLAGS "$OLDPWD/$f" --sv-lib "$OUT/$n.so" > "$OUT/$n.out" 2>&1)
+  if diff -q "tests/dpi/$n.expect" "$OUT/$n.out" > /dev/null; then ok; else bad "$n"; fi
+  if [ -n "$VERILATOR" ] && ! head -1 "$f" | grep -q talos-only; then
+    d="$OUT/vl_$n"; rm -rf "$d"; mkdir -p "$d"
+    (cd "$d" && verilator --binary -Wno-fatal -Wno-lint -Wno-style --top-module top "$OLDPWD/$f" "$OLDPWD/tests/dpi/$n.c" -o v > build.log 2>&1 \
+       && ./obj_dir/v 2>&1 | grep -v -E '^- .*Verilog \$finish' | sed 's/TOP\.//g' > vl.out)
+    (cd "$OUT" && timeout 20 $TALOS run $FLAGS -DVERILATOR "$OLDPWD/$f" --sv-lib "$OUT/$n.so" > "$d/talos.out" 2>&1)
+    if [ -s "$d/vl.out" ] && diff -q "$d/vl.out" "$d/talos.out" > /dev/null; then ok; else bad "$n (verilator)"; fi
+  fi
+done
+# errors: an import without a C function
+cat > "$OUT/missing.sv" <<'SV'
+module top;
+  import "DPI-C" function int no_such_c_function(input int a);
+  initial $display("%0d", no_such_c_function(1));
+endmodule
+SV
+(cd "$OUT" && timeout 20 $TALOS run $FLAGS missing.sv > missing.out 2>&1)
+if grep -q "no C function no_such_c_function" "$OUT/missing.out"; then ok; else bad "missing"; fi
+echo "DPI: $pass passed, $fail failed"
+for n in "${failed[@]}"; do
+  echo "--- $n"
+  b=${n%% *}
+  case $n in
+    *"(cc)") head -${DIFFN:-12} "$OUT/$b.cc.err" ;;
+    *"(header)") head -${DIFFN:-12} "$OUT/$b.hdr.err" ;;
+    *"(verilator)") diff "$OUT/vl_$b/vl.out" "$OUT/vl_$b/talos.out" | head -${DIFFN:-12}; tail -3 "$OUT/vl_$b/build.log" ;;
+    missing) cat "$OUT/missing.out" ;;
+    *) diff "tests/dpi/$b.expect" "$OUT/$b.out" | head -${DIFFN:-12} ;;
+  esac
+done
+[ $fail -eq 0 ]

@@ -2375,6 +2375,7 @@ impl Kernel {
             "$__sva_tick" | "$__sva_queue" | "$assertoff" | "$asserton" | "$assertkill" | "$assertcontrol" => return crate::sva::systask(self, name, args, scope),
             "$__cg_tick" | "$__cg_tick_site" | "$__cg_tick_obj" | "$__cg_opt" => return crate::cover::systask(self, name, args),
             "$__sp_tchk" | "$sdf_annotate" => return crate::specify::systask(self, name, args, scope),
+            "$__dpi" | "$__dpi_co_start" | "$__dpi_co_args" | "$__dpi_co_resume" => return crate::dpi::systask(self, name, args),
             "$display" | "$displayb" | "$displayh" | "$displayo" | "$write" | "$writeb" | "$writeh" | "$writeo" => {
                 let a = self.display_args(args);
                 let mut ev = Ev::new(self);
@@ -3366,6 +3367,7 @@ impl Env for Kernel {
                     }
                 })
             }
+            "$__dpi_co_req" => crate::dpi::co_req(self, args),
             _ => {
                 if self.vpi_on {
                     let a: Vec<SysArg> = args.iter().map(|e| SysArg::E(e.clone())).collect();

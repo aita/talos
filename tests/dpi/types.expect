@@ -1,0 +1,26 @@
+byte: 127 42
+ubyte: 44
+shortint: 24690 -12345 995
+int: -370368 -1515960422 124456
+int unsigned: 2147483653
+longint: 1048576007340032 -7000000049
+real: 9 3
+shortreal: 1.25 4 1.5
+bit: 1 1
+logic: 1 0
+logic: 0 x
+logic: x
+string: result abc+hi
+string: <x> abc+hi+x
+chandle: 77 77
+chandle null: 1
+bit vector: 2a9abcdef012345678 000000000000000000
+bit vector result: 2469
+logic vector: 0101zzxx1010xxzz000011110z0x1x1z00111100
+logic vector inout: 000000000000000000000000000000001111zzzz
+integer x: 1 0
+integer: 0 42
+struct: 88 4466 11
+enum: GREEN
+enum: RED
+C: void function

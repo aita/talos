@@ -615,6 +615,8 @@ pub struct Design {
     /// nets with strength: net -> its hidden strength variable (8 bits per
     /// bit, see switch::enc), for %v and MOS switches
     pub str_of: std::collections::HashMap<VarId, VarId>,
+    /// DPI-C imports and exports
+    pub dpi: crate::dpi::DpiDesign,
 }
 
 /// declared type class of a variable (selects its VPI object type)

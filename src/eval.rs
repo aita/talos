@@ -486,17 +486,91 @@ impl<'a, E: Env> Ev<'a, E> {
         }
     }
 
-    /// call a function; with `cont` the container result is returned
+    /// call a function; with `cont` the container result is returned.
+    /// Arguments past the inputs describe output / inout arguments: each is
+    /// `AssignE(target, Var(formal), None)`; the targets are assigned the
+    /// formals' final values after the call.
     pub fn call_av(&mut self, f: FuncId, args: &[Expr], cont: bool) -> R<crate::cont::AV> {
-        let mut vals = Vec::with_capacity(args.len());
-        for a in args {
+        let n_in = self.env.func(f).args.iter().filter(|a| a.0 != "output").count();
+        let (ins, outs) = args.split_at(args.len().min(n_in));
+        let mut vals = Vec::with_capacity(ins.len());
+        for a in ins {
             vals.push(self.eval_arg(a)?);
         }
-        self.call_vals(f, vals, cont)
+        if outs.is_empty() {
+            return self.call_vals(f, vals, cont);
+        }
+        let outs: Vec<(LV, VarId)> = outs
+            .iter()
+            .filter_map(|o| match &o.k {
+                EK::AssignE(lv, fv, None) => match fv.k {
+                    EK::Var(v) => Some(((**lv).clone(), v)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        self.call_vals_outs(f, vals, cont, &outs)
     }
 
     /// call a function with evaluated arguments
     pub fn call_vals(&mut self, f: FuncId, vals: Vec<crate::cont::AV>, cont: bool) -> R<crate::cont::AV> {
+        self.call_vals_outs(f, vals, cont, &[])
+    }
+
+    /// call a function or task with evaluated inputs and no timing (a DPI
+    /// export): the result and the final values of the output / inout
+    /// formals, in formal order
+    pub fn call_formals(&mut self, f: FuncId, vals: Vec<crate::cont::AV>) -> R<(Flow, Option<V>, Vec<crate::cont::AV>)> {
+        let func = self.env.func(f).clone();
+        {
+            let d = self.env.call_depth();
+            *d += 1;
+            if *d > 10000 {
+                return Err(format!("recursion too deep in {}", func.name));
+            }
+        }
+        let saved = if func.automatic { Some(self.save_frame(&func)) } else { None };
+        let pins = self.pin_frame(saved.as_ref());
+        let mark = self.temps_mark();
+        if func.automatic {
+            for l in func.locals.iter().chain(func.args.iter().filter(|a| a.0 == "output").map(|a| &a.1)).chain(func.ret.iter()) {
+                let init = self.env.var(*l).init.clone();
+                let n = self.env.var(*l).elems();
+                for o in 0..n {
+                    self.env.put(*l, o, init.clone());
+                }
+            }
+        }
+        let mut vals = vals.into_iter();
+        for (dir, v) in &func.args {
+            if *dir != "output" {
+                if let Some(x) = vals.next() {
+                    self.put_arg(*v, x)?;
+                }
+            }
+        }
+        let fl = self.exec(&func.body);
+        self.env.heap().gc.temps.truncate(mark);
+        self.env.heap().gc.pins.truncate(pins);
+        let fl = fl?;
+        let r = func.ret.map(|rv| self.env.get(rv, 0));
+        let mut outv = Vec::new();
+        for (dir, v) in &func.args {
+            if *dir != "input" {
+                outv.push(self.read_formal(*v));
+            }
+        }
+        if let Some(saved) = saved {
+            self.restore_frame(saved);
+        }
+        *self.env.call_depth() -= 1;
+        Ok((fl, r, outv))
+    }
+
+    /// call a function with evaluated arguments; `outs`: output / inout
+    /// targets and their formals
+    pub fn call_vals_outs(&mut self, f: FuncId, vals: Vec<crate::cont::AV>, cont: bool, outs: &[(LV, VarId)]) -> R<crate::cont::AV> {
         let func = self.env.func(f).clone();
         {
             let d = self.env.call_depth();
@@ -542,12 +616,19 @@ impl<'a, E: Env> Ev<'a, E> {
             Some(rv) => crate::cont::AV::V(self.env.get(rv, 0)),
             None => crate::cont::AV::V(V::zero(1)),
         };
+        let mut outv = Vec::with_capacity(outs.len());
+        for (_, fv) in outs {
+            outv.push(self.read_formal(*fv));
+        }
         if let Some(saved) = saved {
             self.restore_frame(saved);
         }
         *self.env.call_depth() -= 1;
         if fl == Flow::Finish {
             return Err("$finish inside a function".into());
+        }
+        for ((lv, fv), v) in outs.iter().zip(outv) {
+            self.assign_formal(lv, *fv, v)?;
         }
         Ok(r)
     }

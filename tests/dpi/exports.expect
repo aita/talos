@@ -1,0 +1,13 @@
+C: add 42 split 1234 5678 bump 51 scale 6
+C: name 0 = zero
+C: name 1 = one
+C: name 2 = n2
+C: vec eeeeeeee dddddddd 3c
+C: parity 0
+C: mul 42
+C: lvec 0000ffff/00ff00ff 5/a
+fact(10) = 3628800
+SV log: message 0
+SV log: message 1
+SV log: message 2
+counter 3 3

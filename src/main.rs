@@ -4,6 +4,7 @@ mod ast;
 mod cont;
 mod dist;
 mod cover;
+mod dpi;
 mod elab;
 mod eval;
 mod fmt;
@@ -71,6 +72,13 @@ options:
                       in the -M directories or the current directory)
   --vpi PATH[:ENTRY]  load the VPI module at PATH; call ENTRY instead of
                       vlog_startup_routines if given
+  -sv_lib NAME        load the DPI-C library NAME (NAME, NAME.so or libNAME.so
+                      in the -sv_root directories or the current directory)
+  --sv-lib PATH       load the DPI-C shared library at PATH
+  -sv_root DIR        directory searched for -sv_lib libraries
+  -sv_liblist FILE    load the DPI-C libraries listed in FILE
+  --dpi-header FILE   write the C prototypes of the design's DPI imports and
+                      exports to FILE (also -dpiheader FILE)
   -P NAME=VALUE       override a parameter of the top-level module(s)
                       (also -P top.NAME=VALUE)
   --timescale U/P     default time unit / precision of modules without
@@ -102,6 +110,10 @@ struct Opts {
     fst: bool,
     coverage_db: Option<String>,
     specify: bool,
+    /// DPI-C libraries: (name or path, found by -sv_root search)
+    sv_libs: Vec<(String, bool)>,
+    sv_roots: Vec<PathBuf>,
+    dpi_header: Option<String>,
 }
 
 /// parse "1ns/1ps"
@@ -177,6 +189,9 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         fst: false,
         coverage_db: None,
         specify: false,
+        sv_libs: vec![],
+        sv_roots: vec![],
+        dpi_header: None,
     };
     let mut args: Vec<String> = args.to_vec();
     let mut i = 0;
@@ -193,7 +208,26 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                 None => t,
             })
         };
-        if a == "--top" || a == "-s" {
+        if a == "-sv_lib" || a == "--sv_lib" {
+            let l = next()?;
+            o.sv_libs.push((l, true));
+        } else if let Some(l) = a.strip_prefix("-sv_lib=").or_else(|| a.strip_prefix("--sv-lib=")) {
+            o.sv_libs.push((l.to_string(), true));
+        } else if a == "--sv-lib" {
+            let l = next()?;
+            o.sv_libs.push((l, false));
+        } else if a == "-sv_root" || a == "--sv-root" {
+            o.sv_roots.push(PathBuf::from(next()?));
+        } else if a == "-sv_liblist" {
+            // a bootstrap file: library names, one per line (#! lines are comments)
+            let f = next()?;
+            let text = std::fs::read_to_string(&f).map_err(|e| format!("{}: {}", f, e))?;
+            for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                o.sv_libs.push((l.to_string(), true));
+            }
+        } else if a == "--dpi-header" || a == "-dpiheader" {
+            o.dpi_header = Some(next()?);
+        } else if a == "--top" || a == "-s" {
             let t = next()?;
             add_top(&mut o, t);
         } else if let Some(t) = a.strip_prefix("-s").filter(|t| !t.is_empty()) {
@@ -457,7 +491,22 @@ fn main() {
             }
             Ok(o)
         }) {
-            Ok(o) => match load(&o) {
+            Ok(o) => match load(&o).and_then(|d| {
+                if let Some(f) = &o.dpi_header {
+                    std::fs::write(f, dpi::header(&d)).map_err(|e| format!("{}: {}", f, e))?;
+                }
+                if cmd == "run" {
+                    let mut libs = Vec::new();
+                    for (l, search) in &o.sv_libs {
+                        let p = if *search { dpi::find_lib(l, &o.sv_roots) } else { Some(PathBuf::from(l)).filter(|p| p.is_file()) };
+                        libs.push(p.ok_or_else(|| format!("cannot find DPI library {}", l))?);
+                    }
+                    if !d.dpi.imports.is_empty() || !d.dpi.exports.is_empty() || !libs.is_empty() {
+                        dpi::load(&d, &libs)?;
+                    }
+                }
+                Ok(d)
+            }) {
                 Ok(d) => {
                     for n in &d.notes {
                         eprintln!("note: {}", n);
@@ -467,6 +516,7 @@ fn main() {
                         0
                     } else {
                         let d = Rc::new(d);
+                        dpi::attach(&d);
                         if o.two_state && !o.jit {
                             eprintln!("warning: --two-state has no effect without --jit");
                         }

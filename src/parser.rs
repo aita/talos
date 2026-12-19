@@ -185,7 +185,7 @@ impl Parser {
         Parser {
             toks,
             i: 0,
-            typedefs: ["mailbox", "semaphore", "process"].iter().map(|s| s.to_string()).collect(),
+            typedefs: ["mailbox", "semaphore", "process", "chandle"].iter().map(|s| s.to_string()).collect(),
             packages: ["std".to_string()].into_iter().collect(),
             interfaces: HashSet::new(),
             type_params: HashSet::new(),
@@ -833,9 +833,10 @@ impl Parser {
                 Ok(Some(mkdt(TypeKind::String, None, vec![])))
             }
             Tok::Kw(k @ ("real" | "realtime" | "shortreal")) => {
-                let _ = k;
                 self.adv();
-                Ok(Some(mkdt(TypeKind::Real, None, vec![])))
+                // shortreal is a built-in named type (it is a real in expressions;
+                // DPI passes it as a C float)
+                Ok(Some(mkdt(if k == "shortreal" { TypeKind::Named(None, "shortreal".into()) } else { TypeKind::Real }, None, vec![])))
             }
             Tok::Kw("event") => {
                 self.adv();
@@ -1825,6 +1826,8 @@ impl Parser {
                 self.expect(";")?;
                 Ok(vec![if k == "timeunit" { Item::TimeUnit(Some(a), b) } else { Item::TimeUnit(None, Some(a)) }])
             }
+            Tok::Kw("import") if matches!(self.peek(1), Tok::Str(_)) => Ok(vec![self.dpi_import()?]),
+            Tok::Kw("export") if matches!(self.peek(1), Tok::Str(_)) => Ok(vec![self.dpi_export()?]),
             Tok::Kw("import") => self.import(),
             Tok::Kw("assign") => {
                 self.adv();
@@ -2032,6 +2035,74 @@ impl Parser {
             }
             self.adv();
         }
+    }
+
+    /// `"DPI-C"` / `"DPI"` after import / export
+    fn dpi_spec(&mut self) -> R<()> {
+        match self.tok().clone() {
+            Tok::Str(s) if s == "DPI-C" || s == "DPI" => {
+                self.adv();
+                Ok(())
+            }
+            Tok::Str(s) => self.err(format!("unsupported foreign language interface \"{}\"", s)),
+            _ => self.err("expected \"DPI-C\""),
+        }
+    }
+
+    /// `[c_identifier =]` of a DPI import / export
+    fn dpi_c_name(&mut self) -> R<Option<String>> {
+        if self.is_id(0) && self.at_k(1, "=") {
+            let n = self.ident()?;
+            self.adv();
+            return Ok(Some(n));
+        }
+        Ok(None)
+    }
+
+    /// import "DPI-C" [context | pure] [c_name =] function / task prototype;
+    fn dpi_import(&mut self) -> R<Item> {
+        let l = self.loc();
+        self.expect("import")?;
+        self.dpi_spec()?;
+        let mut context = false;
+        let mut pure_ = false;
+        loop {
+            if self.word_k(0, "context") {
+                self.adv();
+                context = true;
+            } else if self.word_k(0, "pure") {
+                self.adv();
+                pure_ = true;
+            } else {
+                break;
+            }
+        }
+        let c_name = self.dpi_c_name()?;
+        if !self.at("function") && !self.at("task") {
+            return self.err("expected function or task in a DPI import");
+        }
+        let mut func = self.func_p(true)?;
+        func.automatic = true;
+        let c_name = c_name.unwrap_or_else(|| func.name.clone());
+        Ok(Item::DpiImport(std::rc::Rc::new(DpiImport { func, c_name, context, pure_, loc: l })))
+    }
+
+    /// export "DPI-C" [c_name =] function / task name;
+    fn dpi_export(&mut self) -> R<Item> {
+        let l = self.loc();
+        self.expect("export")?;
+        self.dpi_spec()?;
+        let c_name = self.dpi_c_name()?;
+        let is_task = match self.tok() {
+            Tok::Kw("function") => false,
+            Tok::Kw("task") => true,
+            _ => return self.err("expected function or task in a DPI export"),
+        };
+        self.adv();
+        let name = self.ident()?;
+        self.expect(";")?;
+        let c_name = c_name.unwrap_or_else(|| name.clone());
+        Ok(Item::DpiExport { c_name, name, is_task, loc: l })
     }
 
     fn import(&mut self) -> R<Vec<Item>> {

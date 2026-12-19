@@ -436,6 +436,11 @@ impl Drop for KGuard {
     }
 }
 
+/// make the kernel reachable from vpi_* calls while foreign code runs (DPI)
+pub fn kernel_guard(k: &mut Kernel) -> impl Drop {
+    KGuard::new(k)
+}
+
 fn set_err(level: i32, msg: String) {
     with(|s| s.err = Some((level, CString::new(msg).unwrap_or_default())));
 }

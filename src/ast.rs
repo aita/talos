@@ -351,6 +351,17 @@ pub struct Func {
     pub cls: Option<String>,
 }
 
+/// `import "DPI-C"` declaration (IEEE 1800-2017 35.5): the prototype (no
+/// body), the C name, context / pure
+#[derive(Debug, Clone)]
+pub struct DpiImport {
+    pub func: Func,
+    pub c_name: String,
+    pub context: bool,
+    pub pure_: bool,
+    pub loc: Loc,
+}
+
 #[derive(Debug, Clone)]
 pub struct Inst {
     pub mname: String,
@@ -420,6 +431,10 @@ pub enum Item {
     Class(std::rc::Rc<ClassDecl>),
     /// specify block: module path delays and timing checks
     Specify(std::rc::Rc<Specify>),
+    /// `import "DPI-C"` function or task
+    DpiImport(std::rc::Rc<DpiImport>),
+    /// `export "DPI-C" [c_name =] function / task name;`
+    DpiExport { c_name: String, name: String, is_task: bool, loc: Loc },
 }
 
 // ------------------------------------------------------------------ specify blocks (IEEE 1800-2017 §30, §31)

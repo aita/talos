@@ -1,0 +1,12 @@
+C: in top.a, id 1
+top.a.run: accum 11
+C: in top.b, id 2
+top.b.run: accum 22
+C: in top.a, id 1
+top.a.run: accum 22
+C: set top.b (id 2) to 55, was in top
+C: set top.a (id 1) to 66, was in top
+C: no scope top.nope
+values 66 55
+version 1800-2005
+C: in util
