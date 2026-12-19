@@ -1568,7 +1568,7 @@ impl Elab {
                     }
                     return err(l, "empty concatenation");
                 }
-                if st && ps.iter().any(|p| p.w >= STR_W) {
+                if st && ps.iter().any(|p| p.w == STR_W) {
                     // concatenation involving string variables: byte-wise
                     let mut x = Expr::new(EK::Sys("$__strcat".into(), ps), STR_W, false);
                     x.st = true;
@@ -1576,12 +1576,9 @@ impl Elab {
                 }
                 let mut x = Expr::new(EK::Concat(ps), w, false);
                 if st {
+                    // (string literals only: a vector of any width; assigning
+                    // it to a string keeps the low STR_W bits)
                     x.st = true;
-                    // string concat result must stay within the string width
-                    if w > STR_W {
-                        x = Expr::new(EK::Ext(Box::new(x)), STR_W, false);
-                        x.st = true;
-                    }
                 }
                 x
             }
