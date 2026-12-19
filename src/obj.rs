@@ -319,6 +319,10 @@ impl<'a, E: Env> Ev<'a, E> {
         let fields = self.env.classes()[c as usize].fields.clone();
         let mut parts = Vec::new();
         for (fd, x) in fields.iter().zip(f.iter()) {
+            if fd.name == "$builtin" {
+                // the built-in object of a class derived from a built-in class
+                continue;
+            }
             let s = if let Some(ct) = &fd.ct {
                 self.fmt_obj(&CRef::H(x.lo()), ct)
             } else if fd.cls.is_some() {
@@ -369,6 +373,19 @@ impl<'a, E: Env> Ev<'a, E> {
             }
             _ => {
                 let h = av(self, 0)?.lo();
+                // an object of a class derived from a built-in class: the
+                // built-in object it holds
+                let cls = match self.env.heap().get(h) {
+                    Some(Obj::Class(c, ..)) => Some(*c),
+                    _ => None,
+                };
+                let h = match cls.and_then(|c| self.env.classes().get(c as usize).and_then(|x| x.bbase)) {
+                    Some(i) => match self.env.heap().get(h) {
+                        Some(Obj::Class(_, f, _)) => f.get(i as usize).map(|x| x.lo()).unwrap_or(0),
+                        _ => 0,
+                    },
+                    None => h,
+                };
                 if self.env.heap().get(h).is_none() {
                     return Err(format!("{} (in {})", NULL_MSG, &name[5..]));
                 }

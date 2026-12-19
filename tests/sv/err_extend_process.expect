@@ -1,0 +1,1 @@
+tests/sv/err_extend_process.sv:3: the built-in class process cannot be extended

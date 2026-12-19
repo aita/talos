@@ -1,0 +1,1 @@
+tests/sv/err_struct_packed_queue.sv:3: member q: a packed struct or a union cannot hold a dynamic array, queue or associative array

@@ -90,6 +90,10 @@ pub(super) struct ClassEl {
     /// element type of a parameterized mailbox
     pub(super) elem: Option<Rc<Ty>>,
     pub(super) ty: Rc<Ty>,
+    /// a class derived from a built-in class (mailbox, semaphore): that
+    /// built-in class and the hidden property holding the built-in object
+    /// (made by `super.new()`), which the built-in methods work on
+    pub(super) bbase: Option<(u32, u32)>,
 }
 
 /// a key identifying a type for specialization
@@ -218,6 +222,7 @@ impl Elab {
             builtin: None,
             elem: None,
             ty: Rc::new(handle_ty(id)),
+            bbase: None,
         });
         let saved = self.auto_locals.take();
         let r = (|| -> R<()> {
@@ -269,6 +274,7 @@ impl Elab {
             builtin: Some(b),
             elem,
             ty: Rc::new(handle_ty(id)),
+            bbase: None,
         });
         self.builtins.insert(key, id);
         id
@@ -504,15 +510,30 @@ impl Elab {
         let mut parent = None;
         let mut ifaces: Vec<u32> = Vec::new();
         let mut vis: HashMap<String, (u8, u32)> = HashMap::new();
+        let mut bbase = None;
+        let mut builtin_parent = false;
+        let mut ext_p = None;
         if let Some(ext) = &decl.extends {
             let pt = self.resolve_type(&scope, ext)?;
             let p = match pt.cls {
                 Some(p) => p,
                 None => return err(ext.loc, format!("class {} extends a non-class type", decl.name)),
             };
-            if self.classes[p as usize].builtin.is_some() {
-                return err(ext.loc, "extending a built-in class is not supported");
+            ext_p = Some(p);
+            if let Some(b) = self.classes[p as usize].builtin {
+                // IEEE 1800-2017 9.7: the process class cannot be extended
+                if b == Builtin::Process {
+                    return err(ext.loc, "the built-in class process cannot be extended");
+                }
+                // mailbox, semaphore: the built-in object is held by a hidden
+                // property (see ClassEl::bbase)
+                fields = vec![("$builtin".to_string(), self.class_ty(p), 0)];
+                bbase = Some((p, 0));
+                builtin_parent = true;
+                parent = Some(p);
             }
+        }
+        if let (Some(ext), Some(p), false) = (&decl.extends, ext_p, builtin_parent) {
             if self.classes[p as usize].is_iface {
                 return err(ext.loc, format!("class {} extends the interface class {} (use implements)", decl.name, self.classes[p as usize].name));
             }
@@ -521,6 +542,7 @@ impl Elab {
             }
             self.class_members(p, ext.loc)?;
             let pc = &self.classes[p as usize];
+            bbase = pc.bbase;
             fields = pc.fields.clone();
             methods = pc.methods.clone();
             methods.remove("new");
@@ -760,7 +782,7 @@ impl Elab {
         }
         // constructor: super.new(...), property initializers, then the body
         let parent_ctor = parent.and_then(|p| self.classes[p as usize].methods.get("new").cloned());
-        if ctor_def.is_some() || !inits.is_empty() || parent_ctor.is_some() || decl.ext_args.is_some() {
+        if ctor_def.is_some() || !inits.is_empty() || parent_ctor.is_some() || decl.ext_args.is_some() || builtin_parent {
             let mut def = ctor_def.unwrap_or(ast::Func { name: "new".into(), rtype: None, args: vec![], decls: vec![], body: vec![], is_task: false, automatic: true, loc: decl.loc, cls: None });
             let mut rest = std::mem::take(&mut def.body);
             let mut body = Vec::new();
@@ -769,7 +791,7 @@ impl Elab {
                     return err(rest[0].loc, format!("class {}: super.new() is called although the extends clause gives constructor arguments", decl.name));
                 }
                 body.push(rest.remove(0));
-            } else if parent_ctor.is_some() || decl.ext_args.is_some() {
+            } else if parent_ctor.is_some() || decl.ext_args.is_some() || builtin_parent {
                 // `extends Base(args)`: the arguments of the implicit super.new()
                 let args: Vec<ast::Expr> = decl.ext_args.clone().unwrap_or_default().into_iter().flatten().collect();
                 let sup = ast::mk(AK::Id("super".into()), def.loc);
@@ -797,6 +819,7 @@ impl Elab {
         ce.ifaces = ifaces;
         ce.vis = vis;
         ce.this_var = Some(this_var);
+        ce.bbase = bbase;
         for (d, rand) in statics {
             let (name, l) = (d.name.clone(), d.loc);
             self.elab_items(&scope, &[Item::Decl(d)], &HashMap::new(), &mut HashMap::new())?;
@@ -1180,7 +1203,27 @@ impl Elab {
         };
         self.class_members(c, l)?;
         if let Some(b) = self.classes[c as usize].builtin {
+            if m == "new" && is_super {
+                // `super.new(...)` in a class derived from a built-in class:
+                // the built-in object
+                let v = match lookup(sc, "this") {
+                    Some(Sym::Var(v)) => v,
+                    _ => return err(l, "super used outside a method"),
+                };
+                let this = self.var_expr(v).0;
+                let a: Vec<Option<ast::Expr>> = args.iter().cloned().map(Some).collect();
+                let ne = self.new_expr(sc, c, &a, l)?;
+                return Ok(Some(Inv::S(Stmt::Assign(LV::Prop(Box::new(this), 0), ne))));
+            }
             return self.builtin_method(sc, be, c, b, m, args, stmt, l).map(Some);
+        }
+        if let Some((p, _)) = self.classes[c as usize].bbase {
+            // a method of the built-in base class (the object is found at
+            // run time through the hidden property)
+            if !self.classes[c as usize].methods.contains_key(m) && m != "new" {
+                let b = self.classes[p as usize].builtin.unwrap();
+                return self.builtin_method(sc, be, p, b, m, args, stmt, l).map(Some);
+            }
         }
         if m != "new" {
             self.check_access(sc, c, m, l)?;
@@ -1346,13 +1389,21 @@ impl Elab {
                 let (lv, t) = self.lval(sc, arg(0)?)?;
                 let mut x = sys(if m == "get" { "$__h_mb_pop" } else { "$__h_mb_peekv" }, vec![h.clone()], t.w, t.s);
                 x.cls = t.cls;
+                // a container message: a copy of the one in the mailbox
+                x.ct = t.cont.as_ref().map(|c| c.ct.clone());
                 let can = sys("$__h_mb_canget", vec![h], 1, false);
                 return Ok(Inv::S(Stmt::Block(None, vec![wait_until(can), Stmt::Assign(lv, x)])));
             }
             (Builtin::Mailbox, "try_get" | "try_peek") => {
                 let (lv, t) = self.lval(sc, arg(0)?)?;
-                let x = sys(if m == "try_get" { "$__h_mb_pop" } else { "$__h_mb_peekv" }, vec![h.clone()], t.w, t.s);
-                let ae = Expr::new(EK::AssignE(Box::new(lv), Box::new(x), None), t.w, t.s);
+                let mut x = sys(if m == "try_get" { "$__h_mb_pop" } else { "$__h_mb_peekv" }, vec![h.clone()], t.w, t.s);
+                let ae = match &t.cont {
+                    Some(c) => {
+                        x.ct = Some(c.ct.clone());
+                        Expr::new(EK::Seq(Box::new(Stmt::Assign(lv, x)), Box::new(Expr::int32(0))), 32, true)
+                    }
+                    None => Expr::new(EK::AssignE(Box::new(lv), Box::new(x), None), t.w, t.s),
+                };
                 sys(if m == "try_get" { "$__h_mb_tryget" } else { "$__h_mb_trypeek" }, vec![h, ae], 32, true)
             }
             (Builtin::Semaphore, "get") => {
@@ -1414,12 +1465,14 @@ impl Elab {
 
     /// a value put into a mailbox
     fn mb_value(&mut self, sc: &ScopeRef, c: u32, x: &ast::Expr) -> R<Expr> {
+        // a container is put as a copy (held by the mailbox, see sdyn.rs)
         match self.classes[c as usize].elem.clone() {
+            Some(t) if t.cont.is_some() => Ok(elab_sdyn::cbox(self.assign_rhs_ty(sc, &t, x)?)),
             Some(t) => self.assign_rhs_ty(sc, &t, x),
             None => {
                 let e = self.expr(sc, x)?;
                 if e.ct.is_some() {
-                    return err(x.loc, "a container put into a mailbox is not supported");
+                    return Ok(elab_sdyn::cbox(e));
                 }
                 Ok(if e.real { e } else { self_det(e) })
             }
@@ -1932,6 +1985,7 @@ impl Elab {
                 pre_rand: fid("pre_randomize"),
                 post_rand: fid("post_randomize"),
                 builtin: ce.builtin,
+                bbase: ce.bbase.map(|b| b.1),
             });
         }
         self.d.classes = out;

@@ -1,0 +1,14 @@
+5 got 10
+5 put 3 done
+puts 3 gets 1 num 2
+base get 20, gets still 1
+try_get 1 30 num 0
+'{puts:3, gets:1}
+peek 7 num 1
+8 sem acquired
+waits 2 try 0
+'{1, 2} 2
+'{1, 2, 3} 0 0
+'{3:"c", 4:"d"} '{3:"c"}
+'{a:5, q:'{9}} '{a:5, q:'{8}}
+'{1, 2, 3} 42

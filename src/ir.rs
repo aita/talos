@@ -428,6 +428,8 @@ pub struct ClassRt {
     pub pre_rand: Option<FuncId>,
     pub post_rand: Option<FuncId>,
     pub builtin: Option<Builtin>,
+    /// derived from a built-in class: the property holding the built-in object
+    pub bbase: Option<u32>,
     /// interface classes implemented (transitively)
     pub ifaces: Vec<u32>,
     /// interface method -> implementation (calls with slot IFACE_SLOT)

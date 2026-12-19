@@ -553,6 +553,11 @@ impl<'a, E: Env> Ev<'a, E> {
                     self.eval_cont(b)?
                 }
             }
+            EK::Sys(n, _) if n.starts_with("$__h_mb_") => {
+                // a container message of a mailbox (see sdyn.rs)
+                let h = self.eval(e)?.lo();
+                self.env.heap().copy_of(h, &ct)
+            }
             EK::Sys(n, _) if n == "$__cpack" => {
                 let bits = self.stream_bits(e)?;
                 Obj::Seq(bits.into_iter().map(|(a, b)| V::from_words(1, &[a as u64], &[b as u64])).collect())
