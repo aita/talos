@@ -1,0 +1,14 @@
+1 worker 0 woke tag 0
+2 worker 1 woke tag 10
+3 worker 2 woke tag 20
+hits 1 1 1
+6 loop 2
+7 loop 1
+8 loop 0
+13 loop ea 0
+14 loop ea 1
+15 loop ea 2
+23 loop alias 0
+23 loop alias 1
+23 loop alias 2
+done 23

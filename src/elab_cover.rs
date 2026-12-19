@@ -371,6 +371,33 @@ impl Elab {
                 // an event property of the object: sampled when it is triggered
                 self.d.cover.types[id].ev_prop = self.cg_class_event(&csc, evs);
             }
+            CgEvent::Clock(ast::EventSpec::Events(evs)) if owner && self.ev_uses_obj(&csc, id, evs)? => {
+                // depends on the object (and maybe on constructor arguments):
+                // checked per instance, with `this` and the arguments bound
+                let terms = self.ev_terms(&csc, evs)?;
+                let mut reads = Vec::new();
+                for t in &terms {
+                    crate::ir::expr_reads(&t.e, &mut reads, &self.d);
+                    if let Some(c) = &t.iff {
+                        crate::ir::expr_reads(c, &mut reads, &self.d);
+                    }
+                }
+                let refs: Vec<VarId> = self.d.cover.types[id].formals.iter().filter(|f| f.0).map(|f| f.1).collect();
+                let per_site = reads.iter().any(|r| refs.contains(&r.var));
+                self.d.cover.types[id].obj_ev = terms.clone();
+                if per_site {
+                    // ref arguments: one process per `new` call, also waiting
+                    // for changes of the actuals
+                    self.cover.site_events.push((id, terms, l));
+                    for site in 0..self.d.cover.sites.len() {
+                        if self.d.cover.sites[site].ty == id {
+                            self.cg_site_proc(id, site)?;
+                        }
+                    }
+                } else {
+                    self.cg_obj_procs(id, 0, id, &terms, &[], l);
+                }
+            }
             CgEvent::Clock(ast::EventSpec::Events(evs)) if self.ev_uses_args(&csc, id, evs)? => {
                 // an event using constructor arguments: one process per `new`
                 let terms = self.ev_terms(&csc, evs)?;
@@ -383,45 +410,20 @@ impl Elab {
             }
             CgEvent::Clock(ast::EventSpec::Events(evs)) => {
                 let terms = self.ev_terms(&csc, evs)?;
-                let mut obj_wait = None;
-                if owner {
-                    let this_v = self.d.cover.types[id].formals[0].1;
-                    let mut reads = Vec::new();
-                    for t in &terms {
-                        crate::ir::expr_reads(&t.e, &mut reads, &self.d);
-                        if let Some(c) = &t.iff {
-                            crate::ir::expr_reads(c, &mut reads, &self.d);
-                        }
-                    }
-                    if reads.iter().any(|r| r.var == this_v || Some(r.var) == self.d.heap_var) {
-                        // depends on the object: one process checks the event
-                        // of every instance whenever something it reads changes
-                        let mut vs: Vec<VarId> = reads.iter().map(|r| r.var).filter(|v| *v != this_v).collect();
-                        vs.sort_unstable();
-                        vs.dedup();
-                        obj_wait = Some(vs.into_iter().map(|v| EvTerm { edge: Edge::Any, e: self.var_expr(v).0, iff: None }).collect::<Vec<_>>());
-                    }
-                }
                 let name = format!("{}.{}.__sample", path, cg.name);
-                if let Some(wait) = obj_wait {
-                    self.d.cover.types[id].obj_ev = terms;
-                    let tick = Stmt::Sys("$__cg_tick_obj".into(), vec![SysArg::E(int(id as i64))], Rc::from(path.as_str()), l);
-                    self.add_proc(Proc { kind: PK::Always, body: Stmt::Timed(Timing::Event(wait), Box::new(tick)), name, loc: l, sens: None, run_at_start: true });
+                let tick = Stmt::Sys("$__cg_tick".into(), vec![SysArg::E(int(id as i64))], Rc::from(path.as_str()), l);
+                if terms.iter().all(|t| matches!(t.e.k, EK::Var(v) if !self.d.vars[v as usize].is_array()) && t.iff.is_none()) {
+                    let sens: Vec<Sens> = terms
+                        .iter()
+                        .map(|t| match t.e.k {
+                            EK::Var(v) => Sens { var: v, edge: t.edge, elem: None },
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    self.add_proc(Proc { kind: PK::Always, body: tick, name, loc: l, sens: Some(normalize_sens_keep_edges(sens)), run_at_start: false });
                 } else {
-                    let tick = Stmt::Sys("$__cg_tick".into(), vec![SysArg::E(int(id as i64))], Rc::from(path.as_str()), l);
-                    if terms.iter().all(|t| matches!(t.e.k, EK::Var(v) if !self.d.vars[v as usize].is_array()) && t.iff.is_none()) {
-                        let sens: Vec<Sens> = terms
-                            .iter()
-                            .map(|t| match t.e.k {
-                                EK::Var(v) => Sens { var: v, edge: t.edge, elem: None },
-                                _ => unreachable!(),
-                            })
-                            .collect();
-                        self.add_proc(Proc { kind: PK::Always, body: tick, name, loc: l, sens: Some(normalize_sens_keep_edges(sens)), run_at_start: false });
-                    } else {
-                        let body = Stmt::Timed(Timing::Event(terms), Box::new(tick));
-                        self.add_proc(Proc { kind: PK::Always, body, name, loc: l, sens: None, run_at_start: true });
-                    }
+                    let body = Stmt::Timed(Timing::Event(terms), Box::new(tick));
+                    self.add_proc(Proc { kind: PK::Always, body, name, loc: l, sens: None, run_at_start: true });
                 }
             }
             CgEvent::Clock(ast::EventSpec::Star) => return err(l, "@* is not a valid covergroup sampling event"),
@@ -710,6 +712,57 @@ impl Elab {
         })
     }
 
+    /// does the sampling event of embedded covergroup type `ty` depend on
+    /// its object (`this`, a property, or anything on the heap)?
+    fn ev_uses_obj(&mut self, csc: &ScopeRef, ty: usize, evs: &[(ast::Edge, ast::Expr, Option<ast::Expr>)]) -> R<bool> {
+        let this_v = self.d.cover.types[ty].formals[0].1;
+        let terms = self.ev_terms(csc, evs)?;
+        let mut r = Vec::new();
+        for t in &terms {
+            expr_reads(&t.e, &mut r, &self.d);
+            if let Some(c) = &t.iff {
+                expr_reads(c, &mut r, &self.d);
+            }
+        }
+        Ok(r.iter().any(|s| s.var == this_v || Some(s.var) == self.d.heap_var))
+    }
+
+    /// the processes of an object-dependent sampling event (kind 0: of all
+    /// instances of type `ty`, 1: of those created by `new` call site `id`).
+    /// A checker waits for changes of the variables the event reads (other
+    /// than the covergroup's arguments) and of `extra` (the ref actuals of
+    /// the site); it checks the event of each instance ($__cg_obj_ev) after
+    /// every change, as for a waiting `@`, and never wakes. When the event
+    /// occurs for an instance, it marks the instance and changes a counter
+    /// variable that wakes the sampler ($__cg_tick_obj).
+    fn cg_obj_procs(&mut self, ty: usize, kind: i64, id: usize, terms: &[EvTerm], extra: &[Expr], l: Loc) {
+        let formals: Vec<VarId> = self.d.cover.types[ty].formals.iter().map(|f| f.1).collect();
+        let mut reads = Vec::new();
+        for t in terms {
+            expr_reads(&t.e, &mut reads, &self.d);
+            if let Some(c) = &t.iff {
+                expr_reads(c, &mut reads, &self.d);
+            }
+        }
+        for x in extra {
+            expr_reads(x, &mut reads, &self.d);
+        }
+        let mut vs: Vec<VarId> = reads.iter().map(|r| r.var).filter(|v| !formals.contains(v)).collect();
+        vs.sort_unstable();
+        vs.dedup();
+        let path = self.d.cover.types[ty].scope.clone();
+        let name = format!("{}.{}.__sample{}", path, self.d.cover.types[ty].name, if kind == 0 { String::new() } else { id.to_string() });
+        let csc = self.cover.types[ty].0.clone();
+        let t = Rc::new(Ty::bits(32, false, true));
+        let hits = self.make_var(&csc, &format!("$hits{}_{}", kind, id), &t, vec![], false, l);
+        let mut args = vec![int(kind), int(id as i64), int(hits as i64)];
+        args.extend(vs.into_iter().map(|v| self.var_expr(v).0));
+        let wait = vec![EvTerm { edge: Edge::Pos, e: Expr::new(EK::Sys("$__cg_obj_ev".into(), args), 1, false), iff: None }];
+        self.add_proc(Proc { kind: PK::Always, body: Stmt::Timed(Timing::Event(wait), Box::new(Stmt::Null)), name: format!("{}_check", name), loc: l, sens: None, run_at_start: true });
+        let tick = Stmt::Sys("$__cg_tick_obj".into(), vec![SysArg::E(int(kind)), SysArg::E(int(id as i64))], Rc::from(path.as_str()), l);
+        self.add_proc(Proc { kind: PK::Always, body: tick, name, loc: l, sens: Some(vec![Sens { var: hits, edge: Edge::Any, elem: None }]), run_at_start: false });
+    }
+
     /// does a sampling event use constructor arguments of type `ty`?
     fn ev_uses_args(&mut self, csc: &ScopeRef, ty: usize, evs: &[(ast::Edge, ast::Expr, Option<ast::Expr>)]) -> R<bool> {
         if self.d.cover.types[ty].formals.is_empty() {
@@ -736,6 +789,12 @@ impl Elab {
         let (_, terms, l) = self.cover.site_events.iter().find(|x| x.0 == ty).cloned().unwrap();
         let formals = self.d.cover.types[ty].formals.clone();
         let refs = self.d.cover.sites[site].refs.clone();
+        if !self.d.cover.types[ty].obj_ev.is_empty() {
+            // an object-dependent event using ref arguments
+            let extra: Vec<Expr> = refs.iter().flatten().cloned().collect();
+            self.cg_obj_procs(ty, 1, site, &terms, &extra, l);
+            return Ok(());
+        }
         let m: Vec<(VarId, Expr)> = formals.iter().zip(&refs).filter_map(|((_, v), r)| r.clone().map(|e| (*v, e))).collect();
         let bad: Vec<VarId> = formals.iter().filter(|f| !f.0).map(|f| f.1).collect();
         let all: Vec<VarId> = formals.iter().map(|f| f.1).collect();

@@ -46,6 +46,126 @@ impl Elab {
         })
     }
 
+    /// `==` / `!=` / `===` / `!==` between whole unpacked arrays (IEEE 1800
+    /// 11.4.5 and clause 7): fixed-size arrays of the same shape compare
+    /// element by element; dynamic arrays, queues and associative arrays
+    /// (or a 1-D fixed array against one of them) compare at run time.
+    /// None: neither operand is an unpacked array.
+    pub(super) fn array_eq(&mut self, sc: &ScopeRef, bop: BOp, a: &ast::Expr, b: &ast::Expr, l: Loc) -> R<Option<Expr>> {
+        let ra = self.array_ref(sc, a)?;
+        let rb = self.array_ref(sc, b)?;
+        let fixed_ok = |el: &Self, v: VarId| el.d.vars[v as usize].ct.is_none() && el.var_ty[v as usize].cont.is_none();
+        if let (Some((va, pa)), Some((vb, pb))) = (&ra, &rb) {
+            let (va, vb) = (*va, *vb);
+            let da = self.d.vars[va as usize].udims[pa.len()..].to_vec();
+            let db = self.d.vars[vb as usize].udims[pb.len()..].to_vec();
+            let shape = |d: &[(i64, i64)]| d.iter().map(|x| dim_len(*x)).collect::<Vec<_>>();
+            if shape(&da) != shape(&db) {
+                return err(l, "comparison of unpacked arrays of different shapes");
+            }
+            if !fixed_ok(self, va) || !fixed_ok(self, vb) {
+                return err(l, "comparison of unpacked arrays of containers is not supported");
+            }
+            if shape(&da).iter().product::<i64>() > 4096 {
+                return err(l, "unpacked array too large for a whole-array comparison");
+            }
+            let (ia, ib) = (all_indices(&da), all_indices(&db));
+            let comb = if matches!(bop, BOp::Eq | BOp::Ceq) { BOp::LAnd } else { BOp::LOr };
+            let mut acc: Option<Expr> = None;
+            for (xa, xb) in ia.iter().zip(ib.iter()) {
+                let (mut ea, _) = self.var_expr(va);
+                ea.k = EK::Elem(va, pa.iter().cloned().chain(xa.iter().map(|i| Expr::int32(*i))).collect());
+                let (mut eb, _) = self.var_expr(vb);
+                eb.k = EK::Elem(vb, pb.iter().cloned().chain(xb.iter().map(|i| Expr::int32(*i))).collect());
+                let c = if ea.real || eb.real {
+                    Expr::new(EK::Bin(bop, Box::new(to_real(ea)), Box::new(to_real(eb))), 1, false)
+                } else {
+                    let w = ea.w.max(eb.w);
+                    let s = ea.s && eb.s;
+                    Expr::new(EK::Bin(bop, Box::new(fin(ea, w, s)), Box::new(fin(eb, w, s))), 1, false)
+                };
+                acc = Some(match acc {
+                    None => c,
+                    Some(p) => Expr::new(EK::Bin(comb, Box::new(p), Box::new(c)), 1, false),
+                });
+            }
+            return Ok(acc);
+        }
+        // a dynamic array, queue or associative array on one side at least;
+        // a fixed-size array on the other one is compared as a container
+        let side = |el: &mut Self, r: Option<(VarId, Vec<Expr>)>, x: &ast::Expr| -> R<Option<Expr>> {
+            match r {
+                Some((v, p)) => {
+                    if !p.is_empty() || el.d.vars[v as usize].udims.len() != 1 {
+                        return err(x.loc, "comparison of a multi-dimensional array or sub-array with a dynamic array, queue or associative array is not supported");
+                    }
+                    Ok(Some(el.fixed_as_cont(v, x.loc)?.0))
+                }
+                None => Ok(el.cont_arg(sc, x)?.map(|c| c.0)),
+            }
+        };
+        let (fa, fb) = (ra.is_some(), rb.is_some());
+        let ca = if fa { None } else { side(self, None, a)? };
+        let cb = if fb { None } else { side(self, None, b)? };
+        if ca.is_none() && cb.is_none() {
+            if fa || fb {
+                return err(l, "comparison of an unpacked array with a non-array value");
+            }
+            return Ok(None);
+        }
+        let ca = match ca {
+            Some(c) => c,
+            None if fa => side(self, ra, a)?.unwrap(),
+            None => return err(l, "comparison of an unpacked array with a non-array value"),
+        };
+        let cb = match cb {
+            Some(c) => c,
+            None if fb => side(self, rb, b)?.unwrap(),
+            None => return err(l, "comparison of an unpacked array with a non-array value"),
+        };
+        let (cta, ctb) = (ca.ct.clone().unwrap(), cb.ct.clone().unwrap());
+        if cta.is_assoc() != ctb.is_assoc() {
+            return err(l, "comparison of an associative array with a non-associative array");
+        }
+        if cta.econt.is_some() || ctb.econt.is_some() {
+            return err(l, "comparison of arrays of containers is not supported");
+        }
+        let case = matches!(bop, BOp::Ceq | BOp::Cne);
+        let r = Expr::new(EK::Sys("$__cont_eq".into(), vec![ca, cb, Expr::int32(case as i64)]), 1, false);
+        Ok(Some(if matches!(bop, BOp::Ne | BOp::Cne) { Expr::new(EK::Un(UOp::LNot, Box::new(r)), 1, false) } else { r }))
+    }
+
+    /// a whole fixed-size unpacked array or a sub-array `a[i]...` of one
+    /// (fewer indices than unpacked dimensions): the variable and the
+    /// leading index expressions
+    pub(super) fn array_ref(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Option<(VarId, Vec<Expr>)>> {
+        // (a name that is not a variable, e.g. `process::KILLED`, is left to
+        // the caller's elaboration)
+        if let Ok(Some(v)) = self.whole_array(sc, x) {
+            return Ok(Some((v, vec![])));
+        }
+        let mut idx = Vec::new();
+        let mut cur = x;
+        while let AK::Index(bb, ii) = &cur.k {
+            idx.push(&**ii);
+            cur = bb;
+        }
+        if idx.is_empty() {
+            return Ok(None);
+        }
+        let v = match self.whole_array(sc, cur).ok().flatten() {
+            Some(v) if idx.len() < self.d.vars[v as usize].udims.len() => v,
+            _ => return Ok(None),
+        };
+        idx.reverse();
+        let mut ie = Vec::new();
+        for i in idx {
+            let t = self_det(self.expr(sc, i)?);
+            ie.push(self.cidx(t));
+        }
+        Ok(Some((v, ie)))
+    }
+
     /// a container type with the element type of a 1-D fixed array variable
     /// (for array methods and for copying fixed arrays into containers)
     pub(super) fn fixed_as_cont(&mut self, v: VarId, l: Loc) -> R<(Expr, Rc<Ty>)> {

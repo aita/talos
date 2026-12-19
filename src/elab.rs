@@ -1014,6 +1014,9 @@ impl Elab {
             AK::Binop(op, a, b) => {
                 let bop = bop_of(op).ok_or_else(|| ElabError { loc: l, msg: format!("unknown operator {}", op) })?;
                 if matches!(bop, BOp::Eq | BOp::Ne | BOp::Ceq | BOp::Cne) {
+                    if let Some(x) = self.array_eq(sc, bop, a, b, l)? {
+                        return Ok(x);
+                    }
                     // equality of unpacked arrays, queues, dynamic and associative arrays
                     let ca = match self.whole_array(sc, a)? {
                         Some(v) if self.d.vars[v as usize].udims.len() == 1 => Some(self.fixed_as_cont(v, l)?.0),
@@ -1400,6 +1403,37 @@ impl Elab {
             };
             let var = &self.d.vars[*v as usize];
             let (vw, vreal) = (var.w, var.kind == VKind::Real);
+            if var.is_array() {
+                // a fixed-size unpacked array formal: the actual is copied in
+                // (and out) element by element in row-major order
+                let n = var.elems();
+                let (x, xs) = match &a {
+                    Some(p) => p.clone(),
+                    None => return err(l, format!("missing argument {} of {}", k + 1, func.name)),
+                };
+                let av = match self.whole_array(&xs, &x)? {
+                    Some(av) => av,
+                    None => return err(x.loc, format!("argument {} of {} must be an unpacked array", k + 1, func.name)),
+                };
+                if self.d.vars[av as usize].elems() != n {
+                    return err(x.loc, format!("unpacked array argument {} of {} has {} elements, the formal has {}", k + 1, func.name, self.d.vars[av as usize].elems(), n));
+                }
+                let (fct, act) = (self.var_ty[*v as usize].cont.is_some(), self.var_ty[av as usize].cont.is_some());
+                if fct || act || self.d.vars[*v as usize].ct.is_some() || self.d.vars[av as usize].ct.is_some() {
+                    return err(x.loc, "unpacked arrays of containers as arguments are not supported");
+                }
+                if *dir != "output" {
+                    let et = self.var_ty[*v as usize].clone();
+                    let t = self.cont_ty(&UD::Dyn, et, l)?;
+                    let mut e = Expr::new(EK::CLit(vec![CItem::Arr(av)]), 64, false);
+                    e.ct = t.cont.as_ref().map(|c| c.ct.clone());
+                    ins.push(e);
+                }
+                if *dir == "output" || *dir == "inout" {
+                    outs.push((LV::Var(av), *v));
+                }
+                continue;
+            }
             if *dir != "output" {
                 match &a {
                     Some((x, xs)) => {

@@ -700,6 +700,15 @@ impl<'a, E: Env> Ev<'a, E> {
 
     pub fn put_arg(&mut self, v: VarId, a: AV) -> R<()> {
         match a {
+            AV::O(Obj::Seq(q)) if self.env.var(v).is_array() => {
+                // a fixed-size array formal: copy the elements in
+                let (n, init) = (self.env.var(v).elems(), self.env.var(v).init.clone());
+                let mut it = q.into_iter();
+                for k in 0..n {
+                    let x = it.next().unwrap_or_else(|| init.clone());
+                    self.env.put(v, k, x);
+                }
+            }
             AV::V(x) => self.env.put(v, 0, x),
             AV::O(o) => {
                 let ct = self.env.var(v).ct.clone().ok_or("container passed to a non-container argument")?;
@@ -711,6 +720,10 @@ impl<'a, E: Env> Ev<'a, E> {
 
     /// the value of an output formal (a copy for containers)
     pub fn read_formal(&mut self, v: VarId) -> AV {
+        if self.env.var(v).is_array() {
+            let n = self.env.var(v).elems();
+            return AV::O(Obj::Seq((0..n).map(|k| self.env.get(v, k)).collect()));
+        }
         let x = self.env.get(v, 0);
         match self.env.var(v).ct.clone() {
             Some(ct) => AV::O(self.env.heap().copy_of(x.lo(), &ct)),
@@ -719,6 +732,18 @@ impl<'a, E: Env> Ev<'a, E> {
     }
 
     pub fn assign_formal(&mut self, lv: &LV, fv: VarId, a: AV) -> R<()> {
+        if let (AV::O(Obj::Seq(q)), LV::Var(av)) = (&a, lv) {
+            if self.env.var(fv).is_array() {
+                // a fixed-size array formal copied out to the actual array
+                let (fw, fs) = (self.env.var(fv).w, self.env.var(fv).signed);
+                let (aw, an) = (self.env.var(*av).w, self.env.var(*av).elems());
+                for (k, x) in q.iter().enumerate().take(an) {
+                    let x = if fw == aw { x.clone() } else { val::ext(x, fw, aw, fs) };
+                    self.env.put(*av, k, x);
+                }
+                return Ok(());
+            }
+        }
         match a {
             AV::V(x) => {
                 let w = self.env.var(fv).w;

@@ -125,8 +125,9 @@ pub struct CgType {
     /// embedded covergroup sampled when this event property of its object is triggered
     pub ev_prop: Option<u32>,
     /// embedded covergroup whose sampling event depends on its object
-    /// (`@(posedge this.b)`, `@(obj.e[i])`): the event terms, evaluated per
-    /// instance with `this` bound to its object ($__cg_tick_obj)
+    /// (`@(posedge this.b)`, `@(obj.e[i])`, possibly with constructor
+    /// arguments): the event terms, evaluated per instance with `this` and
+    /// the arguments bound ($__cg_obj_ev)
     pub obj_ev: Vec<crate::ir::EvTerm>,
 }
 
@@ -577,6 +578,8 @@ struct Inst {
     /// values of the object-dependent sampling event terms (CgType::obj_ev)
     /// at the last check
     ev_prev: Vec<V>,
+    /// the object-dependent sampling event occurred since the last sample
+    ev_hit: bool,
 }
 
 pub struct Cover {
@@ -1317,7 +1320,7 @@ fn create(k: &mut Kernel, c: &mut Cover, site: usize, args: Vec<V>, idx: Vec<i64
             x.topts = y.topts.clone();
         }
     }
-    c.insts.push(Inst { ty: st.ty, site, name, args, on: true, opts, topts, points, crosses, ev_prev: Vec::new() });
+    c.insts.push(Inst { ty: st.ty, site, name, args, on: true, opts, topts, points, crosses, ev_prev: Vec::new(), ev_hit: false });
     db::on_create(&d, c);
     Ok(c.insts.len() as u64)
 }
@@ -1717,6 +1720,62 @@ pub fn event_fired(k: &mut Kernel, ev: u64) -> Result<(), String> {
     })
 }
 
+/// is instance `ii` one of those an object-dependent sampling event
+/// process watches: kind 0 = of covergroup type `id`, 1 = created by `new`
+/// call site `id`
+fn obj_ev_inst(c: &Cover, kind: i64, id: usize, ii: usize) -> bool {
+    if kind == 0 {
+        c.insts[ii].ty == id
+    } else {
+        c.insts[ii].site == id
+    }
+}
+
+/// evaluate the object-dependent sampling event of the watched instances
+/// whose object is alive, with `this` and the constructor arguments bound;
+/// an instance whose event occurred since the last check is marked for
+/// sampling. Returns whether an instance was marked.
+fn obj_ev_check(k: &mut Kernel, c: &mut Cover, d: &Design, kind: i64, id: usize) -> R<bool> {
+    let mut any = false;
+    for ii in 0..c.insts.len() {
+        if !obj_ev_inst(c, kind, id, ii) {
+            continue;
+        }
+        let ty = c.insts[ii].ty;
+        let terms = &d.cover.types[ty].obj_ev;
+        let args = c.insts[ii].args.clone();
+        match args.first() {
+            Some(h) if k.heap.get(h.lo()).is_some() => {}
+            _ => continue,
+        }
+        bind_args(k, d, ty, &args, Some(&d.cover.sites[c.insts[ii].site].refs))?;
+        let mut fire = false;
+        let mut now = Vec::with_capacity(terms.len());
+        for (i, t) in terms.iter().enumerate() {
+            let p = c.insts[ii].ev_prev.get(i).cloned();
+            let x = match ev(k, &t.e) {
+                Ok(x) => x,
+                // e.g. a null handle in the event expression
+                Err(_) => p.clone().unwrap_or_else(|| V::xall(t.e.w.max(1))),
+            };
+            let p = p.unwrap_or_else(|| x.clone());
+            let hit = match t.edge {
+                Edge::Any => !val::ceq(t.e.w.max(1), &p, &x),
+                Edge::Pos => crate::sim::is_posedge(p.bit(0), x.bit(0)),
+                Edge::Neg => crate::sim::is_negedge(p.bit(0), x.bit(0)),
+            };
+            fire |= hit && ev_true(k, &t.iff)?;
+            now.push(x);
+        }
+        c.insts[ii].ev_prev = now;
+        if fire && c.insts[ii].on && !c.insts[ii].ev_hit {
+            c.insts[ii].ev_hit = true;
+            any = true;
+        }
+    }
+    Ok(any)
+}
+
 /// `$__cg_tick(type)`, `$__cg_opt(handle, item, option, value)`
 pub fn systask(k: &mut Kernel, name: &str, args: &[SysArg]) -> Result<Flow, String> {
     let es: Vec<&Expr> = args.iter().filter_map(|a| if let SysArg::E(e) = a { Some(e) } else { None }).collect();
@@ -1733,44 +1792,16 @@ pub fn systask(k: &mut Kernel, name: &str, args: &[SysArg]) -> Result<Flow, Stri
             })?;
         }
         "$__cg_tick_obj" => {
-            // an object-dependent sampling event: check it for every instance
-            // whose object is alive, with `this` bound to the object
-            let ty = ev_i64(k, es[0])? as usize;
-            let d = k.d.clone();
-            let terms = &d.cover.types[ty].obj_ev;
+            // an object-dependent sampling event occurred (see $__cg_obj_ev):
+            // sample the instances it occurred for
+            let (kind, id) = (ev_i64(k, es[0])?, ev_i64(k, es[1])? as usize);
             with_cover(k, |k, c| {
                 for ii in 0..c.insts.len() {
-                    if c.insts[ii].ty != ty {
+                    if !obj_ev_inst(c, kind, id, ii) || !c.insts[ii].ev_hit {
                         continue;
                     }
-                    let args = c.insts[ii].args.clone();
-                    match args.first() {
-                        Some(h) if k.heap.get(h.lo()).is_some() => {}
-                        _ => continue,
-                    }
-                    bind_args(k, &d, ty, &args, None)?;
-                    let mut fire = false;
-                    let mut now = Vec::with_capacity(terms.len());
-                    for (i, t) in terms.iter().enumerate() {
-                        let p = c.insts[ii].ev_prev.get(i).cloned();
-                        let x = match ev(k, &t.e) {
-                            Ok(x) => x,
-                            // e.g. a null handle in the event expression
-                            Err(_) => p.clone().unwrap_or_else(|| V::xall(t.e.w.max(1))),
-                        };
-                        let p = p.unwrap_or_else(|| x.clone());
-                        let hit = match t.edge {
-                            Edge::Any => !val::ceq(t.e.w.max(1), &p, &x),
-                            Edge::Pos => crate::sim::is_posedge(p.bit(0), x.bit(0)),
-                            Edge::Neg => crate::sim::is_negedge(p.bit(0), x.bit(0)),
-                        };
-                        fire |= hit && ev_true(k, &t.iff)?;
-                        now.push(x);
-                    }
-                    c.insts[ii].ev_prev = now;
-                    if fire {
-                        sample(k, c, ii, &[])?;
-                    }
+                    c.insts[ii].ev_hit = false;
+                    sample(k, c, ii, &[])?;
                 }
                 Ok(())
             })?;
@@ -1888,7 +1919,7 @@ pub fn sysfunc(k: &mut Kernel, name: &str, args: &[Expr], _w: u32) -> Result<V, 
                 let ii = c.insts.len() - 1;
                 if !ty.obj_ev.is_empty() {
                     let args = c.insts[ii].args.clone();
-                    bind_args(k, &d, c.insts[ii].ty, &args, None)?;
+                    bind_args(k, &d, c.insts[ii].ty, &args, Some(&d.cover.sites[site].refs))?;
                     let mut now = Vec::with_capacity(ty.obj_ev.len());
                     for t in &ty.obj_ev {
                         now.push(ev(k, &t.e).unwrap_or_else(|_| V::xall(t.e.w.max(1))));
@@ -1898,6 +1929,23 @@ pub fn sysfunc(k: &mut Kernel, name: &str, args: &[Expr], _w: u32) -> Result<V, 
                 Ok(h)
             })?;
             Ok(V::from_u64(64, h))
+        }
+        "$__cg_obj_ev" => {
+            // the wait of the checker of an object-dependent sampling event
+            // (see elab_cover::cg_obj_procs): evaluated after every change of
+            // a variable the event reads, so an edge that reverts in the same
+            // time step still counts; never true (the checker keeps waiting)
+            let (kind, id, hits) = (ev_i64(k, &args[0])?, ev_i64(k, &args[1])? as usize, ev_i64(k, &args[2])? as VarId);
+            if k.cover.is_none() {
+                return Ok(V::zero(1));
+            }
+            let d = k.d.clone();
+            if with_cover(k, |k, c| obj_ev_check(k, c, &d, kind, id))? {
+                // wake the sampler
+                let n = k.get(hits, 0);
+                k.put(hits, 0, val::add(32, &n, &V::from_u64(32, 1)));
+            }
+            Ok(V::zero(1))
         }
         "$__cg_sample" => {
             let h = ev(k, &args[0])?.lo();

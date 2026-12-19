@@ -888,6 +888,7 @@ impl<'a, E: Env> Ev<'a, E> {
                 let (sw, sv) = val::from_str(&s);
                 val::ext(&sv, sw, w, false)
             }
+            "$__new_events" => self.new_events(w),
             "$__ev_state" => {
                 // the trigger count of an event object (0 for null)
                 let h = self.eval(&args[0])?.lo();
@@ -903,6 +904,91 @@ impl<'a, E: Env> Ev<'a, E> {
                 let t = self.env.time().wrapping_add(1);
                 let hit = matches!(self.env.heap().get(h), Some(Obj::Event(_, lt)) if *lt == t);
                 V::bool1(hit)
+            }
+            "$__cont_eq" => {
+                // whole-array equality of two containers: same size (same
+                // keys) and equal elements; x if no element differs but some
+                // compare unknown (case equality: never x)
+                let case = to_i64(&self.eval(&args[2])?, 32, true).unwrap_or(0) != 0;
+                let mut objs = Vec::with_capacity(2);
+                for x in &args[..2] {
+                    objs.push(match &x.k {
+                        EK::Var(_) | EK::Elem(..) | EK::Prop(..) | EK::CIdx(..) => {
+                            let h = self.handle_of(x)?;
+                            self.env.heap().get(h).cloned()
+                        }
+                        _ => Some(self.eval_cont(x)?),
+                    });
+                }
+                let (cta, ctb) = (args[0].ct.clone().ok_or("==: not a container")?, args[1].ct.clone().ok_or("==: not a container")?);
+                let real = cta.ereal || ctb.ereal;
+                let cw = cta.ew.max(ctb.ew);
+                let sg = cta.es && ctb.es;
+                let el_eq = |x: &V, y: &V| -> Option<bool> {
+                    if real {
+                        let fx = if cta.ereal { f64::from_bits(x.lo()) } else { val::to_f64(cta.ew, cta.es, x) };
+                        let fy = if ctb.ereal { f64::from_bits(y.lo()) } else { val::to_f64(ctb.ew, ctb.es, y) };
+                        return Some(fx == fy);
+                    }
+                    let (xv, yv) = (val::ext(x, cta.ew, cw, sg && cta.es), val::ext(y, ctb.ew, cw, sg && ctb.es));
+                    if case {
+                        Some(val::ceq(cw, &xv, &yv))
+                    } else {
+                        val::eq(cw, &xv, &yv)
+                    }
+                };
+                let empty_seq = crate::heap::Obj::Seq(Default::default());
+                let (oa, ob) = (objs[0].as_ref().unwrap_or(&empty_seq), objs[1].as_ref().unwrap_or(&empty_seq));
+                let mut unknown = false;
+                let mut differ = false;
+                match (oa, ob) {
+                    (Obj::Seq(p), Obj::Seq(q)) => {
+                        if p.len() != q.len() {
+                            differ = true;
+                        } else {
+                            for (x, y) in p.iter().zip(q.iter()) {
+                                match el_eq(x, y) {
+                                    Some(true) => {}
+                                    Some(false) => {
+                                        differ = true;
+                                        break;
+                                    }
+                                    None => unknown = true,
+                                }
+                            }
+                        }
+                    }
+                    (Obj::Map(p, _), Obj::Map(q, _)) => {
+                        if p.len() != q.len() {
+                            differ = true;
+                        } else {
+                            for ((kx, x), (ky, y)) in p.iter().zip(q.iter()) {
+                                if kx != ky {
+                                    differ = true;
+                                    break;
+                                }
+                                match el_eq(x, y) {
+                                    Some(true) => {}
+                                    Some(false) => {
+                                        differ = true;
+                                        break;
+                                    }
+                                    None => unknown = true,
+                                }
+                            }
+                        }
+                    }
+                    // a null (never allocated) container is empty
+                    (Obj::Map(p, _), Obj::Seq(q)) | (Obj::Seq(q), Obj::Map(p, _)) => differ = !(p.is_empty() && q.is_empty()),
+                    _ => return Err("==: not a container".into()),
+                }
+                if differ {
+                    V::bool1(false)
+                } else if unknown {
+                    val::opt1(None)
+                } else {
+                    V::bool1(true)
+                }
             }
             "$__in_cont" => {
                 // is a value among the elements of a container

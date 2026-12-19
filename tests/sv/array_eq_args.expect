@@ -1,0 +1,30 @@
+fixed eq 1 ne 0 ceq 1 cne 0
+fixed eq 0 ne 1 ceq 0 cne 1
+2d eq 1
+2d eq 0 row0 1 row1 1
+x eq x ceq 1
+x eq 0 ceq 0
+real 1 string 1
+string 0
+dyn 1
+dyn 0 1
+queue 1
+queue 0
+queue 0
+mixed 1
+fixed-dyn 1 0
+assoc 1
+assoc 0
+assoc 0
+sum 6 a0 0 sum2 15 dsum 6
+fill 10 11 12 13
+inc 11 12 13 14
+bump 1014
+rec 2155 a 11 1014
+qpush 3 5
+tq 3 at 1
+acount 2
+acount 3
+slow_fill 3 6 9 at 3
+method 18 9
+seen 1
