@@ -150,6 +150,7 @@ fn load(o: &Opts) -> Result<ir::Design, String> {
     let mut el = elab::Elab::new();
     el.cli_params = o.params.clone();
     el.specify = o.specify;
+    el.allow_no_top = o.cmd != cli::Cmd::Run;
     for (k, n) in names.iter().enumerate() {
         if lib_names.contains(n) {
             el.lib_files.insert(k);

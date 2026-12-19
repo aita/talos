@@ -106,6 +106,11 @@ expect "unknown command: suggestion" 2 "did you mean 'run'" $TALOS rnu t.sv
 expect "check" 0 '^ok: ' $TALOS check -I inc t.sv
 expect "check: syntax error" 1 'syntax error' $TALOS check bad.sv
 expect "check accepts run options" 0 '^ok: ' $TALOS check -I inc --jit --seed 3 --max-time 9 t.sv
+printf 'package p; int x; endpackage\nclass C; rand int a; constraint c { a > 0; } function void f(); a = 1; endfunction endclass\n' > nomod.sv
+printf 'class C; function void f(); a = 1; endfunction endclass\n' > nomod_bad.sv
+expect "check: classes and packages only" 0 '^ok: ' $TALOS check nomod.sv
+expect "check: classes only, error found" 1 'undeclared' $TALOS check nomod_bad.sv
+expect "run: no top-level module" 1 'no top-level module' $TALOS run nomod.sv
 expect "preprocess" 0 '^`line 2 "t.sv" 0' $TALOS preprocess -I inc -DFOO=5 t.sv
 expect "preprocess: macro" 0 'FOO=%0d" , 5' $TALOS preprocess -I inc -DFOO=5 t.sv
 expect "preprocess: timescale" 0 '^`timescale 1ns/1ps' $TALOS preprocess -I inc t.sv

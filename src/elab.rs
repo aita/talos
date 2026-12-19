@@ -471,6 +471,12 @@ pub struct Elab {
     str_done: std::collections::HashSet<VarId>,
     /// source files that are libraries (-v / -y): their modules are never tops
     pub lib_files: std::collections::HashSet<usize>,
+    /// a design without a top-level module is accepted (talos check of
+    /// packages and classes only): the compilation unit is still elaborated
+    pub allow_no_top: bool,
+    /// no top-level module: elaborate the bodies of all class methods so
+    /// that `talos check` reports their errors
+    check_all_methods: bool,
     /// classes (index = class id)
     classes: Vec<elab_class::ClassEl>,
     /// out-of-class method bodies: (class, method) -> definition
@@ -723,6 +729,8 @@ impl Elab {
             str_done: Default::default(),
             lib_files: Default::default(),
             classes: Vec::new(),
+            allow_no_top: false,
+            check_all_methods: false,
             func_depth: 0,
             extern_bodies: HashMap::new(),
             extern_cons: HashMap::new(),
@@ -5611,8 +5619,11 @@ impl Elab {
                 .map(|m| self.modules[&m.name].clone())
                 .collect(),
         };
-        if tops.is_empty() {
+        if tops.is_empty() && !self.allow_no_top {
             return err(Loc::default(), "no top-level module");
+        }
+        if tops.is_empty() {
+            self.check_all_methods = true;
         }
         // create the top scopes first so that cross-top hierarchical references resolve
         let mut scs = Vec::new();

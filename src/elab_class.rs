@@ -1762,7 +1762,13 @@ impl Elab {
                         self.func_ir(&fe)?;
                     }
                 }
-                let ms: Vec<Rc<RefCell<FEntry>>> = ["new", "pre_randomize", "post_randomize"].iter().filter_map(|m| self.classes[c as usize].methods.get(*m).cloned()).collect();
+                let mut ms: Vec<Rc<RefCell<FEntry>>> = ["new", "pre_randomize", "post_randomize"].iter().filter_map(|m| self.classes[c as usize].methods.get(*m).cloned()).collect();
+                if self.check_all_methods {
+                    // nothing instantiates the classes: check every method body
+                    let mut own: Vec<(String, Rc<RefCell<FEntry>>)> = self.classes[c as usize].methods.iter().filter(|(_, f)| f.borrow().cls == Some(c) && !f.borrow().pure_).map(|(k, f)| (k.clone(), f.clone())).collect();
+                    own.sort_by(|a, b| a.0.cmp(&b.0));
+                    ms.extend(own.into_iter().map(|(_, f)| f));
+                }
                 for fe in ms {
                     self.func_ir(&fe)?;
                 }
