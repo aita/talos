@@ -9,6 +9,7 @@ build/
 /dump.vcd
 /talos_cov_db.db
 /talos_*.db
+/talos_*.tmp
 
 # test and example artifacts
 examples/mips/progs/*.hex

@@ -687,6 +687,14 @@ pub struct Design {
     /// nets with strength: net -> its hidden strength variable (8 bits per
     /// bit, see switch::enc), for %v and MOS switches
     pub str_of: std::collections::HashMap<VarId, VarId>,
+    /// $countdrivers: the drivers of a net that is not part of a switch
+    /// network: (variable, -1) holds a driver's value with the net's
+    /// width, (variable, b) the strength-encoded output of a gate driving
+    /// bit b (see switch::enc); a net with no entry is its own driver if
+    /// it has one continuous driver
+    pub drv_src: std::collections::HashMap<VarId, Vec<(VarId, i64)>>,
+    /// nets with exactly one continuous driver and no resolution
+    pub single_drv: std::collections::HashSet<VarId>,
     /// DPI-C imports and exports
     pub dpi: crate::dpi::DpiDesign,
     /// processes that run non-constant variable initializers: started

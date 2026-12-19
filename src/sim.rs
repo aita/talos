@@ -3560,7 +3560,7 @@ impl Kernel {
                 let _ = writeln!(self.out, "Time scale of ({}) is {} / {}", inst, unit_str(u), unit_str(p));
             }
             "$__fill" => {}
-            "$system" | "$fscanf" | "$sscanf" | "$fgets" | "$fread" | "$fseek" | "$rewind" | "$ungetc" => {
+            "$system" | "$fscanf" | "$sscanf" | "$fgets" | "$fread" | "$fseek" | "$rewind" | "$ungetc" | "$fputc" => {
                 // a system function called as a task: the result is discarded
                 let es: Vec<Expr> = args
                     .iter()
@@ -4770,6 +4770,124 @@ impl Env for Kernel {
                         }
                     }
                 })
+            }
+            "$countdrivers" => {
+                // the drivers of a net bit: 1 if it has more than one; the
+                // optional outputs get whether the bit is forced and the
+                // numbers of drivers driving 0, 1 or x, 0, 1 and x
+                let (v, bit) = match &args[0].k {
+                    EK::Var(v) => (*v, 0i64),
+                    EK::Slice { base, idx, mul, c } => {
+                        let v = match base.k {
+                            EK::Var(v) => v,
+                            _ => return Err("bad $countdrivers net".into()),
+                        };
+                        let k = match idx {
+                            Some(i) => {
+                                let mut ev = Ev::new(self);
+                                let x = ev.eval(i)?;
+                                match eval::to_i64(&x, i.w, i.s) {
+                                    Some(k) => k,
+                                    None => return Ok(V::xall(w)),
+                                }
+                            }
+                            None => 0,
+                        };
+                        (v, mul * k + c)
+                    }
+                    _ => return Err("bad $countdrivers net".into()),
+                };
+                let nw = self.d.vars[v as usize].w as i64;
+                if bit < 0 || bit >= nw {
+                    return Ok(V::xall(w));
+                }
+                let forced = self.force_state.get(&v).map_or(false, |st| st.fbits[bit as usize].is_some()) || self.vpi_forced.contains_key(&v);
+                let mut n = [0i64; 3];
+                let mut count = |b: (bool, bool)| match b {
+                    (false, false) => n[0] += 1,
+                    (true, false) => n[1] += 1,
+                    (true, true) => n[2] += 1,
+                    _ => {}
+                };
+                if let Some(ni) = self.d.switches.nets.iter().position(|x| x.var == v) {
+                    // a switch network: the drivers of every bit joined to this one
+                    let sw = &self.d.switches;
+                    let mut seen = vec![(ni as u32, bit as u32)];
+                    let mut k = 0;
+                    while k < seen.len() {
+                        let (a, ab) = seen[k];
+                        k += 1;
+                        for s in &sw.sws {
+                            if !matches!(s.kind, crate::switch::SwKind::Tran | crate::switch::SwKind::RTran) {
+                                continue;
+                            }
+                            for (p, q) in [(s.a, s.b), (s.b, s.a)] {
+                                if p.0 == a && ab >= p.1 && ab < p.1 + s.n {
+                                    let t = (q.0, q.1 + ab - p.1);
+                                    if !seen.contains(&t) {
+                                        seen.push(t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let d = self.d.clone();
+                    for (a, ab) in seen {
+                        let net = &d.switches.nets[a as usize];
+                        for (dv, _, _) in &net.drivers {
+                            count(self.get(*dv, 0).bit(ab));
+                        }
+                        for (gv, pos) in &net.gates {
+                            if *pos == ab {
+                                let x = self.get(*gv, 0).lo() as u8;
+                                count(crate::switch::level(crate::switch::dec(x)));
+                            }
+                        }
+                    }
+                } else if let Some(srcs) = self.d.drv_src.get(&v) {
+                    for (dv, pos) in srcs.clone() {
+                        if pos < 0 {
+                            count(self.get(dv, 0).bit(bit as u32));
+                        } else if pos == bit {
+                            let x = self.get(dv, 0).lo() as u8;
+                            count(crate::switch::level(crate::switch::dec(x)));
+                        }
+                    }
+                } else if self.d.single_drv.contains(&v) {
+                    let x = match self.force_state.get(&v) {
+                        Some(st) => st.under.clone(),
+                        None => self.get(v, 0),
+                    };
+                    count(x.bit(bit as u32));
+                }
+                let total = n[0] + n[1] + n[2];
+                let outs = [forced as i64, total, n[0], n[1], n[2]];
+                for (a, x) in args[1..].iter().zip(outs) {
+                    if let Some(lv) = expr_as_lv(a) {
+                        let tw = self.d.vars[lv_var(&lv) as usize].w;
+                        let mut ev = Ev::new(self);
+                        ev.assign_val(&lv, V::from_i64(tw, x), tw)?;
+                    }
+                }
+                Ok(V::from_u64(w, (total > 1) as u64))
+            }
+            "$fputc" => {
+                // $fputc(c, fd) (an extension, as in iverilog): writes the
+                // character c to file descriptor fd; 0, or -1 (EOF) if fd is
+                // not open for writing
+                let mut ev = Ev::new(self);
+                let c = ev.eval(&args[0])?.lo() as u8;
+                let fd = ev.eval(&args[1])?.lo() as u32;
+                let ok = match fd {
+                    0x8000_0001 => self.out.write_all(&[c]).is_ok(),
+                    0x8000_0002 => {
+                        let _ = self.out.flush();
+                        std::io::stderr().write_all(&[c]).is_ok()
+                    }
+                    _ if fd & 0x8000_0000 != 0 => self.files.get_mut(&fd).map_or(false, |f| f.write_all(&[c]).is_ok()),
+                    _ => false,
+                };
+                Ok(V::from_i64(w, if ok { 0 } else { -1 }))
             }
             "$ungetc" => {
                 let mut ev = Ev::new(self);

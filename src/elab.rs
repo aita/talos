@@ -2639,6 +2639,36 @@ impl Elab {
             }
             "$fopen" => Expr::new(EK::Sys(name.into(), a(self)?), 32, false),
             "$rose" | "$fell" | "$stable" | "$changed" | "$past" | "$sampled" | "$__sva_triggered" => return self.sva_sysfunc(sc, l, name, args),
+            "$countdrivers" => {
+                // (IEEE 1364-2005 17.11.1, IEEE 1800-2017 D.2): the net (a
+                // scalar or a bit select), then optional output variables
+                if args_e.is_empty() || args_e.len() > 6 {
+                    return err(l, "$countdrivers takes a net and up to five variables");
+                }
+                let (net, nt) = self.lval(sc, args_e[0])?;
+                let ok = match &net {
+                    LV::Var(v) => self.d.vars[*v as usize].is_net && nt.w == 1,
+                    LV::Slice { base, w: 1, .. } => matches!(**base, LV::Var(v) if self.d.vars[v as usize].is_net),
+                    _ => false,
+                };
+                if !ok {
+                    return err(l, "the first argument of $countdrivers must be a scalar net or a bit select of a vector net");
+                }
+                let ne = match &net {
+                    LV::Slice { base, idx, mul, c, .. } => {
+                        let LV::Var(bv) = **base else { unreachable!() };
+                        let bw = self.d.vars[bv as usize].w;
+                        Expr::new(EK::Slice { base: Box::new(Expr::new(EK::Var(bv), bw, false)), idx: idx.clone().map(Box::new), mul: *mul, c: *c }, 1, false)
+                    }
+                    _ => lv_as_expr(&net),
+                };
+                let mut v = vec![ne];
+                for x in &args_e[1..] {
+                    let (lv, _) = self.lval(sc, x)?;
+                    v.push(lv_as_expr(&lv));
+                }
+                Expr::new(EK::Sys(name.into(), v), 32, false)
+            }
             "$ferror" => {
                 // $ferror(fd, str): str is an output
                 if args_e.len() != 2 {
@@ -2685,7 +2715,7 @@ impl Elab {
                 x.real = true;
                 x
             }
-            "$feof" | "$fgetc" | "$test$plusargs" | "$system" | "$ftell" | "$fseek" | "$rewind" | "$ungetc" => Expr::new(EK::Sys(name.into(), a(self)?), 32, true),
+            "$feof" | "$fgetc" | "$fputc" | "$test$plusargs" | "$system" | "$ftell" | "$fseek" | "$rewind" | "$ungetc" => Expr::new(EK::Sys(name.into(), a(self)?), 32, true),
             "$fread" => {
                 // IEEE 1800-2017 21.3.4.4: $fread(integral_var_or_memory, fd [, start [, count]])
                 if args.len() < 2 || args[0].is_none() || args[1].is_none() {
@@ -8167,6 +8197,9 @@ impl Elab {
             let overlap = (0..w as usize).any(|b| masks.iter().filter(|m| m[b]).count() > 1);
             let strengths = ds.iter().any(|p| self.drive_str.contains_key(p) || self.gate_str.contains_key(p));
             if code == 0 && !overlap && !strengths {
+                if var.is_net && ds.len() == 1 {
+                    self.d.single_drv.insert(v as VarId);
+                }
                 continue;
             }
             let name = self.d.vars[v].name.clone();
@@ -8174,11 +8207,13 @@ impl Elab {
             let ty = self.var_ty[v].clone();
             let mut args = vec![Expr::int32(code), Expr::new(EK::Var(v as VarId), w, false)];
             let mut sens = Vec::new();
+            let mut srcs = Vec::new();
             for (k, &p) in ds.iter().enumerate() {
                 if let Some((g, pos)) = self.gate_driver(p, v as VarId, w) {
                     args.push(Expr::int32(0x100 | ((pos as i64) << 9)));
                     args.push(Expr::new(EK::Var(g), 8, false));
                     sens.push(Sens { var: g, edge: Edge::Any, elem: None });
+                    srcs.push((g, pos as i64));
                     continue;
                 }
                 let id = self.d.vars.len() as VarId;
@@ -8221,7 +8256,9 @@ impl Elab {
                 args.push(Expr::int32((s0 as i64) | ((s1 as i64) << 4)));
                 args.push(Expr::new(EK::Var(id), w, false));
                 sens.push(Sens { var: id, edge: Edge::Any, elem: None });
+                srcs.push((id, -1));
             }
+            self.d.drv_src.insert(v as VarId, srcs);
             for s in &sens {
                 self.d.four_state.push(s.var);
             }
