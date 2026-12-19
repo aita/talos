@@ -584,6 +584,8 @@ pub struct Proc {
 
 #[derive(Debug, Default)]
 pub struct Design {
+    /// hierarchical scope paths of module tasks and functions (for VPI)
+    pub func_scopes: Vec<(String, FuncId)>,
     pub vars: Vec<Var>,
     pub procs: Vec<Proc>,
     pub funcs: Vec<Func>,

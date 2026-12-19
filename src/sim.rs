@@ -630,7 +630,8 @@ pub enum Nba {
 }
 
 enum Future {
-    Wake(ThreadId),
+    /// resume a thread (its generation: a killed thread's id may be reused)
+    Wake(ThreadId, u32),
     Nba(Vec<(Target, V)>),
     /// `->> #d e`: trigger the event object in the NBA region
     Ev(u64),
@@ -775,6 +776,11 @@ pub struct Kernel {
     /// VPI: changed elements of watched variables, reported at the next
     /// safe point (never while a process is half-way through a step)
     pub vpi_changes: Vec<(VarId, usize)>,
+    /// event objects triggered and forces / releases (variable, release)
+    /// since the last VPI dispatch (cbValueChange on named events, cbForce,
+    /// cbRelease); each also queues a dummy entry in vpi_changes
+    pub vpi_events: Vec<u64>,
+    pub vpi_forces: Vec<(VarId, bool)>,
     /// VPI: forced values of variables forced through vpi_put_value
     vpi_forced: HashMap<VarId, V>,
     /// reactive region set: threads of program blocks
@@ -932,6 +938,8 @@ impl Kernel {
             vpi_on: false,
             vpi_watch: Vec::new(),
             vpi_changes: Vec::new(),
+            vpi_events: Vec::new(),
+            vpi_forces: Vec::new(),
             vpi_forced: HashMap::new(),
             reactive_q: VecDeque::new(),
             re_inactive: VecDeque::new(),
@@ -1536,8 +1544,8 @@ impl Kernel {
             }
             for e in evs.drain(..) {
                 match e {
-                    Future::Wake(t) => {
-                        if self.threads[t as usize].alive {
+                    Future::Wake(t, g) => {
+                        if self.threads[t as usize].alive && self.threads[t as usize].gen == g {
                             self.ready(t);
                         }
                     }
@@ -2097,8 +2105,9 @@ impl Kernel {
                             self.inactive.push_back(Item::Thread(tid));
                         }
                     } else {
+                        let gen = self.threads[tid as usize].gen;
                         let pool = &mut self.future_pool;
-                        self.future.entry(self.time + d).or_insert_with(|| pool.pop().unwrap_or_default()).push(Future::Wake(tid));
+                        self.future.entry(self.time + d).or_insert_with(|| pool.pop().unwrap_or_default()).push(Future::Wake(tid, gen));
                     }
                     self.stats.thread_steps += steps;
                     return Ok(());
@@ -2515,10 +2524,19 @@ impl Kernel {
         self.stats.gc_live = self.heap.gc.live as u64;
     }
 
+    /// the thread running now (None in static processes)
+    pub fn current_thread(&self) -> Option<ThreadId> {
+        self.cur_thread
+    }
+
     fn kill_tree(&mut self, tid: ThreadId) {
         let kids = std::mem::take(&mut self.threads[tid as usize].children);
         for c in kids {
             self.kill_tree(c);
+        }
+        if self.threads[tid as usize].alive && !self.d.dpi.exports.is_empty() && crate::dpi::has_coroutines() {
+            // an imported task suspended in an exported task is disabled
+            crate::dpi::thread_killed(self, tid);
         }
         if self.threads[tid as usize].alive {
             self.threads[tid as usize].alive = false;
@@ -3099,6 +3117,10 @@ impl Kernel {
         }
         if matches!(fs.kind, ForceKind::Force | ForceKind::Release) {
             self.force_poked.push(v);
+            if self.vpi_on {
+                self.vpi_forces.push((v, fs.kind == ForceKind::Release));
+                self.vpi_changes.push((VarId::MAX, 0));
+            }
         }
         self.force_update(v);
         Ok(())
@@ -3161,6 +3183,8 @@ impl Kernel {
         }
         self.force_poked.push(v);
         self.force_update(v);
+        self.vpi_forces.push((v, release));
+        self.vpi_changes.push((VarId::MAX, 0));
     }
 }
 
@@ -3640,6 +3664,10 @@ impl Env for Kernel {
         Ok(())
     }
     fn ev_fired(&mut self, h: u64) -> Result<(), String> {
+        if self.vpi_on {
+            self.vpi_events.push(h);
+            self.vpi_changes.push((VarId::MAX, 0));
+        }
         // toggle the pseudo variable (a change, also for waits that compare
         // its value)
         if let Some(v) = self.d.ev_var {

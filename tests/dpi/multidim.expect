@@ -1,0 +1,18 @@
+C: dims 2 [0:1] size 2 [0:2] size 3
+sum2: 76
+set2: 7 8 9 / 14 15 16
+C: dims 2 [3:2] size 2 [0:1] size 2
+sum2 r: 1504
+sum3: 50
+logic2: 11101111 11101110 11111111 0z1x1111
+C: packed [11:4] dims 0
+p_bits: 4
+C: packed [39:0] dims 0
+p_bits 40: 17
+p_inv: 01zx10
+p_arr: 671
+C: sv_open_sum 38
+C: sv_sum4 10
+C: sv_fill3 40 41 42
+C: called from multidim.sv:74
+C: called from multidim.sv:75

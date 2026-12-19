@@ -102,11 +102,12 @@ impl Elab {
         if blocks.is_empty() {
             return Ok(());
         }
+        let inst = sc.borrow().path.clone();
+        self.delayed_nets(sc, &blocks, &inst)?;
         if !self.specify {
             return Ok(());
         }
         self.d.specify.precision = self.prec;
-        let inst = sc.borrow().path.clone();
         // paths grouped by destination variable
         let mut outs: Vec<(VarId, String, Vec<PathDesc>)> = Vec::new();
         for sp in &blocks {
@@ -280,30 +281,14 @@ impl Elab {
                         if let Some(e) = arg_expr(next + 2) {
                             tc_cond = Some(self_det(self.expr(sc, &e)?));
                         }
-                        // limits before / after the reference event
-                        let (bi, ai) = if kind == TcKind::SetupHold { (0, 1) } else { (1, 0) };
                         // a negative limit that leaves no window becomes zero
                         if limits[0] + limits[1] <= 0 {
                             for x in limits.iter_mut() {
                                 *x = (*x).max(0);
                             }
                         }
-                        // delayed reference / data: the signals delayed so that the
-                        // limits for them are not negative (§31.9)
-                        let delays = [(-limits[bi]).max(0), (-limits[ai]).max(0)];
-                        for (j, (src, dl)) in [(&r.e, delays[0]), (&d.as_ref().unwrap().e, delays[1])].into_iter().enumerate() {
-                            let Some(t) = arg_expr(next + 3 + j) else { continue };
-                            self.implicit_net(sc, &t)?;
-                            let (lv, ty) = self.lval(sc, &t)?;
-                            let rhs = to_width(src.clone(), ty.w);
-                            if dl > 0 {
-                                self.delayed_init(&lv);
-                            }
-                            let mut lr = Vec::new();
-                            expr_reads(src, &mut lr, &self.d);
-                            let body = if dl == 0 { Stmt::Assign(lv, rhs) } else { Stmt::Nba(lv, rhs, Some(Timing::Delay(Expr::new(EK::Const(V::from_u64(64, dl as u64)), 64, false)))) };
-                            self.add_proc(Proc { kind: PK::Always, body, name: format!("{}.{}.delayed", inst, &tc.name[1..]), loc: l, sens: Some(normalize_sens(lr)), run_at_start: true });
-                        }
+                        // the delayed_reference / delayed_data nets are
+                        // driven by `delayed_nets`
                     }
                     _ => {}
                 }
@@ -322,6 +307,205 @@ impl Elab {
                 // runs at time 0 to record the initial values
                 self.add_proc(Proc { kind: PK::Always, body, name: format!("{}.{}", inst, &tc.name[1..]), loc: l, sens: Some(sens), run_at_start: true });
             }
+        }
+        Ok(())
+    }
+}
+
+/// the delayed_reference / delayed_data arguments of a `$setuphold` or
+/// `$recrem` check (argument positions 7 and 8)
+fn delayed_args(tc: &ast::TimingCheck) -> [Option<&ast::Expr>; 2] {
+    let at = |i: usize| match tc.args.get(i) {
+        Some(Some(ast::TcArg::Expr(e))) => Some(e),
+        Some(Some(ast::TcArg::Event(t))) if t.edges == crate::ast::TC_ANY && t.cond.is_none() => Some(&t.e),
+        _ => None,
+    };
+    match TcKind::from_name(&tc.name) {
+        Some(TcKind::SetupHold | TcKind::RecRem) => [at(7), at(8)],
+        _ => [None, None],
+    }
+}
+
+/// a node of the delayed-signal constraint system (§31.9): a delayed net
+/// (by its source text) or the hidden delayed copy of a check without one
+#[derive(PartialEq)]
+enum DNode {
+    Net(String),
+    Anon(usize),
+}
+
+/// the smallest non-negative delays x with, per constraint (r, d, lo, hi),
+/// lo <= x[r] - x[d] <= hi; None if there are none
+fn solve_delays(n: usize, cons: &[(usize, usize, i64, i64)]) -> Option<Vec<i64>> {
+    let mut x = vec![0i64; n];
+    for _ in 0..=n + 1 {
+        let mut changed = false;
+        for &(r, d, lo, hi) in cons {
+            if x[r] < x[d] + lo {
+                x[r] = x[d] + lo;
+                changed = true;
+            }
+            if x[d] < x[r] - hi {
+                x[d] = x[r] - hi;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Some(x);
+        }
+    }
+    None
+}
+
+impl Elab {
+    /// implicit declarations of the delayed_reference / delayed_data nets of
+    /// the timing checks of a module (§31.9): made before the module items
+    /// are elaborated, so that the module may refer to them anywhere
+    pub(super) fn specify_predeclare(&mut self, sc: &ScopeRef, m: &Module) -> R<()> {
+        let mut declared: Vec<&str> = m.ports.iter().map(|p| p.name.as_str()).collect();
+        for it in &m.items {
+            match it {
+                Item::Decl(d) => declared.push(&d.name),
+                Item::Port(p) => declared.push(&p.name),
+                _ => {}
+            }
+        }
+        for it in &m.items {
+            let Item::Specify(sp) = it else { continue };
+            for tc in &sp.checks {
+                for (j, a) in delayed_args(tc).into_iter().enumerate() {
+                    let Some(e) = a else { continue };
+                    let AK::Id(n) = &e.k else { continue };
+                    if declared.contains(&n.as_str()) || lookup(sc, n).is_some() {
+                        continue;
+                    }
+                    // as wide as the signal it is a delayed copy of
+                    let src = match tc.args.get(j) {
+                        Some(Some(ast::TcArg::Event(t))) => Some(&t.e),
+                        Some(Some(ast::TcArg::Expr(x))) => Some(x),
+                        _ => None,
+                    };
+                    let w = match src.map(term_name).and_then(|s| lookup(sc, &s)) {
+                        Some(Sym::Var(v)) if src.is_some_and(|x| matches!(x.k, AK::Id(_))) => self.d.vars[v as usize].w.max(1),
+                        _ => 1,
+                    };
+                    let t = Rc::new(Ty::bits(w, false, false));
+                    let v = self.make_var(sc, n, &t, vec![], true, e.loc);
+                    self.declare(sc, n, Sym::Var(v), e.loc)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// drive the delayed_reference / delayed_data nets of the `$setuphold` /
+    /// `$recrem` checks of a module instance (§31.9). The delays of all
+    /// delayed nets are computed together: for every check, the delayed
+    /// reference event must fall strictly inside the violation window of
+    /// the delayed data, one tick after its start / before its end when a
+    /// limit is negative (so that the value latched is the one of the
+    /// window); a check of nets shared with others constrains them all.
+    /// Without a solution the constraints are relaxed to the window
+    /// boundaries, then negative limits are set to zero one at a time.
+    /// Without --specify the nets are undelayed copies.
+    fn delayed_nets(&mut self, sc: &ScopeRef, blocks: &[Rc<ast::Specify>], inst: &str) -> R<()> {
+        let mut nodes: Vec<DNode> = Vec::new();
+        // per node: the source signal and the net's lvalue expression
+        let mut srcs: Vec<Option<(Expr, ast::Expr, Loc, String)>> = Vec::new();
+        // per check: ref node, data node, limit before, limit after
+        let mut checks: Vec<(usize, usize, i64, i64)> = Vec::new();
+        for sp in blocks {
+            for tc in &sp.checks {
+                let da = delayed_args(tc);
+                if da.iter().all(|a| a.is_none()) {
+                    continue;
+                }
+                let kind = TcKind::from_name(&tc.name).unwrap();
+                let l = tc.loc;
+                let r = self.tc_event(sc, tc.args.first().unwrap_or(&None), "reference", l)?;
+                let d = self.tc_event(sc, tc.args.get(1).unwrap_or(&None), "data", l)?;
+                let mut lim = [0i64; 2];
+                if self.specify {
+                    for (i, x) in lim.iter_mut().enumerate() {
+                        match tc.args.get(2 + i) {
+                            Some(Some(ast::TcArg::Expr(e))) => *x = self.spec_ticks(sc, e)?,
+                            _ => return err(l, format!("{} needs a limit", tc.name)),
+                        }
+                    }
+                    if lim[0] + lim[1] <= 0 {
+                        lim = [lim[0].max(0), lim[1].max(0)];
+                    }
+                }
+                // limits before / after the reference event
+                let (before, after) = if kind == TcKind::SetupHold { (lim[0], lim[1]) } else { (lim[1], lim[0]) };
+                let mut ids = [0usize; 2];
+                for (j, (a, src)) in da.into_iter().zip([r.e, d.e]).enumerate() {
+                    let node = match a {
+                        Some(e) => DNode::Net(format!("{:?}", e.k)),
+                        None => DNode::Anon(nodes.len()),
+                    };
+                    ids[j] = match nodes.iter().position(|x| *x == node) {
+                        Some(i) => i,
+                        None => {
+                            nodes.push(node);
+                            srcs.push(a.map(|e| (src, e.clone(), l, tc.name.clone())));
+                            nodes.len() - 1
+                        }
+                    };
+                }
+                checks.push((ids[0], ids[1], before, after));
+            }
+        }
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let mut lims: Vec<(i64, i64)> = checks.iter().map(|c| (c.2, c.3)).collect();
+        let cons = |lims: &[(i64, i64)], strict: bool| -> Vec<(usize, usize, i64, i64)> {
+            checks
+                .iter()
+                .zip(lims)
+                .map(|(c, &(s, h))| {
+                    let adj = |neg: bool| if strict && neg { 1 } else { 0 };
+                    (c.0, c.1, -s + adj(s < 0), h - adj(h < 0))
+                })
+                .collect()
+        };
+        let delays = loop {
+            if let Some(x) = solve_delays(nodes.len(), &cons(&lims, true)) {
+                break x;
+            }
+            if let Some(x) = solve_delays(nodes.len(), &cons(&lims, false)) {
+                break x;
+            }
+            // the negative limit closest to zero becomes zero
+            let mut best: Option<(usize, usize)> = None;
+            for (i, (s, h)) in lims.iter().enumerate() {
+                for (j, x) in [*s, *h].into_iter().enumerate() {
+                    if x < 0 && best.map_or(true, |(bi, bj)| x > [lims[bi].0, lims[bi].1][bj]) {
+                        best = Some((i, j));
+                    }
+                }
+            }
+            match best {
+                Some((i, 0)) => lims[i].0 = 0,
+                Some((i, _)) => lims[i].1 = 0,
+                None => break vec![0; nodes.len()],
+            }
+            self.d.notes.push(format!("{}: negative timing check limits are inconsistent: one was set to zero", inst));
+        };
+        for (i, s) in srcs.into_iter().enumerate() {
+            let Some((src, t, l, name)) = s else { continue };
+            let dl = delays[i];
+            self.implicit_net(sc, &t)?;
+            let (lv, ty) = self.lval(sc, &t)?;
+            let rhs = to_width(src.clone(), ty.w);
+            if dl > 0 {
+                self.delayed_init(&lv);
+            }
+            let mut lr = Vec::new();
+            expr_reads(&src, &mut lr, &self.d);
+            let body = if dl == 0 { Stmt::Assign(lv, rhs) } else { Stmt::Nba(lv, rhs, Some(Timing::Delay(Expr::new(EK::Const(V::from_u64(64, dl as u64)), 64, false)))) };
+            self.add_proc(Proc { kind: PK::Always, body, name: format!("{}.{}.delayed", inst, &name[1..]), loc: l, sens: Some(normalize_sens(lr)), run_at_start: true });
         }
         Ok(())
     }

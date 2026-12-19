@@ -20,10 +20,11 @@
 //   expires at 33; clk 50: expires at 53; g 55: expires at 57
 // - $setuphold(posedge clk, h, -2, 5, ..., dclk, dh): window (clk+2, clk+5):
 //   h at 33 -> hold violation; h at 11, 52, 56 are outside; dclk is clk
-//   delayed by 2, dh is h
+//   delayed by 3 (one tick past the start of the window, so that the
+//   value latched is the one in the window), dh is h
 // - $setuphold(posedge clk, k, 4, -1, ..., dk): window (clk-4, clk-1):
 //   k at 7 -> setup violation at 10, k at 47 -> at 50; k at 29, 45 are
-//   outside; dk is k delayed by 1
+//   outside; dk is k delayed by 2 (one tick past the end of the window)
 // Notifiers start at 0 and toggle per violation.
 `timescale 1ns/1ns
 module chk(input clk, input a, input b, input c, input d, input g, input h, input k);

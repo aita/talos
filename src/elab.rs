@@ -1371,7 +1371,7 @@ impl Elab {
         let mut this_tmp: Option<ScopeRef> = None;
         let mut this_set: Option<Stmt> = None;
         for (k, (dir, v)) in func.args.iter().skip(skip).enumerate() {
-            if let Some(e) = self.dpi_range_arg(sc, &def, k, args)? {
+            if let Some(e) = self.dpi_range_arg(sc, &def, k, args, l)? {
                 ins.push(e);
                 continue;
             }
@@ -2292,6 +2292,9 @@ impl Elab {
         };
         self.d.funcs.push(Func { name: fname, ret: None, args: vec![], locals: vec![], body: Stmt::Null, is_task: def.is_task, automatic: def.automatic });
         fe.borrow_mut().id = Some(id);
+        if mcls.is_none() && self.dpi.import_of(&def).is_none() {
+            self.d.func_scopes.push((fsc.borrow().path.clone(), id));
+        }
         let saved_dollar = std::mem::take(&mut self.dollar);
         let r = self.func_ir_inner(&def, &fscope, &fsc, id, mcls, mstatic);
         self.dollar = saved_dollar;
@@ -3649,7 +3652,7 @@ impl Elab {
             self.cur_program = Some(self.d.n_programs);
             self.d.n_programs += 1;
         }
-        let r = self.elab_items(sc, &m.items, &dirs, &mut ov);
+        let r = self.specify_predeclare(sc, m).and_then(|_| self.elab_items(sc, &m.items, &dirs, &mut ov));
         self.cur_program = saved_prog;
         self.cover.unit = saved_unit;
         r?;

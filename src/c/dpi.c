@@ -8,14 +8,19 @@
 #include <string.h>
 #include "svdpi.h"
 
+#define OA_MAXD 8
+
 typedef struct {
     char *data;
     int elem_size;
-    int left, right;
     /* packed dimension of an element */
     int pleft, pright;
     /* 0: integer / real / chandle / string elements, 1: bit, 2: logic */
     int kind;
+    /* unpacked dimensions [ul[k]:ur[k]], the first one varies slowest;
+       elements are stored in increasing index order in every dimension */
+    int nd;
+    int ul[OA_MAXD], ur[OA_MAXD];
 } talos_oa;
 
 int talos_dpi_c_anchor(void) { return 0; }
@@ -88,11 +93,11 @@ void svPutPartselLogic(svLogicVecVal *d, const svLogicVecVal s, int i, int w) {
 #define OA(h) ((const talos_oa *)(h))
 
 int svLeft(const svOpenArrayHandle h, int d) {
-    return d == 0 ? OA(h)->pleft : d == 1 ? OA(h)->left : 0;
+    return d == 0 ? OA(h)->pleft : d >= 1 && d <= OA(h)->nd ? OA(h)->ul[d - 1] : 0;
 }
 
 int svRight(const svOpenArrayHandle h, int d) {
-    return d == 0 ? OA(h)->pright : d == 1 ? OA(h)->right : 0;
+    return d == 0 ? OA(h)->pright : d >= 1 && d <= OA(h)->nd ? OA(h)->ur[d - 1] : 0;
 }
 
 int svLow(const svOpenArrayHandle h, int d) {
@@ -114,8 +119,7 @@ int svSize(const svOpenArrayHandle h, int d) {
 }
 
 int svDimensions(const svOpenArrayHandle h) {
-    (void)h;
-    return 1;
+    return OA(h)->nd;
 }
 
 void *svGetArrayPtr(const svOpenArrayHandle h) {
@@ -123,17 +127,40 @@ void *svGetArrayPtr(const svOpenArrayHandle h) {
 }
 
 int svSizeOfArray(const svOpenArrayHandle h) {
-    return svSize(h, 1) * OA(h)->elem_size;
+    int n = 1;
+    for (int d = 1; d <= OA(h)->nd; d++)
+        n *= svSize(h, d);
+    return n * OA(h)->elem_size;
 }
 
-/* element at unpacked index i, NULL when out of range */
-static char *elem(const svOpenArrayHandle h, int i) {
+/* the element at unpacked indices ix[0..n), NULL when out of range or
+   when n is not the number of unpacked dimensions (with none: the data) */
+static char *elemv(const svOpenArrayHandle h, int n, const int *ix) {
     const talos_oa *a = OA(h);
-    /* elements are stored in increasing index order */
-    int off = i - (a->left <= a->right ? a->left : a->right);
-    if (off < 0 || off >= svSize(h, 1))
+    size_t off = 0;
+    if (n != a->nd && !(a->nd == 0 && n == 1))
         return NULL;
-    return a->data + (size_t)off * (size_t)a->elem_size;
+    for (int d = 1; d <= a->nd; d++) {
+        int k = ix[d - 1] - svLow(h, d);
+        if (k < 0 || k >= svSize(h, d))
+            return NULL;
+        off = off * (size_t)svSize(h, d) + (size_t)k;
+    }
+    return a->data + off * (size_t)a->elem_size;
+}
+
+static char *elem(const svOpenArrayHandle h, int i) {
+    return elemv(h, 1, &i);
+}
+
+static char *elem2(const svOpenArrayHandle h, int i, int j) {
+    int ix[2] = {i, j};
+    return elemv(h, 2, ix);
+}
+
+static char *elem3(const svOpenArrayHandle h, int i, int j, int k) {
+    int ix[3] = {i, j, k};
+    return elemv(h, 3, ix);
 }
 
 /* words of the packed element type */
@@ -182,9 +209,8 @@ static void elem_put(const talos_oa *a, char *e, const uint32_t *av, const uint3
 
 #define MAXW 64
 
-static void get_vec(svBitVecVal *bd, svLogicVecVal *ld, const svOpenArrayHandle h, int i) {
+static void get_vec(svBitVecVal *bd, svLogicVecVal *ld, const svOpenArrayHandle h, const char *e) {
     const talos_oa *a = OA(h);
-    const char *e = elem(h, i);
     int n = pwords(a);
     uint32_t av[MAXW], bv[MAXW];
     if (!e || n > MAXW)
@@ -200,9 +226,8 @@ static void get_vec(svBitVecVal *bd, svLogicVecVal *ld, const svOpenArrayHandle 
     }
 }
 
-static void put_vec(const svOpenArrayHandle h, const svBitVecVal *bs, const svLogicVecVal *ls, int i) {
+static void put_vec(const svOpenArrayHandle h, const svBitVecVal *bs, const svLogicVecVal *ls, char *e) {
     const talos_oa *a = OA(h);
-    char *e = elem(h, i);
     int n = pwords(a);
     uint32_t av[MAXW], bv[MAXW];
     if (!e || n > MAXW)
@@ -214,90 +239,8 @@ static void put_vec(const svOpenArrayHandle h, const svBitVecVal *bs, const svLo
     elem_put(a, e, av, bv, n);
 }
 
-#define FIRST_INDEX(last, var)  \
-    va_list ap;                 \
-    va_start(ap, last);         \
-    (void)ap;                   \
-    va_end(ap);
-
-void *svGetArrElemPtr(const svOpenArrayHandle h, int indx1, ...) {
-    FIRST_INDEX(indx1, ap)
-    return elem(h, indx1);
-}
-void *svGetArrElemPtr1(const svOpenArrayHandle h, int indx1) { return elem(h, indx1); }
-void *svGetArrElemPtr2(const svOpenArrayHandle h, int indx1, int indx2) {
-    (void)indx2;
-    return elem(h, indx1);
-}
-void *svGetArrElemPtr3(const svOpenArrayHandle h, int indx1, int indx2, int indx3) {
-    (void)indx2;
-    (void)indx3;
-    return elem(h, indx1);
-}
-
-void svPutBitArrElemVecVal(const svOpenArrayHandle d, const svBitVecVal *s, int indx1, ...) {
-    FIRST_INDEX(indx1, ap)
-    put_vec(d, s, NULL, indx1);
-}
-void svPutBitArrElem1VecVal(const svOpenArrayHandle d, const svBitVecVal *s, int indx1) { put_vec(d, s, NULL, indx1); }
-void svPutBitArrElem2VecVal(const svOpenArrayHandle d, const svBitVecVal *s, int indx1, int indx2) {
-    (void)indx2;
-    put_vec(d, s, NULL, indx1);
-}
-void svPutBitArrElem3VecVal(const svOpenArrayHandle d, const svBitVecVal *s, int indx1, int indx2, int indx3) {
-    (void)indx2;
-    (void)indx3;
-    put_vec(d, s, NULL, indx1);
-}
-
-void svPutLogicArrElemVecVal(const svOpenArrayHandle d, const svLogicVecVal *s, int indx1, ...) {
-    FIRST_INDEX(indx1, ap)
-    put_vec(d, NULL, s, indx1);
-}
-void svPutLogicArrElem1VecVal(const svOpenArrayHandle d, const svLogicVecVal *s, int indx1) { put_vec(d, NULL, s, indx1); }
-void svPutLogicArrElem2VecVal(const svOpenArrayHandle d, const svLogicVecVal *s, int indx1, int indx2) {
-    (void)indx2;
-    put_vec(d, NULL, s, indx1);
-}
-void svPutLogicArrElem3VecVal(const svOpenArrayHandle d, const svLogicVecVal *s, int indx1, int indx2, int indx3) {
-    (void)indx2;
-    (void)indx3;
-    put_vec(d, NULL, s, indx1);
-}
-
-void svGetBitArrElemVecVal(svBitVecVal *d, const svOpenArrayHandle s, int indx1, ...) {
-    FIRST_INDEX(indx1, ap)
-    get_vec(d, NULL, s, indx1);
-}
-void svGetBitArrElem1VecVal(svBitVecVal *d, const svOpenArrayHandle s, int indx1) { get_vec(d, NULL, s, indx1); }
-void svGetBitArrElem2VecVal(svBitVecVal *d, const svOpenArrayHandle s, int indx1, int indx2) {
-    (void)indx2;
-    get_vec(d, NULL, s, indx1);
-}
-void svGetBitArrElem3VecVal(svBitVecVal *d, const svOpenArrayHandle s, int indx1, int indx2, int indx3) {
-    (void)indx2;
-    (void)indx3;
-    get_vec(d, NULL, s, indx1);
-}
-
-void svGetLogicArrElemVecVal(svLogicVecVal *d, const svOpenArrayHandle s, int indx1, ...) {
-    FIRST_INDEX(indx1, ap)
-    get_vec(NULL, d, s, indx1);
-}
-void svGetLogicArrElem1VecVal(svLogicVecVal *d, const svOpenArrayHandle s, int indx1) { get_vec(NULL, d, s, indx1); }
-void svGetLogicArrElem2VecVal(svLogicVecVal *d, const svOpenArrayHandle s, int indx1, int indx2) {
-    (void)indx2;
-    get_vec(NULL, d, s, indx1);
-}
-void svGetLogicArrElem3VecVal(svLogicVecVal *d, const svOpenArrayHandle s, int indx1, int indx2, int indx3) {
-    (void)indx2;
-    (void)indx3;
-    get_vec(NULL, d, s, indx1);
-}
-
-static svLogic get_scalar(const svOpenArrayHandle s, int i) {
+static svLogic get_scalar(const svOpenArrayHandle s, const char *e) {
     const talos_oa *a = OA(s);
-    const char *e = elem(s, i);
     uint32_t av[MAXW], bv[MAXW];
     int n = pwords(a);
     if (!e || n > MAXW)
@@ -306,9 +249,8 @@ static svLogic get_scalar(const svOpenArrayHandle s, int i) {
     return (svLogic)((av[0] & 1) | ((bv[0] & 1) << 1));
 }
 
-static void put_scalar(const svOpenArrayHandle d, svLogic v, int i) {
+static void put_scalar(const svOpenArrayHandle d, svLogic v, char *e) {
     const talos_oa *a = OA(d);
-    char *e = elem(d, i);
     uint32_t av[MAXW], bv[MAXW];
     int n = pwords(a);
     if (!e || n > MAXW)
@@ -319,62 +261,118 @@ static void put_scalar(const svOpenArrayHandle d, svLogic v, int i) {
     elem_put(a, e, av, bv, n);
 }
 
+/* the element addressed by the variadic indices of the svGet... / svPut...
+   functions without a dimension count: as many as the array has */
+#define VA_ELEM(h, first, e)                       \
+    char *e;                                       \
+    {                                              \
+        int ix_[OA_MAXD];                          \
+        int nd_ = OA(h)->nd < 1 ? 1 : OA(h)->nd;   \
+        va_list ap_;                               \
+        ix_[0] = first;                            \
+        va_start(ap_, first);                      \
+        for (int k_ = 1; k_ < nd_ && k_ < OA_MAXD; k_++) \
+            ix_[k_] = va_arg(ap_, int);            \
+        va_end(ap_);                               \
+        e = elemv(h, nd_, ix_);                    \
+    }
+
+void *svGetArrElemPtr(const svOpenArrayHandle h, int indx1, ...) {
+    VA_ELEM(h, indx1, e)
+    return e;
+}
+void *svGetArrElemPtr1(const svOpenArrayHandle h, int indx1) { return elem(h, indx1); }
+void *svGetArrElemPtr2(const svOpenArrayHandle h, int indx1, int indx2) { return elem2(h, indx1, indx2); }
+void *svGetArrElemPtr3(const svOpenArrayHandle h, int indx1, int indx2, int indx3) { return elem3(h, indx1, indx2, indx3); }
+
+void svPutBitArrElemVecVal(const svOpenArrayHandle d, const svBitVecVal *s, int indx1, ...) {
+    VA_ELEM(d, indx1, e)
+    put_vec(d, s, NULL, e);
+}
+void svPutBitArrElem1VecVal(const svOpenArrayHandle d, const svBitVecVal *s, int indx1) { put_vec(d, s, NULL, elem(d, indx1)); }
+void svPutBitArrElem2VecVal(const svOpenArrayHandle d, const svBitVecVal *s, int indx1, int indx2) {
+    put_vec(d, s, NULL, elem2(d, indx1, indx2));
+}
+void svPutBitArrElem3VecVal(const svOpenArrayHandle d, const svBitVecVal *s, int indx1, int indx2, int indx3) {
+    put_vec(d, s, NULL, elem3(d, indx1, indx2, indx3));
+}
+
+void svPutLogicArrElemVecVal(const svOpenArrayHandle d, const svLogicVecVal *s, int indx1, ...) {
+    VA_ELEM(d, indx1, e)
+    put_vec(d, NULL, s, e);
+}
+void svPutLogicArrElem1VecVal(const svOpenArrayHandle d, const svLogicVecVal *s, int indx1) { put_vec(d, NULL, s, elem(d, indx1)); }
+void svPutLogicArrElem2VecVal(const svOpenArrayHandle d, const svLogicVecVal *s, int indx1, int indx2) {
+    put_vec(d, NULL, s, elem2(d, indx1, indx2));
+}
+void svPutLogicArrElem3VecVal(const svOpenArrayHandle d, const svLogicVecVal *s, int indx1, int indx2, int indx3) {
+    put_vec(d, NULL, s, elem3(d, indx1, indx2, indx3));
+}
+
+void svGetBitArrElemVecVal(svBitVecVal *d, const svOpenArrayHandle s, int indx1, ...) {
+    VA_ELEM(s, indx1, e)
+    get_vec(d, NULL, s, e);
+}
+void svGetBitArrElem1VecVal(svBitVecVal *d, const svOpenArrayHandle s, int indx1) { get_vec(d, NULL, s, elem(s, indx1)); }
+void svGetBitArrElem2VecVal(svBitVecVal *d, const svOpenArrayHandle s, int indx1, int indx2) {
+    get_vec(d, NULL, s, elem2(s, indx1, indx2));
+}
+void svGetBitArrElem3VecVal(svBitVecVal *d, const svOpenArrayHandle s, int indx1, int indx2, int indx3) {
+    get_vec(d, NULL, s, elem3(s, indx1, indx2, indx3));
+}
+
+void svGetLogicArrElemVecVal(svLogicVecVal *d, const svOpenArrayHandle s, int indx1, ...) {
+    VA_ELEM(s, indx1, e)
+    get_vec(NULL, d, s, e);
+}
+void svGetLogicArrElem1VecVal(svLogicVecVal *d, const svOpenArrayHandle s, int indx1) { get_vec(NULL, d, s, elem(s, indx1)); }
+void svGetLogicArrElem2VecVal(svLogicVecVal *d, const svOpenArrayHandle s, int indx1, int indx2) {
+    get_vec(NULL, d, s, elem2(s, indx1, indx2));
+}
+void svGetLogicArrElem3VecVal(svLogicVecVal *d, const svOpenArrayHandle s, int indx1, int indx2, int indx3) {
+    get_vec(NULL, d, s, elem3(s, indx1, indx2, indx3));
+}
+
 svBit svGetBitArrElem(const svOpenArrayHandle s, int indx1, ...) {
-    FIRST_INDEX(indx1, ap)
-    return get_scalar(s, indx1) & 1;
+    VA_ELEM(s, indx1, e)
+    return get_scalar(s, e) & 1;
 }
-svBit svGetBitArrElem1(const svOpenArrayHandle s, int indx1) { return get_scalar(s, indx1) & 1; }
-svBit svGetBitArrElem2(const svOpenArrayHandle s, int indx1, int indx2) {
-    (void)indx2;
-    return get_scalar(s, indx1) & 1;
-}
+svBit svGetBitArrElem1(const svOpenArrayHandle s, int indx1) { return get_scalar(s, elem(s, indx1)) & 1; }
+svBit svGetBitArrElem2(const svOpenArrayHandle s, int indx1, int indx2) { return get_scalar(s, elem2(s, indx1, indx2)) & 1; }
 svBit svGetBitArrElem3(const svOpenArrayHandle s, int indx1, int indx2, int indx3) {
-    (void)indx2;
-    (void)indx3;
-    return get_scalar(s, indx1) & 1;
+    return get_scalar(s, elem3(s, indx1, indx2, indx3)) & 1;
 }
 
 svLogic svGetLogicArrElem(const svOpenArrayHandle s, int indx1, ...) {
-    FIRST_INDEX(indx1, ap)
-    return get_scalar(s, indx1);
+    VA_ELEM(s, indx1, e)
+    return get_scalar(s, e);
 }
-svLogic svGetLogicArrElem1(const svOpenArrayHandle s, int indx1) { return get_scalar(s, indx1); }
-svLogic svGetLogicArrElem2(const svOpenArrayHandle s, int indx1, int indx2) {
-    (void)indx2;
-    return get_scalar(s, indx1);
-}
+svLogic svGetLogicArrElem1(const svOpenArrayHandle s, int indx1) { return get_scalar(s, elem(s, indx1)); }
+svLogic svGetLogicArrElem2(const svOpenArrayHandle s, int indx1, int indx2) { return get_scalar(s, elem2(s, indx1, indx2)); }
 svLogic svGetLogicArrElem3(const svOpenArrayHandle s, int indx1, int indx2, int indx3) {
-    (void)indx2;
-    (void)indx3;
-    return get_scalar(s, indx1);
+    return get_scalar(s, elem3(s, indx1, indx2, indx3));
 }
 
 void svPutLogicArrElem(const svOpenArrayHandle d, svLogic value, int indx1, ...) {
-    FIRST_INDEX(indx1, ap)
-    put_scalar(d, value, indx1);
+    VA_ELEM(d, indx1, e)
+    put_scalar(d, value, e);
 }
-void svPutLogicArrElem1(const svOpenArrayHandle d, svLogic value, int indx1) { put_scalar(d, value, indx1); }
+void svPutLogicArrElem1(const svOpenArrayHandle d, svLogic value, int indx1) { put_scalar(d, value, elem(d, indx1)); }
 void svPutLogicArrElem2(const svOpenArrayHandle d, svLogic value, int indx1, int indx2) {
-    (void)indx2;
-    put_scalar(d, value, indx1);
+    put_scalar(d, value, elem2(d, indx1, indx2));
 }
 void svPutLogicArrElem3(const svOpenArrayHandle d, svLogic value, int indx1, int indx2, int indx3) {
-    (void)indx2;
-    (void)indx3;
-    put_scalar(d, value, indx1);
+    put_scalar(d, value, elem3(d, indx1, indx2, indx3));
 }
 
 void svPutBitArrElem(const svOpenArrayHandle d, svBit value, int indx1, ...) {
-    FIRST_INDEX(indx1, ap)
-    put_scalar(d, value & 1, indx1);
+    VA_ELEM(d, indx1, e)
+    put_scalar(d, value & 1, e);
 }
-void svPutBitArrElem1(const svOpenArrayHandle d, svBit value, int indx1) { put_scalar(d, value & 1, indx1); }
+void svPutBitArrElem1(const svOpenArrayHandle d, svBit value, int indx1) { put_scalar(d, value & 1, elem(d, indx1)); }
 void svPutBitArrElem2(const svOpenArrayHandle d, svBit value, int indx1, int indx2) {
-    (void)indx2;
-    put_scalar(d, value & 1, indx1);
+    put_scalar(d, value & 1, elem2(d, indx1, indx2));
 }
 void svPutBitArrElem3(const svOpenArrayHandle d, svBit value, int indx1, int indx2, int indx3) {
-    (void)indx2;
-    (void)indx3;
-    put_scalar(d, value & 1, indx1);
+    put_scalar(d, value & 1, elem3(d, indx1, indx2, indx3));
 }

@@ -29,6 +29,22 @@ impl DpiCtx {
     }
 }
 
+/// a formal with an open packed dimension `bit []` / `logic []`
+fn packed_open(dt: &ast::DataType) -> bool {
+    dt.packed.iter().any(|(m, _)| matches!(&m.k, AK::Id(n) if n == "$open"))
+}
+
+/// a formal passed by reference to its actual variable (DArr::Ref):
+/// several unpacked dimensions or an open packed dimension
+fn by_ref(a: &ast::FuncArg) -> bool {
+    a.udims.len() > 1 || packed_open(&a.dt)
+}
+
+/// a formal with one open unpacked dimension (DArr::Open)
+fn open1(a: &ast::FuncArg) -> bool {
+    !by_ref(a) && matches!(a.udims.as_slice(), [UDim::Dyn])
+}
+
 fn scope_name(sc: &ScopeRef) -> String {
     let p = sc.borrow().path.clone();
     if p.is_empty() {
@@ -162,12 +178,38 @@ impl Elab {
             };
             let mut args = Vec::new();
             for a in &def.args {
+                if by_ref(a) {
+                    // the actual variable itself is accessed (its id in a hidden input)
+                    let popen = packed_open(&a.dt);
+                    let mut dt = a.dt.clone();
+                    if popen {
+                        dt.packed.clear();
+                    }
+                    let et = self.resolve_type(fscope, &dt)?;
+                    let (ty, s) = self.dpi_ty(fscope, &dt, &et, &format!("argument {} of {}", a.name, def.name), l)?;
+                    let ty = match ty {
+                        DTy::Bit if popen => DTy::BitVec(0),
+                        DTy::Logic if popen => DTy::LogicVec(0),
+                        _ if popen => return err(l, format!("DPI import {}: argument {}: an open packed dimension needs bit or logic", def.name, a.name)),
+                        t => t,
+                    };
+                    for u in &a.udims {
+                        if !matches!(u, UDim::Dyn | UDim::Range(..) | UDim::Size(_)) {
+                            return err(l, format!("DPI import {}: argument {}: unsupported unpacked dimension", def.name, a.name));
+                        }
+                    }
+                    let t = Rc::new(Ty::bits(64, false, true));
+                    let v = self.make_var(fsc, &a.name, &t, vec![], false, l);
+                    self.declare(fsc, &a.name, Sym::Var(v), l)?;
+                    args.push(DArg { name: a.name.clone(), dir: a.dir, ty, signed: s, arr: DArr::Ref, var: v, range: None, popen });
+                    continue;
+                }
                 let arr = match a.udims.as_slice() {
                     [] => DArr::None,
                     [UDim::Dyn] => DArr::Open,
                     [UDim::Range(x, y)] => DArr::Fixed(self.const_int(fscope, x)?, self.const_int(fscope, y)?),
                     [UDim::Size(x)] => DArr::Fixed(0, self.const_int(fscope, x)? - 1),
-                    _ => return err(l, format!("DPI import {}: argument {}: only one unpacked dimension is supported", def.name, a.name)),
+                    _ => return err(l, format!("DPI import {}: argument {}: unsupported unpacked dimension", def.name, a.name)),
                 };
                 let et = self.resolve_type(fscope, &a.dt)?;
                 let (ty, s) = self.dpi_ty(fscope, &a.dt, &et, &format!("argument {} of {}", a.name, def.name), l)?;
@@ -177,14 +219,16 @@ impl Elab {
                 let v = self.make_var(fsc, &a.name, &t, uds, false, l);
                 self.declare(fsc, &a.name, Sym::Var(v), l)?;
                 let dir = if arr != DArr::None && a.dir == "output" { "inout" } else { a.dir };
-                args.push(DArg { name: a.name.clone(), dir, ty, signed: s, arr, var: v, range: None });
+                args.push(DArg { name: a.name.clone(), dir, ty, signed: s, arr, var: v, range: None, popen: false });
             }
             // open arrays: a hidden input after the formals carries the
-            // actual's range (see bind_args / dpi_range_arg)
-            for a in args.iter_mut().filter(|a| a.arr == DArr::Open) {
+            // actual's range (Ref: the actual variable), then one the call
+            // site (see bind_args / dpi_range_arg)
+            for a in args.iter_mut().filter(|a| matches!(a.arr, DArr::Open | DArr::Ref)) {
                 let t = Rc::new(Ty::bits(64, false, true));
                 a.range = Some(self.make_var(fsc, &format!("$range_{}", a.name), &t, vec![], false, l));
             }
+            let caller = self.make_var(fsc, "$caller", &Rc::new(Ty::bits(64, false, true)), vec![], false, l);
             Ok(DImport {
                 c_name: di.c_name.clone(),
                 sv_name: def.name.clone(),
@@ -197,6 +241,7 @@ impl Elab {
                 scope: scope_name(fscope),
                 loc: l,
                 co: None,
+                caller: Some(caller),
             })
         })();
         let extra = std::mem::replace(&mut self.auto_locals, saved_auto).unwrap_or_default();
@@ -204,32 +249,78 @@ impl Elab {
         {
             let f = &mut self.d.funcs[id as usize];
             f.ret = imp.ret.map(|r| r.2);
-            f.args = imp.args.iter().map(|a| (a.dir, a.var)).chain(imp.args.iter().filter_map(|a| a.range.map(|r| ("input", r)))).collect();
-            f.locals = extra.into_iter().filter(|v| !imp.args.iter().any(|a| a.var == *v || a.range == Some(*v)) && imp.ret.map(|r| r.2) != Some(*v)).collect();
+            // Ref formals are dummy inputs: C accesses the actual itself
+            f.args = imp
+                .args
+                .iter()
+                .map(|a| (if a.arr == DArr::Ref { "input" } else { a.dir }, a.var))
+                .chain(imp.args.iter().filter_map(|a| a.range.map(|r| ("input", r))))
+                .chain(imp.caller.map(|c| ("input", c)))
+                .collect();
+            f.locals = extra.into_iter().filter(|v| !imp.args.iter().any(|a| a.var == *v || a.range == Some(*v)) && imp.ret.map(|r| r.2) != Some(*v) && imp.caller != Some(*v)).collect();
             f.automatic = true;
             f.body = Stmt::Sys("$__dpi".into(), vec![SysArg::E(Expr::int32(k as i64))], Rc::from(scope_name(fscope).as_str()), l);
         }
-        for v in imp.ret.iter().map(|r| r.2).chain(imp.args.iter().map(|a| a.var)).chain(imp.args.iter().filter_map(|a| a.range)) {
+        for v in imp.ret.iter().map(|r| r.2).chain(imp.args.iter().map(|a| a.var)).chain(imp.args.iter().filter_map(|a| a.range)).chain(imp.caller) {
             self.d.vars[v as usize].automatic = true;
         }
         self.d.dpi.imports.push(imp);
         Ok(())
     }
 
-    /// the hidden range input `k` (counted from the first formal) of a call
-    /// of an import with open array formals: the range of the actual if it
-    /// is a fixed-size array ((left << 32) | right as 32-bit values), 0 for
-    /// containers (indexed from 0)
-    pub(super) fn dpi_range_arg(&mut self, sc: &ScopeRef, def: &Rc<ast::Func>, k: usize, args: &[Option<ast::Expr>]) -> R<Option<Expr>> {
-        if self.dpi.import_of(def).is_none() || k < def.args.len() {
+    /// the input expression of formal `k` of a call of an import when it
+    /// is not the actual itself: the dummy input of a Ref formal, and the
+    /// hidden inputs after the formals: per open array / Ref formal the
+    /// range of the actual if it is a fixed-size array ((left << 32) |
+    /// right as 32-bit values, 0 for containers, indexed from 0) / the
+    /// actual variable (id + 1), then the call site ((file << 32) | line)
+    pub(super) fn dpi_range_arg(&mut self, sc: &ScopeRef, def: &Rc<ast::Func>, k: usize, args: &[Option<ast::Expr>], l: Loc) -> R<Option<Expr>> {
+        if self.dpi.import_of(def).is_none() {
             return Ok(None);
         }
-        let j = match def.args.iter().enumerate().filter(|(_, a)| matches!(a.udims.as_slice(), [UDim::Dyn])).nth(k - def.args.len()) {
-            Some((j, _)) => j,
-            None => return Ok(None),
+        if k < def.args.len() {
+            if by_ref(&def.args[k]) {
+                return Ok(Some(Expr::konst(64, false, V::zero(64))));
+            }
+            return Ok(None);
+        }
+        if k == def.args.len() && args.len() > def.args.len() {
+            return err(l, format!("too many arguments to {}", def.name));
+        }
+        let hidden: Vec<usize> = (0..def.args.len()).filter(|&j| open1(&def.args[j]) || by_ref(&def.args[j])).collect();
+        let j = match hidden.get(k - def.args.len()) {
+            Some(&j) => j,
+            None => {
+                let site = ((l.file as u64) << 32) | l.line as u64;
+                return Ok(Some(Expr::konst(64, false, V::from_u64(64, site))));
+            }
         };
         let mut r = 0u64;
-        if let Some(Some(x)) = args.get(j) {
+        if by_ref(&def.args[j]) {
+            let fa = &def.args[j];
+            let v = match args.get(j) {
+                Some(Some(x)) => match self.whole_array(sc, x)? {
+                    Some(v) => Some(v),
+                    None => match self.expr(sc, x)?.k {
+                        EK::Var(v) => Some(v),
+                        _ => None,
+                    },
+                },
+                _ => None,
+            };
+            let v = match v {
+                Some(v) if self.d.vars[v as usize].ct.is_none() && self.d.vars[v as usize].kind == VKind::Logic => v,
+                _ => return err(l, format!("argument {} of {}: the actual must be a variable (a fixed-size array for unpacked dimensions)", fa.name, def.name)),
+            };
+            if self.d.vars[v as usize].udims.len() != fa.udims.len() {
+                return err(l, format!("argument {} of {}: the actual has {} unpacked dimensions, the formal {}", fa.name, def.name, self.d.vars[v as usize].udims.len(), fa.udims.len()));
+            }
+            if fa.dir != "input" {
+                // C may write x / z into it (kept four-state with --two-state)
+                self.d.four_state.push(v);
+            }
+            r = v as u64 + 1;
+        } else if let Some(Some(x)) = args.get(j) {
             if let Some(v) = self.whole_array(sc, x)? {
                 if let Some(&(l, rr)) = self.d.vars[v as usize].udims.first() {
                     r = ((l as i32 as u32 as u64) << 32) | (rr as i32 as u32 as u64);
@@ -268,12 +359,28 @@ impl Elab {
         };
         let mut args = Vec::new();
         for (a, (dir, v)) in def.args.iter().zip(func.args.iter()) {
-            if !a.udims.is_empty() {
-                return err(l, format!("DPI export {}: array argument {} is not supported", name, a.name));
+            // unpacked arrays: one dimension, sized (a C array) or open (an
+            // svOpenArrayHandle C got from an import), in exported functions
+            let arr = match a.udims.as_slice() {
+                [] => DArr::None,
+                _ if is_task => return err(l, format!("DPI export {}: array argument {} of a task is not supported", name, a.name)),
+                [UDim::Dyn] => DArr::Open,
+                [UDim::Range(..) | UDim::Size(_)] => match self.d.vars[*v as usize].udims.first() {
+                    Some(&(x, y)) if self.d.vars[*v as usize].udims.len() == 1 => DArr::Fixed(x, y),
+                    _ => return err(l, format!("DPI export {}: array argument {} is not supported", name, a.name)),
+                },
+                _ => return err(l, format!("DPI export {}: array argument {} is not supported", name, a.name)),
+            };
+            if arr != DArr::None && *dir != "input" && func.automatic {
+                return err(l, format!("DPI export {}: array output {} of an automatic function is not supported", name, a.name));
             }
-            let t = self.var_ty[*v as usize].clone();
+            if packed_open(&a.dt) {
+                return err(l, format!("DPI export {}: argument {}: open packed dimensions are not supported", name, a.name));
+            }
+            // the element type of arrays
+            let t = if arr == DArr::None { self.var_ty[*v as usize].clone() } else { self.resolve_type(&fscope, &a.dt)? };
             let (ty, s) = self.dpi_ty(&fscope, &a.dt, &t, &format!("argument {} of {}", a.name, name), l)?;
-            args.push(DArg { name: a.name.clone(), dir, ty, signed: s, arr: DArr::None, var: *v, range: None });
+            args.push(DArg { name: a.name.clone(), dir, ty, signed: s, arr, var: *v, range: None, popen: false });
         }
         // staging variables of an exported task called from a coroutine
         let mut stage = Vec::new();

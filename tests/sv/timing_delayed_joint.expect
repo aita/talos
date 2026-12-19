@@ -1,0 +1,14 @@
+1 dclk=x dd1=0 dd2=x dbus=3 q1=x q2=x
+3 dclk=0 dd1=0 dd2=x dbus=3 q1=x q2=x
+5 dclk=0 dd1=0 dd2=0 dbus=3 q1=x q2=x
+tests/sv/timing_delayed_joint.sv:20: Timing violation in top.u: $setuphold (setup) at 10ns: interval 3ns < limit 4ns
+12 dclk=0 dd1=0 dd2=1 dbus=3 q1=x q2=x
+tests/sv/timing_delayed_joint.sv:19: Timing violation in top.u: $setuphold (hold) at 13ns: interval 3ns < limit 5ns
+13 dclk=1 dd1=1 dd2=1 dbus=3 q1=1 q2=1
+15 dclk=1 dd1=1 dd2=1 dbus=a q1=1 q2=1
+23 dclk=0 dd1=1 dd2=1 dbus=a q1=1 q2=1
+tests/sv/timing_delayed_joint.sv:20: Timing violation in top.u: $setuphold (setup) at 30ns: interval 3ns < limit 4ns
+32 dclk=0 dd1=1 dd2=0 dbus=a q1=1 q2=1
+tests/sv/timing_delayed_joint.sv:19: Timing violation in top.u: $setuphold (hold) at 33ns: interval 3ns < limit 5ns
+33 dclk=1 dd1=0 dd2=0 dbus=a q1=0 q2=0
+43 dclk=0 dd1=0 dd2=0 dbus=a q1=0 q2=0

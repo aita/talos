@@ -2,7 +2,10 @@
 # VPI tests:
 #  1. a C VPI module (tests/vpi/basic_vpi.c: system tasks/functions, handles,
 #     iteration, get/put value, callbacks) on tests/vpi/basic.v, compared
-#     with vvp running the same module (or tests/vpi/basic.expect);
+#     with vvp running the same module (or tests/vpi/basic.expect), and
+#     tests/vpi/more_vpi.c (strengths, ports, named events, tasks and
+#     functions, cbForce / cbRelease) on tests/vpi/more.v, compared with
+#     tests/vpi/more.expect;
 #  2. cocotb tests (tests/vpi/cocotb) on talos (interpreter, --jit, and with
 #     COCOTB_TRUST_INERTIAL_WRITES=1) and on Icarus: all must pass with the
 #     same simulated times.
@@ -34,6 +37,14 @@ else
     tag=basic${mode// /}
     timeout 20 "$TALOS" run $mode -M "$OUT" -m basic tests/vpi/basic.v > "$OUT/$tag.out" 2>&1
     if diff -q "$OUT/basic.ref" "$OUT/$tag.out" >/dev/null; then ok; else bad "$tag"; fi
+  done
+  # strengths, ports, named events, tasks / functions, cbForce / cbRelease
+  # (partly beyond Icarus: compared with tests/vpi/more.expect)
+  cc -shared -fPIC -I"$inc" -o "$OUT/more.vpi" tests/vpi/more_vpi.c || bad "cc more_vpi.c"
+  for mode in "" "--jit" "--jit --two-state"; do
+    tag=more${mode// /}
+    timeout 20 "$TALOS" run $mode -M "$OUT" -m more tests/vpi/more.v > "$OUT/$tag.out" 2>&1
+    if diff -q tests/vpi/more.expect "$OUT/$tag.out" >/dev/null; then ok; else bad "$tag"; fi
   done
 fi
 
@@ -76,6 +87,7 @@ for n in "${failed[@]}"; do
   echo "--- $n"
   case $n in
     basic*) diff "$OUT/basic.ref" "$OUT/$n.out" | head -${DIFFN:-10} ;;
+    more*) diff tests/vpi/more.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
     cocotb*) { [ -n "$ref" ] && diff "$ref" "$OUT/$n.rows"; tail -5 "$OUT/$n.log"; } | head -${DIFFN:-20} ;;
   esac
 done

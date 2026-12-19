@@ -1,0 +1,36 @@
+port a index 0 input size 1 scalar low=top.u.a high=top.a
+port b index 1 input size 4 vector low=top.u.b high=top.b
+port y index 2 output size 1 scalar low=top.u.y high=-
+port w index 3 inout size 1 scalar low=top.u.w high=top.w
+event top.ev type vpiNamedEvent
+event top.ev2 type vpiNamedEvent
+scope top.do_thing type vpiTask
+scope top.half type vpiFunction functype 2
+scope top.twice type vpiFunction functype 4
+scope top.u type vpiModule
+twice 6 half 1.5
+do_thing 1
+probe at 6
+top.p: 0(St,--)
+top.wk: 1(--,We)
+top.v2: z(Hi,Hi) 1(--,St)
+top.t1: 1(--,Pu)
+top.r: 0(St,--) 0(St,--) 0(St,--) 1(--,St) 0(St,--) 0(St,--) 1(--,St) 0(St,--)
+top.y: 0(St,--)
+probe at 8
+top.p: 1(--,Pu)
+top.wk: 1(--,We)
+top.v2: z(Hi,Hi) 1(--,St)
+top.t1: 1(--,Pu)
+top.r: 0(St,--) 0(St,--) 0(St,--) 1(--,St) 0(St,--) 0(St,--) 1(--,St) 0(St,--)
+top.y: 1(--,St)
+8 cbValueChange on event ev
+8 ev triggered (SV)
+9 cbValueChange on event ev2
+10 cbValueChange on event ev2
+11 cbForce top.r value=55
+12 cbRelease top.r
+13 cbForce top.r value=a5
+13 cbRelease top.r
+r=a5
+r=a5

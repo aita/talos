@@ -74,6 +74,10 @@ pub enum DArr {
     Fixed(i64, i64),
     /// open `[]`: an svOpenArrayHandle
     Open,
+    /// several unpacked dimensions or an open packed dimension `bit []`:
+    /// an svOpenArrayHandle over the actual variable itself, which the
+    /// hidden input `range` names (variable id + 1)
+    Ref,
 }
 
 #[derive(Debug, Clone)]
@@ -85,8 +89,12 @@ pub struct DArg {
     pub arr: DArr,
     /// the formal variable
     pub var: VarId,
-    /// open arrays: the hidden input holding the actual's range
+    /// open arrays: the hidden input holding the actual's range (`Ref`:
+    /// the actual variable)
     pub range: Option<VarId>,
+    /// an open packed dimension (`bit []`, `logic []`): the element type
+    /// is the actual's packed vector
+    pub popen: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +114,8 @@ pub struct DImport {
     pub loc: Loc,
     /// an imported task run as a coroutine: the variable holding its handle
     pub co: Option<VarId>,
+    /// the hidden input holding the call site ((file << 32) | line)
+    pub caller: Option<VarId>,
 }
 
 #[derive(Debug, Clone)]
@@ -212,8 +222,7 @@ fn c_formal_name(a: &DArg, i: usize) -> String {
 fn c_param(a: &DArg, n: &str) -> String {
     let t = c_type(a.ty, a.signed);
     match (a.arr, a.dir) {
-        (DArr::Open, "input") => format!("const svOpenArrayHandle {}", n),
-        (DArr::Open, _) => format!("const svOpenArrayHandle {}", n),
+        (DArr::Open | DArr::Ref, _) => format!("const svOpenArrayHandle {}", n),
         (DArr::Fixed(..), "input") => format!("const {}* {}", t, n),
         (DArr::Fixed(..), _) => format!("{}* {}", t, n),
         (DArr::None, "input") if by_value(a.ty) => format!("{} {}", t, n),
@@ -362,17 +371,55 @@ fn decode(t: DTy, b: &[u8], w: u32) -> V {
 
 // ------------------------------------------------------------------ open arrays (layout shared with src/c/dpi.c)
 
+const OA_MAXD: usize = 8;
+
 #[repr(C)]
 pub struct OpenArray {
     data: *mut c_void,
     elem_size: c_int,
-    left: c_int,
-    right: c_int,
     /// packed dimension of the elements [pleft:pright]
     pleft: c_int,
     pright: c_int,
     /// 0: integer / real / chandle / string elements, 1: bit, 2: logic
     kind: c_int,
+    /// unpacked dimensions [ul[k]:ur[k]]; elements are stored in
+    /// increasing index order in each, the first varying slowest
+    nd: c_int,
+    ul: [c_int; OA_MAXD],
+    ur: [c_int; OA_MAXD],
+}
+
+impl OpenArray {
+    fn new(data: *mut c_void, ty: DTy, dims: &[(i64, i64)], packed: Option<(i64, i64)>) -> OpenArray {
+        let (kind, pl) = packed_kind(ty);
+        let (pleft, pright) = packed.map_or((pl, 0), |(l, r)| (l as c_int, r as c_int));
+        let mut oa = OpenArray { data, elem_size: elem_size(ty) as c_int, pleft, pright, kind, nd: dims.len().min(OA_MAXD) as c_int, ul: [0; OA_MAXD], ur: [0; OA_MAXD] };
+        for (k, (l, r)) in dims.iter().take(OA_MAXD).enumerate() {
+            oa.ul[k] = *l as c_int;
+            oa.ur[k] = *r as c_int;
+        }
+        oa
+    }
+}
+
+/// the actual variable of a `Ref` formal (from its hidden input)
+fn ref_var(k: &mut Kernel, a: &DArg) -> Option<VarId> {
+    let x = k.get(a.range?, 0).lo();
+    if x == 0 || x as usize > k.d.vars.len() {
+        None
+    } else {
+        Some((x - 1) as VarId)
+    }
+}
+
+/// the C type of the elements of a `Ref` formal bound to variable v
+fn ref_ty(k: &Kernel, a: &DArg, v: VarId) -> DTy {
+    let w = k.d.vars[v as usize].w;
+    match a.ty {
+        DTy::BitVec(_) | DTy::Bit if a.popen => DTy::BitVec(w),
+        DTy::LogicVec(_) | DTy::Logic if a.popen => DTy::LogicVec(w),
+        t => t,
+    }
 }
 
 // ------------------------------------------------------------------ marshaling
@@ -442,6 +489,26 @@ fn packed_kind(t: DTy) -> (c_int, c_int) {
 fn marshal(k: &mut Kernel, args: &[DArg]) -> Frame {
     let mut f = Frame { slots: Vec::with_capacity(args.len()), bufs: Vec::with_capacity(args.len()), oas: Vec::new(), strs: Vec::new(), ret: 0 };
     for a in args {
+        if a.arr == DArr::Ref {
+            // the elements of the actual variable
+            let (vals, t, w) = match ref_var(k, a) {
+                Some(v) => {
+                    let n = k.d.vars[v as usize].elems().max(1);
+                    ((0..n).map(|i| k.get(v, i)).collect::<Vec<V>>(), ref_ty(k, a, v), k.d.vars[v as usize].w)
+                }
+                None => (Vec::new(), a.ty, 1),
+            };
+            let es = elem_size(t);
+            let mut buf = vec![0u64; (vals.len() * es).div_ceil(8).max(1)];
+            {
+                let b = bytes_mut(&mut buf);
+                for (i, x) in vals.iter().enumerate() {
+                    encode(t, x, w, &mut b[i * es..(i + 1) * es], &mut f.strs);
+                }
+            }
+            f.bufs.push((buf, vals.len()));
+            continue;
+        }
         let es = elem_size(a.ty);
         let w = elem_w(k, a);
         let vals: Vec<V> = match a.arr {
@@ -453,6 +520,7 @@ fn marshal(k: &mut Kernel, args: &[DArg]) -> Frame {
                 e
             }
             DArr::Open => cont_elems(k, a.var),
+            DArr::Ref => unreachable!(),
         };
         let n = vals.len();
         let mut buf = vec![0u64; (n * es).div_ceil(8).max(1)];
@@ -469,11 +537,33 @@ fn marshal(k: &mut Kernel, args: &[DArg]) -> Frame {
         let p = buf.as_mut_ptr() as u64;
         let slot = match a.arr {
             DArr::Open => {
-                let (kind, pl) = packed_kind(a.ty);
                 // the actual's range (elements are stored in increasing index order)
                 let (l, r) = ((rg >> 32) as u32 as i32, rg as u32 as i32);
                 let (left, right) = if rg != 0 && ((l as i64 - r as i64).unsigned_abs() + 1) as usize == *n { (l, r) } else { (0, *n as c_int - 1) };
-                let oa = Box::new(OpenArray { data: p as *mut c_void, elem_size: elem_size(a.ty) as c_int, left, right, pleft: pl, pright: 0, kind });
+                let oa = Box::new(OpenArray::new(p as *mut c_void, a.ty, &[(left as i64, right as i64)], None));
+                let q = &*oa as *const OpenArray as u64;
+                f.oas.push(oa);
+                q
+            }
+            DArr::Ref => {
+                let v = ref_var(k, a);
+                let oa = match v {
+                    Some(v) => {
+                        let var = &k.d.vars[v as usize];
+                        let packed = if a.popen {
+                            let w = var.w.max(1) as i64;
+                            Some(match k.d.var_decls.get(v as usize).and_then(|x| x.range) {
+                                Some((l, r)) if (l - r).abs() + 1 == w => (l, r),
+                                _ => (w - 1, 0),
+                            })
+                        } else {
+                            None
+                        };
+                        OpenArray::new(p as *mut c_void, ref_ty(k, a, v), &var.udims.clone(), packed)
+                    }
+                    None => OpenArray::new(p as *mut c_void, a.ty, &[], None),
+                };
+                let oa = Box::new(oa);
                 let q = &*oa as *const OpenArray as u64;
                 f.oas.push(oa);
                 q
@@ -491,6 +581,18 @@ fn marshal(k: &mut Kernel, args: &[DArg]) -> Frame {
 fn unmarshal(k: &mut Kernel, args: &[DArg], ret: &Option<(DTy, bool, VarId)>, f: &Frame) {
     for (a, (buf, n)) in args.iter().zip(f.bufs.iter()) {
         if a.dir == "input" {
+            continue;
+        }
+        if a.arr == DArr::Ref {
+            if let Some(v) = ref_var(k, a) {
+                let t = ref_ty(k, a, v);
+                let (es, w) = (elem_size(t), k.d.vars[v as usize].w);
+                let b = bytes(buf);
+                for i in 0..*n {
+                    let x = decode(t, &b[i * es..(i + 1) * es], w);
+                    k.put(v, i, x);
+                }
+            }
             continue;
         }
         let es = elem_size(a.ty);
@@ -672,8 +774,12 @@ thread_local! {
     static KERNEL: Cell<*mut Kernel> = const { Cell::new(std::ptr::null_mut()) };
     /// error raised inside an export (reported when the import returns)
     static PENDING_ERR: RefCell<Option<String>> = const { RefCell::new(None) };
-    /// the calling context of this thread: (scope id, import index)
-    static CTX: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    /// the calling context of this thread: (scope id, import index, call
+    /// site as (file << 32) | line, 0 if unknown)
+    static CTX: RefCell<Vec<(usize, usize, u64)>> = const { RefCell::new(Vec::new()) };
+    /// a coroutine thread: 1 once its import task was disabled (§35.9),
+    /// 2 once C acknowledged that
+    static DISABLED: Cell<u8> = const { Cell::new(0) };
     /// a coroutine thread: its link to the simulation thread
     static LINK: RefCell<Option<Link>> = const { RefCell::new(None) };
 }
@@ -733,7 +839,7 @@ fn load_export_stubs(d: &Design) -> Result<(), String> {
             body.push_str(&format!("    {} talos_r_ = 0;\n    talos_p_[0] = (void *)&talos_r_;\n", rt));
         }
         for (i, a) in e.args.iter().enumerate() {
-            if a.dir == "input" && by_value(a.ty) {
+            if a.dir == "input" && a.arr == DArr::None && by_value(a.ty) {
                 body.push_str(&format!("    talos_p_[{}] = (void *)&a{};\n", i + 1, i));
             } else {
                 body.push_str(&format!("    talos_p_[{}] = (void *)a{};\n", i + 1, i));
@@ -894,10 +1000,15 @@ fn cur_scope() -> Option<usize> {
 
 struct CtxGuard;
 impl CtxGuard {
-    fn new(scope: usize, imp: usize) -> CtxGuard {
-        CTX.with(|c| c.borrow_mut().push((scope, imp)));
+    fn new(scope: usize, imp: usize, site: u64) -> CtxGuard {
+        CTX.with(|c| c.borrow_mut().push((scope, imp, site)));
         CtxGuard
     }
+}
+
+/// the call site of import i (its hidden input), 0 if unknown
+fn call_site(k: &mut Kernel, imp: &DImport) -> u64 {
+    imp.caller.map_or(0, |v| k.get(v, 0).lo())
 }
 impl Drop for CtxGuard {
     fn drop(&mut self) {
@@ -980,9 +1091,10 @@ fn call_import(k: &mut Kernel, i: usize) -> Result<(), String> {
     let fp = import_fn(i, &imp.c_name)?;
     let th = thunk(&sig_of(&imp.args, &imp.ret, imp.is_task))?;
     let mut f = marshal(k, &imp.args);
+    let site = call_site(k, imp);
     let _ = k.out.flush();
     {
-        let _c = CtxGuard::new(scope_id(&imp.scope), i);
+        let _c = CtxGuard::new(scope_id(&imp.scope), i, site);
         let _k = KGuard::new(k);
         let _v = if k.vpi_on { Some(crate::vpi::kernel_guard(k)) } else { None };
         unsafe { th(fp as *const c_void, f.slots.as_ptr(), &mut f.ret) };
@@ -1003,21 +1115,25 @@ unsafe impl<T> Send for SendBox<T> {}
 enum Req {
     /// call the export with C name index idx with these arguments (scope of the caller)
     Call(usize, SendBox<*mut *mut c_void>, Option<usize>),
-    /// the C function returned (its frame, with the outputs)
-    Done(SendBox<Box<Frame>>),
+    /// the C function returned (its frame, with the outputs, and the
+    /// disable state of the coroutine)
+    Done(SendBox<Box<Frame>>, u8),
     /// the C code panicked or failed
     Fail(String),
 }
 
 struct Link {
     to_main: Sender<Req>,
-    from_main: Receiver<()>,
+    /// the result of an exported task: 0, or 1 when the import was disabled
+    from_main: Receiver<c_int>,
 }
 
 struct Co {
-    to_co: Sender<()>,
+    to_co: Sender<c_int>,
     from_co: Receiver<Req>,
     import: usize,
+    /// the SystemVerilog thread that called the import
+    owner: Option<u32>,
     /// a pending exported task call: entry, arguments
     pending: Option<(usize, SendBox<*mut *mut c_void>)>,
 }
@@ -1043,17 +1159,23 @@ fn export_entry(idx: usize, scope: Option<usize>) -> Option<usize> {
 pub unsafe extern "C" fn talos_dpi_export(idx: c_int, p: *mut *mut c_void) -> c_int {
     let link = LINK.with(|l| l.borrow().as_ref().map(|l| (l.to_main.clone(), ())));
     if let Some((tx, ())) = link {
+        // a disabled import task: exported tasks return at once (§35.9)
+        if DISABLED.with(|d| d.get()) != 0 {
+            return 1;
+        }
         // on a coroutine: the simulation thread runs the export
         let scope = cur_scope();
         if tx.send(Req::Call(idx as usize, SendBox(p), scope)).is_err() {
             return 0;
         }
-        LINK.with(|l| {
-            if let Some(l) = l.borrow().as_ref() {
-                let _ = l.from_main.recv();
-            }
+        let r = LINK.with(|l| match l.borrow().as_ref() {
+            Some(l) => l.from_main.recv().unwrap_or(0),
+            None => 0,
         });
-        return 0;
+        if r != 0 {
+            DISABLED.with(|d| d.set(1));
+        }
+        return r;
     }
     let j = match export_entry(idx as usize, cur_scope()) {
         Some(j) => j,
@@ -1085,15 +1207,54 @@ unsafe fn run_export(k: &mut Kernel, j: usize, p: *mut *mut c_void) -> Result<()
     let e = &d.dpi.exports[j];
     let mut vals = Vec::new();
     for (i, a) in e.args.iter().enumerate() {
+        let ptr = *p.add(i + 1) as *const u8;
+        match a.arr {
+            DArr::Fixed(l, r) => {
+                // a C array: element c is the element at offset c (increasing index)
+                let n = ((l - r).unsigned_abs() + 1) as usize;
+                let (w, es) = (k.d.vars[a.var as usize].w, elem_size(a.ty));
+                if a.dir != "output" && !ptr.is_null() {
+                    for c in 0..n {
+                        let x = decode(a.ty, std::slice::from_raw_parts(ptr.add(c * es), es), w);
+                        k.put(a.var, c, x);
+                    }
+                }
+                if a.dir != "output" {
+                    vals.push(crate::cont::AV::V(k.get(a.var, 0)));
+                }
+                continue;
+            }
+            DArr::Open => {
+                if a.dir == "output" {
+                    continue;
+                }
+                let oa = ptr as *const OpenArray;
+                let mut elems = Vec::new();
+                if !oa.is_null() && (*oa).nd == 1 {
+                    let es = (*oa).elem_size as usize;
+                    if es != elem_size(a.ty) {
+                        return Err(format!("DPI export {}: argument {}: open array of another element type", e.sv_name, a.name));
+                    }
+                    let n = (((*oa).ul[0] as i64 - (*oa).ur[0] as i64).unsigned_abs() + 1) as usize;
+                    let w = elem_w(k, a);
+                    for c in 0..n {
+                        elems.push(decode(a.ty, std::slice::from_raw_parts(((*oa).data as *const u8).add(c * es), es), w));
+                    }
+                }
+                vals.push(crate::cont::AV::O(crate::heap::Obj::Seq(elems.into())));
+                continue;
+            }
+            _ => {}
+        }
         if a.dir == "output" {
             continue;
         }
         let w = k.d.vars[a.var as usize].w;
-        let b = std::slice::from_raw_parts(*p.add(i + 1) as *const u8, elem_size(a.ty));
+        let b = std::slice::from_raw_parts(ptr, elem_size(a.ty));
         vals.push(crate::cont::AV::V(decode(a.ty, b, w)));
     }
     let _ = k.out.flush();
-    let _c = CtxGuard::new(scope_id(&e.scope), usize::MAX);
+    let _c = CtxGuard::new(scope_id(&e.scope), usize::MAX, 0);
     let (fl, r, outs) = Ev::new(k).call_formals(e.func, vals)?;
     if fl == Flow::Finish {
         k.finished = true;
@@ -1104,10 +1265,37 @@ unsafe fn run_export(k: &mut Kernel, j: usize, p: *mut *mut c_void) -> Result<()
         if a.dir == "input" {
             continue;
         }
-        if let Some(crate::cont::AV::V(v)) = oi.next() {
-            let w = k.d.vars[a.var as usize].w;
-            let b = std::slice::from_raw_parts_mut(*p.add(i + 1) as *mut u8, elem_size(a.ty));
-            encode(a.ty, &v, w, b, &mut strs);
+        let out = oi.next();
+        let ptr = *p.add(i + 1) as *mut u8;
+        if ptr.is_null() {
+            continue;
+        }
+        match (a.arr, out) {
+            (DArr::Fixed(l, r), _) => {
+                let n = ((l - r).unsigned_abs() + 1) as usize;
+                let (w, es) = (k.d.vars[a.var as usize].w, elem_size(a.ty));
+                for c in 0..n {
+                    let x = k.get(a.var, c);
+                    encode(a.ty, &x, w, std::slice::from_raw_parts_mut(ptr.add(c * es), es), &mut strs);
+                }
+            }
+            (DArr::Open, Some(crate::cont::AV::O(crate::heap::Obj::Seq(q)))) => {
+                let oa = ptr as *const OpenArray;
+                if (*oa).nd == 1 && (*oa).elem_size as usize == elem_size(a.ty) {
+                    let es = (*oa).elem_size as usize;
+                    let n = (((*oa).ul[0] as i64 - (*oa).ur[0] as i64).unsigned_abs() + 1) as usize;
+                    let w = elem_w(k, a);
+                    for (c, x) in q.iter().take(n).enumerate() {
+                        encode(a.ty, x, w, std::slice::from_raw_parts_mut(((*oa).data as *mut u8).add(c * es), es), &mut strs);
+                    }
+                }
+            }
+            (DArr::None, Some(crate::cont::AV::V(v))) => {
+                let w = k.d.vars[a.var as usize].w;
+                let b = std::slice::from_raw_parts_mut(ptr, elem_size(a.ty));
+                encode(a.ty, &v, w, b, &mut strs);
+            }
+            _ => {}
         }
     }
     if let (Some((t, _, rv)), Some(v)) = (e.ret, r) {
@@ -1147,7 +1335,7 @@ fn drive(k: &mut Kernel, co: &mut Co) -> Result<Step, String> {
     loop {
         let req = co.from_co.recv().map_err(|_| "DPI coroutine ended unexpectedly".to_string())?;
         match req {
-            Req::Done(f) => return Ok(Step::Done(f.0)),
+            Req::Done(f, _) => return Ok(Step::Done(f.0)),
             Req::Fail(e) => return Err(e),
             Req::Call(idx, p, scope) => {
                 let j = match export_entry(idx, scope) {
@@ -1162,7 +1350,7 @@ fn drive(k: &mut Kernel, co: &mut Co) -> Result<Step, String> {
                     let _k = KGuard::new(k);
                     unsafe { run_export(k, j, p.0) }
                 };
-                let _ = co.to_co.send(());
+                let _ = co.to_co.send(0);
                 r?;
             }
         }
@@ -1183,8 +1371,9 @@ fn co_start(k: &mut Kernel, i: usize, cv: VarId) -> Result<(), String> {
     let th = thunk(&sig_of(&imp.args, &imp.ret, imp.is_task))?;
     let f = Box::new(marshal(k, &imp.args));
     let (to_main, from_co) = channel::<Req>();
-    let (to_co, from_main) = channel::<()>();
+    let (to_co, from_main) = channel::<c_int>();
     let scope = scope_id(&imp.scope);
+    let site = call_site(k, imp);
     let fb = SendBox((f, fp));
     let _ = k.out.flush();
     let tx = to_main.clone();
@@ -1192,12 +1381,12 @@ fn co_start(k: &mut Kernel, i: usize, cv: VarId) -> Result<(), String> {
         let fb = fb;
         let (mut f, fp) = fb.0;
         LINK.with(|l| *l.borrow_mut() = Some(Link { to_main: tx.clone(), from_main }));
-        CTX.with(|c| c.borrow_mut().push((scope, i)));
+        CTX.with(|c| c.borrow_mut().push((scope, i, site)));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { th(fp as *const c_void, f.slots.as_ptr(), &mut f.ret) }));
         flush_c();
         match r {
             Ok(()) => {
-                let _ = tx.send(Req::Done(SendBox(f)));
+                let _ = tx.send(Req::Done(SendBox(f), DISABLED.with(|d| d.get())));
             }
             Err(_) => {
                 let _ = tx.send(Req::Fail("DPI import task panicked".into()));
@@ -1205,7 +1394,7 @@ fn co_start(k: &mut Kernel, i: usize, cv: VarId) -> Result<(), String> {
         }
     });
     r.map_err(|e| format!("cannot start a DPI coroutine: {}", e))?;
-    let mut co = Co { to_co, from_co, import: i, pending: None };
+    let mut co = Co { to_co, from_co, import: i, owner: k.current_thread(), pending: None };
     match drive(k, &mut co)? {
         Step::Done(f) => {
             flush_c();
@@ -1293,7 +1482,7 @@ fn co_resume(k: &mut Kernel, cv: VarId) -> Result<(), String> {
     }
     keep_strings(strs);
     let _ = k.out.flush();
-    let _ = co.to_co.send(());
+    let _ = co.to_co.send(0);
     match drive(k, &mut co)? {
         Step::Done(f) => {
             flush_c();
@@ -1306,6 +1495,52 @@ fn co_resume(k: &mut Kernel, cv: VarId) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// SystemVerilog thread `tid` was killed (disable fork, process::kill):
+/// an imported task it was running, suspended in an exported task, is
+/// disabled (§35.9): the exported task returns 1 to C, which acknowledges
+/// with svAckDisabledState and returns 1; its outputs are not copied back
+pub fn thread_killed(k: &mut Kernel, tid: u32) {
+    loop {
+        let co = MAIN.with(|m| {
+            let mut m = m.borrow_mut();
+            let i = m.cos.iter().position(|c| c.as_ref().is_some_and(|c| c.owner == Some(tid)))?;
+            m.cos[i].take()
+        });
+        let Some(co) = co else { return };
+        let d = k.d.clone();
+        let name = d.dpi.imports[co.import].sv_name.clone();
+        let _ = k.out.flush();
+        let _ = co.to_co.send(1);
+        let r = loop {
+            match co.from_co.recv() {
+                Ok(Req::Done(f, st)) => break Some((f.0.ret as u32 as c_int, st)),
+                Ok(Req::Call(..)) => {
+                    // a function call of a disabled import: not run
+                    let _ = co.to_co.send(1);
+                }
+                Ok(Req::Fail(e)) => {
+                    let _ = writeln!(k.out, "error: DPI import task {}: {}", name, e);
+                    break None;
+                }
+                Err(_) => break None,
+            }
+        };
+        flush_c();
+        if let Some((ret, st)) = r {
+            if st != 2 {
+                let _ = writeln!(k.out, "error: DPI import task {} was disabled but did not call svAckDisabledState", name);
+            } else if ret != 1 {
+                let _ = writeln!(k.out, "error: DPI import task {} was disabled but did not return 1", name);
+            }
+        }
+    }
+}
+
+/// a DPI import task is suspended in an exported task
+pub fn has_coroutines() -> bool {
+    MAIN.with(|m| m.borrow().cos.iter().any(|c| c.is_some()))
 }
 
 // ------------------------------------------------------------------ svdpi.h (the part that needs the simulator)
@@ -1353,7 +1588,7 @@ pub extern "C" fn svSetScope(s: SvScope) -> SvScope {
             None => {
                 // outside of any call: becomes the context of later calls into SV
                 if let Some(n) = of_scope(s) {
-                    c.push((n, usize::MAX));
+                    c.push((n, usize::MAX, 0));
                 }
                 std::ptr::null_mut()
             }
@@ -1401,19 +1636,19 @@ pub extern "C" fn svGetUserData(s: SvScope, key: *mut c_void) -> *mut c_void {
     }
 }
 
-/// file and line of the calling import's declaration (call sites are not tracked)
+/// file and line of the call of the running context import (§35.5.3)
 #[no_mangle]
 pub unsafe extern "C" fn svGetCallerInfo(file: *mut *const c_char, line: *mut c_int) -> c_int {
-    let imp = CTX.with(|c| c.borrow().last().map(|x| x.1));
-    let imp = match imp {
-        Some(i) if i != usize::MAX => i,
+    let (imp, site) = match CTX.with(|c| c.borrow().last().map(|x| (x.1, x.2))) {
+        Some((i, site)) if i != usize::MAX => (i, site),
         _ => return 0,
     };
     let info = MAIN.with(|m| {
         let m = m.borrow();
         let d = m.d.as_ref()?;
         let i = d.dpi.imports.get(imp)?;
-        Some((d.files.get(i.loc.file as usize).cloned().unwrap_or_default(), i.loc.line))
+        let (f, l) = if site != 0 { ((site >> 32) as usize, site as u32) } else { (i.loc.file as usize, i.loc.line) };
+        Some((d.files.get(f).cloned().unwrap_or_default(), l))
     });
     match info {
         Some((f, l)) => {
@@ -1433,13 +1668,20 @@ pub unsafe extern "C" fn svGetCallerInfo(file: *mut *const c_char, line: *mut c_
     }
 }
 
+/// the running import task was disabled while in an exported task (§35.9)
 #[no_mangle]
 pub extern "C" fn svIsDisabledState() -> c_int {
-    0
+    (DISABLED.with(|d| d.get()) == 1) as c_int
 }
 
 #[no_mangle]
-pub extern "C" fn svAckDisabledState() {}
+pub extern "C" fn svAckDisabledState() {
+    DISABLED.with(|d| {
+        if d.get() == 1 {
+            d.set(2)
+        }
+    });
+}
 
 fn keep_exports() -> usize {
     let v: Vec<usize> = vec![

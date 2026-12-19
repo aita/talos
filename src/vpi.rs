@@ -97,6 +97,11 @@ const vpiIntNet: i32 = 530;
 const vpiLongIntNet: i32 = 531;
 const vpiBitNet: i32 = 532;
 const vpiInstance: i32 = 745;
+const vpiTask: i32 = 59;
+const vpiTaskFunc: i32 = 127;
+const vpiHighConn: i32 = 76;
+const vpiLowConn: i32 = 80;
+const vpiPortIndex: i32 = 29;
 
 const vpiUndefined: i32 = -1;
 const vpiType: i32 = 1;
@@ -150,6 +155,7 @@ const vpiIntVal: i32 = 6;
 const vpiRealVal: i32 = 7;
 const vpiStringVal: i32 = 8;
 const vpiVectorVal: i32 = 9;
+const vpiStrengthVal: i32 = 10;
 const vpiTimeVal: i32 = 11;
 const vpiObjTypeVal: i32 = 12;
 const vpiSuppressVal: i32 = 13;
@@ -179,6 +185,8 @@ const vpiWarning: i32 = 2;
 const vpiError: i32 = 3;
 
 const cbValueChange: i32 = 1;
+const cbForce: i32 = 3;
+const cbRelease: i32 = 4;
 const cbAtStartOfSimTime: i32 = 5;
 const cbReadWriteSynch: i32 = 6;
 const cbReadOnlySynch: i32 = 7;
@@ -303,6 +311,8 @@ struct ScopeI {
     kids: Vec<u32>,
     vars: Vec<u32>,
     params: Vec<ParamInfo>,
+    /// the scope of a task or function
+    func: Option<FuncId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -321,6 +331,8 @@ enum Obj {
     Call(u32),
     /// an argument of a system task/function call that is an expression
     Arg { call: u32, i: u32 },
+    /// port i of the module instance of scope `scope`
+    Port { scope: u32, i: u32 },
 }
 
 enum Ent {
@@ -401,6 +413,9 @@ struct State {
     finish: bool,
     argv: Vec<CString>,
     argv_ptrs: Vec<*mut c_char>,
+    /// value-change callbacks of named events, cbForce / cbRelease callbacks
+    ev_cbs: Vec<u64>,
+    force_cbs: Vec<u64>,
     loaded: bool,
     in_ro: bool,
 }
@@ -563,7 +578,7 @@ fn build(s: &mut State, d: &Design) {
             None => (None, path.to_string()),
         };
         let id = s.scopes.len() as u32;
-        s.scopes.push(ScopeI { path: path.to_string(), name, parent, inst: None, kids: Vec::new(), vars: Vec::new(), params: Vec::new() });
+        s.scopes.push(ScopeI { path: path.to_string(), name, parent, inst: None, kids: Vec::new(), vars: Vec::new(), params: Vec::new(), func: None });
         s.scope_by_path.insert(path.to_string(), id);
         match parent {
             Some(p) => s.scopes[p as usize].kids.push(id),
@@ -581,6 +596,12 @@ fn build(s: &mut State, d: &Design) {
             add_scope(s, path);
         }
     }
+    for (path, f) in &d.func_scopes {
+        let sc = add_scope(s, path);
+        if s.scopes[sc as usize].inst.is_none() {
+            s.scopes[sc as usize].func = Some(*f);
+        }
+    }
     for (path, p) in &d.scope_params {
         if let Some(&sc) = s.scope_by_path.get(path) {
             s.scopes[sc as usize].params.push(p.clone());
@@ -589,7 +610,7 @@ fn build(s: &mut State, d: &Design) {
     let visible = |v: VarId| -> bool {
         let var = &d.vars[v as usize];
         let kind = d.var_decls.get(v as usize).map(|x| x.kind).unwrap_or_default();
-        !var.automatic && !var.fork_local && kind != DeclKind::Other
+        !var.automatic && !var.fork_local && (kind != DeclKind::Other || (var.kind == VKind::Event && var.ct.is_none()))
     };
     for (path, vars) in &d.scopes {
         let sc = match s.scope_by_path.get(path) {
@@ -654,6 +675,13 @@ fn build(s: &mut State, d: &Design) {
     }
 }
 
+/// the variable of port i of the instance of scope `scope`
+fn port_var(s: &State, d: &Design, scope: u32, i: u32) -> Option<VarId> {
+    let sc = &s.scopes[scope as usize];
+    let p = d.insts[sc.inst?].ports.get(i as usize)?;
+    p.2.or_else(|| s.nv_by_name.get(&format!("{}.{}", sc.path, p.0)).map(|&nv| s.nvars[nv as usize].var))
+}
+
 fn ensure_built(k: &Kernel) {
     with(|s| build(s, &k.d));
 }
@@ -686,6 +714,9 @@ fn var_type(d: &Design, v: VarId, is_elem_of_array: bool) -> i32 {
     let kind = d.var_decls.get(v as usize).map(|x| x.kind).unwrap_or_default();
     let net = var.is_net;
     let _ = is_elem_of_array;
+    if var.kind == VKind::Event {
+        return vpiNamedEvent;
+    }
     match kind {
         DeclKind::Logic => {
             if net {
@@ -779,8 +810,13 @@ fn obj_type(s: &State, d: &Design, o: Obj) -> i32 {
         Obj::Scope(i) => match s.scopes[i as usize].inst {
             Some(ii) if d.insts[ii].interface => vpiInterface,
             Some(_) => vpiModule,
-            None => vpiGenScope,
+            None => match s.scopes[i as usize].func {
+                Some(f) if d.funcs[f as usize].is_task => vpiTask,
+                Some(_) => vpiFunction,
+                None => vpiGenScope,
+            },
         },
+        Obj::Port { .. } => vpiPort,
         Obj::Var { nv, depth, .. } => {
             let n = &s.nvars[nv as usize];
             let var = &d.vars[n.var as usize];
@@ -862,6 +898,10 @@ fn type_name(t: i32) -> &'static str {
         vpiIntNet => "vpiIntNet",
         vpiLongIntNet => "vpiLongIntNet",
         vpiBitNet => "vpiBitNet",
+        vpiNamedEvent => "vpiNamedEvent",
+        vpiTask => "vpiTask",
+        vpiFunction => "vpiFunction",
+        vpiPort => "vpiPort",
         _ => "vpiUnknown",
     }
 }
@@ -916,6 +956,15 @@ fn obj_name(s: &State, d: &Design, o: Obj, full: bool) -> Option<String> {
         }
         Obj::Systf(i) => s.systfs[i as usize].name.clone(),
         Obj::Call(c) => s.systfs[s.calls[c as usize].systf as usize].name.clone(),
+        Obj::Port { scope, i } => {
+            let sc = &s.scopes[scope as usize];
+            let n = &d.insts[sc.inst?].ports.get(i as usize)?.0;
+            if full {
+                format!("{}.{}", sc.path, n)
+            } else {
+                n.clone()
+            }
+        }
         _ => return None,
     })
 }
@@ -927,7 +976,7 @@ fn obj_read(k: &mut Kernel, o: Obj) -> Option<(V, u32, bool, bool, bool)> {
         Obj::Var { nv, depth, pre } => {
             let v = with(|s| s.nvars[nv as usize].var);
             let var = &d.vars[v as usize];
-            if (depth as usize) < var.udims.len() {
+            if (depth as usize) < var.udims.len() || var.kind == VKind::Event {
                 return None;
             }
             let x = k.get(v, pre as usize);
@@ -1025,7 +1074,69 @@ fn int_val(v: &V, w: u32, s: bool) -> i64 {
 }
 
 /// fill `out` with the value of `o` in format out.format
+/// VPI strength constant of a strength level (0 high impedance .. 7 supply)
+fn vpi_strength(level: i8) -> i32 {
+    [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80][level.clamp(0, 7) as usize]
+}
+
+/// vpiStrengthVal: one s_vpi_strengthval per bit, LSB first, from the
+/// strength variable of a net with strength (see switch.rs), else strong
+fn strength_value(k: &mut Kernel, o: Obj, out: &mut SVpiValue) -> bool {
+    let d = k.d.clone();
+    let (v, pre, lo, n) = match o {
+        Obj::Var { nv, depth, pre } => {
+            let v = with(|s| s.nvars[nv as usize].var);
+            let var = &d.vars[v as usize];
+            if (depth as usize) < var.udims.len() || var.kind != VKind::Logic {
+                set_err(vpiError, "vpi_get_value: object has no strength value".into());
+                return false;
+            }
+            (v, pre as usize, 0, var.w)
+        }
+        Obj::Bit { nv, pre, idx } => {
+            let v = with(|s| s.nvars[nv as usize].var);
+            match bit_pos(&d, v, idx) {
+                Some(p) => (v, pre as usize, p as u32, 1),
+                None => return false,
+            }
+        }
+        _ => {
+            set_err(vpiError, "vpi_get_value: object has no strength value".into());
+            return false;
+        }
+    };
+    let w = d.vars[v as usize].w;
+    let x = k.get(v, pre);
+    let sx = d.str_of.get(&v).map(|sv| k.get(*sv, pre));
+    let mut out_v: Vec<SVpiStrength> = Vec::with_capacity(n as usize);
+    for b in lo..lo + n {
+        let bit = x.bit(b);
+        let strong = match bit {
+            (false, false) => Some((-6, -6)),
+            (true, false) => Some((6, 6)),
+            (false, true) => None,
+            (true, true) => Some((-6, 6)),
+        };
+        let rg = match &sx {
+            Some(sx) => crate::switch::get_enc(sx, w * 8, b).or(if bit == (false, true) { None } else { strong }),
+            None => strong,
+        };
+        out_v.push(match rg {
+            None => SVpiStrength { logic: vpiZ, s0: vpi_strength(0), s1: vpi_strength(0) },
+            Some((l, h)) if l > 0 => SVpiStrength { logic: vpi1, s0: 0, s1: vpi_strength(h) },
+            Some((l, h)) if h < 0 => SVpiStrength { logic: vpi0, s0: vpi_strength(-l), s1: 0 },
+            Some((l, h)) => SVpiStrength { logic: vpiX, s0: vpi_strength(-l), s1: vpi_strength(h) },
+        });
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(out_v.as_ptr() as *const u8, out_v.len() * std::mem::size_of::<SVpiStrength>()).to_vec() };
+    out.value.strength = with(|st| ring_buf(st, bytes)) as *mut SVpiStrength;
+    true
+}
+
 fn get_value(k: &mut Kernel, o: Obj, out: &mut SVpiValue) -> bool {
+    if out.format == vpiStrengthVal {
+        return strength_value(k, o, out);
+    }
     let (x, w, s, real, string) = match obj_read(k, o) {
         Some(r) => r,
         None => {
@@ -1441,6 +1552,11 @@ fn cb_of(s: &State, h: u64) -> Option<u32> {
 
 /// run the callback of handle h (one-shot callbacks are removed first)
 fn fire(k: &mut Kernel, h: u64, one_shot: bool) {
+    fire_with(k, h, one_shot, None)
+}
+
+/// fire, for object `about` (callbacks registered without an object)
+fn fire_with(k: &mut Kernel, h: u64, one_shot: bool, about: Option<Obj>) {
     let info = with(|s| {
         let id = cb_of(s, h)?;
         let c = &mut s.cbs[id as usize];
@@ -1452,10 +1568,14 @@ fn fire(k: &mut Kernel, h: u64, one_shot: bool) {
         }
         Some((c.reason, c.rtn, c.obj, c.target, c.user_data, c.time_type, c.value_format, c.handle))
     });
-    let (reason, rtn, obj, target, ud, tt, vf, handle) = match info {
+    let (reason, rtn, mut obj, mut target, ud, tt, vf, handle) = match info {
         Some(x) => x,
         None => return,
     };
+    if let Some(o) = about {
+        target = Some(o);
+        obj = handle_of(o);
+    }
     if one_shot {
         with(|s| {
             if let Some(slot) = slot_of(s, handle as Handle) {
@@ -1475,7 +1595,13 @@ fn fire(k: &mut Kernel, h: u64, one_shot: bool) {
     fill_time(&d, k.time, &mut tm, target);
     let mut vv = SVpiValue { format: vf.unwrap_or(vpiSuppressVal), value: ValueU { integer: 0 } };
     if let (Some(o), Some(f)) = (target, vf) {
-        if f != vpiSuppressVal {
+        let event = match o {
+            Obj::Var { nv, .. } => k.d.vars[with(|s| s.nvars[nv as usize].var) as usize].kind == VKind::Event,
+            _ => false,
+        };
+        if event {
+            vv.format = vpiSuppressVal;
+        } else if f != vpiSuppressVal {
             get_value(k, o, &mut vv);
         }
     }
@@ -1582,8 +1708,42 @@ pub fn value_changes(k: &mut Kernel) {
     dispatch_changes(k);
 }
 
+/// cbValueChange of named events that were triggered, cbForce / cbRelease
+fn dispatch_events(k: &mut Kernel) {
+    let evs = std::mem::take(&mut k.vpi_events);
+    for h in evs {
+        let ids = with(|s| s.ev_cbs.clone());
+        for id in ids {
+            let var = with(|s| cb_of(s, id).and_then(|c| s.cbs[c as usize].var));
+            if let Some(v) = var {
+                if k.get(v, 0).lo() == h {
+                    fire(k, id, false);
+                }
+            }
+        }
+    }
+    let fs = std::mem::take(&mut k.vpi_forces);
+    for (v, release) in fs {
+        let want = if release { cbRelease } else { cbForce };
+        let ids = with(|s| s.force_cbs.clone());
+        for id in ids {
+            let m = with(|s| cb_of(s, id).map(|c| (s.cbs[c as usize].reason, s.cbs[c as usize].var)));
+            match m {
+                Some((r, cv)) if r == want && cv.is_none_or(|x| x == v) => {
+                    let o = with(|s| s.nv_of_var.get(&v).map(|&nv| Obj::Var { nv, depth: 0, pre: 0 }));
+                    fire_with(k, id, false, if cv.is_none() { o } else { None });
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn dispatch_changes(k: &mut Kernel) {
     let mut rounds = 0;
+    if !k.vpi_events.is_empty() || !k.vpi_forces.is_empty() {
+        dispatch_events(k);
+    }
     while !k.vpi_changes.is_empty() {
         rounds += 1;
         if rounds > 100_000 {
@@ -1592,6 +1752,9 @@ fn dispatch_changes(k: &mut Kernel) {
         }
         let mut ch = std::mem::take(&mut k.vpi_changes);
         ch.dedup();
+        if !k.vpi_events.is_empty() || !k.vpi_forces.is_empty() {
+            dispatch_events(k);
+        }
         let mut seen: Vec<u64> = Vec::new();
         for (v, off) in ch {
             let ids = with(|s| s.watch.get(&v).cloned().unwrap_or_default());
@@ -1821,6 +1984,23 @@ fn children(s: &State, d: &Design, o: Option<Obj>, ty: i32) -> Option<Vec<Obj>> 
                         out.push(Obj::Param { scope: i, i: k as u32 });
                     }
                 }
+                vpiTask | vpiFunction | vpiTaskFunc => {
+                    for &c in &sc.kids {
+                        if let Some(f) = s.scopes[c as usize].func {
+                            let t = d.funcs[f as usize].is_task;
+                            if ty == vpiTaskFunc || (ty == vpiTask) == t {
+                                out.push(Obj::Scope(c));
+                            }
+                        }
+                    }
+                }
+                vpiPort => {
+                    if let Some(ii) = sc.inst {
+                        for k in 0..d.insts[ii].ports.len() {
+                            out.push(Obj::Port { scope: i, i: k as u32 });
+                        }
+                    }
+                }
                 _ => {
                     for &nv in &sc.vars {
                         let v = s.nvars[nv as usize].var;
@@ -1832,8 +2012,7 @@ fn children(s: &State, d: &Design, o: Option<Obj>, ty: i32) -> Option<Vec<Obj>> 
                             vpiReg => !arr && t == vpiReg,
                             vpiNetArray => arr && var.is_net,
                             vpiRegArray | vpiMemory => arr && !var.is_net,
-                            vpiVariables => !var.is_net && !arr && t != vpiNet,
-                            vpiNamedEvent => false,
+                            vpiVariables => !var.is_net && !arr && t != vpiNet && t != vpiNamedEvent,
                             _ => !arr && t == ty,
                         };
                         if ok {
@@ -1934,6 +2113,33 @@ pub unsafe extern "C" fn vpi_register_cb(p: *mut SCbData) -> Handle {
     let tt = if p.time.is_null() { vpiSuppressTime } else { (*p.time).type_ };
     let vf = if p.value.is_null() { None } else { Some((*p.value).format) };
     let reason = p.reason;
+    let is_event = |o: Option<Obj>| -> bool {
+        match (o, kernel()) {
+            (Some(Obj::Var { nv, .. }), Some(k)) => k.d.vars[with(|s| s.nvars[nv as usize].var) as usize].kind == VKind::Event,
+            _ => false,
+        }
+    };
+    if (reason == cbValueChange && is_event(target)) || reason == cbForce || reason == cbRelease {
+        let var = match target {
+            Some(Obj::Var { nv, .. }) | Some(Obj::Bit { nv, .. }) => Some(with(|s| s.nvars[nv as usize].var)),
+            None if reason != cbValueChange => None,
+            _ => {
+                set_err(vpiError, "vpi_register_cb: cbForce / cbRelease need a variable, net or NULL".into());
+                return std::ptr::null_mut();
+            }
+        };
+        return with(|s| {
+            let id = new_cb(s, reason, p, target, tt, vf, None, None);
+            let h = s.cbs[id as usize].handle;
+            s.cbs[id as usize].var = var;
+            if reason == cbValueChange {
+                s.ev_cbs.push(h);
+            } else {
+                s.force_cbs.push(h);
+            }
+            h as Handle
+        });
+    }
     if reason == cbValueChange {
         let var = match target {
             Some(Obj::Var { nv, .. }) | Some(Obj::Bit { nv, .. }) => with(|s| s.nvars[nv as usize].var),
@@ -2035,7 +2241,10 @@ pub unsafe extern "C" fn vpi_remove_cb(h: Handle) -> i32 {
             return None;
         }
         c.alive = false;
-        let var = c.var;
+        let counted = c.reason == cbValueChange && !s.ev_cbs.contains(&(h as u64));
+        let var = if counted { c.var } else { None };
+        s.ev_cbs.retain(|x| *x != h as u64);
+        s.force_cbs.retain(|x| *x != h as u64);
         if let Some(v) = var {
             if let Some(l) = s.watch.get_mut(&v) {
                 l.retain(|x| *x != h as u64);
@@ -2140,7 +2349,7 @@ pub unsafe extern "C" fn vpi_handle(ty: i32, r: Handle) -> Handle {
                 let mut sc = match o {
                     Obj::Scope(i) => Some(i),
                     Obj::Var { nv, .. } | Obj::Bit { nv, .. } => Some(s.nvars[nv as usize].scope),
-                    Obj::Param { scope, .. } => Some(scope),
+                    Obj::Param { scope, .. } | Obj::Port { scope, .. } => Some(scope),
                     Obj::Call(c) => s.scope_by_path.get(&s.calls[c as usize].scope).copied(),
                     _ => None,
                 };
@@ -2185,6 +2394,24 @@ pub unsafe extern "C" fn vpi_handle(ty: i32, r: Handle) -> Handle {
             }
             (vpiIndex, Obj::Bit { idx, .. }) => Some(Obj::Int(idx)),
             (vpiUserSystf, Obj::Call(c)) => Some(Obj::Systf(s.calls[c as usize].systf)),
+            (vpiLowConn, Obj::Port { scope, i }) => {
+                let sc = &s.scopes[scope as usize];
+                let pn = &d.insts[sc.inst?].ports.get(i as usize)?.0;
+                s.nv_by_name.get(&format!("{}.{}", sc.path, pn)).map(|&nv| Obj::Var { nv, depth: 0, pre: 0 })
+            }
+            (vpiHighConn, Obj::Port { scope, i }) => {
+                // the variable of the parent the port is bound to
+                let sc = &s.scopes[scope as usize];
+                let pn = &d.insts[sc.inst?].ports.get(i as usize)?.0;
+                let nv = *s.nv_by_name.get(&format!("{}.{}", sc.path, pn))?;
+                let pv = *s.nv_of_var.get(&s.nvars[nv as usize].var)?;
+                if s.nvars[pv as usize].scope != scope {
+                    Some(Obj::Var { nv: pv, depth: 0, pre: 0 })
+                } else {
+                    None
+                }
+            }
+            (vpiParent | vpiScope, Obj::Port { scope, .. }) => Some(Obj::Scope(scope)),
             _ => None,
         }
     });
@@ -2401,7 +2628,19 @@ pub unsafe extern "C" fn vpi_get(prop: i32, h: Handle) -> i32 {
                     Some(SysArg::E(e)) => e.w as i32,
                     _ => vpiUndefined,
                 },
+                Obj::Port { scope, i } => port_var(s, &d, scope, i).map(|v| d.vars[v as usize].w as i32).unwrap_or(vpiUndefined),
                 Obj::Scope(_) | Obj::Systf(_) => vpiUndefined,
+            },
+            vpiVector | vpiScalar if matches!(o, Obj::Port { .. }) => match o {
+                Obj::Port { scope, i } => match port_var(s, &d, scope, i) {
+                    Some(v) => ((d.vars[v as usize].w > 1 || is_vector(&d, v)) == (prop == vpiVector)) as i32,
+                    None => vpiUndefined,
+                },
+                _ => vpiUndefined,
+            },
+            vpiPortIndex => match o {
+                Obj::Port { i, .. } => i as i32,
+                _ => vpiUndefined,
             },
             vpiVector => match o {
                 Obj::Var { nv, depth, .. } => {
@@ -2481,6 +2720,12 @@ pub unsafe extern "C" fn vpi_get(prop: i32, h: Handle) -> i32 {
                 _ => 0,
             },
             vpiDirection => match o {
+                Obj::Port { scope, i } => match s.scopes[scope as usize].inst.and_then(|ii| d.insts[ii].ports.get(i as usize)).map(|p| p.1) {
+                    Some("input") => vpiInput,
+                    Some("output") => vpiOutput,
+                    Some("inout") => vpiInout,
+                    _ => vpiNoDirection,
+                },
                 Obj::Var { nv, .. } => match s.nvars[nv as usize].dir {
                     Some("input") => vpiInput,
                     Some("output") => vpiOutput,
@@ -2505,6 +2750,16 @@ pub unsafe extern "C" fn vpi_get(prop: i32, h: Handle) -> i32 {
             },
             vpiFuncType => match o {
                 Obj::Call(c) => s.systfs[s.calls[c as usize].systf as usize].functype,
+                Obj::Scope(sc) => match s.scopes[sc as usize].func.map(|f| &d.funcs[f as usize]) {
+                    Some(f) if !f.is_task => match f.ret.map(|r| &d.vars[r as usize]) {
+                        Some(r) if r.kind == VKind::Real => vpiRealFunc,
+                        Some(_) if matches!(d.var_decls.get(f.ret.unwrap() as usize).map(|x| x.kind), Some(DeclKind::Integer | DeclKind::Int)) => vpiIntFunc,
+                        Some(_) if matches!(d.var_decls.get(f.ret.unwrap() as usize).map(|x| x.kind), Some(DeclKind::Time)) => vpiTimeFunc,
+                        Some(r) if r.signed => vpiSizedSignedFunc,
+                        _ => vpiSizedFunc,
+                    },
+                    _ => vpiUndefined,
+                },
                 _ => vpiUndefined,
             },
             _ => vpiUndefined,
@@ -2553,6 +2808,7 @@ pub unsafe extern "C" fn vpi_get_str(prop: i32, h: Handle) -> *mut c_char {
                     Obj::Scope(i) => s.scopes[i as usize].inst.map(|ii| d.insts[ii].loc),
                     Obj::Var { nv, .. } | Obj::Bit { nv, .. } => Some(d.vars[s.nvars[nv as usize].var as usize].loc),
                     Obj::Call(c) => Some(s.calls[c as usize].loc),
+                    Obj::Port { scope, .. } => s.scopes[scope as usize].inst.map(|ii| d.insts[ii].loc),
                     _ => None,
                 };
                 loc.and_then(|l| d.files.get(l.file as usize).cloned())
@@ -2606,6 +2862,17 @@ pub unsafe extern "C" fn vpi_put_value(h: Handle, p: *mut SVpiValue, t: *mut SVp
         return std::ptr::null_mut();
     }
     let d = k.d.clone();
+    // writing a named event triggers it
+    if let Obj::Var { nv, depth, pre } = o {
+        let v = with(|s| s.nvars[nv as usize].var);
+        if d.vars[v as usize].kind == VKind::Event && depth as usize >= d.vars[v as usize].udims.len() {
+            let h = k.get(v, pre as usize).lo();
+            if let Err(e) = Ev::new(k).ev_fire(h) {
+                set_err(vpiError, format!("vpi_put_value: {}", e));
+            }
+            return std::ptr::null_mut();
+        }
+    }
     // the written variable element and bit range
     let tgt: Option<(VarId, usize, i64, u32)> = match o {
         Obj::Var { nv, depth, pre } => {

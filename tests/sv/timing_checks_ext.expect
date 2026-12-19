@@ -1,52 +1,52 @@
-8 dclk=0 dh=0 dk=1
-tests/sv/timing_checks_ext.sv:43: Timing violation in top.u: $setuphold (setup) at 10ns: interval 3ns < limit 4ns
+9 dclk=0 dh=0 dk=1
+tests/sv/timing_checks_ext.sv:44: Timing violation in top.u: $setuphold (setup) at 10ns: interval 3ns < limit 4ns
 10 notifiers nc=000 ts=000 fs=00 sh=01
 11 dclk=0 dh=1 dk=1
-12 dclk=1 dh=1 dk=1
-tests/sv/timing_checks_ext.sv:34: Timing violation in top.u: $nochange at 15ns: data event at 15ns in the window
+13 dclk=1 dh=1 dk=1
+tests/sv/timing_checks_ext.sv:35: Timing violation in top.u: $nochange at 15ns: data event at 15ns in the window
 15 notifiers nc=100 ts=000 fs=00 sh=01
-tests/sv/timing_checks_ext.sv:36: Timing violation in top.u: $nochange at 20ns: data event at 13ns in the window
+tests/sv/timing_checks_ext.sv:37: Timing violation in top.u: $nochange at 20ns: data event at 13ns in the window
 20 notifiers nc=101 ts=000 fs=00 sh=01
-22 dclk=0 dh=1 dk=1
-tests/sv/timing_checks_ext.sv:41: Timing violation in top.u: $fullskew at 28ns: interval 2ns >= limit 2ns
+23 dclk=0 dh=1 dk=1
+tests/sv/timing_checks_ext.sv:42: Timing violation in top.u: $fullskew at 28ns: interval 2ns >= limit 2ns
 28 notifiers nc=101 ts=000 fs=01 sh=01
-tests/sv/timing_checks_ext.sv:40: Timing violation in top.u: $fullskew at 30ns: interval 4ns > limit 2ns
+tests/sv/timing_checks_ext.sv:41: Timing violation in top.u: $fullskew at 30ns: interval 4ns > limit 2ns
 30 notifiers nc=101 ts=000 fs=11 sh=01
-tests/sv/timing_checks_ext.sv:35: Timing violation in top.u: $nochange at 30ns: data event at 28ns in the window
+tests/sv/timing_checks_ext.sv:36: Timing violation in top.u: $nochange at 30ns: data event at 28ns in the window
 30 notifiers nc=111 ts=000 fs=11 sh=01
-30 dclk=0 dh=1 dk=0
-32 dclk=1 dh=1 dk=0
-tests/sv/timing_checks_ext.sv:42: Timing violation in top.u: $setuphold (hold) at 33ns: interval 3ns < limit 5ns
+31 dclk=0 dh=1 dk=0
+tests/sv/timing_checks_ext.sv:43: Timing violation in top.u: $setuphold (hold) at 33ns: interval 3ns < limit 5ns
 33 notifiers nc=111 ts=000 fs=11 sh=11
-33 dclk=1 dh=0 dk=0
-tests/sv/timing_checks_ext.sv:37: Timing violation in top.u: $timeskew at 33ns: interval 3ns >= limit 3ns
+33 dclk=0 dh=0 dk=0
+tests/sv/timing_checks_ext.sv:38: Timing violation in top.u: $timeskew at 33ns: interval 3ns >= limit 3ns
 33 notifiers nc=111 ts=100 fs=11 sh=11
-tests/sv/timing_checks_ext.sv:41: Timing violation in top.u: $fullskew at 33ns: interval 3ns >= limit 3ns
+tests/sv/timing_checks_ext.sv:42: Timing violation in top.u: $fullskew at 33ns: interval 3ns >= limit 3ns
 33 notifiers nc=111 ts=100 fs=10 sh=11
-tests/sv/timing_checks_ext.sv:39: Timing violation in top.u: $timeskew at 35ns: interval 5ns > limit 3ns
+33 dclk=1 dh=0 dk=0
+tests/sv/timing_checks_ext.sv:40: Timing violation in top.u: $timeskew at 35ns: interval 5ns > limit 3ns
 35 notifiers nc=111 ts=101 fs=10 sh=11
-tests/sv/timing_checks_ext.sv:38: Timing violation in top.u: $timeskew at 35ns: interval 5ns > limit 3ns
+tests/sv/timing_checks_ext.sv:39: Timing violation in top.u: $timeskew at 35ns: interval 5ns > limit 3ns
 35 notifiers nc=111 ts=111 fs=10 sh=11
-tests/sv/timing_checks_ext.sv:39: Timing violation in top.u: $timeskew at 38ns: interval 8ns > limit 3ns
+tests/sv/timing_checks_ext.sv:40: Timing violation in top.u: $timeskew at 38ns: interval 8ns > limit 3ns
 38 notifiers nc=111 ts=110 fs=10 sh=11
-tests/sv/timing_checks_ext.sv:35: Timing violation in top.u: $nochange at 41ns: data event at 41ns in the window
+tests/sv/timing_checks_ext.sv:36: Timing violation in top.u: $nochange at 41ns: data event at 41ns in the window
 41 notifiers nc=101 ts=110 fs=10 sh=11
-42 dclk=0 dh=0 dk=0
-46 dclk=0 dh=0 dk=1
-48 dclk=0 dh=0 dk=0
-tests/sv/timing_checks_ext.sv:43: Timing violation in top.u: $setuphold (setup) at 50ns: interval 3ns < limit 4ns
+43 dclk=0 dh=0 dk=0
+47 dclk=0 dh=0 dk=1
+49 dclk=0 dh=0 dk=0
+tests/sv/timing_checks_ext.sv:44: Timing violation in top.u: $setuphold (setup) at 50ns: interval 3ns < limit 4ns
 50 notifiers nc=101 ts=110 fs=10 sh=10
 52 dclk=0 dh=1 dk=0
-52 dclk=1 dh=1 dk=0
-tests/sv/timing_checks_ext.sv:37: Timing violation in top.u: $timeskew at 53ns: interval 3ns >= limit 3ns
+tests/sv/timing_checks_ext.sv:38: Timing violation in top.u: $timeskew at 53ns: interval 3ns >= limit 3ns
 53 notifiers nc=101 ts=010 fs=10 sh=10
-tests/sv/timing_checks_ext.sv:41: Timing violation in top.u: $fullskew at 53ns: interval 3ns >= limit 3ns
+tests/sv/timing_checks_ext.sv:42: Timing violation in top.u: $fullskew at 53ns: interval 3ns >= limit 3ns
 53 notifiers nc=101 ts=010 fs=11 sh=10
-tests/sv/timing_checks_ext.sv:40: Timing violation in top.u: $fullskew at 55ns: interval 5ns > limit 3ns
+53 dclk=1 dh=1 dk=0
+tests/sv/timing_checks_ext.sv:41: Timing violation in top.u: $fullskew at 55ns: interval 5ns > limit 3ns
 55 notifiers nc=101 ts=010 fs=01 sh=10
 56 dclk=1 dh=0 dk=0
-tests/sv/timing_checks_ext.sv:41: Timing violation in top.u: $fullskew at 57ns: interval 2ns >= limit 2ns
+tests/sv/timing_checks_ext.sv:42: Timing violation in top.u: $fullskew at 57ns: interval 2ns >= limit 2ns
 57 notifiers nc=101 ts=010 fs=00 sh=10
-tests/sv/timing_checks_ext.sv:36: Timing violation in top.u: $nochange at 60ns: data event at 56ns in the window
+tests/sv/timing_checks_ext.sv:37: Timing violation in top.u: $nochange at 60ns: data event at 56ns in the window
 60 notifiers nc=100 ts=010 fs=00 sh=10
-62 dclk=0 dh=0 dk=0
+63 dclk=0 dh=0 dk=0

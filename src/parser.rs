@@ -861,6 +861,15 @@ impl Parser {
     fn packed_dims(&mut self) -> R<Vec<(Expr, Expr)>> {
         let mut ds = Vec::new();
         while self.at("[") {
+            if self.at_k(1, "]") {
+                // an open packed dimension (DPI formals: `bit []`)
+                let l = self.loc();
+                self.adv();
+                self.adv();
+                let open = mk(ExprKind::Id("$open".into()), l);
+                ds.push((open.clone(), open));
+                continue;
+            }
             match self.range_()? {
                 (m, Some(ls)) => ds.push((m, ls)),
                 (_, None) => return self.err("packed dimension needs [msb:lsb]"),
