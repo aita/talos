@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Talos: a SystemVerilog simulator with an event-driven 4-state kernel and a Cranelift JIT"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/aita/talos"
 readme = "README.md"
 keywords = ["systemverilog", "verilog", "simulator", "jit", "eda"]
 categories = ["simulation", "command-line-utilities"]
