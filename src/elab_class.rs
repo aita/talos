@@ -1649,6 +1649,7 @@ impl Elab {
                         econt: t.cont.as_ref().map(|c| c.ct.clone()),
                         ecls: t.cls,
                         eev: t.kind == VKind::Event && t.elem.is_none() && t.cont.is_none(),
+                        ehh: t.hh(),
                         eenm: t.enm.clone(),
                         kcls: None,
                     });

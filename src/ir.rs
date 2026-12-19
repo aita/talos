@@ -56,6 +56,9 @@ pub struct CTy {
     pub ecls: Option<u32>,
     /// elements are events (handles of event objects, see heap.rs)
     pub eev: bool,
+    /// elements are structs holding handles (events, class handles) at
+    /// arbitrary bit offsets: the collector scans their bits
+    pub ehh: bool,
     /// elements are of this enum type
     pub eenm: Option<Rc<EnumInfo>>,
     /// keys of an associative array are handles of objects of this class
@@ -169,6 +172,8 @@ pub struct Var {
     pub fork_local: bool,
     /// container type: the variable (each element) holds a heap handle
     pub ct: Option<Rc<CTy>>,
+    /// a struct (or array of structs) holding handles: the collector scans its bits
+    pub hh: bool,
 }
 
 impl Var {

@@ -53,6 +53,22 @@ pub struct StructInfo {
     pub fields: Vec<(String, i64, Rc<Ty>)>,
 }
 
+impl Ty {
+    /// a value of this type holds handles (events, class handles) inside its
+    /// bits at arbitrary offsets: a struct with such members, or an array
+    /// of them (plain events and class handles are not meant: their
+    /// variables are scanned by kind)
+    pub fn hh(&self) -> bool {
+        self.kind == VKind::Logic && self.cont.is_none() && self.cls.is_none() && self.has_handles()
+    }
+    fn has_handles(&self) -> bool {
+        self.kind == VKind::Event
+            || self.cls.is_some()
+            || self.strukt.as_ref().is_some_and(|s| s.fields.iter().any(|f| f.2.has_handles()))
+            || self.elem.as_ref().is_some_and(|e| e.has_handles())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Ty {
     pub w: u32,
@@ -569,6 +585,7 @@ impl Elab {
             automatic: self.auto_locals.is_some(),
             fork_local: false,
             ct: t.cont.as_ref().map(|c| c.ct.clone()),
+            hh: t.hh(),
         });
         if let Some(l) = &mut self.auto_locals {
             l.push(id);
@@ -793,7 +810,7 @@ impl Elab {
         };
         let kcls = key.as_ref().and_then(|k| k.cls);
         let ct = match &et.cont {
-            Some(c) => CTy { kind, ew: 64, es: false, ereal: false, est: false, einit: V::zero(64), econt: Some(c.ct.clone()), ecls: None, eev: false, eenm: None, kcls },
+            Some(c) => CTy { kind, ew: 64, es: false, ereal: false, est: false, einit: V::zero(64), econt: Some(c.ct.clone()), ecls: None, eev: false, ehh: false, eenm: None, kcls },
             None => {
                 let einit = if et.kind == VKind::Real {
                     V::N(0f64.to_bits(), 0)
@@ -803,7 +820,7 @@ impl Elab {
                     V::xall(et.w)
                 };
                 let eev = et.kind == VKind::Event && et.elem.is_none();
-                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eev, eenm: et.enm.clone(), kcls }
+                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eev, ehh: et.hh(), eenm: et.enm.clone(), kcls }
             }
         };
         let info = CInfo { ct: Rc::new(ct), elem: et, key };
@@ -4419,6 +4436,7 @@ impl Elab {
                     automatic: false,
                     fork_local: false,
                     ct: None,
+                    hh: false,
                 });
                 self.var_ty.push(ty.clone());
                 stmt_rewrite(&mut self.d.procs[p].body, v as VarId, id);
@@ -4483,6 +4501,7 @@ impl Elab {
             automatic: false,
             fork_local: false,
             ct: None,
+            hh: false,
         };
         self.d.vars.push(nv);
         self.var_ty.push(Rc::new(Ty::bits(8 * w, false, false)));
@@ -4532,6 +4551,7 @@ impl Elab {
             automatic: false,
             fork_local: false,
             ct: None,
+            hh: false,
         });
         self.var_ty.push(Rc::new(Ty::bits(8, false, false)));
         self.d.four_state.push(id);
@@ -4633,6 +4653,7 @@ impl Elab {
                         automatic: false,
                         fork_local: false,
                         ct: None,
+                        hh: false,
                     });
                     self.var_ty.push(ty.clone());
                     stmt_rewrite(&mut self.d.procs[p].body, m as VarId, id);

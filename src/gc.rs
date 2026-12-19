@@ -69,7 +69,7 @@ impl Default for GcState {
 
 /// a container type of which values hold no handles
 fn plain(ct: &CTy) -> bool {
-    ct.econt.is_none() && ct.ecls.is_none() && ct.kcls.is_none() && !ct.eev
+    ct.econt.is_none() && ct.ecls.is_none() && ct.kcls.is_none() && !ct.eev && !ct.ehh
 }
 
 /// push every 64-bit word of a value of event type (an event or a fixed-size
@@ -80,9 +80,25 @@ pub fn ev_words(x: &crate::value::V, w: u32, mut f: impl FnMut(u64)) {
     }
 }
 
+/// push every 64-bit window, at any bit offset, of a value of arbitrary type
+/// (a struct member holding a handle need not be word aligned) as a possible
+/// handle
+pub fn any_handles(x: &crate::value::V, w: u32, mut f: impl FnMut(u64)) {
+    let nw = w.div_ceil(64).max(1) as usize;
+    if w <= 64 {
+        f(x.a_word(0));
+        return;
+    }
+    for o in 0..=(w - 64) as usize {
+        let (i, b) = (o / 64, o % 64);
+        let lo = x.a_word(i) >> b;
+        f(if b == 0 || i + 1 >= nw { lo } else { lo | (x.a_word(i + 1) << (64 - b)) });
+    }
+}
+
 /// do two container types trace their values alike
 fn same_shape(a: &CTy, b: &CTy) -> bool {
-    if a.ecls.is_some() != b.ecls.is_some() || a.kcls.is_some() != b.kcls.is_some() || a.eev != b.eev {
+    if a.ecls.is_some() != b.ecls.is_some() || a.kcls.is_some() != b.kcls.is_some() || a.eev != b.eev || a.ehh != b.ehh {
         return false;
     }
     match (&a.econt, &b.econt) {
@@ -152,6 +168,8 @@ impl<'a> Marker<'a> {
                     for (fd, x) in cl.fields.iter().zip(f.iter()) {
                         if let Some(fct) = &fd.ct {
                             self.push(x.lo(), Some(fct));
+                        } else if fd.desc.ehh {
+                            any_handles(x, fd.w, |h| self.push(h, None));
                         } else if fd.kind == VKind::Event {
                             ev_words(x, fd.w, |h| self.push(h, None));
                         } else if fd.cls.is_some() || fd.kind == VKind::Handle {
@@ -165,10 +183,13 @@ impl<'a> Marker<'a> {
                     return;
                 }
                 self.live[i] = true;
-                for (x, _, _, is_h) in q {
-                    if *is_h {
-                        self.push(x.lo(), None);
-                    }
+                // a message may be a class handle, an event, a struct holding
+                // handles or anything else: take every 64-bit word of it for
+                // a possible handle (handles are generation-tagged, so a
+                // plain number can only keep garbage alive, never free a live
+                // object)
+                for (x, w, _, _) in q {
+                    any_handles(x, *w, |h| self.push(h, None));
                 }
             }
             Some(Obj::Sem(_)) | Some(Obj::Process(..)) | Some(Obj::Event(..)) => self.live[i] = true,
@@ -189,6 +210,7 @@ impl<'a> Marker<'a> {
                     (None, None) if ct.eev => Some(None),
                     _ => None,
                 };
+                let hh = ct.ehh.then_some(ct.ew);
                 match o {
                     Obj::Seq(q) => {
                         if let Some(et) = el {
@@ -196,11 +218,21 @@ impl<'a> Marker<'a> {
                                 self.push(x.lo(), et);
                             }
                         }
+                        if let Some(w) = hh {
+                            for x in q {
+                                any_handles(x, w, |h| self.push(h, None));
+                            }
+                        }
                     }
                     Obj::Map(m, dflt) => {
                         if let Some(et) = el {
                             for x in m.values().chain(dflt.iter()) {
                                 self.push(x.lo(), et);
+                            }
+                        }
+                        if let Some(w) = hh {
+                            for x in m.values().chain(dflt.iter()) {
+                                any_handles(x, w, |h| self.push(h, None));
                             }
                         }
                         if ct.kcls.is_some() {

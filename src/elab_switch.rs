@@ -141,6 +141,7 @@ impl Elab {
                     automatic: false,
                     fork_local: false,
                     ct: None,
+                    hh: false,
                 });
                 self.var_ty.push(ty.clone());
                 stmt_rewrite(&mut self.d.procs[p].body, m as VarId, id);

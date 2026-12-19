@@ -2295,6 +2295,13 @@ impl Kernel {
                 for e in 0..meta.elems {
                     m.root(self.slab[meta.base + e * meta.stride], v.ct.as_ref());
                 }
+            } else if v.hh {
+                // structs holding handles at any bit offset
+                let meta = &self.meta[vi];
+                for e in 0..meta.elems {
+                    let x = V::from_words(v.w, &self.slab[meta.base + e * meta.stride..][..meta.nw], &[]);
+                    crate::gc::any_handles(&x, v.w, |h| m.root(h, None));
+                }
             } else if v.kind == VKind::Event {
                 // events (each word a handle)
                 let meta = &self.meta[vi];
@@ -2311,6 +2318,10 @@ impl Kernel {
             if var.kind == VKind::Handle || (var.kind == VKind::Event && var.ct.is_some()) {
                 for x in vals {
                     m.root(x.lo(), var.ct.as_ref());
+                }
+            } else if var.hh {
+                for x in vals {
+                    crate::gc::any_handles(x, var.w, |h| m.root(h, None));
                 }
             } else if var.kind == VKind::Event {
                 for x in vals {
@@ -2344,6 +2355,8 @@ impl Kernel {
                     m.root(x.lo(), desc.econt.as_ref());
                 } else if desc.ecls.is_some() || desc.eev {
                     m.root(x.lo(), None);
+                } else if desc.ehh {
+                    crate::gc::any_handles(x, desc.ew, |h| m.root(h, None));
                 }
             }
             None => handle_vals(m, t.var, std::slice::from_ref(x)),
