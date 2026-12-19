@@ -1,0 +1,1 @@
+tests/sv/err_sva_mclk_intersect.sv:5: the operands of sequence operator 'intersect' must have the same clock (only ##1 and ##0 join differently clocked sequences, IEEE 1800-2017 16.13.1)

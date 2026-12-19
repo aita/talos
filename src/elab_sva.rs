@@ -56,18 +56,41 @@ struct PendHist {
     agg: Option<(Stmt, Stmt)>,
 }
 
+/// no unique clock flows here (after a branching operator whose operands
+/// end with different clocks, or in a property with several leading
+/// clocks before its first clocking event)
+const AMB: u32 = u32::MAX;
+
 /// boolean leaves of one assertion
 #[derive(Default)]
 struct Conv {
     leaves: Vec<Expr>,
     keys: HashMap<String, u32>,
+    /// the clock (clock id) that flows to the part being converted (16.13.3)
     clock: u32,
+    /// the clocks of the assertion (clock ids; indices are local clocks)
+    clocks: Vec<u32>,
+    /// per leaf: its local clock
+    leaf_clk: Vec<u32>,
     /// local variables: internal name -> index in `locals`
     lv: HashMap<String, u32>,
     locals: Vec<VarId>,
     blocks: Vec<Vec<MatchItem>>,
     calls: Vec<CallDef>,
     merges: Vec<Vec<u32>>,
+}
+
+impl Conv {
+    /// the local clock of clock id g
+    fn lc(&mut self, g: u32) -> u32 {
+        match self.clocks.iter().position(|&c| c == g) {
+            Some(i) => i as u32,
+            None => {
+                self.clocks.push(g);
+                self.clocks.len() as u32 - 1
+            }
+        }
+    }
 }
 
 /// the user's name of a local variable from its internal name
@@ -384,44 +407,33 @@ fn subst_p(p: &PExpr, m: &HashMap<String, PExpr>) -> R<PExpr> {
     })
 }
 
-/// first clocking event in a property (the leading one in well-formed input)
-fn find_clock(p: &PExpr) -> Option<&EventSpec> {
-    match p {
-        PExpr::Clocked(ev, _) => Some(ev),
-        PExpr::Bool(_) | PExpr::Inst(..) => None,
-        PExpr::DisableIff(_, x) | PExpr::Abort(_, _, x) | PExpr::Rep(x, ..) | PExpr::Un(_, x) | PExpr::Ranged(_, _, x) | PExpr::Match(x, _) | PExpr::Init(_, x) => find_clock(x),
-        PExpr::Delay(l, _, x) => l.as_deref().and_then(find_clock).or_else(|| find_clock(x)),
-        PExpr::Bin(_, a, b) => find_clock(a).or_else(|| find_clock(b)),
-        PExpr::If(_, t, e) => find_clock(t).or_else(|| e.as_deref().and_then(find_clock)),
-    }
-}
-
 /// Alternatives of `a ##[lo:hi] b` where either side may match empty
 /// (IEEE 1800-2017 §16.9.2.1): `empty ##n s` is `##(n-1) s`, `s ##n empty`
 /// is `s ##(n-1) 1`, and `##0` next to an empty match never matches.
-fn concat(a: (Option<SeqE>, bool), lo: u32, hi: u32, b: (Option<SeqE>, bool)) -> (Option<SeqE>, bool) {
+/// `c` is the (local) clock whose ticks the delay counts.
+fn concat(a: (Option<SeqE>, bool), lo: u32, hi: u32, b: (Option<SeqE>, bool), c: u32) -> (Option<SeqE>, bool) {
     let (na, ea) = a;
     let (nb, eb) = b;
     let dec = |h: u32| if h == INF { INF } else { h - 1 };
     let mut alts = Vec::new();
     if let (Some(x), Some(y)) = (&na, &nb) {
-        alts.push(SeqE::Then(Box::new(x.clone()), lo, hi, Box::new(y.clone())));
+        alts.push(SeqE::Then(Box::new(x.clone()), lo, hi, Box::new(y.clone()), c));
     }
     if hi >= 1 {
         if ea {
             if let Some(y) = &nb {
-                alts.push(SeqE::Delay(lo.max(1) - 1, dec(hi), Box::new(y.clone())));
+                alts.push(SeqE::Delay(lo.max(1) - 1, dec(hi), Box::new(y.clone()), c));
             }
         }
         if eb {
             if let Some(x) = &na {
                 let (l2, h2) = (lo.max(1) - 1, dec(hi));
-                alts.push(if l2 == 0 && h2 == 0 { x.clone() } else { SeqE::Then(Box::new(x.clone()), l2, h2, Box::new(SeqE::True)) });
+                alts.push(if l2 == 0 && h2 == 0 { x.clone() } else { SeqE::Then(Box::new(x.clone()), l2, h2, Box::new(SeqE::True(c)), c) });
             }
         }
     }
     if ea && eb && hi >= 2 {
-        alts.push(SeqE::Rep(Box::new(SeqE::True), lo.max(2) - 1, dec(hi)));
+        alts.push(SeqE::Rep(Box::new(SeqE::True(c)), lo.max(2) - 1, dec(hi)));
     }
     let nullable = ea && eb && lo <= 1 && hi >= 1;
     (or_of(alts), nullable)
@@ -635,6 +647,20 @@ impl Elab {
             EventSpec::Events(e) => e,
             EventSpec::Star => return err(l, "@* is not a valid clocking event"),
         };
+        // the event of a clocking block (`@(cb)`) is its clocking event: the
+        // same ticks, seen in the same Observed region as the other clocks
+        // of a multiply-clocked assertion
+        if let [(ast::Edge::Any, e, None)] = evs.as_slice() {
+            if let AK::Id(n) = &e.k {
+                let path = sc.borrow().path.clone();
+                let cb = self.sva.clockings.iter().rev().find(|c| c.1.as_deref() == Some(n.as_str()) && in_scope(&c.0, &path)).and_then(|c| c.2.clone());
+                if let Some(cev) = cb {
+                    if matches!(lookup(sc, n), Some(Sym::Scope(s)) if self.clk.scopes.contains_key(&(s.as_ptr() as usize))) {
+                        return self.sva_clock_id(sc, &cev, l);
+                    }
+                }
+            }
+        }
         let terms = self.ev_terms(sc, evs)?;
         let key = format!("{:?}", terms);
         if let Some(i) = self.sva.clock_keys.iter().position(|k| *k == key) {
@@ -862,6 +888,7 @@ impl Elab {
         let mine = &self.sva.lv[from..];
         Conv {
             clock,
+            clocks: if clock == AMB { Vec::new() } else { vec![clock] },
             lv: mine.iter().enumerate().map(|(i, (n, _))| (n.clone(), i as u32)).collect(),
             locals: mine.iter().map(|x| x.1).collect(),
             ..Default::default()
@@ -1197,11 +1224,8 @@ impl Elab {
             return err(e.loc, format!("disable iff cannot reference local variable {} (IEEE 1800-2017 16.12)", lv_user(&n)));
         }
         let inferred = if procedural { self.sva.proc_ev.clone() } else { None };
-        let clk = match clk.or_else(|| find_clock(&body).cloned()).or(inferred).or_else(|| self.default_clock(&path)) {
-            Some(c) => c,
-            None => return err(l, "concurrent assertion without a clock (no clocking event and no default clocking)"),
-        };
-        let clock = self.sva_clock_id(sc, &clk, l)?;
+        let inherited = inferred.or_else(|| self.default_clock(&path));
+        let (clock, starts) = self.sva_lead(sc, clk, &body, inherited, l, "concurrent assertion")?;
         let disable = match dis.or_else(|| self.default_disable(&path)) {
             Some(e) => Some(self_det(self.expr(sc, &e)?)),
             None => None,
@@ -1210,13 +1234,14 @@ impl Elab {
         if !cx.locals.is_empty() {
             self.lv_flow(sc, &body, &Flow2::default(), &cx, true)?;
         }
-        let prev = self.sva.cur_clock.replace(clock);
+        let prev = std::mem::replace(&mut self.sva.cur_clock, (clock != AMB).then_some(clock));
         let prop = self.conv_p(sc, &body, &mut cx, a.kind == "cover");
         self.sva.cur_clock = prev;
         let prop = prop?;
+        let start = self.sva_starts(&mut cx, &starts, l)?;
         // sampled value functions in the action blocks use the clock of
-        // the assertion (16.9.3)
-        let prev = self.sva.cur_clock.replace(clock);
+        // the assertion (16.9.3): its (first) leading clock
+        let prev = self.sva.cur_clock.replace(starts[0]);
         self.sva.in_action = true;
         let actions = (|| -> R<_> {
             let pass = match &a.pass {
@@ -1233,6 +1258,7 @@ impl Elab {
         self.sva.in_action = false;
         let (pass, fail) = actions?;
         let hist = self.sva_take_hist(h0, &mut cx);
+        Self::sva_mc_hist(&cx, &hist, l)?;
         let name = match &a.label {
             Some(n) => hname(sc, n),
             None => hname(sc, &format!("{}@{}", a.kind, l.line)),
@@ -1247,7 +1273,9 @@ impl Elab {
             name,
             loc: l,
             scope: Rc::from(path.as_str()),
-            clock,
+            clocks: cx.clocks,
+            start,
+            leaf_clk: cx.leaf_clk,
             disable,
             prop,
             leaves: cx.leaves,
@@ -1264,6 +1292,30 @@ impl Elab {
             hist,
         });
         Ok(self.d.sva.asserts.len() - 1)
+    }
+
+    /// the bits of the local clocks at whose ticks attempts start
+    fn sva_starts(&mut self, cx: &mut Conv, starts: &[u32], l: Loc) -> R<u64> {
+        let mut m = 0u64;
+        for &c in starts {
+            let i = cx.lc(c);
+            if i < 64 {
+                m |= 1 << i;
+            }
+        }
+        if cx.clocks.len() > 64 {
+            return err(l, "a sequence or property with more than 64 clocks: not supported");
+        }
+        Ok(m)
+    }
+
+    /// sampled value functions of local variables move at the ticks of the
+    /// thread's clock: not defined for a thread of several clocks
+    fn sva_mc_hist(cx: &Conv, hist: &[HistDef], l: Loc) -> R<()> {
+        if cx.clocks.len() > 1 && !hist.is_empty() {
+            return err(l, "sampled value functions of local variables in a multiply-clocked sequence or property are not supported");
+        }
+        Ok(())
     }
 
     fn sva_action(&mut self, sc: &ScopeRef, s: &ast::Stmt) -> R<Stmt> {
@@ -1379,30 +1431,31 @@ impl Elab {
         let mut params = HashSet::new();
         lv_params(&body, &self.sva.lv_names, &own, &mut params);
         let (body, pcond) = if params.is_empty() { (body, None) } else { self.sva_param_body(sc, &body, &params, l)? };
-        let clk = match clk.or_else(|| find_clock(&body).cloned()).or_else(|| self.default_clock(&path)) {
-            Some(c) => c,
-            None => return err(l, "sequence without a clock"),
-        };
-        let clock = self.sva_clock_id(sc, &clk, l)?;
+        let inherited = self.default_clock(&path);
+        let (clock, starts) = self.sva_lead(sc, clk, &body, inherited, l, "sequence")?;
         let mut cx = self.conv_ctx(clock, lv0);
         if !cx.locals.is_empty() {
             self.lv_flow(sc, &body, &Flow2::default(), &cx, true)?;
         }
-        let prev = self.sva.cur_clock.replace(clock);
+        let prev = std::mem::replace(&mut self.sva.cur_clock, (clock != AMB).then_some(clock));
         let s = self.conv_s(sc, &body, &mut cx);
         self.sva.cur_clock = prev;
         let s = match s?.0 {
             Some(s) => s,
             None => return err(l, "a sequence with only empty matches cannot be tracked"),
         };
+        let start = self.sva_starts(&mut cx, &starts, l)?;
         let hist = self.sva_take_hist(h0, &mut cx);
+        Self::sva_mc_hist(&cx, &hist, l)?;
         let id = self.d.sva.asserts.len() as u32;
         self.d.sva.asserts.push(AssertDef {
             kind: AKind::Track,
             name: hname(sc, "__sva_track"),
             loc: l,
             scope: Rc::from(path.as_str()),
-            clock,
+            clocks: cx.clocks,
+            start,
+            leaf_clk: cx.leaf_clk,
             disable: None,
             prop: PropE::Seq(s, false),
             leaves: cx.leaves,
@@ -1599,9 +1652,18 @@ impl Elab {
         Ok(v)
     }
 
+    /// a boolean leaf, evaluated at the ticks of the clock that flows to it
     fn leaf(&mut self, sc: &ScopeRef, e: &ast::Expr, cx: &mut Conv) -> R<u32> {
+        let c = self.cur_lc(cx, e.loc, "a boolean expression")?;
+        self.leaf_at(sc, e, cx, c)
+    }
+
+    /// a boolean leaf of local clock c
+    fn leaf_at(&mut self, sc: &ScopeRef, e: &ast::Expr, cx: &mut Conv, c: u32) -> R<u32> {
         let path = sc.borrow().path.clone();
-        // seq.triggered / seq.ended / seq(args).triggered
+        let gclk = cx.clocks.get(c as usize).copied();
+        // seq.triggered / seq.ended / seq(args).triggered; seq.matched
+        // (16.13.5): a match since the previous tick of the clock here
         let e = map_ast(e, &mut |x| {
             if let AK::Member(b, m) = &x.k {
                 if matches!(m.as_str(), "triggered" | "ended" | "matched") {
@@ -1611,22 +1673,35 @@ impl Elab {
                     };
                     if let Some(inst) = inst {
                         let id = self.sva_tracker(sc, inst, x.loc)?;
-                        let f = if self.d.sva.asserts[id as usize].pcond.is_some() { "$__sva_ptrig" } else { "$__sva_triggered" };
-                        return Ok(Some(ast::mk(AK::SysCall(f.into(), vec![Some(num(id as i64, x.loc))]), x.loc)));
+                        let p = self.d.sva.asserts[id as usize].pcond.is_some();
+                        let mut args = vec![Some(num(id as i64, x.loc))];
+                        let f = match (m.as_str(), gclk) {
+                            ("matched", Some(g)) => {
+                                args.push(Some(num(g as i64, x.loc)));
+                                if p { "$__sva_pmatched" } else { "$__sva_matched" }
+                            }
+                            _ if p => "$__sva_ptrig",
+                            _ => "$__sva_triggered",
+                        };
+                        return Ok(Some(ast::mk(AK::SysCall(f.into(), args), x.loc)));
                     }
                 }
             }
             Ok(None)
         })?;
-        let e = self.sva_pre(sc, &e)?;
-        let x = self.expr(sc, &e)?;
+        // sampled value functions use the clock of the leaf (16.9.3)
+        let prev = std::mem::replace(&mut self.sva.cur_clock, gclk);
+        let x = self.sva_pre(sc, &e).and_then(|e| self.expr(sc, &e));
+        self.sva.cur_clock = prev;
+        let x = x?;
         let x = if x.real { x } else { self_det(x) };
-        let key = format!("{:?}", x);
+        let key = format!("{}|{:?}", c, x);
         if let Some(&i) = cx.keys.get(&key) {
             return Ok(i);
         }
         let i = cx.leaves.len() as u32;
         cx.leaves.push(x);
+        cx.leaf_clk.push(c);
         cx.keys.insert(key, i);
         Ok(i)
     }
@@ -1644,10 +1719,125 @@ impl Elab {
         Ok((lo as u32, hi as u32))
     }
 
-    fn same_clock(&mut self, sc: &ScopeRef, ev: &EventSpec, cx: &Conv, l: Loc) -> R<()> {
-        let c = self.sva_clock_id(sc, ev, l)?;
-        if c != cx.clock {
-            return err(l, "multiply-clocked sequences and properties are not supported");
+    /// the local clock that flows to a construct that needs one
+    fn cur_lc(&self, cx: &mut Conv, l: Loc, what: &str) -> R<u32> {
+        if cx.clock == AMB {
+            return err(l, format!("{} has no unique clock: give it a clocking event (IEEE 1800-2017 16.13.3)", what));
+        }
+        Ok(cx.lc(cx.clock))
+    }
+
+    /// The semantic leading clocks of a sequence or property (16.16.1):
+    /// clock ids, None for the clock that flows into it
+    fn leading(&mut self, sc: &ScopeRef, p: &PExpr, out: &mut Vec<Option<u32>>) -> R<()> {
+        match p {
+            PExpr::Clocked(ev, x) => {
+                let c = self.sva_clock_id(sc, ev, find_loc(x))?;
+                out.push(Some(c));
+            }
+            PExpr::DisableIff(_, x) | PExpr::Rep(x, ..) | PExpr::Match(x, _) | PExpr::Init(_, x) => self.leading(sc, x, out)?,
+            PExpr::Un(_, x) => self.leading(sc, x, out)?,
+            PExpr::Delay(Some(x), ..) => self.leading(sc, x, out)?,
+            PExpr::Abort(op, _, x) => {
+                if op.starts_with("sync_") {
+                    out.push(None);
+                }
+                self.leading(sc, x, out)?
+            }
+            PExpr::Bin("|->" | "|=>" | "#-#" | "#=#", a, _) => self.leading(sc, a, out)?,
+            PExpr::Bin("until" | "s_until" | "until_with" | "s_until_with", ..) => out.push(None),
+            PExpr::Bin(_, a, b) => {
+                self.leading(sc, a, out)?;
+                self.leading(sc, b, out)?;
+            }
+            PExpr::Bool(_) | PExpr::Inst(..) | PExpr::Delay(None, ..) | PExpr::Ranged(..) | PExpr::If(..) => out.push(None),
+        }
+        Ok(())
+    }
+
+    /// The clock that flows into a property or sequence and the clocks at
+    /// whose ticks its evaluation attempts start: an explicit leading
+    /// clocking event; otherwise its semantic leading clocks (16.16.1), the
+    /// clock that flows into it (`inherited`, from the procedural context
+    /// or the default clocking) standing for unclocked parts. With several
+    /// leading clocks and no unclocked part, an attempt starts at each tick
+    /// of any of them (no unique clock flows in).
+    fn sva_lead(&mut self, sc: &ScopeRef, explicit: Option<EventSpec>, body: &PExpr, inherited: Option<EventSpec>, l: Loc, what: &str) -> R<(u32, Vec<u32>)> {
+        if let Some(ev) = explicit {
+            let c = self.sva_clock_id(sc, &ev, l)?;
+            return Ok((c, vec![c]));
+        }
+        let mut lead = Vec::new();
+        self.leading(sc, body, &mut lead)?;
+        if lead.is_empty() || lead.contains(&None) {
+            // without a clock from the context, the first clocking event of
+            // the property clocks its unclocked leading part (as in
+            // `req |-> s` with a clocked sequence s; the LRM requires a
+            // clock from the context, tools commonly take this one)
+            let mut first = Vec::new();
+            self.seq_clocks(sc, body, &mut first)?;
+            if inherited.is_none() {
+                if let Some(&c) = first.first() {
+                    return Ok((c, vec![c]));
+                }
+            }
+            return match inherited {
+                Some(ev) => {
+                    let c = self.sva_clock_id(sc, &ev, l)?;
+                    Ok((c, vec![c]))
+                }
+                None => err(l, format!("{} without a clock (no clocking event and no default clocking)", what)),
+            };
+        }
+        let mut uniq = Vec::new();
+        for c in lead.into_iter().flatten() {
+            if !uniq.contains(&c) {
+                uniq.push(c);
+            }
+        }
+        Ok((if uniq.len() == 1 { uniq[0] } else { AMB }, uniq))
+    }
+
+    /// The clock ids of the clocking events inside a sequence
+    fn seq_clocks(&mut self, sc: &ScopeRef, p: &PExpr, out: &mut Vec<u32>) -> R<()> {
+        match p {
+            PExpr::Clocked(ev, x) => {
+                let c = self.sva_clock_id(sc, ev, find_loc(x))?;
+                out.push(c);
+                self.seq_clocks(sc, x, out)
+            }
+            PExpr::Bool(_) | PExpr::Inst(..) => Ok(()),
+            PExpr::DisableIff(_, x) | PExpr::Abort(_, _, x) | PExpr::Rep(x, ..) | PExpr::Un(_, x) | PExpr::Ranged(_, _, x) | PExpr::Match(x, _) | PExpr::Init(_, x) | PExpr::Delay(None, _, x) => self.seq_clocks(sc, x, out),
+            PExpr::Delay(Some(a), _, b) | PExpr::Bin(_, a, b) => {
+                self.seq_clocks(sc, a, out)?;
+                self.seq_clocks(sc, b, out)
+            }
+            PExpr::If(_, t, e) => {
+                self.seq_clocks(sc, t, out)?;
+                match e {
+                    Some(e) => self.seq_clocks(sc, e, out),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
+    /// Differently clocked operands can only be joined by `##1` / `##0`
+    /// (16.13.1): the operands of other sequence operators must all have
+    /// one clock (the one that flows into them where they have no
+    /// clocking event of their own)
+    fn single_clocked(&mut self, sc: &ScopeRef, ops: &[&PExpr], cx: &Conv, op: &str) -> R<()> {
+        let mut cs = Vec::new();
+        for p in ops {
+            self.seq_clocks(sc, p, &mut cs)?;
+            let mut lead = Vec::new();
+            self.leading(sc, p, &mut lead)?;
+            if lead.contains(&None) {
+                cs.push(cx.clock);
+            }
+        }
+        if cs.iter().any(|&c| c != cs[0]) {
+            return err(find_loc(ops[0]), format!("the operands of sequence operator '{}' must have the same clock (only ##1 and ##0 join differently clocked sequences, IEEE 1800-2017 16.13.1)", op));
         }
         Ok(())
     }
@@ -1658,15 +1848,16 @@ impl Elab {
             PExpr::Bool(e) => {
                 if let AK::Num(n) = &e.k {
                     if n.b == num_bigint::BigUint::from(0u32) && n.a != num_bigint::BigUint::from(0u32) {
-                        return Ok((Some(SeqE::True), false));
+                        return Ok((Some(SeqE::True(self.cur_lc(cx, e.loc, "a boolean expression")?)), false));
                     }
                 }
                 (Some(SeqE::Bool(self.leaf(sc, e, cx)?)), false)
             }
             PExpr::Inst(n, _, l) => return err(*l, format!("unknown sequence {}", n)),
             PExpr::Clocked(ev, x) => {
-                let l = find_loc(x);
-                self.same_clock(sc, ev, cx, l)?;
+                // the clock flows on to the right, also out of parentheses
+                // (16.13.3)
+                cx.clock = self.sva_clock_id(sc, ev, find_loc(x))?;
                 self.conv_s(sc, x, cx)?
             }
             PExpr::DisableIff(e, _) => return err(e.loc, "disable iff is only allowed at the top of a property"),
@@ -1674,12 +1865,27 @@ impl Elab {
                 let (lo, hi) = self.range(sc, r)?;
                 let a = match lhs {
                     Some(x) => self.conv_s(sc, x, cx)?,
-                    None => (Some(SeqE::True), false),
+                    None => (Some(SeqE::True(self.cur_lc(cx, r.lo.loc, "a cycle delay")?)), false),
                 };
+                // the clock of the delay: the one that flows to it
+                let c_op = cx.clock;
+                let mut lead = Vec::new();
+                self.leading(sc, rhs, &mut lead)?;
+                if lead.iter().any(|c| matches!(c, Some(c) if *c != c_op)) && !(lo == hi && lo <= 1) {
+                    return err(r.lo.loc, "differently clocked sequences can only be joined by ##1 or ##0 (IEEE 1800-2017 16.13.1)");
+                }
                 let b = self.conv_s(sc, rhs, cx)?;
-                concat(a, lo, hi, b)
+                let c = if c_op != AMB {
+                    cx.lc(c_op)
+                } else if hi > 1 || a.1 || b.1 {
+                    return err(r.lo.loc, "a cycle delay has no unique clock: give it a clocking event (IEEE 1800-2017 16.13.3)");
+                } else {
+                    0
+                };
+                concat(a, lo, hi, b, c)
             }
             PExpr::Rep(x, RepKind::Consec, r) => {
+                self.single_clocked(sc, &[x], cx, "[*]")?;
                 let (lo, hi) = self.range(sc, r)?;
                 let (n, e) = self.conv_s(sc, x, cx)?;
                 match n {
@@ -1709,6 +1915,7 @@ impl Elab {
                 self.conv_s(sc, &PExpr::Delay(Some(Box::new(goto)), rng(1, Some(1), l), Box::new(tail)), cx)?
             }
             PExpr::Bin("and", a, b) => {
+                self.single_clocked(sc, &[a, b], cx, "and")?;
                 let mid = self.lv_merge(sc, a, b, cx)?;
                 let (na, ea) = self.conv_s(sc, a, cx)?;
                 let (nb, eb) = self.conv_s(sc, b, cx)?;
@@ -1725,11 +1932,13 @@ impl Elab {
                 (or_of(alts), ea && eb)
             }
             PExpr::Bin("or", a, b) => {
+                self.single_clocked(sc, &[a, b], cx, "or")?;
                 let (na, ea) = self.conv_s(sc, a, cx)?;
                 let (nb, eb) = self.conv_s(sc, b, cx)?;
                 (or_of(na.into_iter().chain(nb).collect()), ea || eb)
             }
             PExpr::Bin("intersect", a, b) => {
+                self.single_clocked(sc, &[a, b], cx, "intersect")?;
                 let mid = self.lv_merge(sc, a, b, cx)?;
                 let (na, ea) = self.conv_s(sc, a, cx)?;
                 let (nb, eb) = self.conv_s(sc, b, cx)?;
@@ -1740,6 +1949,7 @@ impl Elab {
                 (n, ea && eb)
             }
             PExpr::Bin("within", a, b) => {
+                self.single_clocked(sc, &[a, b], cx, "within")?;
                 // a within b = (1[*0:$] ##1 a ##1 1[*0:$]) intersect b
                 let l = find_loc(a);
                 let any = || Box::new(PExpr::Rep(Box::new(one(l)), RepKind::Consec, rng(0, None, l)));
@@ -1752,11 +1962,13 @@ impl Elab {
                     PExpr::Bool(e) => e,
                     _ => return err(find_loc(a), "the left operand of throughout must be a boolean expression"),
                 };
+                self.single_clocked(sc, &[b], cx, "throughout")?;
                 let leaf = self.leaf(sc, e, cx)?;
                 let (n, nb) = self.conv_s(sc, b, cx)?;
                 (n.map(|n| SeqE::Thru(leaf, Box::new(n))), nb)
             }
             PExpr::Un("first_match", a) => {
+                self.single_clocked(sc, &[a], cx, "first_match")?;
                 let (n, e) = self.conv_s(sc, a, cx)?;
                 if e {
                     (None, true)
@@ -1794,18 +2006,30 @@ impl Elab {
         }
     }
 
+    /// the operands of a branching operator: the clock that flows in goes
+    /// to each of them (16.13.3)
+    fn conv_branch(&mut self, sc: &ScopeRef, a: &PExpr, b: &PExpr, cx: &mut Conv, cover: bool) -> R<(Box<PropE>, Box<PropE>)> {
+        let cin = cx.clock;
+        let x = Box::new(self.conv_p(sc, a, cx, cover)?);
+        let ca = std::mem::replace(&mut cx.clock, cin);
+        let y = Box::new(self.conv_p(sc, b, cx, cover)?);
+        if cx.clock != ca {
+            cx.clock = AMB;
+        }
+        Ok((x, y))
+    }
+
     fn conv_p(&mut self, sc: &ScopeRef, p: &PExpr, cx: &mut Conv, cover: bool) -> R<PropE> {
         Ok(match p {
             PExpr::Clocked(ev, x) => {
-                let l = find_loc(x);
-                self.same_clock(sc, ev, cx, l)?;
+                cx.clock = self.sva_clock_id(sc, ev, find_loc(x))?;
                 self.conv_p(sc, x, cx, cover)?
             }
             PExpr::DisableIff(e, _) => return err(e.loc, "disable iff is only allowed at the top of a property"),
             PExpr::Un("not", a) => PropE::Not(Box::new(self.conv_p(sc, a, cx, cover)?)),
             PExpr::Un(op @ ("strong" | "weak"), a) => PropE::Seq(self.conv_seq_prop(sc, a, cx, true)?, *op == "strong"),
             PExpr::Bin(op @ ("and" | "or"), a, b) => {
-                let (x, y) = (Box::new(self.conv_p(sc, a, cx, cover)?), Box::new(self.conv_p(sc, b, cx, cover)?));
+                let (x, y) = self.conv_branch(sc, a, b, cx, cover)?;
                 if *op == "and" {
                     PropE::And(x, y)
                 } else {
@@ -1824,11 +2048,16 @@ impl Elab {
                 }
             }
             PExpr::Bin(op @ ("until" | "s_until" | "until_with" | "s_until_with"), a, b) => {
-                PropE::Until(Box::new(self.conv_p(sc, a, cx, cover)?), Box::new(self.conv_p(sc, b, cx, cover)?), op.starts_with("s_"), op.ends_with("_with"))
+                let c = self.cur_lc(cx, find_loc(a), op)?;
+                let (x, y) = self.conv_branch(sc, a, b, cx, cover)?;
+                PropE::Until(x, y, op.starts_with("s_"), op.ends_with("_with"), c)
             }
-            PExpr::Bin("implies", a, b) => PropE::Or(Box::new(PropE::Not(Box::new(self.conv_p(sc, a, cx, cover)?))), Box::new(self.conv_p(sc, b, cx, cover)?)),
+            PExpr::Bin("implies", a, b) => {
+                let (x, y) = self.conv_branch(sc, a, b, cx, cover)?;
+                PropE::Or(Box::new(PropE::Not(x)), y)
+            }
             PExpr::Bin("iff", a, b) => {
-                let (x, y) = (Box::new(self.conv_p(sc, a, cx, cover)?), Box::new(self.conv_p(sc, b, cx, cover)?));
+                let (x, y) = self.conv_branch(sc, a, b, cx, cover)?;
                 PropE::Or(Box::new(PropE::And(x.clone(), y.clone())), Box::new(PropE::And(Box::new(PropE::Not(x)), Box::new(PropE::Not(y)))))
             }
             PExpr::Ranged(op @ ("nexttime" | "s_nexttime"), r, a) => {
@@ -1836,7 +2065,8 @@ impl Elab {
                     Some(r) => self.range(sc, r)?.0,
                     None => 1,
                 };
-                PropE::Next(n, Box::new(self.conv_p(sc, a, cx, cover)?), *op == "s_nexttime")
+                let c = self.cur_lc(cx, find_loc(a), op)?;
+                PropE::Next(n, Box::new(self.conv_p(sc, a, cx, cover)?), *op == "s_nexttime", c)
             }
             PExpr::Ranged(op @ ("always" | "s_always"), r, a) => {
                 let (lo, hi) = match r {
@@ -1846,7 +2076,8 @@ impl Elab {
                 if *op == "s_always" && (r.is_none() || hi == INF) {
                     return err(find_loc(a), "s_always needs a bounded range");
                 }
-                PropE::Always(lo, hi, Box::new(self.conv_p(sc, a, cx, cover)?), *op == "s_always")
+                let c = self.cur_lc(cx, find_loc(a), op)?;
+                PropE::Always(lo, hi, Box::new(self.conv_p(sc, a, cx, cover)?), *op == "s_always", c)
             }
             PExpr::Ranged(op @ ("eventually" | "s_eventually"), r, a) => {
                 let (lo, hi) = match r {
@@ -1857,7 +2088,8 @@ impl Elab {
                 if *op == "eventually" && hi == INF {
                     return err(find_loc(a), "eventually needs a bounded range (use s_eventually)");
                 }
-                PropE::Eventually(lo, hi, Box::new(self.conv_p(sc, a, cx, cover)?), *op == "s_eventually")
+                let c = self.cur_lc(cx, find_loc(a), op)?;
+                PropE::Eventually(lo, hi, Box::new(self.conv_p(sc, a, cx, cover)?), *op == "s_eventually", c)
             }
             PExpr::Init(items, a) => {
                 let blk = self.sva_block(sc, items, cx)?;
@@ -1865,15 +2097,25 @@ impl Elab {
             }
             PExpr::If(c, t, e) => {
                 let leaf = self.leaf(sc, c, cx)?;
+                let cin = cx.clock;
                 let t = Box::new(self.conv_p(sc, t, cx, cover)?);
                 let e = match e {
-                    Some(e) => Some(Box::new(self.conv_p(sc, e, cx, cover)?)),
+                    Some(e) => {
+                        let ct = std::mem::replace(&mut cx.clock, cin);
+                        let x = Box::new(self.conv_p(sc, e, cx, cover)?);
+                        if cx.clock != ct {
+                            cx.clock = AMB;
+                        }
+                        Some(x)
+                    }
                     None => None,
                 };
                 PropE::If(leaf, t, e)
             }
             PExpr::Abort(op, c, a) => {
-                let leaf = self.leaf(sc, c, cx)?;
+                // an asynchronous abort condition is checked at every time
+                // step, whatever the clock
+                let leaf = if op.starts_with("sync_") || cx.clock != AMB { self.leaf(sc, c, cx)? } else { self.leaf_at(sc, c, cx, 0)? };
                 let a = Box::new(self.conv_p(sc, a, cx, cover)?);
                 PropE::Abort(leaf, a, op.ends_with("accept_on"), op.starts_with("sync_"))
             }
@@ -1897,12 +2139,12 @@ impl Elab {
     }
 
     pub(super) fn sva_sysfunc(&mut self, sc: &ScopeRef, l: Loc, name: &str, args: &[Option<ast::Expr>]) -> R<Expr> {
-        if name == "$__sva_triggered" || name == "$__sva_ptrig" {
-            let id = match args.first() {
-                Some(Some(e)) => self.const_int(sc, e)?,
-                _ => 0,
-            };
-            return Ok(Expr::new(EK::Sys(name.into(), vec![Expr::int32(id)]), 1, false));
+        if matches!(name, "$__sva_triggered" | "$__sva_ptrig" | "$__sva_matched" | "$__sva_pmatched") {
+            let mut ids = Vec::new();
+            for a in args.iter().flatten() {
+                ids.push(Expr::int32(self.const_int(sc, a)?));
+            }
+            return Ok(Expr::new(EK::Sys(name.into(), ids), 1, false));
         }
         let arg0 = match args.first() {
             Some(Some(e)) => e,

@@ -70,11 +70,25 @@ with a `note:`).
   containers cannot be streamed (a struct holding containers can, member
   by member).
 - **Concurrent assertions**: these SVA features are skipped with a note
-  (`concurrent assertion ignored: ...`) rather than checked: multiply-clocked
-  sequences and properties (16.13: a clocking event inside a sequence or
-  property that differs from the leading one), timing controls in the
-  action blocks of concurrent assertions, and the local variable arguments
-  of `.triggered` / `.matched` described below.
+  (`concurrent assertion ignored: ...`) rather than checked: timing
+  controls in the action blocks of concurrent assertions, the local
+  variable arguments of `.triggered` / `.matched` described below, and
+  sampled value functions of local variables (`$past(v)` of a local
+  variable `v`) in a multiply-clocked sequence or property.
+- **Multiply-clocked properties** (16.13, 16.16.1): an assertion whose
+  property has several semantic leading clocks (`(@(c1) p) and (@(c2) q)`)
+  and no clock from its context (procedural code or default clocking)
+  starts an attempt at every tick of any of them, each operand being
+  checked from the first tick of its own clock at or after the start (the
+  formal semantics with an attempt at every time step; the LRM does not
+  say when such attempts start). With a clock from the context, attempts
+  start at its ticks. A property whose unclocked leading part has no clock
+  from the context takes the first clocking event it contains (as in
+  `req |-> s` with a clocked sequence `s`), as other tools do. Ticks of
+  different clocks in one time step are coincident when they happen before
+  the same Observed region; a clock that ticks after it (driven from a
+  program block or an action block) ticks in a later step of the time
+  step, so `##1` can reach it.
 - **Local variables in sequences and properties** (16.10): a local variable
   passed to a sequence whose `.triggered` / `.matched` is used makes a match
   of the sequence count for a thread when the sequence holds with the value

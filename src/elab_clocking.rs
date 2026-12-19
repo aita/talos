@@ -47,7 +47,7 @@ pub(super) struct CbOut {
 pub(super) struct ClkCtx {
     cbs: Vec<Cb>,
     /// clocking block scopes (by address) -> clocking block
-    scopes: HashMap<usize, usize>,
+    pub(super) scopes: HashMap<usize, usize>,
     /// output and inout clockvars (their variables)
     outs: HashMap<VarId, CbOut>,
     /// input-only clockvars

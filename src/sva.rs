@@ -15,6 +15,17 @@
 //! Observed region (when the active, inactive and NBA regions are empty),
 //! using the sampled values. Pass/fail action blocks then run (Reactive).
 //!
+//! *Multiple clocks* (16.13). Every boolean leaf, cycle delay and
+//! tick-counting property operator (`nexttime`, `always`, `eventually`,
+//! `until`, `if`) carries the clock that flows to it. An assertion is
+//! stepped once per time step in which any of its clocks ticked, with the
+//! set of clocks that ticked; a term of a clock that did not tick waits
+//! unchanged, so a term "starting" at a step is evaluated at the first tick
+//! of its clock at or after that step. `##1` hands over to the next step
+//! (the first tick of the next clock strictly later), `##0` and `|->` to
+//! the current one, `|=>` to the next. A singly clocked assertion is only
+//! stepped at the ticks of its clock, where nothing waits.
+//!
 //! *Evaluation.* Sequences and properties are evaluated by derivatives:
 //! a hash-consed term describes what remains to be matched/proved, and each
 //! clock tick rewrites ("steps") the term with the sampled values of that
@@ -90,13 +101,15 @@ pub const NOM: u32 = u32::MAX;
 /// sequence (never matches empty)
 #[derive(Debug, Clone)]
 pub enum SeqE {
-    True,
+    /// one tick of a clock (local clock index, see AssertDef::clocks)
+    True(u32),
     /// boolean leaf (index into AssertDef::leaves)
     Bool(u32),
-    /// a ##[lo:hi] b
-    Then(Box<SeqE>, u32, u32, Box<SeqE>),
-    /// ##[lo:hi] b: b starts lo..hi ticks after the attempt starts
-    Delay(u32, u32, Box<SeqE>),
+    /// a ##[lo:hi] b; the clock whose ticks the delay counts
+    Then(Box<SeqE>, u32, u32, Box<SeqE>, u32),
+    /// ##[lo:hi] b: b starts lo..hi ticks of the clock after the attempt
+    /// starts
+    Delay(u32, u32, Box<SeqE>, u32),
     Or(Vec<SeqE>),
     /// a and b; the merge descriptor (index into AssertDef::merges, or NOM)
     And(Box<SeqE>, Box<SeqE>, u32),
@@ -122,11 +135,11 @@ pub enum PropE {
     /// antecedent |-> (true) or |=> (false) consequent
     Imp(SeqE, Box<PropE>, bool),
     If(u32, Box<PropE>, Option<Box<PropE>>),
-    /// p until q: strong, with
-    Until(Box<PropE>, Box<PropE>, bool, bool),
-    Always(u32, u32, Box<PropE>, bool),
-    Eventually(u32, u32, Box<PropE>, bool),
-    Next(u32, Box<PropE>, bool),
+    /// p until q: strong, with; the clock of the operator
+    Until(Box<PropE>, Box<PropE>, bool, bool, u32),
+    Always(u32, u32, Box<PropE>, bool, u32),
+    Eventually(u32, u32, Box<PropE>, bool, u32),
+    Next(u32, Box<PropE>, bool, u32),
     /// assignments run when the property starts
     Init(u32, Box<PropE>),
     /// abort operators (16.12.14): condition leaf, property, accept (else
@@ -173,7 +186,16 @@ pub struct AssertDef {
     pub loc: Loc,
     #[allow(dead_code)]
     pub scope: Rc<str>,
-    pub clock: u32,
+    /// the clocks of the assertion (clock ids): a sequence or property
+    /// clocked by several of them (16.13) refers to them by their index
+    /// in this list
+    pub clocks: Vec<u32>,
+    /// the clocks (bits of indices into `clocks`) at whose ticks attempts
+    /// start
+    pub start: u64,
+    /// per leaf: the clock (index into `clocks`) at whose ticks it is
+    /// evaluated
+    pub leaf_clk: Vec<u32>,
     /// disable iff condition (current, not sampled, values)
     pub disable: Option<Expr>,
     pub prop: PropE,
@@ -295,10 +317,10 @@ const DEAD: u32 = u32::MAX;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum S {
-    True,
+    True(u32),
     Bool(u32),
-    Then(u32, u32, u32, u32),
-    Delay(u32, u32, u32),
+    Then(u32, u32, u32, u32, u32),
+    Delay(u32, u32, u32, u32),
     Or(Vec<u32>),
     And(u32, u32, u32),
     Inter(u32, u32, u32),
@@ -327,10 +349,10 @@ enum P {
     /// antecedent residual, consequent, overlapping, antecedent matched already
     Imp(u32, u32, bool, bool),
     If(u32, u32, Option<u32>),
-    Until(u32, u32, bool, bool),
-    Always(u32, u32, u32, bool),
-    Eventually(u32, u32, u32, bool),
-    Next(u32, u32, bool),
+    Until(u32, u32, bool, bool, u32),
+    Always(u32, u32, u32, bool, u32),
+    Eventually(u32, u32, u32, bool, u32),
+    Next(u32, u32, bool, u32),
     With(u32, u32),
     Init(u32, u32),
     /// condition leaf, property (residual), accept, synchronous
@@ -393,6 +415,13 @@ struct Arena {
     /// leaf values of the current tick (stamp, value)
     leaf: Vec<(u32, bool)>,
     leaf_v: FxMap<(u32, u32), bool>,
+    /// Multiply-clocked assertions (16.13): the clock (index into the
+    /// assertion's clocks) of each leaf, and the clocks that ticked at the
+    /// current step (bits). The assertion is stepped at every tick of any of
+    /// its clocks; a term clocked by a clock that did not tick waits
+    /// unchanged. A singly clocked assertion always has tick 1.
+    lclk: Vec<u32>,
+    tick: u64,
     /// subroutine calls of the current tick; a memoized step that is
     /// reused repeats its calls (each thread runs them)
     log: Vec<PendCall>,
@@ -400,12 +429,18 @@ struct Arena {
 }
 
 impl Arena {
-    fn new(merges: Vec<Vec<u32>>, has_calls: bool, has_hist: bool) -> Arena {
-        let mut a = Arena { merges, has_calls, has_hist, ..Default::default() };
+    fn new(merges: Vec<Vec<u32>>, has_calls: bool, has_hist: bool, lclk: Vec<u32>) -> Arena {
+        let mut a = Arena { merges, has_calls, has_hist, lclk, tick: 1, ..Default::default() };
         a.val(Vec::new());
         a.mset(Vec::new());
         a.mset(vec![0]);
         a
+    }
+
+    /// did clock c tick at the current step
+    #[inline]
+    fn on(&self, c: u32) -> bool {
+        self.tick >> c & 1 != 0
     }
 
     fn val(&mut self, v: Vec<V>) -> u32 {
@@ -492,7 +527,7 @@ impl Arena {
     fn ms(&mut self, s: S) -> u32 {
         // normalizations
         let s = match s {
-            S::Delay(0, 0, b) => return b,
+            S::Delay(0, 0, b, _) => return b,
             S::With(_, DEAD) => return DEAD,
             S::With(0, x) => return x,
             S::With(v, x) => match &self.s[x as usize] {
@@ -572,18 +607,18 @@ impl Arena {
 
     fn build_s(&mut self, e: &SeqE) -> u32 {
         let s = match e {
-            SeqE::True => S::True,
+            SeqE::True(c) => S::True(*c),
             SeqE::Bool(l) => S::Bool(*l),
-            SeqE::Then(a, lo, hi, b) => {
+            SeqE::Then(a, lo, hi, b, c) => {
                 let (a, b) = (self.build_s(a), self.build_s(b));
-                S::Then(a, *lo, *hi, b)
+                S::Then(a, *lo, *hi, b, *c)
             }
-            SeqE::Delay(lo, hi, b) => {
+            SeqE::Delay(lo, hi, b, c) => {
                 let b = self.build_s(b);
                 if *lo == 0 && *hi == 0 {
                     return b;
                 }
-                S::Delay(*lo, *hi, b)
+                S::Delay(*lo, *hi, b, *c)
             }
             SeqE::Or(l) => {
                 let v = l.iter().map(|x| self.build_s(x)).collect();
@@ -627,13 +662,13 @@ impl Arena {
                 let b = b.as_ref().map(|b| self.build_p(b));
                 P::If(*l, a, b)
             }
-            PropE::Until(a, b, s, w) => {
+            PropE::Until(a, b, s, w, c) => {
                 let (a, b) = (self.build_p(a), self.build_p(b));
-                P::Until(a, b, *s, *w)
+                P::Until(a, b, *s, *w, *c)
             }
-            PropE::Always(lo, hi, a, s) => P::Always(*lo, *hi, self.build_p(a), *s),
-            PropE::Eventually(lo, hi, a, s) => P::Eventually(*lo, *hi, self.build_p(a), *s),
-            PropE::Next(n, a, s) => P::Next(*n, self.build_p(a), *s),
+            PropE::Always(lo, hi, a, s, c) => P::Always(*lo, *hi, self.build_p(a), *s, *c),
+            PropE::Eventually(lo, hi, a, s, c) => P::Eventually(*lo, *hi, self.build_p(a), *s, *c),
+            PropE::Next(n, a, s, c) => P::Next(*n, self.build_p(a), *s, *c),
             PropE::Init(b, a) => P::Init(*b, self.build_p(a)),
             PropE::Abort(l, a, acc, sync) => P::Abort(*l, self.build_p(a), *acc, *sync),
         };
@@ -722,14 +757,15 @@ impl Arena {
         r
     }
 
-    /// start b lo..hi ticks from now, with valuation v
-    fn step_delay(&mut self, lo: u32, hi: u32, b: u32, v: u32, ev: &mut dyn SEval) -> (u32, u32) {
+    /// start b lo..hi ticks of clock c from now (a tick of c), with
+    /// valuation v
+    fn step_delay(&mut self, lo: u32, hi: u32, b: u32, c: u32, v: u32, ev: &mut dyn SEval) -> (u32, u32) {
         let (mut r, mut m) = (DEAD, 0);
         if lo == 0 {
             (r, m) = self.step_s(b, v, ev);
         }
         if hi > 0 {
-            let d = self.ms(S::Delay(lo.saturating_sub(1), dec(hi), b));
+            let d = self.ms(S::Delay(lo.saturating_sub(1), dec(hi), b, c));
             let v = self.adv(v, ev);
             let d = self.with(v, d);
             r = self.or2(r, d);
@@ -763,33 +799,36 @@ impl Arena {
             n => n.clone(),
         };
         let r = match node {
-            S::True => (DEAD, self.one(v)),
+            // a term of a clock that did not tick waits (16.13)
+            S::True(c) | S::Delay(_, _, _, c) if !self.on(c) => (self.with(v, id), 0),
+            S::Bool(l) | S::Thru(l, _) | S::ThruR(l, _) if !self.on(self.lclk[l as usize]) => (self.with(v, id), 0),
+            S::True(_) => (DEAD, self.one(v)),
             S::Bool(l) => {
                 let m = if self.leaf(l, v, ev) { self.one(v) } else { 0 };
                 (DEAD, m)
             }
-            S::Then(a, lo, hi, b) => {
+            S::Then(a, lo, hi, b, c) => {
                 let (ra, ma) = self.step_s(a, v, ev);
                 let mut r = DEAD;
                 let mut m = 0;
                 if ra != DEAD {
-                    r = self.ms(S::Then(ra, lo, hi, b));
+                    r = self.ms(S::Then(ra, lo, hi, b, c));
                 }
                 if ma == 1 {
                     // the common case: one match, no local variables
-                    let (rd, md) = self.step_delay(lo, hi, b, 0, ev);
+                    let (rd, md) = self.step_delay(lo, hi, b, c, 0, ev);
                     r = self.or2(r, rd);
                     m = md;
                 } else if ma != 0 {
                     for &mv in self.mlist(ma).iter() {
-                        let (rd, md) = self.step_delay(lo, hi, b, mv, ev);
+                        let (rd, md) = self.step_delay(lo, hi, b, c, mv, ev);
                         r = self.or2(r, rd);
                         m = self.munion(m, md);
                     }
                 }
                 (r, m)
             }
-            S::Delay(lo, hi, b) => self.step_delay(lo, hi, b, v, ev),
+            S::Delay(lo, hi, b, c) => self.step_delay(lo, hi, b, c, v, ev),
             S::Or(_) => {
                 let n = match &self.s[id as usize] {
                     S::Or(l) => l.len(),
@@ -900,7 +939,8 @@ impl Arena {
                 let next = if hi > 1 { Some(self.ms(S::Rep(a, lo.saturating_sub(1).max(1), dec(hi)))) } else { None };
                 if ra != DEAD {
                     if let Some(n) = next {
-                        res.push(self.ms(S::Then(ra, 1, 1, n)));
+                        // ##1: the clock is not used
+                        res.push(self.ms(S::Then(ra, 1, 1, n, 0)));
                     }
                     if lo <= 1 {
                         res.push(ra);
@@ -987,6 +1027,9 @@ impl Arena {
         }
         let log0 = self.log.len() as u32;
         let r = match self.p[id as usize].clone() {
+            // an operator of a clock that did not tick waits (16.13)
+            P::Until(.., c) | P::Always(.., c) | P::Eventually(.., c) | P::Next(.., c) if !self.on(c) => PR::Pend(self.pwith(v, id)),
+            P::If(l, ..) if !self.on(self.lclk[l as usize]) => PR::Pend(self.pwith(v, id)),
             P::Seq(s, strong) => {
                 let (r, m) = self.step_s(s, v, ev);
                 if m != 0 {
@@ -1048,7 +1091,7 @@ impl Arena {
                     }
                 }
             }
-            P::Until(a, b, _strong, with) => {
+            P::Until(a, b, _strong, with, _) => {
                 let rq = self.step_p(b, v, ev);
                 let rp = self.step_p(a, v, ev);
                 let va = self.adv(v, ev);
@@ -1061,33 +1104,33 @@ impl Arena {
                     self.or_r(rq, o)
                 }
             }
-            P::Always(lo, hi, a, strong) => {
+            P::Always(lo, hi, a, strong, c) => {
                 let now = if lo == 0 { self.step_p(a, v, ev) } else { PR::T(false) };
                 if hi == 0 {
                     now
                 } else {
-                    let n = self.mp(P::Always(lo.saturating_sub(1), dec(hi), a, strong));
+                    let n = self.mp(P::Always(lo.saturating_sub(1), dec(hi), a, strong, c));
                     let va = self.adv(v, ev);
                     let rest = PR::Pend(self.pwith(va, n));
                     self.and_r(now, rest)
                 }
             }
-            P::Eventually(lo, hi, a, strong) => {
+            P::Eventually(lo, hi, a, strong, c) => {
                 let now = if lo == 0 { self.step_p(a, v, ev) } else { PR::F };
                 if hi == 0 {
                     now
                 } else {
-                    let n = self.mp(P::Eventually(lo.saturating_sub(1), dec(hi), a, strong));
+                    let n = self.mp(P::Eventually(lo.saturating_sub(1), dec(hi), a, strong, c));
                     let va = self.adv(v, ev);
                     let rest = PR::Pend(self.pwith(va, n));
                     self.or_r(now, rest)
                 }
             }
-            P::Next(n, a, strong) => {
+            P::Next(n, a, strong, c) => {
                 if n == 0 {
                     self.step_p(a, v, ev)
                 } else {
-                    let x = self.mp(P::Next(n - 1, a, strong));
+                    let x = self.mp(P::Next(n - 1, a, strong, c));
                     let va = self.adv(v, ev);
                     PR::Pend(self.pwith(va, x))
                 }
@@ -1096,8 +1139,9 @@ impl Arena {
             P::Abort(l, a, acc, sync) => {
                 // the abort condition (sampled) at a tick of the evaluation,
                 // including its first one, ends it: accepted or rejected;
-                // otherwise the property goes on
-                if self.leaf(l, v, ev) {
+                // otherwise the property goes on. A synchronous one is only
+                // checked at the ticks of its clock.
+                if (!sync || self.on(self.lclk[l as usize])) && self.leaf(l, v, ev) {
                     if acc { PR::T(self.nonvacuous(a)) } else { PR::F }
                 } else {
                     match self.step_p(a, v, ev) {
@@ -1191,8 +1235,8 @@ impl Arena {
     fn has_async_abort(&self, id: u32) -> bool {
         match &self.p[id as usize] {
             P::Abort(_, _, _, false) => true,
-            P::Not(a) | P::With(_, a) | P::Init(_, a) | P::Abort(_, a, _, _) | P::Always(_, _, a, _) | P::Eventually(_, _, a, _) | P::Next(_, a, _) => self.has_async_abort(*a),
-            P::And(a, b) | P::Or(a, b) | P::Until(a, b, _, _) => self.has_async_abort(*a) || self.has_async_abort(*b),
+            P::Not(a) | P::With(_, a) | P::Init(_, a) | P::Abort(_, a, _, _) | P::Always(_, _, a, _, _) | P::Eventually(_, _, a, _, _) | P::Next(_, a, _, _) => self.has_async_abort(*a),
+            P::And(a, b) | P::Or(a, b) | P::Until(a, b, _, _, _) => self.has_async_abort(*a) || self.has_async_abort(*b),
             P::Imp(_, p, _, _) => self.has_async_abort(*p),
             P::If(_, a, b) => self.has_async_abort(*a) || b.map(|b| self.has_async_abort(b)).unwrap_or(false),
             P::Seq(..) => false,
@@ -1203,7 +1247,7 @@ impl Arena {
     /// obligations hold, strong ones fail
     fn end_value(&self, id: u32) -> bool {
         match &self.p[id as usize] {
-            P::Seq(_, strong) | P::Until(_, _, strong, _) | P::Always(_, _, _, strong) | P::Eventually(_, _, _, strong) | P::Next(_, _, strong) => !strong,
+            P::Seq(_, strong) | P::Until(_, _, strong, _, _) | P::Always(_, _, _, strong, _) | P::Eventually(_, _, _, strong, _) | P::Next(_, _, strong, _) => !strong,
             P::Not(a) => !self.end_value(*a),
             P::And(a, b) => self.end_value(*a) && self.end_value(*b),
             P::Or(a, b) => self.end_value(*a) || self.end_value(*b),
@@ -1220,7 +1264,8 @@ impl Arena {
     /// (sequence ids) and the valuations `vroots` into a fresh arena: terms
     /// with local variable values accumulate as the simulation runs.
     fn compact(&mut self, roots: &mut [&mut u32], sroots: &mut [&mut u32], vroots: &mut [&mut u32]) {
-        let mut n = Arena::new(std::mem::take(&mut self.merges), self.has_calls, self.has_hist);
+        let mut n = Arena::new(std::mem::take(&mut self.merges), self.has_calls, self.has_hist, std::mem::take(&mut self.lclk));
+        n.tick = self.tick;
         let mut cp = Copier { s: FxMap::default(), p: FxMap::default(), v: FxMap::default() };
         for r in roots.iter_mut() {
             **r = cp.p(self, &mut n, **r);
@@ -1263,10 +1308,10 @@ impl Copier {
             return x;
         }
         let t = match o.s[id as usize].clone() {
-            S::True => S::True,
+            S::True(c) => S::True(c),
             S::Bool(l) => S::Bool(l),
-            S::Then(a, lo, hi, b) => S::Then(self.s(o, n, a), lo, hi, self.s(o, n, b)),
-            S::Delay(lo, hi, b) => S::Delay(lo, hi, self.s(o, n, b)),
+            S::Then(a, lo, hi, b, c) => S::Then(self.s(o, n, a), lo, hi, self.s(o, n, b), c),
+            S::Delay(lo, hi, b, c) => S::Delay(lo, hi, self.s(o, n, b), c),
             S::Or(l) => S::Or(l.iter().map(|&x| self.s(o, n, x)).collect()),
             S::And(a, b, m) => S::And(self.s(o, n, a), self.s(o, n, b), m),
             S::Inter(a, b, m) => S::Inter(self.s(o, n, a), self.s(o, n, b), m),
@@ -1295,10 +1340,10 @@ impl Copier {
             P::Or(a, b) => P::Or(self.p(o, n, a), self.p(o, n, b)),
             P::Imp(s, p, ov, nv) => P::Imp(self.s(o, n, s), self.p(o, n, p), ov, nv),
             P::If(l, a, b) => P::If(l, self.p(o, n, a), b.map(|b| self.p(o, n, b))),
-            P::Until(a, b, s, w) => P::Until(self.p(o, n, a), self.p(o, n, b), s, w),
-            P::Always(lo, hi, a, s) => P::Always(lo, hi, self.p(o, n, a), s),
-            P::Eventually(lo, hi, a, s) => P::Eventually(lo, hi, self.p(o, n, a), s),
-            P::Next(k, a, s) => P::Next(k, self.p(o, n, a), s),
+            P::Until(a, b, s, w, c) => P::Until(self.p(o, n, a), self.p(o, n, b), s, w, c),
+            P::Always(lo, hi, a, s, c) => P::Always(lo, hi, self.p(o, n, a), s, c),
+            P::Eventually(lo, hi, a, s, c) => P::Eventually(lo, hi, self.p(o, n, a), s, c),
+            P::Next(k, a, s, c) => P::Next(k, self.p(o, n, a), s, c),
             P::With(v, a) => P::With(self.v(o, n, v), self.p(o, n, a)),
             P::Init(b, a) => P::Init(b, self.p(o, n, a)),
             P::Abort(l, a, acc, sync) => P::Abort(l, self.p(o, n, a), acc, sync),
@@ -1360,6 +1405,10 @@ pub struct Sampled {
     /// per sequence tracker with a `pcond`: the layout of its valuations
     /// and the valuations of the threads that matched at its last match
     pmatch: Vec<Option<(Rc<Layout>, Vec<Rc<[V]>>)>>,
+    /// per clock: the time of its last tick, and of the last tick before
+    /// the current time (for `.matched`, 16.13.5)
+    last_tick: Vec<Option<u64>>,
+    prev_tick: Vec<Option<u64>>,
 }
 
 pub struct Sva {
@@ -1369,6 +1418,9 @@ pub struct Sva {
     lays: Vec<Rc<Layout>>,
     ticked: Vec<bool>,
     any_tick: bool,
+    /// assertions stepped in the current Observed region (by index)
+    stepped: Vec<bool>,
+    todo: Vec<usize>,
     /// assertion indices per clock, sequence trackers first
     by_clock: Vec<Vec<usize>>,
     samplers_by_clock: Vec<Vec<usize>>,
@@ -1476,11 +1528,13 @@ impl Sva {
         }
         let snap = Snapshot { at, vars, buf: vec![0; n] };
         let mut sva = Sva {
-            sampled: Sampled { snap, hist: Vec::new(), trig: vec![None; sd.asserts.len()], pmatch: vec![None; sd.asserts.len()] },
+            sampled: Sampled { snap, hist: Vec::new(), trig: vec![None; sd.asserts.len()], pmatch: vec![None; sd.asserts.len()], last_tick: vec![None; sd.clocks.len()], prev_tick: vec![None; sd.clocks.len()] },
             rts: Vec::new(),
             lays: Vec::new(),
             ticked: vec![false; sd.clocks.len()],
             any_tick: false,
+            stepped: vec![false; sd.asserts.len()],
+            todo: Vec::new(),
             by_clock: vec![Vec::new(); sd.clocks.len()],
             samplers_by_clock: vec![Vec::new(); sd.clocks.len()],
             watch_disable: false,
@@ -1507,7 +1561,7 @@ impl Sva {
         }
         for a in &sd.asserts {
             let (lay, merges) = Layout::new(a, &d);
-            let mut arena = Arena::new(merges, !a.calls.is_empty(), !a.hist.is_empty());
+            let mut arena = Arena::new(merges, !a.calls.is_empty(), !a.hist.is_empty(), a.leaf_clk.clone());
             let root = arena.build_p(&a.prop);
             let track_root = match &a.prop {
                 PropE::Seq(s, _) if a.kind == AKind::Track => arena.build_s(s),
@@ -1527,7 +1581,9 @@ impl Sva {
         for kind_first in [true, false] {
             for (i, a) in sd.asserts.iter().enumerate() {
                 if (a.kind == AKind::Track) == kind_first {
-                    sva.by_clock[a.clock as usize].push(i);
+                    for &c in &a.clocks {
+                        sva.by_clock[c as usize].push(i);
+                    }
                 }
             }
         }
@@ -1663,13 +1719,23 @@ impl<'a> Env for SEnv<'a> {
                 };
                 Ok(V::bool1(self.s.trig.get(id).copied().flatten() == Some(self.k.time)))
             }
-            "$__sva_ptrig" => {
-                let id = match args.first().map(|a| &a.k) {
+            // s.matched (16.13.5): s matched after the previous tick of the
+            // clock where it is read (argument 2), up to now
+            "$__sva_ptrig" | "$__sva_matched" | "$__sva_pmatched" => {
+                let arg = |i: usize| match args.get(i).map(|a| &a.k) {
                     Some(EK::Const(c)) => c.lo() as usize,
                     _ => 0,
                 };
-                if self.s.trig.get(id).copied().flatten() != Some(self.k.time) {
-                    return Ok(V::bool1(false));
+                let id = arg(0);
+                let last = self.s.trig.get(id).copied().flatten();
+                let hit = if name == "$__sva_ptrig" {
+                    last == Some(self.k.time)
+                } else {
+                    let prev = self.s.prev_tick.get(arg(1)).copied().flatten();
+                    matches!(last, Some(t) if t <= self.k.time && prev.map_or(true, |p| t > p))
+                };
+                if !hit || name == "$__sva_matched" {
+                    return Ok(V::bool1(hit));
                 }
                 let d = self.k.d.clone();
                 let (Some(c), Some((lay, vals))) = (&d.sva.asserts[id].pcond, &self.s.pmatch[id]) else {
@@ -2578,15 +2644,36 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
     let mut actions = std::mem::take(&mut sva.actions);
     actions.clear();
     sva.any_tick = false;
-    let ticked = if sva.own_hist.is_empty() && !sva.has_abort { Vec::new() } else { sva.ticked.clone() };
-    for c in 0..sva.ticked.len() {
-        if !sva.ticked[c] {
-            continue;
+    let ticked = std::mem::replace(&mut sva.ticked, vec![false; d.sva.clocks.len()]);
+    // the assertions of the clocks that ticked, each stepped once (an
+    // assertion of several clocks sees which of them ticked); sequence
+    // trackers first, so that `.triggered` / `.matched` see this time
+    // step's matches
+    let mut todo = std::mem::take(&mut sva.todo);
+    todo.clear();
+    let mut nticked = 0;
+    for (c, _) in ticked.iter().enumerate().filter(|x| *x.1) {
+        nticked += 1;
+        let st = &mut sva.sampled;
+        if st.last_tick[c] != Some(now) {
+            st.prev_tick[c] = st.last_tick[c];
+            st.last_tick[c] = Some(now);
         }
-        sva.ticked[c] = false;
-        for oi in 0..sva.by_clock[c].len() {
-            let ai = sva.by_clock[c][oi];
+        for &ai in &sva.by_clock[c] {
+            if !sva.stepped[ai] {
+                sva.stepped[ai] = true;
+                todo.push(ai);
+            }
+        }
+    }
+    if nticked > 1 {
+        todo.sort_unstable_by_key(|&ai| (d.sva.asserts[ai].kind != AKind::Track, ai));
+    }
+    {
+        for &ai in &todo {
             let def = &d.sva.asserts[ai];
+            // the clocks of the assertion that ticked
+            let mask = if def.clocks.len() == 1 { 1 } else { def.clocks.iter().enumerate().filter(|x| ticked[*x.1 as usize]).fold(0u64, |m, x| m | 1 << x.0) };
             if def.disable.is_some() && check_disable(k, def) {
                 let rt = &mut sva.rts[ai];
                 rt.counts.disabled += rt.attempts.iter().map(|a| a.1.len() as u64).sum::<u64>();
@@ -2600,6 +2687,7 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
             let Sva { sampled, rts, lays, next, ix, queued, calls, ending, .. } = &mut *sva;
             let rt = &mut rts[ai];
             rt.arena.new_tick(def.leaves.len());
+            rt.arena.tick = mask;
             let mut evf = AEval { k, s: sampled, def, lay: &lays[ai] };
             // subroutine calls of match items made by the steps of `n`
             // attempts (the log entries from `lo` on)
@@ -2612,10 +2700,10 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
             };
             if def.kind == AKind::Track {
                 let (r1, m1) = rt.arena.step_s(rt.track, 0, &mut evf);
-                let (r2, m2) = rt.arena.step_s(rt.track_root, rt.v0, &mut evf);
+                let (r2, m2) = if def.start & mask != 0 { rt.arena.step_s(rt.track_root, rt.v0, &mut evf) } else { (DEAD, 0) };
                 rt.track = rt.arena.or2(r1, r2);
                 take_calls(rt, calls, 0, 1);
-                if let Some((_, pv)) = &mut sampled.pmatch[ai] {
+                if let Some((_, pv)) = sampled.pmatch[ai].as_mut().filter(|_| m1 != 0 || m2 != 0) {
                     pv.clear();
                     for m in [m1, m2] {
                         for &v in rt.arena.mlist(m).iter() {
@@ -2662,7 +2750,8 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
                     }
                 }
             }
-            let go = !def.procedural || std::mem::take(&mut queued[ai]);
+            // an attempt starts at a tick of a leading clock
+            let go = def.start & mask != 0 && (!def.procedural || std::mem::take(&mut queued[ai]));
             if go && !rt.enabled && is_expect(def) {
                 // an expect statement turned off: the process goes on
                 actions.push(Action { a: ai, start: now, out: Outcome::Quiet });
@@ -2689,7 +2778,10 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
                 rt.gc_at = 2 * rt.arena.size() + 4096;
             }
         }
-        // update the histories of the sampled-value functions on this clock
+    }
+    // update the histories of the sampled-value functions of the clocks
+    // that ticked, after all assertions saw the previous values
+    for c in (0..ticked.len()).filter(|&c| ticked[c]) {
         for oi in 0..sva.samplers_by_clock[c].len() {
             let si = sva.samplers_by_clock[c][oi];
             let s = &d.sva.samplers[si];
@@ -2715,19 +2807,21 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
         let ai = sva.own_hist[oi];
         shift_own(k, &mut sva, &d.sva.asserts[ai], ai, &ticked);
     }
+
     // asynchronous abort conditions of the pending attempts of assertions
     // whose clock did not tick (16.12.14: checked at every time step, with
     // sampled values)
     if sva.has_abort {
         let mut watch = false;
         for (ai, def) in d.sva.asserts.iter().enumerate() {
-            let Sva { sampled, rts, lays, next, ix, .. } = &mut *sva;
+            let Sva { sampled, rts, lays, next, ix, stepped, .. } = &mut *sva;
             let rt = &mut rts[ai];
             if !rt.async_abort || rt.attempts.is_empty() {
                 continue;
             }
-            if !ticked[def.clock as usize] {
+            if !stepped[ai] {
                 rt.arena.new_tick(def.leaves.len());
+                rt.arena.tick = 0;
                 let mut evf = AEval { k, s: sampled, def, lay: &lays[ai] };
                 let mut memo = FxMap::default();
                 next.clear();
@@ -2754,6 +2848,10 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
         }
         sva.watch_abort = watch;
     }
+    for &ai in &todo {
+        sva.stepped[ai] = false;
+    }
+    sva.todo = todo;
     // asynchronous disable of pending attempts (the condition uses current values)
     if sva.has_disable {
         let mut watch = false;

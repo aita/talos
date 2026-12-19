@@ -655,7 +655,16 @@ impl Parser {
         if self.accept_word("case") {
             return self.case_prop();
         }
-        if self.at("@") || (self.at("disable") && self.at_k(1, "iff")) {
+        if self.accept("@") {
+            // a clocking event inside a sequence or property (16.13): it
+            // clocks the sequence that follows (an operator of lower
+            // precedence, such as an implication, applies to the whole
+            // operand, which the clock flows through, 16.13.3)
+            let ev = self.event_expr()?;
+            let p = self.p_or()?;
+            return Ok(PExpr::Clocked(ev, Box::new(p)));
+        }
+        if self.at("disable") && self.at_k(1, "iff") {
             return self.prop_spec();
         }
         for op in ["strong", "weak", "first_match"] {

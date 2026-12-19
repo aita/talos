@@ -1,0 +1,14 @@
+21 p1 pass
+21 q1 pass
+21 c1
+35 c1
+35 q2 pass
+35 q4 pass
+35 q5 pass
+45 q3 pass
+45 q3 pass
+49 p1 fail
+49 q1 fail
+49 q2 fail
+49 q4 fail
+ERROR: tests/sv/sva_mclk_ops.sv:47: Assertion failed: t.q5 (started at time 35, pending strong obligation at end of simulation)

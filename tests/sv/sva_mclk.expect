@@ -1,0 +1,30 @@
+21 cA
+21 cB
+21 aD pass
+21 aH pass
+21 aI fail
+21 aJ pass
+25 cO
+25 aG pass
+35 cB
+35 aD pass
+35 aJ fail
+35 aK pass
+45 aH pass
+ERROR: tests/sv/sva_mclk.sv:45: Assertion failed: t.aC (started at time 35, failed at time 49)
+49 aG fail
+49 aI pass
+49 aL fail
+49 aM fail
+65 cE
+91 cA
+91 cB
+91 aD pass
+91 aH pass
+91 aI fail
+91 aJ pass
+95 aG fail
+105 cE
+105 cF
+105 aK fail
+ERROR: tests/sv/sva_mclk.sv:82: Assertion failed: t.aN (started at time 135, pending strong obligation at end of simulation)

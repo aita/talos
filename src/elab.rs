@@ -2863,7 +2863,7 @@ impl Elab {
                 x
             }
             "$fopen" => Expr::new(EK::Sys(name.into(), a(self)?), 32, false),
-            "$rose" | "$fell" | "$stable" | "$changed" | "$past" | "$sampled" | "$__sva_triggered" | "$__sva_ptrig" => return self.sva_sysfunc(sc, l, name, args),
+            "$rose" | "$fell" | "$stable" | "$changed" | "$past" | "$sampled" | "$__sva_triggered" | "$__sva_ptrig" | "$__sva_matched" | "$__sva_pmatched" => return self.sva_sysfunc(sc, l, name, args),
             "$countdrivers" => {
                 // (IEEE 1364-2005 17.11.1, IEEE 1800-2017 D.2): the net (a
                 // scalar or a bit select), then optional output variables

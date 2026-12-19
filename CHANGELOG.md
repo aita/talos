@@ -43,6 +43,14 @@ All notable changes to Talos are documented here. The format follows
 - `--no-specify` (`-gno-specify`).
 - An upward hierarchical reference may name an enclosing module by its
   module name (IEEE 1800-2017 23.8).
+- Multiply-clocked sequences and properties (IEEE 1800-2017 16.13): clock
+  changes joined by `##1` / `##0`, implications, `and` / `or` / `not` /
+  `if` / `until` of differently clocked properties, clock flow through
+  operators and out of parentheses (16.13.3), clocks inherited from the
+  context, default clocking and clocking blocks, and `.matched` (16.13.5)
+  of a sequence of another clock. Such assertions were skipped with a
+  note; other sequence operators joining differently clocked operands
+  (`intersect`, `##2`, ...) are now rejected as the LRM requires.
 - DPI: exported tasks take open array arguments (`int a[]`); C passes the
   svOpenArrayHandle of a running import (IEEE 1800-2017 35.5.6.1). An
   open array with a descending range reaches the formal left to right, as
