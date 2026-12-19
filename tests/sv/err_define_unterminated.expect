@@ -1,0 +1,1 @@
+tests/sv/err_define_unterminated.sv:2: unterminated string literal in the text of macro `first_half

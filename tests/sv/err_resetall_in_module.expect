@@ -1,0 +1,1 @@
+tests/sv/err_resetall_in_module.sv:3: `resetall inside a design element

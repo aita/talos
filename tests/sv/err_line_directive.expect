@@ -1,0 +1,1 @@
+tests/sv/err_line_directive.sv:2: bad `line directive: `line 1 "other.sv"

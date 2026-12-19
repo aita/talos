@@ -192,6 +192,8 @@ pub struct Lexer {
     file_std: Std,
     /// `begin_keywords versions in effect, innermost last
     kw_stack: Vec<Std>,
+    /// nesting of design elements (module ... endmodule) in the token stream
+    unit_depth: u32,
 }
 
 /// parse a time literal like "1ns" / "100 ps" into a power of ten of a second
@@ -229,6 +231,7 @@ impl Lexer {
             std_v: None,
             file_std: Std::Sv2017,
             kw_stack: Vec::new(),
+            unit_depth: 0,
         }
     }
 
@@ -269,6 +272,23 @@ impl Lexer {
 
     fn push(&mut self, st: &Scan, t: Tok) {
         if st.active() {
+            // design elements in the token stream, for `resetall
+            if let Tok::Kw(k) = &t {
+                match *k {
+                    "module" | "macromodule" | "program" | "package" | "primitive" | "interface" if self.unit_depth == 0 => {
+                        let after_virtual = matches!(self.toks.last(), Some(Token { t: Tok::Kw("virtual"), .. }));
+                        if !after_virtual {
+                            self.unit_depth = 1;
+                        }
+                    }
+                    "class" if matches!(self.toks.last(), Some(Token { t: Tok::Kw("interface"), .. })) => {
+                        // `interface class`: a class, not an interface
+                        self.unit_depth = self.unit_depth.saturating_sub(1);
+                    }
+                    "endmodule" | "endprogram" | "endpackage" | "endprimitive" | "endinterface" => self.unit_depth = self.unit_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
             // a size from a macro followed by a based literal: `W'h1
             if let Tok::Num(n) = &t {
                 let nt = self.toks.len();
@@ -604,7 +624,11 @@ impl Lexer {
                     params = Some(list);
                     st.i = p + 1;
                 }
-                let body = macro_body(st);
+                // a directive name cannot be redefined as a macro (IEEE 1800-2017 22.5.1)
+                if DIRECTIVES.contains(&m.as_str()) {
+                    return Err(self.err(st, format!("`{} is a compiler directive and cannot be defined as a macro", m)));
+                }
+                let body = macro_body(st).ok_or_else(|| self.err(st, format!("unterminated string literal in the text of macro `{}", m)))?;
                 self.defines.insert(m, Macro { params, body });
             }
             "undefineall" => {
@@ -656,10 +680,34 @@ impl Lexer {
                 }
             }
             "resetall" => {
+                // only outside design elements (IEEE 1800-2017 22.3)
+                if self.unit_depth > 0 {
+                    return Err(self.err(st, "`resetall inside a design element"));
+                }
                 self.ts_marks.push((self.toks.len(), None));
             }
-            "default_nettype" | "celldefine" | "endcelldefine" | "pragma"
-            | "line" | "unconnected_drive" | "nounconnected_drive" => {
+            "line" => {
+                // `line number "filename" level (IEEE 1800-2017 22.12)
+                let a = st.i;
+                while st.i < st.src.len() && st.src[st.i] != b'\n' {
+                    st.i += 1;
+                }
+                let text = st.text(a, st.i);
+                if !line_directive_ok(&text) {
+                    return Err(self.err(st, format!("bad `line directive: `line{}", text.trim_end())));
+                }
+            }
+            "pragma" => {
+                // `pragma pragma_name [expressions] (IEEE 1800-2017 22.11)
+                let k = st.skip_ws(st.i);
+                if st.ident_end(k) == k {
+                    return Err(self.err(st, "`pragma needs a pragma name"));
+                }
+                while st.i < st.src.len() && st.src[st.i] != b'\n' {
+                    st.i += 1;
+                }
+            }
+            "default_nettype" | "celldefine" | "endcelldefine" | "unconnected_drive" | "nounconnected_drive" => {
                 while st.i < st.src.len() && st.src[st.i] != b'\n' {
                     st.i += 1;
                 }
@@ -896,7 +944,44 @@ fn split_formal(b: &[u8]) -> (String, Option<String>) {
 /// the text of a `define: to the end of the line, with backslash-newline
 /// continuations (kept as newlines); comments are dropped (a // comment
 /// ending in a backslash continues the macro); string literals are kept
-fn macro_body(st: &mut Scan) -> String {
+/// the names of the compiler directives (IEEE 1800-2017 22.1)
+const DIRECTIVES: &[&str] = &[
+    "__FILE__", "__LINE__", "begin_keywords", "celldefine", "default_nettype", "define", "else", "elsif", "end_keywords",
+    "endcelldefine", "endif", "ifdef", "ifndef", "include", "line", "nounconnected_drive", "pragma", "resetall",
+    "timescale", "unconnected_drive", "undef", "undefineall",
+];
+
+/// the text after `line: number "filename" level
+fn line_directive_ok(text: &str) -> bool {
+    let t = text.trim();
+    let digits = t.bytes().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        return false;
+    }
+    let rest = t[digits..].trim_start();
+    if !rest.starts_with('"') {
+        return false;
+    }
+    let b = rest.as_bytes();
+    let mut i = 1;
+    while i < b.len() && b[i] != b'"' {
+        if b[i] == b'\\' {
+            i += 1;
+        }
+        i += 1;
+    }
+    if i >= b.len() {
+        return false;
+    }
+    let mut lvl = rest[i + 1..].trim();
+    if let Some(c) = lvl.find("//") {
+        lvl = lvl[..c].trim();
+    }
+    matches!(lvl, "0" | "1" | "2")
+}
+
+/// the text of a macro (None: a string literal in it is not terminated on its line)
+fn macro_body(st: &mut Scan) -> Option<String> {
     let mut body = Vec::new();
     let src = &st.src;
     let mut i = st.i;
@@ -941,6 +1026,21 @@ fn macro_body(st: &mut Scan) -> String {
         }
         if c == b'"' {
             let e = skip_string(src, i);
+            // a string literal ends on its line (a `\` line continuation aside)
+            let mut k = i + 1;
+            while k < e {
+                if src[k] == b'\\' {
+                    k += 2;
+                    continue;
+                }
+                if src[k] == b'\n' {
+                    return None;
+                }
+                k += 1;
+            }
+            if e <= i + 1 || src[e - 1] != b'"' {
+                return None;
+            }
             body.extend_from_slice(&src[i..e]);
             i = e;
             continue;
@@ -949,7 +1049,7 @@ fn macro_body(st: &mut Scan) -> String {
         i += 1;
     }
     st.i = i.min(src.len());
-    String::from_utf8_lossy(&body).trim().to_string()
+    Some(String::from_utf8_lossy(&body).trim().to_string())
 }
 
 /// substitute the actual arguments of a macro into its body: identifiers
