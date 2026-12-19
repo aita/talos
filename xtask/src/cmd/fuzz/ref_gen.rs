@@ -70,6 +70,8 @@ struct Gen {
     arith: bool,
     /// generating a shift amount (see amount)
     shamt: bool,
+    /// $rtoi allowed (the JIT does not compile it: gen_procs mostly avoids it)
+    rtoi: bool,
     ntag: u32,
 }
 
@@ -90,6 +92,7 @@ impl Gen {
             casts: true,
             arith: false,
             shamt: false,
+            rtoi: true,
             ntag: 0,
         }
     }
@@ -179,6 +182,47 @@ impl Gen {
             return format!("{w}'{s}o{v:o}");
         }
         format!("{w}'{s}d{v}")
+    }
+
+    /// a value for a variable of gen_procs: often small, all ones or the
+    /// sign bit, so that operands are often equal or of opposite signs
+    fn stim_val(&mut self, w: i64) -> String {
+        let wu = w as u32;
+        match self.rng.index(8) {
+            0..=2 => format!("{w}'d{}", self.rng.below(4.min(1 << wu.min(8)))),
+            3 => format!("{w}'h{:x}", mask(wu)),
+            4 => format!("{w}'h{:x}", 1u128 << (wu - 1)),
+            _ => self.konst(w),
+        }
+    }
+
+    /// one operator on two variables (or a variable and a constant)
+    fn simple(&mut self) -> String {
+        let a = self.rng.choice(&self.vars).name;
+        let b = if self.rng.random() < 0.8 {
+            self.rng.choice(&self.vars).name
+        } else {
+            let w = self.rng.choice(&[4, 8, 16, 32, 33]);
+            self.konst(w)
+        };
+        let mut ops = vec![
+            "+", "-", "*", "&", "|", "^", "~^", "==", "!=", "===", "!==", "<", "<=", ">", ">=",
+            "&&", "||", ">>>", "<", "<=", ">", ">=", "/", "%", "/", "%", "*",
+        ];
+        if self.two {
+            ops.retain(|o| !matches!(*o, "/" | "%"));
+        }
+        let op = self.rng.choice(&ops);
+        if op == ">>>" {
+            return format!("({a} >>> {})", self.rng.randint(0, 9));
+        }
+        let (a, b) = match self.rng.index(4) {
+            0 => (format!("$signed({a})"), format!("$signed({b})")),
+            1 => (format!("$unsigned({a})"), b),
+            _ => (a, b),
+        };
+        let (a, b) = if matches!(op, "/" | "%") { self.div_opnds(a, b) } else { (a, b) };
+        format!("({a} {op} {b})")
     }
 
     fn real_const(&mut self) -> String {
@@ -443,10 +487,16 @@ impl Gen {
         }
         // (variable indices of at most 32 bits: iverilog drops the high
         // bits of wider ones; memories have no negative bound: iverilog
-        // wraps m[14] of m[-2:3] to m[-2])
-        let c: Vec<&Var> = self.vars.iter().filter(|v| v.width() <= 32).collect();
+        // wraps m[14] of m[-2:3] to m[-2]); signed indices only of memories
+        // from 0: iverilog subtracts the low bound in the width of a signed
+        // index, so a 4-bit -8 reads m[8] of m[3:8])
+        let c: Vec<&Var> = self
+            .vars
+            .iter()
+            .filter(|v| v.width() <= 32 && (!v.signed || m.lo == 0))
+            .collect();
         if c.is_empty() {
-            return "0".into();
+            return self.rng.randint(m.lo, m.hi).to_string();
         }
         c[self.rng.index(c.len())].name.clone()
     }
@@ -598,6 +648,46 @@ impl Gen {
             })
     }
 
+    /// whether an operand may have more than 64 bits of its own: a
+    /// variable, a memory word or a literal that wide, or a concatenation
+    fn may_be_wide(&self, e: &str) -> bool {
+        if e.contains('{') {
+            return true;
+        }
+        let b = e.as_bytes();
+        for (i, _) in e.match_indices('\'') {
+            let mut j = i;
+            while j > 0 && b[j - 1].is_ascii_digit() {
+                j -= 1;
+            }
+            if e[j..i].parse::<i64>().is_ok_and(|w| w > 64) {
+                return true;
+            }
+        }
+        e.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|t| {
+            self.vars.iter().any(|v| v.name == t && v.width() > 64)
+                || self.mems.iter().any(|m| m.name == t && m.width > 64)
+        })
+    }
+
+    /// the operands of a division: cast to 64 bits when one may be wider
+    /// (vvp's wide division is slow or wrong, see reference.rs); real
+    /// operands make a real division and are kept
+    fn div_opnds(&self, a: String, b: String) -> (String, String) {
+        let real = |e: &str| {
+            e.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|t| self.reals.iter().any(|r| r == t))
+                || e.contains("$itor")
+                || e.contains("$bitstoreal")
+                || e.contains('.')
+        };
+        if real(&a) || real(&b) || !(self.may_be_wide(&a) || self.may_be_wide(&b)) {
+            (a, b)
+        } else {
+            (format!("64'({a})"), format!("64'({b})"))
+        }
+    }
+
     fn expr(&mut self, d: u32, sized: bool) -> String {
         if d > 3 || self.rng.random() < 0.25 + 0.15 * d as f64 {
             return self.primary(d, sized);
@@ -643,7 +733,10 @@ impl Gen {
             }
             let wrap = matches!(op, "<<" | "<<<") && self.arith && !self.two;
             // (sized: the operand of a concatenation, see lshift)
-            let lhs = self.opnd(d1, sized || wrap, arith);
+            let mut lhs = self.opnd(d1, sized || wrap, arith);
+            if matches!(op, "/" | "%") {
+                (lhs, rhs) = self.div_opnds(lhs, rhs);
+            }
             let s = format!("({lhs} {op} {rhs})");
             return if matches!(op, "<<" | "<<<") { self.lshift(s) } else { s };
         }
@@ -669,6 +762,7 @@ impl Gen {
                 } else {
                     pick.to_string()
                 };
+                let (lhs, rhs) = self.div_opnds(lhs, rhs);
                 return format!("({lhs} {op} {rhs})");
             }
             8 => {
@@ -724,7 +818,7 @@ impl Gen {
             }
             13 if self.casts => return format!("$signed({})", self.expr(d1, sized)),
             14 if self.casts => return format!("$unsigned({})", self.expr(d1, sized)),
-            15 => {
+            15 if self.rtoi => {
                 // (a variable in the argument: iverilog folds $rtoi of a
                 // constant to a constant that stays signed in an unsigned
                 // expression, ($rtoi(-2.5) >>> 1) ^ u gives ffffffff, not
@@ -968,6 +1062,22 @@ impl Gen {
     }
 
     fn case_stmt(&mut self, t: &str) -> String {
+        let t = t.to_string();
+        self.case_with(&mut |_, i| format!("$display(\"{t} item{i}\");"), &format!("$display(\"{t} default\");"))
+            .replace("\n", "\n      ")
+            .replacen("case", "    case", 1)
+    }
+
+    /// a case statement whose items assign `lhs` (`lhs` = "q <=", say)
+    fn case_items(&mut self, lhs: &str) -> String {
+        let l = lhs.to_string();
+        let mut item = |g: &mut Gen, _| format!("{l} {};", g.expr(1, false));
+        let def = item(self, 0);
+        self.case_with(&mut item, &def).replace('\n', " ")
+    }
+
+    /// a case statement with item bodies from `item` (given its number)
+    fn case_with(&mut self, item: &mut dyn FnMut(&mut Gen, i64) -> String, def: &str) -> String {
         let kw = if !self.two {
             self.rng.choice(&["case", "casez", "casex"])
         } else {
@@ -991,21 +1101,41 @@ impl Gen {
             if !used.insert(pat.clone()) {
                 continue;
             }
-            items.push(format!("      {w}'b{pat}: $display(\"{t} item{i}\");"));
+            items.push(format!("{w}'b{pat}: {}", item(self, i)));
         }
         if self.rng.random() < 0.6 {
-            items.push(format!("      default: $display(\"{t} default\");"));
+            items.push(format!("default: {def}"));
         }
-        // $unsigned: iverilog matches a signed selector against several
-        // unsigned items wrongly (case (s) with s = 3'sb111 misses 5'b00111)
-        // iverilog also mismatches $unsigned($signed(x)) of a 1-bit x
-        // against wider items (casez ($unsigned($signed(1'b1))) matches
-        // 8'b0?111?1?); a concatenation makes that operand unsigned instead
-        if sel.starts_with("$signed(") {
-            sel = format!("{{{sel}}}");
-        }
-        format!("    {kw} ($unsigned({sel}))\n{}\n    endcase", items.join("\n"))
+        // iverilog matches a signed selector narrower than the items
+        // wrongly, even through $unsigned (case (s) with s = 3'sb111 misses
+        // 5'b00111; case ($unsigned(s)) with s = 2'sb11 matches 5'b01111
+        // and 5'b00111); a concatenation makes the selector unsigned
+        // instead. A selector with an unsized operand has no width in a
+        // concatenation: a 32-bit cast is as wide as any item
+        sel = if has_unsized(&sel) { format!("32'({sel})") } else { format!("{{{sel}}}") };
+        format!("{kw} ($unsigned({sel}))\n{}\nendcase", items.join("\n"))
     }
+}
+
+/// whether an expression may have an unsized literal ('d5, 'bz, '1, 15) as
+/// an operand (bare numbers of selects count too)
+fn has_unsized(e: &str) -> bool {
+    let b = e.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    (0..b.len()).any(|i| {
+        let prev = if i > 0 { b[i - 1] } else { b' ' };
+        if b[i] == b'\'' {
+            return !prev.is_ascii_digit();
+        }
+        if !b[i].is_ascii_digit() || word(prev) || prev == b'\'' {
+            return false;
+        }
+        let mut j = i;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        j == b.len() || b[j] != b'\''
+    })
 }
 
 fn sg(s: bool) -> &'static str {
@@ -1625,6 +1755,172 @@ endmodule
     src.join("\n")
 }
 
+/// Expression checks in processes the JIT compiles (the expression
+/// designs check them in an initial block, which runs once and stays
+/// interpreted): clocked processes with nonblocking assignments, always @*
+/// and continuous assignments, which read variables the testbench changes
+/// between clock edges. Timeline of a cycle: inputs change at 10k + 7, the
+/// clock rises at 10k + 12 and the results are shown at 10k + 15, all in
+/// one thread; the processes communicate only through nonblocking
+/// assignments, so the design is race-free.
+fn gen_procs(rng: Rng, two: bool) -> String {
+    let mut g = Gen::new(rng, two);
+    let nv = g.rng.randint(3, 7);
+    g.declare(nv, 0);
+    g.declare_extras();
+    // (tasks only in the expression designs; few processes the JIT does
+    // not compile: recursive functions, $rtoi)
+    g.tasks.clear();
+    if g.rng.random() < 0.8 {
+        g.funcs.retain(|f| !matches!(f, Func::Fr | Func::Fib));
+        g.rtoi = false;
+    }
+    let mut decl: Vec<String> = vec!["reg clk = 0;".into(), "reg kick = 0;".into()];
+    let mut items: Vec<String> = Vec::new();
+    let mut shown: Vec<String> = Vec::new();
+    let n = g.rng.randint(4, 12);
+    for i in 0..n {
+        let w = g.rng.choice(&[1, 2, 4, 7, 8, 13, 16, 31, 32, 33, 48, 64, 65, 100]);
+        // (no 1-bit signed vectors: iverilog's %d field width of x is 1)
+        let s = w > 1 && g.rng.random() < 0.4;
+        let ty = format!("{}[{}:0]", if s { "signed " } else { "" }, w - 1);
+        let k = g.rng.random();
+        let name;
+        if k < 0.45 {
+            name = format!("q{i}");
+            // (initialized in 2-state designs: Talos's 2-state x is 0)
+            let init = if two || g.rng.random() < 0.3 { format!(" = {}", g.konst(w)) } else { String::new() };
+            decl.push(format!("reg {ty} {name}{init};"));
+            let body = match g.rng.index(7) {
+                0 => format!("{name} <= {};", g.expr(0, false)),
+                1 | 2 => format!("{name} <= {};", g.simple()),
+                3 if w > 2 => {
+                    // several nonblocking assignments: the last one wins,
+                    // bit by bit
+                    let (a, b) = (g.rng.randint(0, w - 1), g.rng.randint(0, w - 1));
+                    let (e1, e2) = (g.expr(1, false), g.simple());
+                    let c = g.cond(1, false);
+                    let e3 = g.expr(1, false);
+                    format!(
+                        "begin {name} <= {e1}; {name}[{}:{}] <= {e2}; if ({c}) {name}[{}] <= {e3}; end",
+                        a.max(b),
+                        a.min(b),
+                        g.rng.randint(0, w - 1)
+                    )
+                }
+                4 => {
+                    let c = g.cond(1, false);
+                    let (a, b) = (g.expr(0, false), g.expr(0, false));
+                    format!("if ({c}) {name} <= {a}; else {name} <= {b};")
+                }
+                _ => {
+                    let c = g.case_items(&format!("{name} <="));
+                    format!("begin {name} <= {}; {c} end", g.expr(1, false))
+                }
+            };
+            items.push(format!("always @(posedge clk) {body}"));
+        } else if k < 0.7 {
+            name = format!("w{i}");
+            let e = if g.rng.random() < 0.4 { g.simple() } else { g.expr(0, false) };
+            if g.rng.random() < 0.5 {
+                decl.push(format!("wire {ty} {name} = {e};"));
+            } else {
+                decl.push(format!("wire {ty} {name};"));
+                items.push(format!("assign {name} = {e};"));
+            }
+        } else {
+            // (kick wakes it at time 1, after the initial values: an always @*
+            // that never runs keeps x)
+            name = format!("c{i}");
+            decl.push(format!("reg {ty} {name};"));
+            decl.push(format!("reg k{i};"));
+            let body = if g.rng.random() < 0.6 {
+                let e = if g.rng.random() < 0.4 { g.simple() } else { g.expr(0, false) };
+                format!("{name} = {e};")
+            } else {
+                let c = g.case_items(&format!("{name} ="));
+                format!("{name} = {}; {c}", g.expr(1, false))
+            };
+            items.push(format!("always @* begin k{i} = kick; {body} end"));
+        }
+        shown.push(name);
+    }
+    // a bank of single operators on two variables (often the same one),
+    // mostly signed: a < b and a <= b differ only for equal operands
+    if g.rng.random() < 0.7 {
+        let clocked = g.rng.random() < 0.5;
+        let mut body = Vec::new();
+        for i in 0..g.rng.randint(4, 10) {
+            let w = g.rng.choice(&[1, 4, 8, 16, 32, 33, 64]);
+            let s = w > 1 && g.rng.random() < 0.5;
+            let ty = format!("{}[{}:0]", if s { "signed " } else { "" }, w - 1);
+            let name = format!("b{i}");
+            let a = g.rng.choice(&g.vars).name;
+            let b = if g.rng.random() < 0.25 { a.clone() } else { g.rng.choice(&g.vars).name };
+            let mut ops = vec![
+                "<", "<=", ">", ">=", "/", "%", "*", "+", "-", "==", "&", "|", "^", "<", "<=", ">",
+                ">=", "/", "%",
+            ];
+            if two {
+                ops.retain(|o| !matches!(*o, "/" | "%"));
+            }
+            let op = g.rng.choice(&ops);
+            let (a, b) = if g.rng.random() < 0.6 {
+                (format!("$signed({a})"), format!("$signed({b})"))
+            } else {
+                (a, b)
+            };
+            let (a, b) = if matches!(op, "/" | "%") { g.div_opnds(a, b) } else { (a, b) };
+            let e = format!("({a} {op} {b})");
+            if clocked {
+                let init = if two { format!(" = {}", g.konst(w)) } else { String::new() };
+                decl.push(format!("reg {ty} {name}{init};"));
+                body.push(format!("{name} <= {e};"));
+            } else {
+                decl.push(format!("wire {ty} {name} = {e};"));
+            }
+            shown.push(name);
+        }
+        if clocked {
+            items.push(format!("always @(posedge clk) begin {} end", body.join(" ")));
+        }
+    }
+    let mut stim = vec!["  initial begin".to_string()];
+    g.init_vars(&mut stim);
+    stim.push("    #1 kick = 1;".into());
+    // (unrolled: every cycle has its own values; tick: the clock edge and
+    // the results)
+    for _ in 0..g.rng.randint(10, 30) {
+        stim.push("    #6;".into());
+        for v in g.vars.clone() {
+            if g.rng.random() < 0.6 {
+                stim.push(format!("    {} = {};", v.name, g.stim_val(v.width())));
+            }
+        }
+        stim.push("    tick;".into());
+    }
+    stim.push("    $finish;".into());
+    stim.push("  end".into());
+    let fmts: Vec<&str> = shown.iter().map(|_| g.int_fmt()).collect();
+    items.push("task tick;".into());
+    items.push("  begin".into());
+    items.push("    #5 clk = 1;".into());
+    items.push(format!("    #3 $display(\"P %0t {}\", $time, {});", fmts.join(" "), shown.join(", ")));
+    items.push("    clk = 0;".into());
+    items.push("  end".into());
+    items.push("endtask".into());
+    let mut src = vec!["module top;".to_string()];
+    src.extend(g.decls.iter().map(|d| format!("  {d}")));
+    // (functions and localparams before the nets whose drivers use them)
+    src.extend(g.pre.iter().cloned());
+    src.extend(decl.iter().map(|d| format!("  {d}")));
+    src.extend(items.iter().map(|i| format!("  {i}")));
+    src.extend(stim);
+    src.push("endmodule".into());
+    src.push(String::new());
+    src.join("\n")
+}
+
 /// the design of `seed`: 4-state, or 2-state (never observes x or z)
 pub fn gen(seed: u64, two_state: bool) -> String {
     let mut rng = Rng::new(seed.wrapping_mul(2).wrapping_add(two_state as u64));
@@ -1637,6 +1933,9 @@ pub fn gen(seed: u64, two_state: bool) -> String {
     }
     if k < 0.55 {
         return gen_struct(rng, two_state);
+    }
+    if k < 0.85 {
+        return gen_procs(rng, two_state);
     }
     let mut g = Gen::new(rng, two_state);
     let (nv, nr) = (g.rng.randint(4, 9), g.rng.randint(0, 3));

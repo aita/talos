@@ -5,9 +5,11 @@
 //! the outputs must be equal.
 //!
 //! Designs are deterministic and race-free: expression checks run in a
-//! single process; nets change only at multiples of 10 and are sampled at
-//! offsets the delays cannot reach; clocked processes communicate only
-//! through nonblocking assignments. Each seed gives a 4-state design (run
+//! single process, or (process designs) in clocked processes, always @*
+//! blocks and continuous assignments that the JIT compiles, read once per
+//! cycle after the inputs settle; nets change only at multiples of 10 and
+//! are sampled at offsets the delays cannot reach; clocked processes
+//! communicate only through nonblocking assignments. Each seed gives a 4-state design (run
 //! with --no-jit and --jit) and a 2-state one (`SEEDt`, run with
 //! --jit --two-state and --no-jit). Output lines carry a tag (E12, N3, ...)
 //! that names the statement that printed them.
@@ -44,6 +46,9 @@
 //!   - part-selects of signed memory words (iverilog keeps them signed)
 //!   - memory and bit-select indices wider than 32 bits (iverilog drops the
 //!     high bits)
+//!   - signed variable indices of memories whose low bound is not 0
+//!     (iverilog subtracts the bound in the width of the index: a 4-bit
+//!     index of -8 reads m[8] of m[3:8], not x)
 //!   - drivers with strength whose value is truncated to the net (iverilog
 //!     resolves (weak1, strong0) 16'hffff on a 2-bit tri against strong 0
 //!     as StX); they are cast to the net width
@@ -102,12 +107,18 @@
 //!   - -0 against 0 (iverilog's unary minus of a real 0.0 gives 0.0, not
 //!     -0.0, and its constant folding drops the sign of -0.0): equal in
 //!     the comparison
-//!   - case with a signed selector and unsigned items (see case_stmt)
+//!   - case with a signed selector narrower than its items, even through
+//!     $unsigned (see case_with)
 //!   - zero delays in delay specifications (#0, #(2, 0)): whether a net
 //!     glitches within a time step depends on the evaluation order
 //!   - X for an all-x top digit of %h/%o (see same_tok)
 //!   - $monitor lines when only the strength of a net changed (see
 //!     drop_same_monitor)
+//!   - divisions with operands of more than 64 bits: vvp's wide division
+//!     is very slow or wrong when the divisor has some 65 to 90
+//!     significant bits and the quotient 48 or more (128'hff..ff divided
+//!     by a 65-bit divisor gives 2**64 - 1); such operands are cast to
+//!     64 bits (see div_opnds)
 
 use std::io::Write;
 use std::path::Path;
@@ -302,16 +313,25 @@ fn check_in(
     }
     let mut bad = Vec::new();
     for (name, fl) in modes {
+        // (the JIT runs with lower compilation thresholds for some seeds,
+        // see jit::jit_env: the processes of short runs get compiled too)
+        let env = if name == "int" { &[][..] } else { super::jit::jit_env(seed) };
         let r = run_cmd(
-            Command::new(&c.talos).arg("run").args(fl).arg(v).current_dir(d),
+            Command::new(&c.talos)
+                .arg("run")
+                .args(fl)
+                .arg(v)
+                .current_dir(d)
+                .envs(env.iter().copied()),
             c.timeout,
         );
         let out = if r.timed_out { "TIMEOUT".to_string() } else { r.text };
         let out = drop_same_monitor(&out);
         if let Some((i, x, y)) = first_diff(&reference, &out) {
+            let env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v} ")).collect();
             bad.push((
                 name.to_string(),
-                kept(format!("line {i}: ivl={x:?} talos={y:?}")),
+                kept(format!("{}line {i}: ivl={x:?} talos={y:?}", env.concat())),
             ));
         }
     }
