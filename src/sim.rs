@@ -2874,6 +2874,11 @@ impl Kernel {
                 r = Disabled::Unwind(m, e);
                 continue;
             }
+            // an import task of the thread suspended in an exported task is
+            // disabled with the frames it was called from (§35.9)
+            if !self.d.dpi.exports.is_empty() && crate::dpi::has_coroutines() {
+                crate::dpi::thread_killed(self, t);
+            }
             let th = &mut self.threads[t as usize];
             th.unwind = Some((m, e));
             th.gen = th.gen.wrapping_add(1);

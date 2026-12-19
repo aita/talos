@@ -1,0 +1,17 @@
+C 1: step 0 at 0 (disabled 0)
+C 1: step 1 at 10 (disabled 0)
+C 1: step 2 at 20 (disabled 0)
+C 1: disabled (state 1)
+C 1: acknowledged (state 0)
+25 block disabled
+C 2: step 0 at 25 (disabled 0)
+C 2: step 1 at 35 (disabled 0)
+C 2: step 2 at 45 (disabled 0)
+C 2: disabled (state 1)
+C 2: acknowledged (state 0)
+50 task disabled
+C 3: step 0 at 50 (disabled 0)
+C 3: step 1 at 60 (disabled 0)
+C 3: disabled (state 1)
+C 3: acknowledged (state 0)
+65 done

@@ -363,7 +363,7 @@ impl Elab {
             // svOpenArrayHandle C got from an import), in exported functions
             let arr = match a.udims.as_slice() {
                 [] => DArr::None,
-                _ if is_task => return err(l, format!("DPI export {}: array argument {} of a task is not supported", name, a.name)),
+                [UDim::Dyn] if is_task => return err(l, format!("DPI export {}: open array argument {} of a task is not supported (use a sized array)", name, a.name)),
                 [UDim::Dyn] => DArr::Open,
                 [UDim::Range(..) | UDim::Size(_)] => match self.d.vars[*v as usize].udims.first() {
                     Some(&(x, y)) if self.d.vars[*v as usize].udims.len() == 1 => DArr::Fixed(x, y),
@@ -388,7 +388,9 @@ impl Elab {
             let ssc = new_scope(Some(sc), &format!("{}.$dpi_{}", sc.borrow().path, name));
             for a in &args {
                 let t = self.var_ty[a.var as usize].clone();
-                let sv = self.make_var(&ssc, &a.name, &t, vec![], false, l);
+                // a sized array argument is staged in an array of its own
+                let ud = if matches!(a.arr, DArr::Fixed(..)) { self.d.vars[a.var as usize].udims.clone() } else { vec![] };
+                let sv = self.make_var(&ssc, &a.name, &t, ud, false, l);
                 stage.push(sv);
             }
         }
@@ -423,12 +425,21 @@ impl Elab {
             let req = Expr::new(EK::Sys("$__dpi_co_req".into(), vec![cov.clone()]), 32, true);
             let mut arms = Vec::new();
             for &j in &tasks {
-                let e = &self.d.dpi.exports[j];
+                let e = self.d.dpi.exports[j].clone();
                 let mut ins = Vec::new();
                 let mut outs = Vec::new();
                 for (a, &sv) in e.args.iter().zip(e.stage.iter()) {
                     if a.dir != "output" {
-                        ins.push(self.var_expr(sv).0);
+                        if matches!(a.arr, DArr::Fixed(..)) {
+                            // an unpacked array formal takes a dynamic array of its elements
+                            let et = self.var_ty[a.var as usize].clone();
+                            let t = self.cont_ty(&UD::Dyn, et, l)?;
+                            let mut x = Expr::new(EK::CLit(vec![CItem::Arr(sv)]), 64, false);
+                            x.ct = t.cont.as_ref().map(|c| c.ct.clone());
+                            ins.push(x);
+                        } else {
+                            ins.push(self.var_expr(sv).0);
+                        }
                     }
                     if a.dir != "input" {
                         outs.push((LV::Var(sv), a.var));
