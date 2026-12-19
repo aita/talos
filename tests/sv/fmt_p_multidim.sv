@@ -10,7 +10,7 @@ string s;
 initial begin
  ea[1][0]=B; sa[1][1].x=5; st[0][1]="hi"; ra[1][0]=1.5;
  pa[1][1]=7; dsc[3][1]=1; dsc[1][0]=9; c3[1][1][1]=8; c3[0][1][0]=4;
- d[1]={4,5}; q.push_back(8'h12); q.push_back(8'h34);
+ d[1]={4,5}; q.push_back('{0, 18}); q.push_back('{0, 52});
  $display("%p", ea); $display("%p", sa); $display("%p", st); $display("%p", ra);
  $display("%p", d); $display("%p", q); $display("%P", pa); $display("%p", dsc);
  $display("%p", c3); $display("%p", c3[1]); i=1; $display("%p", c3[i][i]); $display("%p", dsc[3]); $display("%p",dsc[2]);

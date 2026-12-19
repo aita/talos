@@ -134,6 +134,57 @@ impl Elab {
     }
 
     /// a whole fixed-size unpacked array variable named by `x`
+    /// the elements of the fixed-size unpacked array `x` (a whole array, a
+    /// sub-array or a slice) packed into one value of type `t` (the first
+    /// element leftmost), as stored in a container element; None if `x` is
+    /// not such an array or its shape does not fit `t`
+    pub(super) fn pack_region(&mut self, sc: &ScopeRef, t: &Rc<Ty>, x: &ast::Expr) -> R<Option<Expr>> {
+        let Some(rg) = self.array_region(sc, x)? else { return Ok(None) };
+        let var = self.d.vars[rg.v as usize].clone();
+        if var.ct.is_some() || self.var_ty[rg.v as usize].cont.is_some() || var.w * rg.elems.len() as u32 != t.w || rg.elems.is_empty() {
+            return Ok(None);
+        }
+        let mut parts = Vec::new();
+        for ix in rg.elems {
+            let (mut e, _) = self.var_expr(rg.v);
+            e.k = EK::Elem(rg.v, ix);
+            parts.push(e);
+        }
+        let mut c = Expr::new(EK::Concat(parts), t.w, false);
+        if c.w != t.w {
+            c = to_width(c, t.w);
+        }
+        Ok(Some(c))
+    }
+
+    /// the container elements (packed) given by the fixed-size unpacked array
+    /// `x` for a container of the array type `elem`: one element if `x` has the
+    /// shape of `elem`, else one per sub-array of that shape
+    pub(super) fn array_items(&mut self, sc: &ScopeRef, elem: &Rc<Ty>, x: &ast::Expr) -> R<Option<Vec<Expr>>> {
+        if let Some(e) = self.pack_region(sc, elem, x)? {
+            return Ok(Some(vec![e]));
+        }
+        let Some(rg) = self.array_region(sc, x)? else { return Ok(None) };
+        let w = self.d.vars[rg.v as usize].w;
+        let chunk = (elem.w / w.max(1)) as usize;
+        if self.d.vars[rg.v as usize].ct.is_some() || chunk == 0 || w * chunk as u32 != elem.w || rg.elems.is_empty() || rg.elems.len() % chunk != 0 {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        for c in rg.elems.chunks(chunk) {
+            let parts: Vec<Expr> = c
+                .iter()
+                .map(|ix| {
+                    let (mut e, _) = self.var_expr(rg.v);
+                    e.k = EK::Elem(rg.v, ix.clone());
+                    e
+                })
+                .collect();
+            out.push(Expr::new(EK::Concat(parts), elem.w, false));
+        }
+        Ok(Some(out))
+    }
+
     pub(super) fn whole_array(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Option<VarId>> {
         let sym = match &x.k {
             AK::Id(n) => lookup(sc, n),
@@ -210,6 +261,19 @@ impl Elab {
         let ca = if fa { None } else { side(self, None, a)? };
         let cb = if fb { None } else { side(self, None, b)? };
         if ca.is_none() && cb.is_none() {
+            if fa != fb {
+                // a fixed-size array against the array element of a container
+                // (stored packed): compared as one value
+                let (rg, other) = if fa { (ra.as_ref().unwrap(), b) } else { (rb.as_ref().unwrap(), a) };
+                let n = rg.elems.len() as u32 * self.d.vars[rg.v as usize].w;
+                let (pk, ot) = if fa { (a, self.expr(sc, other)?) } else { (b, self.expr(sc, other)?) };
+                if ot.w == n && !ot.real && ot.ct.is_none() && !ot.st {
+                    if let Some(pe) = self.pack_region(sc, &Rc::new(Ty::bits(n, false, false)), pk)? {
+                        let (x, y) = if fa { (pe, ot) } else { (ot, pe) };
+                        return Ok(Some(Expr::new(EK::Bin(bop, Box::new(x), Box::new(y)), 1, false)));
+                    }
+                }
+            }
             if fa || fb {
                 return err(l, "comparison of an unpacked array with a non-array value");
             }
@@ -447,7 +511,21 @@ impl Elab {
             }
             AK::Concat(parts) => {
                 let mut out = Vec::new();
+                let arr_elem = info.elem.kind == VKind::Logic && info.elem.cont.is_none() && super::is_arr(&info.elem);
                 for p in parts {
+                    if matches!(p.k, AK::Pattern(_)) && !info.ct.is_assoc() {
+                        out.push(CItem::Elem(self.elem_rhs(sc, &info.elem, p)?));
+                        continue;
+                    }
+                    if arr_elem && matches!(p.k, AK::Id(_) | AK::Member(..) | AK::Index(..) | AK::Scoped(..) | AK::Range(..) | AK::IdxRange(..)) {
+                        // an unpacked array item is one element when it has
+                        // the shape of the element, else its elements are
+                        // spliced in (IEEE 1800-2017 10.10)
+                        if let Some(xs) = self.array_items(sc, &info.elem, p)? {
+                            out.extend(xs.into_iter().map(CItem::Elem));
+                            continue;
+                        }
+                    }
                     if let Some(v) = self.whole_array(sc, p)? {
                         if self.d.vars[v as usize].udims.len() != 1 {
                             return err(p.loc, "multi-dimensional array in a queue concatenation");
@@ -481,6 +559,10 @@ impl Elab {
                     None => None,
                 };
                 Ok(mk(EK::CNew(Box::new(ne), se)))
+            }
+            AK::Id(_) | AK::Scoped(..) | AK::Member(..) | AK::Index(..) | AK::Range(..) | AK::IdxRange(..) if !info.ct.is_assoc() && info.elem.kind == VKind::Logic && info.elem.cont.is_none() && super::is_arr(&info.elem) && self.array_items(sc, &info.elem, rhs)?.is_some() => {
+                let xs = self.array_items(sc, &info.elem, rhs)?.unwrap();
+                Ok(mk(EK::CLit(xs.into_iter().map(CItem::Elem).collect())))
             }
             AK::Id(_) | AK::Scoped(..) | AK::Member(..) if self.whole_array(sc, rhs)?.is_some() => {
                 let v = self.whole_array(sc, rhs)?.unwrap();

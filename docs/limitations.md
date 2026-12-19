@@ -28,6 +28,11 @@ with a `note:`).
   call returns. Unpacked arrays of containers (dynamic arrays, queues,
   associative arrays) as arguments, and some comparisons and array methods
   on multi-dimensional arrays of containers, are rejected.
+- **Containers of fixed-size arrays hold packed elements.** Queues, dynamic
+  and associative arrays whose element is a fixed-size unpacked array of
+  integral values (`int q[$][2]`, `pair_t d[]`) are supported, but arrays of
+  `real`, `string` or `event` as the element type are rejected, and `%p`
+  prints enumeration elements as numbers.
 - **Dynamic arrays, queues and associative arrays inside structs** are not
   supported; nonblocking assignment of a whole container is not supported.
 - **Built-in classes cannot be extended**, and containers cannot be put into

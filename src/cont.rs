@@ -441,6 +441,10 @@ impl<'a, E: Env> Ev<'a, E> {
                 AV::V(_) => Obj::empty(&ct),
             },
             EK::CLit(items) => self.clit(&ct, items)?,
+            EK::Seq(st, x) => {
+                self.exec(st)?;
+                self.eval_cont(x)?
+            }
             EK::CNew(n, src) => {
                 let nv = self.eval(n)?;
                 let k = to_i64(&nv, n.w, n.s).ok_or("new[] size has x/z bits")?;

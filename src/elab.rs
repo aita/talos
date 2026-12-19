@@ -169,17 +169,8 @@ impl Ty {
     }
 }
 
-/// the `%p` layout of a value of type `t` holding a struct (None for other
-/// types, printed as plain values): `S<w>(name:off:sub;...)` for a struct,
-/// `A<n>,<ew>(sub)` for a fixed-size array, `L<w>,<flags>` for a leaf
-/// (flags: s signed, t string, r real, c class handle)
-pub fn pfmt_desc(t: &Ty) -> Option<String> {
-    let (s, structured) = pfmt_str(t);
-    structured.then_some(s)
-}
-
 /// `t` is one folded array dimension over an element type
-fn is_arr(t: &Ty) -> bool {
+pub(crate) fn is_arr(t: &Ty) -> bool {
     match (&t.elem, t.dims.as_slice()) {
         (Some(e), [d]) => t.cont.is_none() && t.strukt.is_none() && e.w * dim_len(*d) as u32 == t.w,
         _ => false,
@@ -1186,7 +1177,7 @@ impl Elab {
                     V::xall(et.w)
                 };
                 let eev = et.kind == VKind::Event && et.elem.is_none();
-                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eev, ehh: et.hh(), eevo: et.ev_offs(), eenm: et.enm.clone(), kcls, epf: pfmt_desc(&et).map(Rc::from) }
+                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eev, ehh: et.hh(), eevo: et.ev_offs(), eenm: et.enm.clone(), kcls, epf: { let (d, st) = pfmt_str(&et); (st || is_arr(&et)).then(|| Rc::from(d)) } }
             }
         };
         let info = CInfo { ct: Rc::new(ct), elem: et, key };
@@ -1802,8 +1793,22 @@ impl Elab {
                     Some(p) => p.clone(),
                     None => return err(l, format!("missing argument {} of {}", k + 1, func.name)),
                 };
+                let mut pre: Option<Stmt> = None;
                 let av = match self.whole_array(&xs, &x)? {
                     Some(av) => av,
+                    None if *dir == "input" || *dir == "const ref" => {
+                        // an array element of a container (stored packed) or a
+                        // function result: unpacked into a temporary array first
+                        let ft = self.var_ty[*v as usize].clone();
+                        let ud = self.d.vars[*v as usize].udims.clone();
+                        self.tmp_count += 1;
+                        let tmp = self.make_var(sc, &format!("$aarg{}", self.tmp_count), &ft, ud, false, l);
+                        match self.unpack_assign(&xs, tmp, &x, false) {
+                            Ok(Some(st)) => pre = Some(st),
+                            _ => return err(x.loc, format!("argument {} of {} must be an unpacked array", k + 1, func.name)),
+                        }
+                        tmp
+                    }
                     None => return err(x.loc, format!("argument {} of {} must be an unpacked array", k + 1, func.name)),
                 };
                 if self.d.vars[av as usize].elems() != n {
@@ -1818,6 +1823,11 @@ impl Elab {
                     let t = self.cont_ty(&UD::Dyn, et, l)?;
                     let mut e = Expr::new(EK::CLit(vec![CItem::Arr(av)]), 64, false);
                     e.ct = t.cont.as_ref().map(|c| c.ct.clone());
+                    if let Some(st) = pre {
+                        let ct = e.ct.clone();
+                        e = Expr::new(EK::Seq(Box::new(st), Box::new(e)), 64, false);
+                        e.ct = ct;
+                    }
                     ins.push(e);
                 }
                 if *dir == "output" || *dir == "inout" {
@@ -2136,7 +2146,7 @@ impl Elab {
                     };
                     let d = match pfmt_str(&t) {
                         (d, true) => Some(d),
-                        (d, false) if slice && is_arr(&t) => Some(d),
+                        (d, false) if (slice || matches!(e.k, EK::CIdx(..))) && is_arr(&t) => Some(d),
                         _ => None,
                     };
                     if let Some(d) = d {
@@ -2239,9 +2249,46 @@ impl Elab {
             }
             "$size" | "$high" | "$low" | "$left" | "$right" | "$increment" | "$dimensions" | "$unpacked_dimensions" => {
                 let x = args_e.first().ok_or_else(|| ElabError { loc: l, msg: format!("{} needs an argument", name) })?;
-                if let Some((ce, _)) = self.cont_arg(sc, x)? {
-                    if args_e.len() > 1 {
-                        return err(l, format!("{} with a dimension argument on a dynamic array/queue", name));
+                if let Some((ce, ct)) = self.cont_arg(sc, x)? {
+                    // the dimensions below the container are those of its element
+                    // type when that is a fixed-size array (a `int q[$][2]`)
+                    let mut inner: Vec<(i64, i64)> = Vec::new();
+                    let mut nun = 0;
+                    if let Some(info) = ct.cont.as_ref().filter(|i| i.elem.cont.is_none() && i.elem.kind == VKind::Logic) {
+                        let mut t = info.elem.clone();
+                        while is_arr(&t) {
+                            inner.push(t.dims[0]);
+                            t = t.elem.clone().unwrap();
+                        }
+                        nun = inner.len();
+                        inner.extend(packed_dims_all(&t));
+                    }
+                    if name == "$dimensions" {
+                        return Ok(Expr::int32(1 + inner.len() as i64));
+                    }
+                    if name == "$unpacked_dimensions" {
+                        return Ok(Expr::int32(1 + nun as i64));
+                    }
+                    let dim = match args_e.get(1) {
+                        Some(d) => self.const_int(sc, d)?,
+                        None => 1,
+                    };
+                    if dim > 1 {
+                        let (lft, rgt) = match inner.get(dim as usize - 2) {
+                            Some(d) => *d,
+                            None => return err(l, format!("{}: no dimension {}", name, dim)),
+                        };
+                        return Ok(Expr::int32(match name {
+                            "$size" => dim_len((lft, rgt)),
+                            "$high" => lft.max(rgt),
+                            "$low" => lft.min(rgt),
+                            "$left" => lft,
+                            "$right" => rgt,
+                            _ => if lft >= rgt { 1 } else { -1 },
+                        }));
+                    }
+                    if dim != 1 {
+                        return err(l, format!("{}: no dimension {}", name, dim));
                     }
                     return self.cont_query(name, ce, l);
                 }
@@ -3562,6 +3609,13 @@ impl Elab {
                 }
             }
         }
+        if t.kind == VKind::Logic && is_arr(t) && matches!(rhs.k, AK::Id(_) | AK::Member(..) | AK::Index(..) | AK::Scoped(..) | AK::Range(..) | AK::IdxRange(..)) {
+            // a fixed-size unpacked array as the element of a container: the
+            // elements are stored packed, the first one leftmost
+            if let Some(x) = self.pack_region(sc, t, rhs)? {
+                return Ok(x);
+            }
+        }
         let r = self.expr(sc, rhs)?;
         if r.ct.is_some() {
             return err(rhs.loc, "a dynamic array, queue or associative array used as a value");
@@ -4000,7 +4054,7 @@ impl Elab {
                             stmts.push(if nb { Stmt::Nba(lv, r, None) } else { Stmt::Assign(lv, r) });
                         }
                     }
-                    _ => return err(rhs.loc, "unsupported whole-array assignment"),
+                    _ => return self.unpack_assign(sc, v, rhs, nb),
                 }
             }
             AK::Stream(left, slice, items) => {
@@ -4009,7 +4063,34 @@ impl Elab {
                 let s = self.stream_expr(sc, *left, slice, items, rhs.loc)?;
                 return self.fixed_from_bits(sc, v, s, nb, rhs.loc).map(Some);
             }
-            _ => return err(rhs.loc, "unsupported whole-array assignment"),
+            _ => return self.unpack_assign(sc, v, rhs, nb),
+        }
+        Ok(Some(Stmt::Block(None, stmts)))
+    }
+
+    /// `a = x` where `x` is a value holding the packed elements of an array
+    /// of the shape of `a` (an element of a container of arrays, a function
+    /// result): the elements of `x` are evaluated once and distributed
+    fn unpack_assign(&mut self, sc: &ScopeRef, v: VarId, rhs: &ast::Expr, nb: bool) -> R<Option<Stmt>> {
+        let var = self.d.vars[v as usize].clone();
+        let n = var.elems() as u32;
+        let t = self.var_ty[v as usize].clone();
+        if t.cont.is_some() || var.ct.is_some() || t.kind != VKind::Logic || t.cls.is_some() {
+            return err(rhs.loc, "unsupported whole-array assignment");
+        }
+        let r = self.expr(sc, rhs)?;
+        if r.ct.is_some() || r.w != n * var.w || r.real || r.st {
+            return err(rhs.loc, "unsupported whole-array assignment");
+        }
+        self.tmp_count += 1;
+        let tmp = self.make_var(sc, &format!("$atmp{}", self.tmp_count), &Rc::new(Ty::bits(r.w, false, false)), vec![], false, rhs.loc);
+        let mut stmts = vec![Stmt::Assign(LV::Var(tmp), r)];
+        for (k, ix) in all_indices(&var.udims).into_iter().enumerate() {
+            let (b, _) = self.var_expr(tmp);
+            let part = Expr::new(EK::Slice { base: Box::new(b), idx: None, mul: 0, c: ((n as usize - 1 - k) as i64) * var.w as i64 }, var.w, var.signed);
+            let lv = LV::Elem(v, ix.iter().map(|i| Expr::int32(*i)).collect());
+            self.proc_write(&lv, rhs.loc)?;
+            stmts.push(if nb { Stmt::Nba(lv, part, None) } else { Stmt::Assign(lv, part) });
         }
         Ok(Some(Stmt::Block(None, stmts)))
     }
