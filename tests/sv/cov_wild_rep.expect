@@ -1,0 +1,18 @@
+pw 75.00 pt 60.00 group 67.50
+pw 75.00 pt 60.00 group 75.00
+=== functional coverage report ===
+covergroup g: 75.00% (instance: top.c)
+  coverpoint pw: 75.00% (3/4 bins covered)
+    bin w[8]       1
+    bin w[9]       0  (uncovered)
+    bin w[12]      1
+    bin w[13]      1
+    uncovered bins: w[9]
+  coverpoint pt: 60.00% (3/5 bins covered)
+    bin t      1
+    bin g      1
+    bin n      1
+    bin u      0  (uncovered)
+    bin v      0  (uncovered)
+    uncovered bins: u v
+total coverage: 75.00%
