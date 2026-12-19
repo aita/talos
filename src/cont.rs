@@ -1112,7 +1112,9 @@ impl<'a, E: Env> Ev<'a, E> {
                 let val_of = |i: usize| if has_with { &wv[i] } else { &items[i].1 };
                 let mut seen: Vec<usize> = Vec::new();
                 for i in 0..items.len() {
-                    if !seen.iter().any(|j| cmp_vals(val_of(i), val_of(*j), w, s, kst, kreal) == Ordering::Equal) {
+                    // integral keys group by identity (`===`): x and z are distinct values
+                    let same = |a: &V, b: &V| if kreal || kst { cmp_vals(a, b, w, s, kst, kreal) == Ordering::Equal } else { val::ceq(w, a, b) };
+                    if !seen.iter().any(|j| same(val_of(i), val_of(*j))) {
                         seen.push(i);
                     }
                 }

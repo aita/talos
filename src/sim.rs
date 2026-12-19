@@ -4300,7 +4300,11 @@ impl Kernel {
                     mkstr(&String::from_utf8_lossy(&s.as_bytes()[i as usize..=j as usize]))
                 }
             }
-            "getc" => V::from_u64(w, s.as_bytes().get(num(0) as usize).copied().unwrap_or(0) as u64),
+            "getc" => {
+                // an x/z or out-of-range index reads 0
+                let i = rest.first().and_then(|(x, e)| eval::to_i64(x, e.w, e.s)).unwrap_or(-1);
+                V::from_u64(w, if i < 0 { 0 } else { s.as_bytes().get(i as usize).copied().unwrap_or(0) as u64 })
+            }
             "atoi" => {
                 let t = s.trim_start();
                 let neg = t.starts_with('-');
@@ -4318,7 +4322,9 @@ impl Kernel {
             }
             "putc" => {
                 let mut b = s.clone().into_bytes();
-                let (i, c) = (num(0), num(1));
+                // an x/z index writes nothing
+                let i = rest.first().and_then(|(x, e)| eval::to_i64(x, e.w, e.s)).unwrap_or(-1);
+                let c = num(1);
                 if i >= 0 && (i as usize) < b.len() && c != 0 {
                     b[i as usize] = c as u8;
                 }

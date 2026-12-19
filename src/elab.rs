@@ -254,9 +254,54 @@ pub(crate) struct Scope {
     path: String,
     gen_count: u32,
     imports: Vec<ScopeRef>,
+    /// position (item index) of the import that made each package import /
+    /// explicitly imported name visible: references in items before it do
+    /// not see it (IEEE 1800 26.3)
+    wild_pos: HashMap<usize, usize>,
+    exp_pos: HashMap<String, usize>,
     vars: Vec<VarId>,
     /// time unit and precision (powers of ten of a second)
     ts: (i32, i32),
+}
+
+thread_local! {
+    /// scopes whose items are being elaborated: (scope, index of the current
+    /// item); imports at or after that index are not yet visible there
+    static IMPORT_CUT: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
+}
+
+fn import_cut(sc: &Scope) -> Option<usize> {
+    if sc.wild_pos.is_empty() && sc.exp_pos.is_empty() {
+        return None;
+    }
+    IMPORT_CUT.with(|c| c.borrow().get(&(sc as *const Scope as usize)).copied())
+}
+
+/// the visible symbol `name` of scope `s` itself (its table and its imports)
+fn lookup_here(s: &Scope, name: &str, want: &dyn Fn(&Sym) -> bool) -> Option<Sym> {
+    let cut = import_cut(s);
+    if let Some(x) = s.tbl.get(name) {
+        let hidden = match (cut, s.exp_pos.get(name)) {
+            (Some(c), Some(p)) => *p >= c,
+            _ => false,
+        };
+        if !hidden && want(x) {
+            return Some(x.clone());
+        }
+    }
+    for imp in &s.imports {
+        if let (Some(c), Some(p)) = (cut, s.wild_pos.get(&(Rc::as_ptr(imp) as usize))) {
+            if *p >= c {
+                continue;
+            }
+        }
+        if let Some(x) = imp.borrow().tbl.get(name) {
+            if want(x) {
+                return Some(x.clone());
+            }
+        }
+    }
+    None
 }
 
 fn new_scope(parent: Option<&ScopeRef>, path: &str) -> ScopeRef {
@@ -266,6 +311,8 @@ fn new_scope(parent: Option<&ScopeRef>, path: &str) -> ScopeRef {
         path: path.to_string(),
         gen_count: 0,
         imports: Vec::new(),
+        wild_pos: HashMap::new(),
+        exp_pos: HashMap::new(),
         vars: Vec::new(),
         ts: parent.map(|p| p.borrow().ts).unwrap_or((0, 0)),
     }))
@@ -275,13 +322,8 @@ fn new_scope(parent: Option<&ScopeRef>, path: &str) -> ScopeRef {
 /// own name is bound to its return variable inside its body).
 fn lookup_func(sc: &ScopeRef, name: &str) -> Option<Sym> {
     let s = sc.borrow();
-    if let Some(x @ Sym::Func(_)) = s.tbl.get(name) {
-        return Some(x.clone());
-    }
-    for imp in &s.imports {
-        if let Some(x @ Sym::Func(_)) = imp.borrow().tbl.get(name) {
-            return Some(x.clone());
-        }
+    if let Some(x) = lookup_here(&s, name, &|x| matches!(x, Sym::Func(_))) {
+        return Some(x);
     }
     match &s.parent {
         Some(p) => lookup_func(p, name),
@@ -291,13 +333,8 @@ fn lookup_func(sc: &ScopeRef, name: &str) -> Option<Sym> {
 
 fn lookup(sc: &ScopeRef, name: &str) -> Option<Sym> {
     let s = sc.borrow();
-    if let Some(x) = s.tbl.get(name) {
-        return Some(x.clone());
-    }
-    for imp in &s.imports {
-        if let Some(x) = imp.borrow().tbl.get(name) {
-            return Some(x.clone());
-        }
+    if let Some(x) = lookup_here(&s, name, &|_| true) {
+        return Some(x);
     }
     match &s.parent {
         Some(p) => lookup(p, name),
@@ -346,6 +383,8 @@ impl<'a> Env for ConstEnv<'a> {
         }
     }
     fn put(&mut self, v: VarId, off: usize, x: V) {
+        // a two-state variable keeps no x/z bits
+        let x = if self.vars[v as usize].two_state && x.has_xz() { x.two_state() } else { x };
         self.mem.insert((v, off), x);
     }
     fn call_depth(&mut self) -> &mut u32 {
@@ -396,6 +435,8 @@ pub struct Elab {
     /// `disable` of a block not known yet: placeholder id, candidate paths
     pending_disables: Vec<(BlockId, Vec<String>, Loc)>,
     tmp_count: u32,
+    /// unpacked array variables driven as a whole by continuous assignments
+    cont_arrays: HashMap<VarId, Loc>,
     /// instance depth guard
     depth: u32,
     /// input ports of the module being elaborated that are connected to a
@@ -661,6 +702,7 @@ impl Elab {
             pending_disables: Vec::new(),
             tmp_count: 0,
             unbounded: Default::default(),
+            cont_arrays: HashMap::new(),
             depth: 0,
             port_alias: HashMap::new(),
             sva: elab_sva::SvaCtx::default(),
@@ -1402,6 +1444,10 @@ impl Elab {
                             // int'(-2.5) is the signed -3
                             let mut x = to_width(ta, t.w);
                             x.s = t.s;
+                            if t.two && t.kind == VKind::Logic {
+                                // NaN / infinity convert to 0 in a two-state type
+                                return Ok(Expr::new(EK::Sys("$__2state".into(), vec![x]), t.w, t.s));
+                            }
                             return Ok(x);
                         }
                         let ta = if ta.cls.is_some() || ta.st || t.kind == VKind::Str { self_det(ta) } else { to_width(ta, t.w) };
@@ -2524,7 +2570,7 @@ impl Elab {
                 }
                 let ie = self.index_expr(sc, i)?;
                 let (mul, c, ew, rt) = index_geom(&bt, l)?;
-                Ok((mk_slice(be, ie, mul, c, ew, rt.s), rt))
+                Ok((two_state_sel(bt.two, mk_slice(be, ie, mul, c, ew, rt.s)), rt))
             }
             AK::Range(b, m, ls) => {
                 let (be, bt) = self.select(sc, b)?;
@@ -2544,7 +2590,7 @@ impl Elab {
                 let ie = self.index_expr(sc, st)?;
                 let (mul, c, rt) = idxrange_geom(&bt, w, *plus, l)?;
                 let rw = rt.w;
-                Ok((mk_slice(be, ie, mul, c, rw, false), rt))
+                Ok((two_state_sel(bt.two, mk_slice(be, ie, mul, c, rw, false)), rt))
             }
             _ => {
                 let x = self.expr(sc, e)?;
@@ -2677,7 +2723,10 @@ impl Elab {
             self.d.func_scopes.push((fsc.borrow().path.clone(), id));
         }
         let saved_dollar = std::mem::take(&mut self.dollar);
+        // a subroutine body sees every import of its scopes
+        let saved_cut = IMPORT_CUT.with(|c| std::mem::take(&mut *c.borrow_mut()));
         let r = self.func_ir_inner(&def, &fscope, &fsc, id, mcls, mstatic);
+        IMPORT_CUT.with(|c| *c.borrow_mut() = saved_cut);
         self.dollar = saved_dollar;
         r?;
         Ok(id)
@@ -2953,6 +3002,69 @@ impl Elab {
         }
     }
 
+    /// copy of target `x` in which every index expression with side effects
+    /// is replaced by a temporary (declared in `bsc`) set by a statement in `pre`
+    fn hoist_indices(&mut self, sc: &ScopeRef, bsc: &ScopeRef, x: &ast::Expr, pre: &mut Vec<Stmt>) -> R<ast::Expr> {
+        fn impure(e: &ast::Expr) -> bool {
+            match &e.k {
+                AK::Call(..) | AK::MethodCall(..) | AK::SysCall(..) | AK::IncDec(..) | AK::AssignX(..) | AK::With(..) | AK::ClassNew(..) | AK::RandWith(..) => true,
+                AK::Index(a, b) | AK::Binop(_, a, b) | AK::ValRange(a, b) => impure(a) || impure(b),
+                AK::Range(a, b, c) | AK::IdxRange(a, b, c, _) | AK::Cond(a, b, c) => impure(a) || impure(b) || impure(c),
+                AK::Member(a, _) | AK::Unop(_, a) | AK::Cast(_, a) => impure(a),
+                AK::Concat(v) | AK::Inside(_, v) => v.iter().any(impure),
+                AK::Repl(a, v) => impure(a) || v.iter().any(impure),
+                _ => false,
+            }
+        }
+        fn dollar(e: &ast::Expr) -> bool {
+            match &e.k {
+                AK::Dollar => true,
+                AK::Binop(_, a, b) => dollar(a) || dollar(b),
+                AK::Unop(_, a) => dollar(a),
+                AK::Cond(a, b, c) => dollar(a) || dollar(b) || dollar(c),
+                _ => false,
+            }
+        }
+        let hoist = |el: &mut Self, i: &ast::Expr, pre: &mut Vec<Stmt>| -> R<ast::Expr> {
+            if !impure(i) || dollar(i) {
+                return Ok(i.clone());
+            }
+            let e = el.expr(sc, i)?;
+            if e.ct.is_some() || e.st {
+                return Ok(i.clone());
+            }
+            let e = if e.real { e } else { self_det(e) };
+            el.tmp_count += 1;
+            let name = format!("$idx{}", el.tmp_count);
+            let mut t = Ty::bits(e.w, e.s, false);
+            if e.real {
+                t.kind = VKind::Real;
+            }
+            let v = el.make_var(sc, &name, &Rc::new(t), vec![], false, i.loc);
+            bsc.borrow_mut().tbl.insert(name.clone(), Sym::Var(v));
+            pre.push(Stmt::Assign(LV::Var(v), e));
+            Ok(ast::mk(AK::Id(name), i.loc))
+        };
+        let k = match &x.k {
+            AK::Index(b, i) => {
+                let b = self.hoist_indices(sc, bsc, b, pre)?;
+                AK::Index(Box::new(b), Box::new(hoist(self, i, pre)?))
+            }
+            AK::Range(b, i, j) => {
+                let b = self.hoist_indices(sc, bsc, b, pre)?;
+                AK::Range(Box::new(b), Box::new(hoist(self, i, pre)?), Box::new(hoist(self, j, pre)?))
+            }
+            AK::IdxRange(b, i, w, up) => {
+                let b = self.hoist_indices(sc, bsc, b, pre)?;
+                AK::IdxRange(Box::new(b), Box::new(hoist(self, i, pre)?), w.clone(), *up)
+            }
+            AK::Member(b, n) => AK::Member(Box::new(self.hoist_indices(sc, bsc, b, pre)?), n.clone()),
+            AK::Concat(v) => AK::Concat(v.iter().map(|y| self.hoist_indices(sc, bsc, y, pre)).collect::<R<_>>()?),
+            _ => return Ok(x.clone()),
+        };
+        Ok(ast::mk(k, x.loc))
+    }
+
     fn lv_two_state(&self, lv: &LV) -> bool {
         match lv {
             LV::Var(v) | LV::Elem(v, _) => self.d.vars[*v as usize].two_state,
@@ -3062,9 +3174,14 @@ impl Elab {
 
     fn assign_rhs(&mut self, sc: &ScopeRef, lv: &LV, t: &Rc<Ty>, rhs: &ast::Expr) -> R<Expr> {
         let r = self.assign_rhs_ty(sc, t, rhs)?;
-        if self.lv_two_state(lv) && t.kind == VKind::Logic {
+        if (self.lv_two_state(lv) || t.two) && t.kind == VKind::Logic && t.cls.is_none() && t.cont.is_none() && !r.real {
             let (w, s) = (r.w, r.s);
             return Ok(Expr::new(EK::Sys("$__2state".into(), vec![r]), w, s));
+        }
+        if mixed_two_state(t) && r.w == t.w && side_effect_free(&r) {
+            // a packed struct with two-state and four-state members: x/z
+            // written to a two-state member reads back as 0
+            return Ok(two_state_members(t, &r, 0));
         }
         Ok(r)
     }
@@ -3074,19 +3191,49 @@ impl Elab {
         if let Some(si) = &t.strukt {
             let mut parts = Vec::new();
             let default = items.iter().find_map(|i| if let PatItem::Default(e) = i { Some(e) } else { None });
-            let positional: Vec<&ast::Expr> = items.iter().filter_map(|i| if let PatItem::Pos(e) = i { Some(e) } else { None }).collect();
+            let mut positional: Vec<ast::Expr> = items.iter().filter_map(|i| if let PatItem::Pos(e) = i { Some(e.clone()) } else { None }).collect();
+            // '{n{a, b}}: the items repeated n times
+            if let [ast::Expr { k: AK::Repl(cnt, inner), .. }] = positional.as_slice() {
+                let k = self.const_int(sc, cnt)?;
+                if k >= 0 && k as usize * inner.len() == si.fields.len() {
+                    positional = (0..k).flat_map(|_| inner.iter().cloned()).collect();
+                }
+            }
             if !positional.is_empty() && positional.len() != si.fields.len() {
                 return err(l, "assignment pattern has the wrong number of elements");
             }
+            // type keys `int: v` (a name key that is not a member may name a type)
+            let mut typed: Vec<(Rc<Ty>, &ast::Expr)> = Vec::new();
+            for it in items {
+                match it {
+                    PatItem::Keyed(ast::Expr { k: AK::Type(dt), .. }, e) => typed.push((self.resolve_type(sc, dt)?, e)),
+                    PatItem::Named(n, e) if !si.fields.iter().any(|f| f.0 == *n) => match lookup(sc, n) {
+                        Some(Sym::Type(tt)) => typed.push((tt, e)),
+                        _ => return err(l, format!("no field {}", n)),
+                    },
+                    _ => {}
+                }
+            }
             for (k, (name, _, ft)) in si.fields.iter().enumerate() {
-                let src = if !positional.is_empty() {
-                    Some(positional[k])
-                } else {
-                    items.iter().find_map(|i| if let PatItem::Named(n, e) = i { if n == name { Some(e) } else { None } } else { None }).or(default)
-                };
-                let e = match src {
-                    Some(e) => self.assign_rhs_ty(sc, ft, e)?,
-                    None => return err(l, format!("no value for field {}", name)),
+                if !positional.is_empty() {
+                    parts.push(self.assign_rhs_ty(sc, ft, &positional[k])?);
+                    continue;
+                }
+                let named = items.iter().find_map(|i| if let PatItem::Named(n, e) = i { if n == name { Some(e) } else { None } } else { None });
+                let tk = typed.iter().rev().find(|(tt, _)| same_simple_type(tt, ft)).map(|(_, e)| *e);
+                let e = match (named, tk, default) {
+                    (Some(e), _, _) | (None, Some(e), _) => self.assign_rhs_ty(sc, ft, e)?,
+                    (None, None, Some(d)) => {
+                        if packed_aggregate(ft) && !matches!(d.k, AK::Pattern(_)) {
+                            // a default applies to the members of a nested struct
+                            let mut sub: Vec<PatItem> = items.iter().filter(|i| matches!(i, PatItem::Keyed(ast::Expr { k: AK::Type(_), .. }, _))).cloned().collect();
+                            sub.push(PatItem::Default(d.clone()));
+                            self.pattern(sc, ft, &sub, l)?
+                        } else {
+                            self.assign_rhs_ty(sc, ft, d)?
+                        }
+                    }
+                    (None, None, None) => return err(l, format!("no value for field {}", name)),
                 };
                 parts.push(e);
             }
@@ -3100,13 +3247,15 @@ impl Elab {
             let positional: Vec<&ast::Expr> = items.iter().filter_map(|i| if let PatItem::Pos(e) = i { Some(e) } else { None }).collect();
             let mut parts = Vec::new();
             if !positional.is_empty() {
-                // replication '{n{x}}
+                // replication '{n{a, b}}
                 if positional.len() == 1 {
                     if let AK::Repl(cnt, inner) = &positional[0].k {
-                        let k = self.const_int(sc, cnt)? as usize;
-                        if k == n && inner.len() == 1 {
-                            for _ in 0..n {
-                                parts.push(self.assign_rhs_ty(sc, &et, &inner[0])?);
+                        let k = self.const_int(sc, cnt)?;
+                        if k >= 0 && k as usize * inner.len() == n {
+                            for _ in 0..k {
+                                for x in inner {
+                                    parts.push(self.assign_rhs_ty(sc, &et, x)?);
+                                }
                             }
                             return Ok(Expr::new(EK::Concat(parts), t.w, false));
                         }
@@ -3129,10 +3278,14 @@ impl Elab {
                 }
                 for k in 0..n as i64 {
                     let ix = lft + step * k;
-                    let src = keyed.iter().find(|(x, _)| *x == ix).map(|(_, e)| *e).or(default);
-                    match src {
+                    match keyed.iter().find(|(x, _)| *x == ix).map(|(_, e)| *e) {
                         Some(e) => parts.push(self.assign_rhs_ty(sc, &et, e)?),
-                        None => return err(l, "incomplete assignment pattern"),
+                        None => match default {
+                            // a default applies to the elements of a nested aggregate
+                            Some(d) if packed_aggregate(&et) && !matches!(d.k, AK::Pattern(_)) => parts.push(self.pattern(sc, &et, &[PatItem::Default(d.clone())], l)?),
+                            Some(d) => parts.push(self.assign_rhs_ty(sc, &et, d)?),
+                            None => return err(l, "incomplete assignment pattern"),
+                        },
                     }
                 }
             }
@@ -3143,6 +3296,231 @@ impl Elab {
             Some(PatItem::Default(e)) | Some(PatItem::Pos(e)) if items.len() == 1 => self.assign_rhs_ty(sc, t, e),
             _ => err(l, "unsupported assignment pattern"),
         }
+    }
+
+    /// the element values (row-major, left index first) of an unpacked
+    /// array with dimensions `dims` and element type `et` given by an
+    /// assignment pattern or unpacked array concatenation `e`
+    fn uarray_elems(&mut self, sc: &ScopeRef, dims: &[(i64, i64)], et: &Rc<Ty>, e: &ast::Expr, out: &mut Vec<Expr>) -> R<()> {
+        let Some(&(lft, rgt)) = dims.first() else {
+            let x = self.assign_rhs_ty(sc, et, e)?;
+            out.push(x);
+            return Ok(());
+        };
+        let rest = &dims[1..];
+        let n = dim_len((lft, rgt)) as usize;
+        let step: i64 = if lft >= rgt { -1 } else { 1 };
+        // a whole array, sub-array or slice of the same shape
+        if let Some(rg) = self.array_region(sc, e)? {
+            let shape = dims.iter().map(|x| dim_len(*x)).collect::<Vec<_>>();
+            if rg.shape() != shape {
+                return err(e.loc, "unpacked array of a different shape");
+            }
+            let sv = rg.v;
+            for ix in rg.elems {
+                let (mut x, _) = self.var_expr(sv);
+                x.k = EK::Elem(sv, ix);
+                let x = if et.kind == VKind::Real { to_real(x) } else if et.kind == VKind::Logic && et.cls.is_none() && et.cont.is_none() { to_width(x, et.w) } else { x };
+                out.push(x);
+            }
+            return Ok(());
+        }
+        let items: Vec<PatItem> = match &e.k {
+            AK::Pattern(items) => items.clone(),
+            AK::Concat(xs) => xs.iter().cloned().map(PatItem::Pos).collect(),
+            AK::Repl(..) => vec![PatItem::Pos(e.clone())],
+            _ => return err(e.loc, "an unpacked array needs an assignment pattern or an array of the same shape"),
+        };
+        let positional: Vec<&ast::Expr> = items.iter().filter_map(|i| if let PatItem::Pos(x) = i { Some(x) } else { None }).collect();
+        if !positional.is_empty() {
+            if positional.len() != items.len() {
+                return err(e.loc, "an assignment pattern mixes positional and keyed items");
+            }
+            // '{n{a, b}}: the items repeated n times
+            let list: Vec<ast::Expr> = match positional.as_slice() {
+                [x] if matches!(x.k, AK::Repl(..)) => {
+                    let AK::Repl(cnt, inner) = &x.k else { unreachable!() };
+                    if !pure(&self.expr(sc, cnt)?) {
+                        return err(cnt.loc, "the replication count of an assignment pattern must be a constant");
+                    }
+                    let k = self.const_int(sc, cnt)?;
+                    if k < 0 || k as usize * inner.len() > n.max(1) * 4 + 16 && k as usize * inner.len() != n {
+                        return err(e.loc, format!("array pattern has {} elements, array has {}", k.max(0) as u128 * inner.len() as u128, n));
+                    }
+                    (0..k).flat_map(|_| inner.iter().cloned()).collect()
+                }
+                _ => positional.into_iter().cloned().collect(),
+            };
+            // unpacked array concatenation: an array item supplies its elements
+            let mut flat: Vec<ast::Expr> = Vec::new();
+            let mut spliced = Vec::new();
+            for x in &list {
+                if matches!(e.k, AK::Concat(_)) {
+                    if let Some(sv) = self.whole_array(sc, x)? {
+                        let sd = self.d.vars[sv as usize].udims.clone();
+                        if sd.len() == rest.len() + 1 {
+                            for k in 0..dim_len(sd[0]) {
+                                spliced.push((flat.len(), sv, sd[0].0 + if sd[0].0 <= sd[0].1 { k } else { -k }));
+                                flat.push(x.clone());
+                            }
+                            continue;
+                        }
+                    }
+                }
+                flat.push(x.clone());
+            }
+            if flat.len() != n {
+                return err(e.loc, format!("array pattern has {} elements, array has {}", flat.len(), n));
+            }
+            for (k, x) in flat.iter().enumerate() {
+                if let Some((_, sv, i)) = spliced.iter().find(|(p, _, _)| *p == k) {
+                    let idx = ast::mk(AK::Index(Box::new(x.clone()), Box::new(ast::mk(AK::Num(crate::parser::parse_number(x.loc, &i.abs().to_string()).unwrap()), x.loc))), x.loc);
+                    let idx = if *i < 0 { ast::mk(AK::Index(Box::new(x.clone()), Box::new(ast::mk(AK::Unop("-", Box::new(ast::mk(AK::Num(crate::parser::parse_number(x.loc, &i.abs().to_string()).unwrap()), x.loc))), x.loc))), x.loc) } else { idx };
+                    let _ = sv;
+                    self.uarray_elems(sc, rest, et, &idx, out)?;
+                } else {
+                    self.uarray_elems(sc, rest, et, x, out)?;
+                }
+            }
+            return Ok(());
+        }
+        // keyed items: index keys, type keys, default
+        let mut keyed = Vec::new();
+        let mut typed = Vec::new();
+        let mut default = None;
+        for it in &items {
+            match it {
+                PatItem::Keyed(k, x) => match &k.k {
+                    AK::Type(dt) => typed.push((self.resolve_type(sc, dt)?, x.clone())),
+                    _ => keyed.push((self.const_int(sc, k)?, x.clone())),
+                },
+                PatItem::Named(nm, x) => match lookup(sc, nm) {
+                    Some(Sym::Type(t)) => typed.push((t, x.clone())),
+                    _ => keyed.push((self.const_int(sc, &ast::mk(AK::Id(nm.clone()), e.loc))?, x.clone())),
+                },
+                PatItem::Default(x) => default = Some(x.clone()),
+                PatItem::Pos(_) => {}
+            }
+        }
+        for (ix, _) in &keyed {
+            let (lo, hi) = (lft.min(rgt), lft.max(rgt));
+            if *ix < lo || *ix > hi {
+                return err(e.loc, format!("assignment pattern index {} is outside the array range", ix));
+            }
+        }
+        for k in 0..n as i64 {
+            let ix = lft + step * k;
+            if let Some((_, x)) = keyed.iter().rev().find(|(i, _)| *i == ix) {
+                self.uarray_elems(sc, rest, et, x, out)?;
+                continue;
+            }
+            let tk = if rest.is_empty() { typed.iter().rev().find(|(t, _)| same_simple_type(t, et)).map(|(_, x)| x.clone()) } else { None };
+            match tk.or_else(|| default.clone()) {
+                Some(x) => self.uarray_fill(sc, rest, et, &x, &typed, out)?,
+                None => return err(e.loc, "incomplete assignment pattern"),
+            }
+        }
+        Ok(())
+    }
+
+    /// a `default:` value of an array pattern applied to a sub-array
+    fn uarray_fill(&mut self, sc: &ScopeRef, dims: &[(i64, i64)], et: &Rc<Ty>, x: &ast::Expr, typed: &[(Rc<Ty>, ast::Expr)], out: &mut Vec<Expr>) -> R<()> {
+        if dims.is_empty() {
+            let v = match typed.iter().rev().find(|(t, _)| same_simple_type(t, et)) {
+                Some((_, tx)) => self.assign_rhs_ty(sc, et, tx)?,
+                None => self.assign_rhs_ty(sc, et, x)?,
+            };
+            out.push(v);
+            return Ok(());
+        }
+        if matches!(x.k, AK::Pattern(_)) {
+            return self.uarray_elems(sc, dims, et, x, out);
+        }
+        for _ in 0..dim_len(dims[0]) {
+            self.uarray_fill(sc, &dims[1..], et, x, typed, out)?;
+        }
+        Ok(())
+    }
+
+    /// a variable array driven by a continuous assignment must not also be
+    /// written procedurally (IEEE 1800 6.5)
+    fn check_cont_arrays(&self) -> R<()> {
+        if self.cont_arrays.is_empty() {
+            return Ok(());
+        }
+        for p in &self.d.procs {
+            if p.kind == PK::Assign {
+                continue;
+            }
+            let mut w = Vec::new();
+            crate::ir::stmt_writes(&p.body, &mut w, &self.d);
+            for s in w {
+                if let Some(l) = self.cont_arrays.get(&s.var) {
+                    return err(*l, format!("variable {} is driven by a continuous assignment and also written procedurally", self.d.vars[s.var as usize].name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `assign a = ...` to a whole unpacked array: one continuous
+    /// assignment per element
+    fn array_cont_assign(&mut self, sc: &ScopeRef, v: VarId, rhs: &ast::Expr, l: Loc, drive: &ast::Drive) -> R<()> {
+        let var = self.d.vars[v as usize].clone();
+        if !var.is_net {
+            self.cont_arrays.insert(v, l);
+        }
+        if var.elems() > 65536 {
+            return err(l, "array too large for whole-array assignment");
+        }
+        let t = self.var_ty[v as usize].clone();
+        let mut vals = Vec::new();
+        self.uarray_elems(sc, &var.udims, &t, rhs, &mut vals)?;
+        for (ix, r) in all_indices(&var.udims).into_iter().zip(vals) {
+            let lv = LV::Elem(v, ix.iter().map(|i| Expr::int32(*i)).collect());
+            let r = if self.lv_two_state(&lv) && t.kind == VKind::Logic && !r.real { Expr::new(EK::Sys("$__2state".into(), vec![r.clone()]), r.w, r.s) } else { r };
+            self.cont_assign_drive(sc, lv, r, l, drive)?;
+        }
+        Ok(())
+    }
+
+    /// assignments of values to elements (index lists) of array `v`; all
+    /// values are read before any element is written
+    fn elem_writes(&mut self, sc: &ScopeRef, v: VarId, lvs: Vec<Vec<Expr>>, vals: Vec<Expr>, nb: bool, l: Loc) -> Vec<Stmt> {
+        let simple = vals.iter().all(|x| pure(x) || side_effect_free(x) && !reads_var(x, v));
+        let mut stmts = Vec::new();
+        let mut writes = Vec::new();
+        for (ix, r) in lvs.into_iter().zip(vals) {
+            let lv = LV::Elem(v, ix);
+            let r = if self.lv_two_state(&lv) && !r.real && !r.st && r.ct.is_none() && r.cls.is_none() && !pure(&r) { Expr::new(EK::Sys("$__2state".into(), vec![r.clone()]), r.w, r.s) } else { r };
+            if simple || nb || r.ct.is_some() || r.cls.is_some() {
+                stmts.push(if nb { Stmt::Nba(lv, r, None) } else { Stmt::Assign(lv, r) });
+            } else {
+                self.tmp_count += 1;
+                let mut tt = Ty::bits(r.w, r.s, false);
+                if r.real {
+                    tt.kind = VKind::Real;
+                } else if r.st {
+                    tt.kind = VKind::Str;
+                }
+                let tmp = self.make_var(sc, &format!("$elem{}", self.tmp_count), &Rc::new(tt), vec![], false, l);
+                let (mut te, _) = self.var_expr(tmp);
+                te.st = r.st;
+                stmts.push(Stmt::Assign(LV::Var(tmp), r));
+                writes.push(Stmt::Assign(lv, te));
+            }
+        }
+        stmts.extend(writes);
+        stmts
+    }
+
+    /// assignment to a sub-array or slice of a fixed-size unpacked array
+    fn region_assign(&mut self, sc: &ScopeRef, rg: elab_cont::Region, rhs: &ast::Expr, nb: bool) -> R<Stmt> {
+        let t = self.var_ty[rg.v as usize].clone();
+        let mut vals = Vec::new();
+        self.uarray_elems(sc, &rg.dims, &t, rhs, &mut vals)?;
+        let stmts = self.elem_writes(sc, rg.v, rg.elems, vals, nb, rhs.loc);
+        Ok(Stmt::Block(None, stmts))
     }
 
     /// assignment of an unpacked array pattern or array copy: expanded per element
@@ -3175,20 +3553,11 @@ impl Elab {
             }
         }
         match &rhs.k {
-            AK::Pattern(items) => {
-                // count before expanding: a huge replication must not be materialized
-                let len = flat_pattern_len(items);
-                if len != 0 && len != n as u64 {
-                    return err(rhs.loc, format!("array pattern has {} elements, array has {}", len, n));
-                }
-                let flat = flatten_pattern(items);
-                let default = items.iter().find_map(|i| if let PatItem::Default(e) = i { Some(e.clone()) } else { None });
-                for (k, ix) in idxs.iter().enumerate() {
-                    let src = if !flat.is_empty() { flat[k].clone() } else { default.clone().ok_or_else(|| ElabError { loc: rhs.loc, msg: "bad array pattern".into() })? };
-                    let r = self.assign_rhs_ty(sc, &t, &src)?;
-                    let lv = LV::Elem(v, ix.iter().map(|i| Expr::int32(*i)).collect());
-                    stmts.push(if nb { Stmt::Nba(lv, r, None) } else { Stmt::Assign(lv, r) });
-                }
+            AK::Pattern(_) | AK::Concat(_) | AK::Repl(..) => {
+                let mut vals = Vec::new();
+                self.uarray_elems(sc, &var.udims, &t, rhs, &mut vals)?;
+                let lvs = idxs.iter().map(|ix| ix.iter().map(|i| Expr::int32(*i)).collect()).collect();
+                stmts = self.elem_writes(sc, v, lvs, vals, nb, rhs.loc);
             }
             AK::Id(_) | AK::Member(..) | AK::Scoped(..) => {
                 let src = match &rhs.k {
@@ -3374,6 +3743,47 @@ impl Elab {
                     let s = self.stream_assign(sc, *left, slice, items, rhs, *nb, l)?;
                     return Ok(Stmt::Line(l, Box::new(s)));
                 }
+                if let (AK::Concat(parts), None) = (&lhs.k, delay) {
+                    // a concatenation with characters of strings: assign the
+                    // value to a temporary, then each part from its bits
+                    let mut has_char = false;
+                    for p in parts {
+                        if let AK::Index(b, _) = &p.k {
+                            if self.array_base(sc, b)?.is_none() {
+                                let (_, bt) = self.select_or_expr(sc, b)?;
+                                has_char |= bt.kind == VKind::Str && bt.dims.is_empty() && !*nb;
+                            }
+                        }
+                        if !has_char && matches!(p.k, AK::Member(..) | AK::Range(..) | AK::IdxRange(..) | AK::Index(..)) {
+                            // a two-state member or select of a four-state variable
+                            if let Ok((plv, pt)) = self.lval(sc, p) {
+                                has_char |= (pt.two || mixed_two_state(&pt)) && pt.kind == VKind::Logic && !self.lv_two_state(&plv) && !matches!(plv, LV::CElem(..) | LV::Prop(..));
+                            }
+                        }
+                    }
+                    if has_char {
+                        let mut ws = Vec::new();
+                        for p in parts {
+                            ws.push(self_det(self.expr(sc, p)?).w);
+                        }
+                        let total: u32 = ws.iter().sum();
+                        let r = to_width(self.expr(sc, rhs)?, total);
+                        self.tmp_count += 1;
+                        let name = format!("$cat{}", self.tmp_count);
+                        let tv = self.make_var(sc, &name, &Rc::new(Ty::bits(total, false, false)), vec![], false, l);
+                        let bsc = new_scope(Some(sc), &sc.borrow().path.clone());
+                        bsc.borrow_mut().tbl.insert(name.clone(), Sym::Var(tv));
+                        let num = |n: u32| ast::mk(AK::Num(crate::parser::parse_number(l, &n.to_string()).unwrap()), l);
+                        let mut out = vec![Stmt::Assign(LV::Var(tv), r)];
+                        let mut hi = total;
+                        for (p, w) in parts.iter().zip(ws) {
+                            let sel = ast::mk(AK::Range(Box::new(ast::mk(AK::Id(name.clone()), l)), Box::new(num(hi - 1)), Box::new(num(hi - w))), l);
+                            hi -= w;
+                            out.push(self.stmt(&bsc, &ast::Stmt { s: SK::Assign(p.clone(), sel, *nb, None), loc: l })?);
+                        }
+                        return Ok(Stmt::Line(l, Box::new(Stmt::Block(None, out))));
+                    }
+                }
                 if let (AK::Index(b, i), false, None) = (&lhs.k, *nb, delay) {
                     // `s[i] = c` on a string is `s.putc(i, c)`
                     if self.array_base(sc, b)?.is_none() {
@@ -3397,6 +3807,12 @@ impl Elab {
                         if let Some(s) = self.array_assign(sc, v, rhs, *nb)? {
                             return Ok(Stmt::Line(l, Box::new(s)));
                         }
+                    }
+                } else if matches!(lhs.k, AK::Index(..) | AK::Range(..) | AK::IdxRange(..)) && delay.is_none() {
+                    // a sub-array or slice of a fixed-size unpacked array
+                    if let Some(rg) = self.array_region(sc, lhs)? {
+                        let s = self.region_assign(sc, rg, rhs, *nb)?;
+                        return Ok(Stmt::Line(l, Box::new(s)));
                     }
                 }
                 let (lv, t) = self.lval(sc, lhs)?;
@@ -3439,8 +3855,21 @@ impl Elab {
             }
             SK::IncDec(lhs, op) => {
                 let one = ast::mk(AK::Num(crate::parser::parse_number(l, "1").unwrap()), l);
-                let rhs = ast::mk(AK::Binop(if *op == "++" { "+" } else { "-" }, Box::new(lhs.clone()), Box::new(one)), l);
-                return self.stmt(sc, &ast::Stmt { s: SK::Assign(lhs.clone(), rhs, false, None), loc: l });
+                return self.stmt(sc, &ast::Stmt { s: SK::OpAssign(lhs.clone(), if *op == "++" { "+" } else { "-" }, one), loc: l });
+            }
+            SK::OpAssign(lhs, op, rhs) => {
+                // the target is evaluated once (IEEE 1800 11.4.1): index
+                // expressions with side effects are computed first
+                let bsc = new_scope(Some(sc), &sc.borrow().path.clone());
+                let mut pre = Vec::new();
+                let lhs = self.hoist_indices(sc, &bsc, lhs, &mut pre)?;
+                let rhs = ast::mk(AK::Binop(op, Box::new(lhs.clone()), Box::new(rhs.clone())), l);
+                let s = self.stmt(&bsc, &ast::Stmt { s: SK::Assign(lhs, rhs, false, None), loc: l })?;
+                if pre.is_empty() {
+                    return Ok(s);
+                }
+                pre.push(s);
+                Stmt::Block(None, pre)
             }
             SK::If(c, t, e) => {
                 let c = self.expr(sc, c)?;
@@ -3588,7 +4017,13 @@ impl Elab {
                 // a void function or a task
                 let fe = match self.func_sym(sc, f) {
                     Ok(fe) => fe,
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        // `obj.m;`: a built-in method called without parentheses
+                        if let (AK::Member(b, m), true) = (&f.k, args.is_empty()) {
+                            return self.stmt(sc, &ast::Stmt { s: SK::MethodCall((**b).clone(), m.clone(), vec![]), loc: l });
+                        }
+                        return Err(e);
+                    }
                 };
                 if fe.borrow().cls.is_some() {
                     let s = match self.method_by_name_inv(sc, &fe, f, args, true, l)? {
@@ -4138,6 +4573,8 @@ impl Elab {
             to_width(v, t.w)
         };
         let x = self.ceval(&e, p.loc)?;
+        // a parameter of a two-state type holds no x/z bits
+        let x = if t.two && t.kind == VKind::Logic && x.has_xz() { x.two_state() } else { x };
         Ok(Sym::Const(x, t))
     }
 
@@ -4203,10 +4640,11 @@ impl Elab {
             let k = l.len() as u32;
             self.vif_of_path.insert(sc.borrow().path.clone(), (Rc::from(m.name.as_str()), k));
         }
-        // header imports
-        for it in &m.items {
+        // header imports (the leading imports; later ones take effect in
+        // source order, IEEE 1800 26.3)
+        for it in m.items.iter().take_while(|it| matches!(it, Item::Import(..))) {
             if let Item::Import(p, n) = it {
-                self.import(sc, p, n.as_deref(), m.loc)?;
+                self.import(sc, p, n.as_deref(), m.loc, None)?;
             }
         }
         let all_params: Vec<&ast::Param> = m.params.iter().chain(m.items.iter().filter_map(|i| if let Item::Param(p) = i { Some(p) } else { None })).collect();
@@ -4393,7 +4831,9 @@ impl Elab {
         self.declare(sc, &p.name, Sym::Var(v), p.loc)
     }
 
-    fn import(&mut self, sc: &ScopeRef, p: &str, n: Option<&str>, loc: Loc) -> R<()> {
+    /// `import p::*` / `import p::n` made by item `pos` of scope `sc`
+    /// (None: visible to every item of the scope)
+    fn import(&mut self, sc: &ScopeRef, p: &str, n: Option<&str>, loc: Loc, pos: Option<usize>) -> R<()> {
         let ps = match self.packages.get(p) {
             Some(ps) => ps.clone(),
             None => return err(loc, format!("unknown package {}", p)),
@@ -4402,14 +4842,31 @@ impl Elab {
             None => {
                 let already = sc.borrow().imports.iter().any(|x| Rc::ptr_eq(x, &ps));
                 if !already {
-                    sc.borrow_mut().imports.push(ps);
+                    // a package import is searched before the outer scopes,
+                    // including $unit (kept in the import list)
+                    let mut s = sc.borrow_mut();
+                    let at = match &self.unit {
+                        Some(u) => s.imports.iter().position(|x| Rc::ptr_eq(x, u)).unwrap_or(s.imports.len()),
+                        None => s.imports.len(),
+                    };
+                    s.imports.insert(at, ps.clone());
+                    if let Some(pos) = pos {
+                        s.wild_pos.insert(Rc::as_ptr(&ps) as usize, pos);
+                    }
                 }
             }
             Some(n) => {
                 let sym = ps.borrow().tbl.get(n).cloned();
                 match sym {
                     Some(s) => {
-                        sc.borrow_mut().tbl.insert(n.to_string(), s);
+                        let mut sb = sc.borrow_mut();
+                        if let Some(pos) = pos {
+                            let explicit_before = sb.exp_pos.contains_key(n);
+                            if !sb.tbl.contains_key(n) || explicit_before {
+                                sb.exp_pos.entry(n.to_string()).or_insert(pos);
+                            }
+                        }
+                        sb.tbl.insert(n.to_string(), s);
                     }
                     None => return err(loc, format!("{}::{} not found", p, n)),
                 }
@@ -4422,7 +4879,7 @@ impl Elab {
         self.declare_classes(sc, items)?;
         elab_class::check_rand_decls(items)?;
         // phase A: declarations
-        for it in items {
+        for (pos, it) in items.iter().enumerate() {
             match it {
                 Item::Param(p) if !p.udims.is_empty() && !p.is_type => {
                     // a constant array: an initialized, read-only array variable
@@ -4439,7 +4896,7 @@ impl Elab {
                         self.declare(sc, &p.name, s, p.loc)?;
                     }
                 }
-                Item::Import(p, n) => self.import(sc, p, n.as_deref(), Loc::default())?,
+                Item::Import(p, n) => self.import(sc, p, n.as_deref(), Loc::default(), Some(pos))?,
                 Item::Typedef(n, dt, ud) => self.typedef(sc, n, dt, ud)?,
                 Item::Port(p) => {
                     if !sc.borrow().tbl.contains_key(&p.name) {
@@ -4471,7 +4928,9 @@ impl Elab {
                     let v = self.declare_local(sc, &d)?;
                     self.note_net_kind(v, &d.dt);
                     if let Some(e) = &d.init {
-                        if d.kind == DKind::Net {
+                        if d.kind == DKind::Net && self.d.vars[v as usize].is_array() {
+                            self.array_cont_assign(sc, v, e, d.loc, &d.drive)?;
+                        } else if d.kind == DKind::Net {
                             let t = self.var_ty[v as usize].clone();
                             let r = self.assign_rhs(sc, &LV::Var(v), &t, e)?;
                             self.cont_assign_drive(sc, LV::Var(v), r, d.loc, &d.drive)?;
@@ -4491,7 +4950,15 @@ impl Elab {
                                 }
                             }
                             if ok {
-                                self.d.vars[v as usize].arr_init = Some(vals);
+                                // stored by element offset
+                                let var = &self.d.vars[v as usize];
+                                let mut by_off = vec![var.init.clone(); vals.len()];
+                                for (k, x) in vals.into_iter().enumerate() {
+                                    if let Some(slot) = by_off.get_mut(crate::eval::decl_off(var, k)) {
+                                        *slot = x;
+                                    }
+                                }
+                                self.d.vars[v as usize].arr_init = Some(by_off);
                             } else {
                                 let name = format!("{}.init", hname(sc, &d.name));
                                 self.d.static_init.push(self.d.procs.len() as u32);
@@ -4547,7 +5014,29 @@ impl Elab {
             }
         }
         // phase B: hierarchy (instances and generate)
-        for it in items {
+        let skey = sc.as_ptr() as usize;
+        let ordered = !sc.borrow().wild_pos.is_empty() || !sc.borrow().exp_pos.is_empty();
+        let set_cut = |pos: Option<usize>| {
+            if ordered {
+                IMPORT_CUT.with(|c| match pos {
+                    Some(p) => {
+                        c.borrow_mut().insert(skey, p);
+                    }
+                    None => {
+                        c.borrow_mut().remove(&skey);
+                    }
+                });
+            }
+        };
+        let r = self.elab_items_bc(sc, items, &set_cut);
+        set_cut(None);
+        r
+    }
+
+    /// phases B and C of `elab_items`
+    fn elab_items_bc(&mut self, sc: &ScopeRef, items: &[Item], set_cut: &dyn Fn(Option<usize>)) -> R<()> {
+        for (pos, it) in items.iter().enumerate() {
+            set_cut(Some(pos));
             match it {
                 Item::Inst(i) => self.instance(sc, i)?,
                 Item::GenFor(g) => self.gen_for(sc, g)?,
@@ -4603,9 +5092,18 @@ impl Elab {
             }
         }
         // phase C: behaviour
-        for it in items {
+        for (pos, it) in items.iter().enumerate() {
+            set_cut(Some(pos));
             match it {
                 Item::ContAssign(lhs, rhs, l, drive) => {
+                    if let AK::Id(n) = &lhs.k {
+                        if let Some(Sym::Var(v)) = lookup(sc, n) {
+                            if self.d.vars[v as usize].is_array() {
+                                self.array_cont_assign(sc, v, rhs, *l, drive)?;
+                                continue;
+                            }
+                        }
+                    }
                     let (lv, t) = self.lval_implicit(sc, lhs, *l)?;
                     let r = self.assign_rhs(sc, &lv, &t, rhs)?;
                     self.cont_assign_drive(sc, lv, r, *l, drive)?;
@@ -4636,6 +5134,7 @@ impl Elab {
                 _ => {}
             }
         }
+        set_cut(None);
         // DPI exports: once the scope is complete
         for it in items {
             if let Item::DpiExport { c_name, name, is_task, loc } = it {
@@ -5063,7 +5562,7 @@ impl Elab {
         }
         if let Some(u) = self.unit.clone() {
             for (p, n) in unit_imports {
-                self.import(&u, &p, n.as_deref(), Loc::default())?;
+                self.import(&u, &p, n.as_deref(), Loc::default(), None)?;
             }
         }
         let mut instantiated = std::collections::HashSet::new();
@@ -5149,6 +5648,7 @@ impl Elab {
             return err(l, format!("defparam {}: a local parameter cannot be overridden", k));
         }
         self.check_drivers()?;
+        self.check_cont_arrays()?;
         self.resolve_nets();
         self.dpi_finalize()?;
         self.finalize_classes()?;
@@ -6346,6 +6846,89 @@ fn idxrange_geom(t: &Rc<Ty>, w: i64, plus: bool, l: Loc) -> R<(i64, i64, Rc<Ty>)
     Ok((mul, c, rt))
 }
 
+/// a packed struct or a packed array of more than one dimension or of
+/// structs: an assignment pattern `default:` applies to its elements
+fn packed_aggregate(t: &Ty) -> bool {
+    t.strukt.is_some() || (!t.dims.is_empty() && (t.dims.len() > 1 || t.elem.as_ref().map(|e| e.strukt.is_some()).unwrap_or(false)))
+}
+
+/// type `a` matches type `b` for a type key of an assignment pattern
+fn same_simple_type(a: &Ty, b: &Ty) -> bool {
+    a.kind == b.kind && a.w == b.w && a.s == b.s && a.two == b.two && a.strukt.is_none() == b.strukt.is_none() && a.cls == b.cls && a.cont.is_none() && b.cont.is_none()
+}
+
+/// expression `e` reads variable `v`
+fn reads_var(e: &Expr, v: VarId) -> bool {
+    match &e.k {
+        EK::Var(x) => *x == v,
+        EK::Elem(x, idx) => *x == v || idx.iter().any(|i| reads_var(i, v)),
+        EK::Slice { base, idx, .. } => reads_var(base, v) || idx.as_ref().map(|i| reads_var(i, v)).unwrap_or(false),
+        EK::Un(_, a) | EK::Ext(a) | EK::Repl(_, a) | EK::ToReal(a) | EK::FromReal(a) => reads_var(a, v),
+        EK::Bin(_, a, b) => reads_var(a, v) || reads_var(b, v),
+        EK::Cond(a, b, c) => reads_var(a, v) || reads_var(b, v) || reads_var(c, v),
+        EK::Concat(l) | EK::Sys(_, l) => l.iter().any(|x| reads_var(x, v)),
+        _ => true,
+    }
+}
+
+/// a packed struct with both two-state and four-state members
+fn mixed_two_state(t: &Ty) -> bool {
+    match &t.strukt {
+        Some(si) if !t.two && t.kind == VKind::Logic => {
+            si.fields.iter().map(|f| f.2.w).sum::<u32>() == t.w && si.fields.iter().any(|f| f.2.two || mixed_two_state(&f.2))
+        }
+        _ => false,
+    }
+}
+
+/// `r` (a value of packed struct type `t` at bit offset `off`) with the
+/// bits of its two-state members converted to two-state
+fn two_state_members(t: &Ty, r: &Expr, off: i64) -> Expr {
+    let si = t.strukt.as_ref().unwrap();
+    let mut fs: Vec<&(String, i64, Rc<Ty>)> = si.fields.iter().collect();
+    fs.sort_by_key(|f| std::cmp::Reverse(f.1));
+    let parts = fs
+        .into_iter()
+        .map(|(_, fo, ft)| {
+            if mixed_two_state(ft) {
+                return two_state_members(ft, r, off + fo);
+            }
+            let x = Expr::new(EK::Slice { base: Box::new(r.clone()), idx: None, mul: 0, c: off + fo }, ft.w, false);
+            if ft.two {
+                Expr::new(EK::Sys("$__2state".into(), vec![x]), ft.w, false)
+            } else {
+                x
+            }
+        })
+        .collect();
+    Expr::new(EK::Concat(parts), t.w, r.s)
+}
+
+/// evaluating `e` has no side effects (it may be evaluated more than once)
+fn side_effect_free(e: &Expr) -> bool {
+    match &e.k {
+        EK::Const(_) | EK::Var(_) => true,
+        EK::Elem(_, idx) => idx.iter().all(side_effect_free),
+        EK::Sys(n, a) => (n.starts_with("$__fill") || n == "$__2state") && a.iter().all(side_effect_free),
+        EK::Slice { base, idx, .. } => side_effect_free(base) && idx.as_ref().map(|i| side_effect_free(i)).unwrap_or(true),
+        EK::Un(_, a) | EK::Ext(a) | EK::Repl(_, a) => side_effect_free(a),
+        EK::Bin(_, a, b) => side_effect_free(a) && side_effect_free(b),
+        EK::Cond(a, b, c) => side_effect_free(a) && side_effect_free(b) && side_effect_free(c),
+        EK::Concat(l) => l.iter().all(side_effect_free),
+        _ => false,
+    }
+}
+
+/// a select with a variable index of a two-state value: bits out of range
+/// (or an x/z index) read as 0 (IEEE 1800 11.5.1)
+fn two_state_sel(two: bool, e: Expr) -> Expr {
+    if two && matches!(&e.k, EK::Slice { idx: Some(_), .. }) {
+        let (w, s) = (e.w, e.s);
+        return Expr::new(EK::Sys("$__2state".into(), vec![e]), w, s);
+    }
+    e
+}
+
 fn mk_slice(be: Expr, ie: Expr, mul: i64, c: i64, w: u32, s: bool) -> Expr {
     if let EK::Const(v) = &ie.k {
         if !v.has_xz() {
@@ -6399,47 +6982,3 @@ fn all_indices(dims: &[(i64, i64)]) -> Vec<Vec<i64>> {
     out
 }
 
-/// The number of elements `flatten_pattern` would return (saturating).
-fn flat_pattern_len(items: &[PatItem]) -> u64 {
-    let mut n: u64 = 0;
-    for it in items {
-        if let PatItem::Pos(e) = it {
-            let k = match &e.k {
-                AK::Pattern(inner) => flat_pattern_len(inner),
-                AK::Repl(c, inner) => match &c.k {
-                    AK::Num(num) => num.a.iter_u64_digits().next().unwrap_or(0).saturating_mul(inner.len() as u64),
-                    _ => 1,
-                },
-                _ => 1,
-            };
-            n = n.saturating_add(k);
-        }
-    }
-    n
-}
-
-fn flatten_pattern(items: &[PatItem]) -> Vec<ast::Expr> {
-    let mut out = Vec::new();
-    for it in items {
-        match it {
-            PatItem::Pos(e) => match &e.k {
-                AK::Pattern(inner) => out.extend(flatten_pattern(inner)),
-                AK::Repl(n, inner) => {
-                    if let AK::Num(num) = &n.k {
-                        let k = num.a.iter_u64_digits().next().unwrap_or(0);
-                        for _ in 0..k {
-                            for x in inner {
-                                out.push(x.clone());
-                            }
-                        }
-                    } else {
-                        out.push(e.clone());
-                    }
-                }
-                _ => out.push(e.clone()),
-            },
-            _ => {}
-        }
-    }
-    out
-}

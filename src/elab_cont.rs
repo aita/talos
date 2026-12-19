@@ -22,7 +22,112 @@ pub(super) fn is_cpack(e: &Expr) -> bool {
     matches!(&e.k, EK::Sys(n, _) if n == "$__cpack")
 }
 
+/// a part of a fixed-size unpacked array variable: the whole array, a
+/// sub-array `a[i]` or a slice `a[i][j:k]` / `a[i +: w]`
+pub(super) struct Region {
+    pub v: VarId,
+    /// the index lists of its elements (row-major, left index first)
+    pub elems: Vec<Vec<Expr>>,
+    /// its dimensions: the leading one with the bounds as written (0-based
+    /// when they are not constant)
+    pub dims: Vec<(i64, i64)>,
+}
+
+impl Region {
+    pub fn shape(&self) -> Vec<i64> {
+        self.dims.iter().map(|d| dim_len(*d)).collect()
+    }
+}
+
 impl Elab {
+    /// the region of a fixed-size unpacked array named by `x` (None if `x`
+    /// does not name a whole array, sub-array or slice)
+    pub(super) fn array_region(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Option<Region>> {
+        // (a name that is not a variable is left to the caller's elaboration)
+        let (base, slice) = match &x.k {
+            AK::Range(b, m, l) => (&**b, Some((Some((&**m, &**l)), None))),
+            AK::IdxRange(b, st, w, plus) => (&**b, Some((None, Some((&**st, &**w, *plus))))),
+            _ => (x, None),
+        };
+        let mut idx = Vec::new();
+        let mut cur = base;
+        loop {
+            if let Ok(Some(_)) = self.whole_array(sc, cur) {
+                break;
+            }
+            match &cur.k {
+                AK::Index(bb, ii) => {
+                    idx.push(&**ii);
+                    cur = bb;
+                }
+                _ => return Ok(None),
+            }
+        }
+        let v = self.whole_array(sc, cur)?.unwrap();
+        let udims = self.d.vars[v as usize].udims.clone();
+        let np = idx.len();
+        if np + slice.is_some() as usize > udims.len() || (slice.is_none() && np == udims.len()) {
+            return Ok(None);
+        }
+        idx.reverse();
+        let mut prefix = Vec::new();
+        for i in idx {
+            let t = self_det(self.expr(sc, i)?);
+            prefix.push(self.cidx(t));
+        }
+        let (dims, first): (Vec<(i64, i64)>, Option<(Expr, i64)>) = match slice {
+            None => (udims[np..].to_vec(), None),
+            Some((Some((m, l)), _)) => {
+                let (m, l) = (self.const_int(sc, m)?, self.const_int(sc, l)?);
+                let (dl, dr) = udims[np];
+                if (dl >= dr) != (m >= l) && m != l {
+                    return err(x.loc, "the slice of an unpacked array has the opposite direction of its declaration");
+                }
+                let mut d = vec![(m, l)];
+                d.extend_from_slice(&udims[np + 1..]);
+                (d, None)
+            }
+            Some((None, Some((st, w, plus)))) => {
+                let w = self.const_int(sc, w)?;
+                if w <= 0 {
+                    return err(x.loc, "the width of an indexed slice must be positive");
+                }
+                let (dl, dr) = udims[np];
+                let desc = dl >= dr;
+                // the selected indices are base + adj ... base + adj + w - 1
+                let adj = if plus { 0 } else { -(w - 1) };
+                let ste = { let t = self_det(self.expr(sc, st)?); self.cidx(t) };
+                let mut d = vec![if desc { (w - 1, 0) } else { (0, w - 1) }];
+                d.extend_from_slice(&udims[np + 1..]);
+                if let Some(c) = ste.is_const().then(|| eval::to_i64(&self.eval_const(&ste).unwrap_or(V::xall(32)), ste.w, ste.s)).flatten() {
+                    let (lo, hi) = (c + adj, c + adj + w - 1);
+                    d[0] = if desc { (hi, lo) } else { (lo, hi) };
+                    (d, None)
+                } else {
+                    let ste = if ste.w == 32 && ste.s { ste } else { Expr::new(EK::Ext(Box::new(fin(ste.clone(), 32, ste.s))), 32, true) };
+                    (d, Some((ste, adj)))
+                }
+            }
+            _ => unreachable!(),
+        };
+        let mut elems = Vec::new();
+        for ix in all_indices(&dims) {
+            let mut l = prefix.clone();
+            for (k, i) in ix.iter().enumerate() {
+                if k == 0 {
+                    if let Some((b, adj)) = &first {
+                        // a variable base: base + adj + i
+                        l.push(Expr::new(EK::Bin(BOp::Add, Box::new(b.clone()), Box::new(Expr::int32(i + adj))), 32, true));
+                        continue;
+                    }
+                }
+                l.push(Expr::int32(*i));
+            }
+            elems.push(l);
+        }
+        Ok(Some(Region { v, elems, dims }))
+    }
+
     /// the size of a container as an int expression
     pub(super) fn cont_size(&self, base: Expr) -> Expr {
         int_expr(EK::CCall(Box::new(CCall { m: CM::Size, base, args: vec![], out: None, with: None })))
@@ -52,31 +157,27 @@ impl Elab {
     /// (or a 1-D fixed array against one of them) compare at run time.
     /// None: neither operand is an unpacked array.
     pub(super) fn array_eq(&mut self, sc: &ScopeRef, bop: BOp, a: &ast::Expr, b: &ast::Expr, l: Loc) -> R<Option<Expr>> {
-        let ra = self.array_ref(sc, a)?;
-        let rb = self.array_ref(sc, b)?;
+        let ra = self.array_region(sc, a)?;
+        let rb = self.array_region(sc, b)?;
         let fixed_ok = |el: &Self, v: VarId| el.d.vars[v as usize].ct.is_none() && el.var_ty[v as usize].cont.is_none();
-        if let (Some((va, pa)), Some((vb, pb))) = (&ra, &rb) {
-            let (va, vb) = (*va, *vb);
-            let da = self.d.vars[va as usize].udims[pa.len()..].to_vec();
-            let db = self.d.vars[vb as usize].udims[pb.len()..].to_vec();
-            let shape = |d: &[(i64, i64)]| d.iter().map(|x| dim_len(*x)).collect::<Vec<_>>();
-            if shape(&da) != shape(&db) {
+        if let (Some(ra), Some(rb)) = (&ra, &rb) {
+            let (va, vb) = (ra.v, rb.v);
+            if ra.shape() != rb.shape() {
                 return err(l, "comparison of unpacked arrays of different shapes");
             }
             if !fixed_ok(self, va) || !fixed_ok(self, vb) {
                 return err(l, "comparison of unpacked arrays of containers is not supported");
             }
-            if shape(&da).iter().product::<i64>() > 4096 {
+            if ra.elems.len() > 4096 {
                 return err(l, "unpacked array too large for a whole-array comparison");
             }
-            let (ia, ib) = (all_indices(&da), all_indices(&db));
             let comb = if matches!(bop, BOp::Eq | BOp::Ceq) { BOp::LAnd } else { BOp::LOr };
             let mut acc: Option<Expr> = None;
-            for (xa, xb) in ia.iter().zip(ib.iter()) {
+            for (xa, xb) in ra.elems.iter().zip(rb.elems.iter()) {
                 let (mut ea, _) = self.var_expr(va);
-                ea.k = EK::Elem(va, pa.iter().cloned().chain(xa.iter().map(|i| Expr::int32(*i))).collect());
+                ea.k = EK::Elem(va, xa.clone());
                 let (mut eb, _) = self.var_expr(vb);
-                eb.k = EK::Elem(vb, pb.iter().cloned().chain(xb.iter().map(|i| Expr::int32(*i))).collect());
+                eb.k = EK::Elem(vb, xb.clone());
                 let c = if ea.real || eb.real {
                     Expr::new(EK::Bin(bop, Box::new(to_real(ea)), Box::new(to_real(eb))), 1, false)
                 } else {
@@ -93,10 +194,11 @@ impl Elab {
         }
         // a dynamic array, queue or associative array on one side at least;
         // a fixed-size array on the other one is compared as a container
-        let side = |el: &mut Self, r: Option<(VarId, Vec<Expr>)>, x: &ast::Expr| -> R<Option<Expr>> {
+        let side = |el: &mut Self, r: Option<Region>, x: &ast::Expr| -> R<Option<Expr>> {
             match r {
-                Some((v, p)) => {
-                    if !p.is_empty() || el.d.vars[v as usize].udims.len() != 1 {
+                Some(rg) => {
+                    let v = rg.v;
+                    if rg.dims != el.d.vars[v as usize].udims || el.d.vars[v as usize].udims.len() != 1 {
                         return err(x.loc, "comparison of a multi-dimensional array or sub-array with a dynamic array, queue or associative array is not supported");
                     }
                     Ok(Some(el.fixed_as_cont(v, x.loc)?.0))
@@ -135,36 +237,6 @@ impl Elab {
         Ok(Some(if matches!(bop, BOp::Ne | BOp::Cne) { Expr::new(EK::Un(UOp::LNot, Box::new(r)), 1, false) } else { r }))
     }
 
-    /// a whole fixed-size unpacked array or a sub-array `a[i]...` of one
-    /// (fewer indices than unpacked dimensions): the variable and the
-    /// leading index expressions
-    pub(super) fn array_ref(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Option<(VarId, Vec<Expr>)>> {
-        // (a name that is not a variable, e.g. `process::KILLED`, is left to
-        // the caller's elaboration)
-        if let Ok(Some(v)) = self.whole_array(sc, x) {
-            return Ok(Some((v, vec![])));
-        }
-        let mut idx = Vec::new();
-        let mut cur = x;
-        while let AK::Index(bb, ii) = &cur.k {
-            idx.push(&**ii);
-            cur = bb;
-        }
-        if idx.is_empty() {
-            return Ok(None);
-        }
-        let v = match self.whole_array(sc, cur).ok().flatten() {
-            Some(v) if idx.len() < self.d.vars[v as usize].udims.len() => v,
-            _ => return Ok(None),
-        };
-        idx.reverse();
-        let mut ie = Vec::new();
-        for i in idx {
-            let t = self_det(self.expr(sc, i)?);
-            ie.push(self.cidx(t));
-        }
-        Ok(Some((v, ie)))
-    }
 
     /// a container type with the element type of a 1-D fixed array variable
     /// (for array methods and for copying fixed arrays into containers)

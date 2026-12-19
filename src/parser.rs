@@ -785,6 +785,12 @@ impl Parser {
                 let n = self.ident()?;
                 self.adv();
                 items.push(PatItem::Named(n, self.expr()?));
+            } else if matches!(self.tok(), Tok::Kw(k) if matches!(*k, "int" | "integer" | "logic" | "bit" | "reg" | "byte" | "shortint" | "longint" | "real" | "shortreal" | "realtime" | "time" | "string")) {
+                // a type key `int: value` (IEEE 1800 10.9.1)
+                let l = self.loc();
+                let dt = self.data_type()?;
+                self.expect(":")?;
+                items.push(PatItem::Keyed(mk(ExprKind::Type(Box::new(dt)), l), self.expr()?));
             } else {
                 let e = self.expr()?;
                 if self.at("{") {
@@ -2037,7 +2043,7 @@ impl Parser {
                 self.adv();
                 let op = ASSIGN_OPS.iter().find(|(a, _)| *a == o).unwrap().1;
                 let rhs = self.expr()?;
-                Ok(mks(StmtKind::Assign(lhs.clone(), mk(ExprKind::Binop(op, Box::new(lhs), Box::new(rhs)), l), false, None)))
+                Ok(mks(StmtKind::OpAssign(lhs, op, rhs)))
             }
             Tok::Op(o @ ("=" | "<=")) => {
                 self.adv();

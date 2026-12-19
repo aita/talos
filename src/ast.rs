@@ -277,6 +277,8 @@ pub enum StmtKind {
     /// lhs, rhs, nonblocking, intra-assignment delay / event
     Assign(Expr, Expr, bool, Option<Timing>),
     IncDec(Expr, &'static str),
+    /// `lhs op= rhs`: the target, the binary operator, the value
+    OpAssign(Expr, &'static str, Expr),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     Case(CaseKind, Expr, Vec<(Option<Vec<Expr>>, Stmt)>),
     For(Vec<Stmt>, Option<Expr>, Vec<Stmt>, Box<Stmt>),

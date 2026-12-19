@@ -1,0 +1,1 @@
+tests/sv/pattern_repl_nonconst_err.sv:5: the replication count of an assignment pattern must be a constant

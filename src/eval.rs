@@ -1472,6 +1472,8 @@ impl<'a, E: Env> Ev<'a, E> {
             // a partial write may create the element: one of a struct type
             // holding events gets new event objects
             let einit = if !t.full && !ct.eevo.is_empty() && !self.elem_exists(*h, k) { self.fresh_celem(ct) } else { ct.einit.clone() };
+            // an element of a two-state type keeps no x/z bits
+            let x = if !ct.ereal && x.has_xz() && ct.einit == V::zero(ct.ew) { x.two_state() } else { x };
             self.store_elem(*h, k, t.var, t.lo, t.n, t.full, x, ct.ew, Some(einit));
             return;
         }
