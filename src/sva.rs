@@ -995,7 +995,7 @@ pub fn systask(k: &mut Kernel, name: &str, args: &[SysArg], scope: &str) -> Resu
                     Some(5) => "$assertkill",
                     _ => "",
                 };
-                (op, if args.len() > 3 { &args[3..] } else { &[][..] })
+                (op, if args.len() > 4 { &args[4..] } else { &[][..] })
             } else {
                 (name, if args.len() > 1 { &args[1..] } else { &[][..] })
             };

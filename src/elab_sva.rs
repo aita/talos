@@ -989,7 +989,9 @@ impl Elab {
 
     /// $assertoff / $asserton / $assertkill / $assertcontrol: assertion and scope names
     pub(super) fn sva_control_task(&mut self, sc: &ScopeRef, name: &str, args: &[Option<ast::Expr>], l: Loc) -> R<Stmt> {
-        let nlead = if name == "$assertcontrol" { 3 } else { 1 };
+        // $assertcontrol(control_type, assertion_type, directive_type, levels,
+        // list) (IEEE 1800-2017 20.11); the others: (levels, list)
+        let nlead = if name == "$assertcontrol" { 4 } else { 1 };
         let mut a = Vec::new();
         for (k, x) in args.iter().enumerate() {
             match x {
