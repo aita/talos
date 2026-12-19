@@ -991,7 +991,7 @@ impl<'a, E: Env> Ev<'a, E> {
                         f.round() as u64
                     }
                 } else {
-                    to_i64(&x, d.w, d.s).map(|v| v.max(0) as u64).unwrap_or(0).saturating_mul(10u64.pow(k1.max(0) as u32))
+                    int_delay(&x, d.w, d.s).saturating_mul(10u64.pow(k1.max(0) as u32))
                 };
                 V::from_u64(64, p.saturating_mul(10u64.pow(k2.max(0) as u32)))
             }
@@ -1127,7 +1127,8 @@ impl<'a, E: Env> Ev<'a, E> {
                 real_v(x.powf(y))
             }
             "$sformatf" | "$psprintf" => {
-                let s = self.format(args, 'd', "")?;
+                let scope = val::to_str(args[0].w, &self.eval(&args[0])?);
+                let s = self.format(&args[1..], 'd', &scope)?;
                 let (sw, sv) = val::from_str(&s);
                 val::ext(&sv, sw, w, false)
             }
@@ -1435,12 +1436,20 @@ impl<'a, E: Env> Ev<'a, E> {
                     if c == b'%' && j + 1 < bytes.len() {
                         j += 1;
                         let st = j;
-                        while j < bytes.len() && (bytes[j] == b'-' || bytes[j] == b'.' || bytes[j].is_ascii_digit()) {
+                        // flags: `-` (left-justify) and `+` (always print a sign)
+                        let mut plus = false;
+                        while j < bytes.len() && (bytes[j] == b'-' || bytes[j] == b'+') {
+                            plus |= bytes[j] == b'+';
+                            j += 1;
+                        }
+                        let fl = &s[st..j];
+                        let st = j;
+                        while j < bytes.len() && (bytes[j] == b'.' || bytes[j].is_ascii_digit()) {
                             j += 1;
                         }
                         let spec = &s[st..j];
-                        let left = spec.starts_with('-');
-                        let spec_n = spec.trim_start_matches('-');
+                        let left = fl.contains('-');
+                        let spec_n = spec;
                         let (wpart, prec) = match spec_n.find('.') {
                             Some(p) => (&spec_n[..p], spec_n[p + 1..].parse::<usize>().ok()),
                             None => (spec_n, None),
@@ -1515,26 +1524,39 @@ impl<'a, E: Env> Ev<'a, E> {
                                                 let s = if !x.real && v.has_xz() {
                                                     fmt::fmt_dec(&v, x.w.max(1), false)
                                                 } else {
-                                                    let f = if x.real { real_of(&v) } else { val::to_f64(x.w, x.s, &v) };
-                                                    format!("{:.*}{}", tp, f * 10f64.powi(u - tu), suffix)
+                                                    let tp = prec.unwrap_or(tp);
+                                                    if x.real {
+                                                        format!("{:.*}{}", tp, real_of(&v) * 10f64.powi(u - tu), suffix)
+                                                    } else {
+                                                        format!("{}{}", fmt::fmt_time_int(&v, x.w, x.s, u - tu, tp), suffix)
+                                                    }
                                                 };
                                                 let n = width.unwrap_or(tw);
                                                 format!("{:>n$}", s, n = n)
                                             }
+                                            // raw data of a string: its characters (as iverilog does for constants)
+                                            'u' | 'U' | 'z' | 'Z' if x.st => val::to_str(x.w, &v),
                                             't' | 'T' if x.real => fmt::format_real('f', width, prec.or(Some(0)), real_of(&v)),
                                             _ => fmt::format(conv, width, &v, x.w, x.s),
                                         }
                                     };
+                                    if plus && matches!(conv, 'd' | 'D' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G') && piece.trim_start().starts_with(|c: char| c.is_ascii_digit()) {
+                                        // the sign takes the place of the last padding character
+                                        let t = piece.trim_start();
+                                        let pad = piece.len() - t.len();
+                                        piece = if pad > 0 { format!("{}+{}", &piece[..pad - 1], t) } else { format!("+{}", t) };
+                                    }
                                     if left {
                                         let t = piece.trim_start().to_string();
                                         piece = format!("{:<width$}", t, width = width.unwrap_or(0));
-                                    } else if wpart.len() > 1 && wpart.starts_with('0') && matches!(conv, 'd' | 'D' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G') {
+                                    } else if wpart.len() > 1 && wpart.starts_with('0') && matches!(conv, 'd' | 'D' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 't' | 'T') {
                                         // %05d: padded with zeros after the sign
                                         let t = piece.trim_start();
                                         if !t.contains(['x', 'X', 'z', 'Z']) {
-                                            let (sign, digits) = match t.strip_prefix('-') {
-                                                Some(r) => ("-", r),
-                                                None => ("", t),
+                                            let (sign, digits) = match (t.strip_prefix('-'), t.strip_prefix('+')) {
+                                                (Some(r), _) => ("-", r),
+                                                (_, Some(r)) => ("+", r),
+                                                _ => ("", t),
                                             };
                                             let n = width.unwrap_or(0).saturating_sub(sign.len());
                                             piece = format!("{}{:0>n$}", sign, digits, n = n);
@@ -2260,6 +2282,121 @@ pub fn delay_ticks(e: &Expr, v: &V) -> u64 {
             f.round() as u64
         }
     } else {
-        to_i64(v, e.w, e.s).map(|x| x.max(0) as u64).unwrap_or(0)
+        int_delay(v, e.w, e.s)
     }
+}
+
+/// an integral delay value as a 64-bit tick count (IEEE 1800-2017 9.4.1: x/z is
+/// zero, a negative value is a 64-bit two's complement unsigned number, a
+/// value wider than 64 bits saturates)
+pub fn int_delay(v: &V, w: u32, s: bool) -> u64 {
+    if v.has_xz() {
+        return 0;
+    }
+    match v {
+        V::N(a, _) => {
+            if s {
+                val::sext(*a, w) as u64
+            } else {
+                *a
+            }
+        }
+        V::W(a, _) => {
+            let neg = s && val::get_bits(v, w, (w - 1) as i64, 1).lo() == 1;
+            let ext = if neg { !0 } else { 0 };
+            let fits = a.iter().enumerate().skip(1).all(|(i, x)| if i + 1 == a.len() && w % 64 != 0 { *x == ext & val::mask(w % 64) } else { *x == ext });
+            if fits && (neg == (a[0] >> 63 == 1)) {
+                a[0]
+            } else if neg {
+                0
+            } else {
+                !0
+            }
+        }
+    }
+}
+
+/// the leading characters of `s` (after white space) accepted by `f`, without `_`
+fn leading(s: &str, f: impl Fn(char) -> bool) -> String {
+    s.trim_start().chars().take_while(|c| f(*c)).filter(|c| *c != '_').collect()
+}
+
+
+impl<'a, E: Env> Ev<'a, E> {
+    /// the string methods `$__str_NAME(s, args...)`
+    pub fn string_method(&mut self, m: &str, args: &[Expr], w: u32) -> Result<V, String> {
+        let ev = self;
+        let sv = ev.eval(&args[0])?;
+        let s = val::to_str(args[0].w, &sv);
+        let mut rest = Vec::new();
+        for a in &args[1..] {
+            let x = ev.eval(a)?;
+            rest.push((x, a.clone()));
+        }
+        let num = |i: usize| -> i64 { rest.get(i).and_then(|(x, e)| to_i64(x, e.w, e.s)).unwrap_or(0) };
+        let mkstr = |t: &str| {
+            let (sw, sv) = val::from_str(t);
+            val::ext(&sv, sw, w, false)
+        };
+        Ok(match m {
+            "toupper" => mkstr(&s.to_uppercase()),
+            "tolower" => mkstr(&s.to_lowercase()),
+            "substr" => {
+                // 6.16.8: an out-of-range i or j gives ""
+                let (i, j) = (num(0), num(1));
+                if i < 0 || j < i || j >= s.len() as i64 {
+                    mkstr("")
+                } else {
+                    mkstr(&String::from_utf8_lossy(&s.as_bytes()[i as usize..=j as usize]))
+                }
+            }
+            "getc" => {
+                // an x/z or out-of-range index reads 0
+                let i = rest.first().and_then(|(x, e)| to_i64(x, e.w, e.s)).unwrap_or(-1);
+                V::from_u64(w, if i < 0 { 0 } else { s.as_bytes().get(i as usize).copied().unwrap_or(0) as u64 })
+            }
+            // the digits are accumulated modulo 2^64: a value too large for the
+            // result keeps its low bits (IEEE 1800-2017 6.16.9)
+            "atoi" => {
+                let t = s.trim_start();
+                let neg = t.starts_with('-');
+                let d = leading(t.trim_start_matches(['-', '+']), |c| c.is_ascii_digit() || c == '_');
+                let v = d.bytes().fold(0u64, |a, c| a.wrapping_mul(10).wrapping_add((c - b'0') as u64));
+                V::from_i64(w, if neg { v.wrapping_neg() } else { v } as i64)
+            }
+            "atohex" => V::from_u64(w, radix_value(&leading(&s, |c| c.is_ascii_hexdigit() || c == '_'), 16)),
+            "atobin" => V::from_u64(w, radix_value(&leading(&s, |c| matches!(c, '0' | '1' | '_')), 2)),
+            "atooct" => V::from_u64(w, radix_value(&leading(&s, |c| matches!(c, '0'..='7' | '_')), 8)),
+            "atoreal" => {
+                let t = s.trim().replace('_', "");
+                let n = t.char_indices().take_while(|(i, c)| c.is_ascii_digit() || *c == '.' || (*i == 0 && (*c == '-' || *c == '+')) || *c == 'e' || *c == 'E').count();
+                V::from_u64(64, t[..n].parse::<f64>().unwrap_or(0.0).to_bits())
+            }
+            "putc" => {
+                let mut b = s.clone().into_bytes();
+                // an x/z index writes nothing
+                let i = rest.first().and_then(|(x, e)| to_i64(x, e.w, e.s)).unwrap_or(-1);
+                let c = num(1);
+                if i >= 0 && (i as usize) < b.len() && c != 0 {
+                    b[i as usize] = c as u8;
+                }
+                mkstr(&String::from_utf8_lossy(&b))
+            }
+            "compare" | "icompare" => {
+                let o = rest.first().map(|(x, e)| val::to_str(e.w, x)).unwrap_or_default();
+                let (a, b) = if m == "icompare" { (s.to_lowercase(), o.to_lowercase()) } else { (s.clone(), o) };
+                V::from_i64(w, match a.cmp(&b) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                })
+            }
+            _ => return Err(format!("unsupported string method {}", m)),
+        })
+    }
+}
+
+/// digits of `radix` accumulated modulo 2^64
+fn radix_value(d: &str, radix: u32) -> u64 {
+    d.chars().fold(0u64, |a, c| a.wrapping_mul(radix as u64).wrapping_add(c.to_digit(16).unwrap_or(0) as u64))
 }

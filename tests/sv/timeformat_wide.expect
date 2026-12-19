@@ -1,0 +1,2 @@
+WARNING: tests/sv/timeformat_wide.sv:30: $timeformat's minimum width argument (-1000) is negative, using 0.
+PASSED

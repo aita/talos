@@ -29,7 +29,8 @@ pub fn parse_number(loc: Loc, text: &str) -> R<Num> {
     match text.find('\'') {
         None => {
             let v = BigUint::parse_bytes(text.as_bytes(), 10).ok_or_else(|| err(format!("bad number {}", text)))?;
-            let w = std::cmp::max(32, v.bits() as u32);
+            // a signed decimal literal needs a sign bit above its value
+            let w = std::cmp::max(32, v.bits() as u32 + (v.bits() >= 32) as u32);
             Ok(Num { size: None, signed: true, a: v, b: BigUint::zero(), width: w, fill: None })
         }
         Some(q) => {

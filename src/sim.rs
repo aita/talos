@@ -843,6 +843,8 @@ pub struct Kernel {
     defer_owner: u64,
     monitor: Option<Monitor>,
     monitor_on: bool,
+    /// $monitoroff was called in this time step: report a pending change once more
+    monitor_flush: bool,
     /// root seed (+ntb_random_seed); None: the default seed
     root_seed: Option<u64>,
     /// generators of the static processes (by ProcId)
@@ -1061,6 +1063,7 @@ impl Kernel {
             defer_owner: 0,
             monitor: None,
             monitor_on: true,
+            monitor_flush: false,
             root_seed: None,
             proc_rs: Vec::new(),
             glob_rs: Rs::LEGACY,
@@ -2115,7 +2118,8 @@ impl Kernel {
         if self.vpi_on {
             crate::vpi::read_only(self);
         }
-        if self.monitor_on {
+        if self.monitor_on || self.monitor_flush {
+            self.monitor_flush = false;
             if let Some(mut m) = self.monitor.take() {
                 if let Some(s) = self.monitor_step(&mut m)? {
                     let _ = writeln!(self.out, "{}", s);
@@ -2562,7 +2566,7 @@ impl Kernel {
                     } else {
                         let gen = self.threads[tid as usize].gen;
                         let pool = &mut self.future_pool;
-                        self.future.entry(self.time + d).or_insert_with(|| pool.pop().unwrap_or_default()).push(Future::Wake(tid, gen));
+                        self.future.entry(self.time.saturating_add(d)).or_insert_with(|| pool.pop().unwrap_or_default()).push(Future::Wake(tid, gen));
                     }
                     self.stats.thread_steps += steps;
                     return Ok(());
@@ -3300,7 +3304,12 @@ impl Kernel {
                 self.spawn_fn_fork(k);
             }
             "$monitoron" => self.monitor_on = true,
-            "$monitoroff" => self.monitor_on = false,
+            "$monitoroff" => {
+                // a change seen while the monitor was on is still reported at
+                // the end of this time step (as iverilog does)
+                self.monitor_flush = self.monitor_flush || self.monitor_on;
+                self.monitor_on = false;
+            }
             "$finish" | "$stop" => {
                 return Ok(Flow::Finish);
             }
@@ -3457,6 +3466,11 @@ impl Kernel {
                     Some((x, e)) => val::to_str(e.w, &x),
                     None => String::new(),
                 }, num(3, 20).max(0) as usize);
+                let w = num(3, 20);
+                if w < 0 {
+                    let file = self.d.files.get(loc.file as usize).cloned().unwrap_or_default();
+                    let _ = writeln!(self.out, "WARNING: {}:{}: $timeformat's minimum width argument ({}) is negative, using 0.", file, loc.line, w);
+                }
             }
             "$printtimescale" => {
                 let sc = match args.first() {
@@ -4388,9 +4402,20 @@ impl Env for Kernel {
                             let lv = expr_as_lv(target).ok_or("bad $value$plusargs target")?;
                             let tw = self.d.vars[lv_var(&lv) as usize].w;
                             let x = match conv {
-                                'd' => V::from_i64(tw, rest.parse::<i64>().unwrap_or(0)),
-                                'h' | 'x' => V::from_u64(tw, u64::from_str_radix(rest, 16).unwrap_or(0)),
-                                'b' => V::from_u64(tw, u64::from_str_radix(rest, 2).unwrap_or(0)),
+                                'd' | 'h' | 'x' | 'o' | 'b' => {
+                                    let conv = if conv == 'x' { 'h' } else { conv };
+                                    if !rest.is_empty() && rest.bytes().all(|c| c == b'_') {
+                                        // only separators: no digit to convert (as iverilog: x)
+                                        V::xall(tw)
+                                    } else {
+                                        let mut pos = 0;
+                                        let (items, _) = crate::scan::scan(rest.as_bytes(), &mut pos, &format!("%{}", conv));
+                                        match items.into_iter().next() {
+                                            Some(crate::scan::Item::Num(v, nw, neg)) => val::ext(&v, nw, tw, neg),
+                                            _ => V::zero(tw),
+                                        }
+                                    }
+                                }
                                 's' => {
                                     let (sw, sv) = val::from_str(rest);
                                     val::ext(&sv, sw, tw, false)
@@ -4676,7 +4701,7 @@ impl Env for Kernel {
                 let st = std::process::Command::new("sh").arg("-c").arg(&cmd).status();
                 Ok(V::from_i64(w, st.ok().and_then(|s| s.code()).map(|c| (c as i64) << 8).unwrap_or(-1)))
             }
-            n if n.starts_with("$__str_") => self.string_method(&n[7..], args, w),
+            n if n.starts_with("$__str_") => Ev::new(self).string_method(&n[7..], args, w),
             "$__2state" => {
                 let mut ev = Ev::new(self);
                 Ok(ev.eval(&args[0])?.two_state())
@@ -4788,7 +4813,7 @@ impl Env for Kernel {
                     }
                 } else {
                     self.ca_pend.insert(p, targets.iter().map(|(_, x)| x.clone()).collect());
-                    self.future.entry(self.time + d).or_default().push(Future::Assign(p, g, targets));
+                    self.future.entry(self.time.saturating_add(d)).or_default().push(Future::Assign(p, g, targets));
                 }
                 return Ok(());
             }
@@ -4796,7 +4821,7 @@ impl Env for Kernel {
         match delay {
             None | Some(0) if self.in_program() => self.re_nba.extend(targets.into_iter().map(|(t, x)| Nba::W(t, x))),
             None | Some(0) => self.nba.extend(targets.into_iter().map(|(t, x)| Nba::W(t, x))),
-            Some(d) => self.future.entry(self.time + d).or_default().push(Future::Nba(targets)),
+            Some(d) => self.future.entry(self.time.saturating_add(d)).or_default().push(Future::Nba(targets)),
         }
         Ok(())
     }
@@ -4817,7 +4842,7 @@ impl Env for Kernel {
         match delay {
             None | Some(0) if self.in_program() => self.re_nba.push(Nba::Ev(h)),
             None | Some(0) => self.nba.push(Nba::Ev(h)),
-            Some(d) => self.future.entry(self.time + d).or_default().push(Future::Ev(h)),
+            Some(d) => self.future.entry(self.time.saturating_add(d)).or_default().push(Future::Ev(h)),
         }
         Ok(())
     }
@@ -4902,81 +4927,7 @@ impl Env for Kernel {
     }
 }
 
-/// the leading characters of `s` (after white space) accepted by `f`, without `_`
-fn leading(s: &str, f: impl Fn(char) -> bool) -> String {
-    s.trim_start().chars().take_while(|c| f(*c)).filter(|c| *c != '_').collect()
-}
-
 impl Kernel {
-    fn string_method(&mut self, m: &str, args: &[Expr], w: u32) -> Result<V, String> {
-        let mut ev = Ev::new(self);
-        let sv = ev.eval(&args[0])?;
-        let s = val::to_str(args[0].w, &sv);
-        let mut rest = Vec::new();
-        for a in &args[1..] {
-            let x = ev.eval(a)?;
-            rest.push((x, a.clone()));
-        }
-        let num = |i: usize| -> i64 { rest.get(i).and_then(|(x, e)| eval::to_i64(x, e.w, e.s)).unwrap_or(0) };
-        let mkstr = |t: &str| {
-            let (sw, sv) = val::from_str(t);
-            val::ext(&sv, sw, w, false)
-        };
-        Ok(match m {
-            "toupper" => mkstr(&s.to_uppercase()),
-            "tolower" => mkstr(&s.to_lowercase()),
-            "substr" => {
-                // 6.16.8: an out-of-range i or j gives ""
-                let (i, j) = (num(0), num(1));
-                if i < 0 || j < i || j >= s.len() as i64 {
-                    mkstr("")
-                } else {
-                    mkstr(&String::from_utf8_lossy(&s.as_bytes()[i as usize..=j as usize]))
-                }
-            }
-            "getc" => {
-                // an x/z or out-of-range index reads 0
-                let i = rest.first().and_then(|(x, e)| eval::to_i64(x, e.w, e.s)).unwrap_or(-1);
-                V::from_u64(w, if i < 0 { 0 } else { s.as_bytes().get(i as usize).copied().unwrap_or(0) as u64 })
-            }
-            "atoi" => {
-                let t = s.trim_start();
-                let neg = t.starts_with('-');
-                let d = leading(t.trim_start_matches(['-', '+']), |c| c.is_ascii_digit() || c == '_');
-                let v = d.parse::<i64>().unwrap_or(0);
-                V::from_i64(w, if neg { -v } else { v })
-            }
-            "atohex" => V::from_u64(w, u64::from_str_radix(&leading(&s, |c| c.is_ascii_hexdigit() || c == '_'), 16).unwrap_or(0)),
-            "atobin" => V::from_u64(w, u64::from_str_radix(&leading(&s, |c| matches!(c, '0' | '1' | '_')), 2).unwrap_or(0)),
-            "atooct" => V::from_u64(w, u64::from_str_radix(&leading(&s, |c| matches!(c, '0'..='7' | '_')), 8).unwrap_or(0)),
-            "atoreal" => {
-                let t = s.trim().replace('_', "");
-                let n = t.char_indices().take_while(|(i, c)| c.is_ascii_digit() || *c == '.' || (*i == 0 && (*c == '-' || *c == '+')) || *c == 'e' || *c == 'E').count();
-                V::from_u64(64, t[..n].parse::<f64>().unwrap_or(0.0).to_bits())
-            }
-            "putc" => {
-                let mut b = s.clone().into_bytes();
-                // an x/z index writes nothing
-                let i = rest.first().and_then(|(x, e)| eval::to_i64(x, e.w, e.s)).unwrap_or(-1);
-                let c = num(1);
-                if i >= 0 && (i as usize) < b.len() && c != 0 {
-                    b[i as usize] = c as u8;
-                }
-                mkstr(&String::from_utf8_lossy(&b))
-            }
-            "compare" | "icompare" => {
-                let o = rest.first().map(|(x, e)| val::to_str(e.w, x)).unwrap_or_default();
-                let (a, b) = if m == "icompare" { (s.to_lowercase(), o.to_lowercase()) } else { (s.clone(), o) };
-                V::from_i64(w, match a.cmp(&b) {
-                    std::cmp::Ordering::Less => -1,
-                    std::cmp::Ordering::Equal => 0,
-                    std::cmp::Ordering::Greater => 1,
-                })
-            }
-            _ => return Err(format!("unsupported string method {}", m)),
-        })
-    }
-
     /// run the whole simulation
     pub fn simulate(&mut self) -> Result<(), String> {
         if self.vpi_on {

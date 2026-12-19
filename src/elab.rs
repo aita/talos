@@ -440,6 +440,12 @@ impl<'a> Env for ConstEnv<'a> {
     fn heap(&mut self) -> &mut crate::heap::Heap {
         &mut self.heap
     }
+    fn sysfunc(&mut self, name: &str, args: &[Expr], w: u32) -> Result<V, String> {
+        match name.strip_prefix("$__str_") {
+            Some(m) => eval::Ev::new(self).string_method(m, args, w),
+            None => Err(format!("unsupported system function {}", name)),
+        }
+    }
     fn systask(&mut self, name: &str, _args: &[SysArg], _scope: &str, _loc: Loc) -> Result<Flow, String> {
         match name {
             "$display" | "$write" | "$info" | "$warning" => Ok(Flow::Normal),
@@ -579,6 +585,8 @@ pub struct Elab {
     drivers: HashMap<VarId, Vec<(bool, Region, Loc)>>,
     /// a defparam that names a local parameter
     local_defparam: Option<String>,
+    /// width of the vector $sformat / $swrite is writing (when wider than a string)
+    sformat_w: u32,
     defparam_locs: HashMap<String, Loc>,
     /// `uwire` nets
     uwires: std::collections::HashSet<VarId>,
@@ -827,6 +835,7 @@ impl Elab {
             tag_writes: Vec::new(),
             drivers: HashMap::new(),
             local_defparam: None,
+            sformat_w: 0,
             defparam_locs: HashMap::new(),
             uwires: Default::default(),
         }
@@ -1578,7 +1587,9 @@ impl Elab {
             }
             AK::Repl(n, parts) => {
                 let inner = self.expr(sc, &ast::mk(AK::Concat(parts.clone()), l))?;
-                if inner.st {
+                // a replication of string literals only is a vector, not a string
+                let lit_only = inner.st && inner.w < STR_W && matches!(self.const_int(sc, n), Ok(k) if k >= 1);
+                if inner.st && !lit_only {
                     // string replication: the count need not be constant
                     let cnt = self_det(self.expr(sc, n)?);
                     let mut x = Expr::new(EK::Sys("$__strrepl".into(), vec![cnt, inner]), STR_W, false);
@@ -1593,7 +1604,10 @@ impl Elab {
                     return err(l, "a zero replication is only allowed inside a concatenation with another operand of positive size");
                 }
                 let w = inner.w;
-                Expr::new(EK::Repl(k as u32, Box::new(inner)), (k as u32) * w, false)
+                let st = inner.st;
+                let mut x = Expr::new(EK::Repl(k as u32, Box::new(inner)), (k as u32) * w, false);
+                x.st = st;
+                x
             }
             AK::Call(f, args) => match self.cover_static_call(sc, f, l)? {
                 Some(e) => e,
@@ -2479,7 +2493,11 @@ impl Elab {
                         return self.sysfunc(sc, l, name, &args2);
                     }
                 }
-                let mut x = Expr::new(EK::Sys(name.into(), a(self)?), STR_W, false);
+                // the first hidden argument is the calling scope (for %t)
+                let (pw, pv) = val::from_str(&sc.borrow().path);
+                let mut args = vec![Expr::new(EK::Const(pv), pw.max(1), false)];
+                args.extend(a(self)?);
+                let mut x = Expr::new(EK::Sys(name.into(), args), STR_W.max(std::mem::take(&mut self.sformat_w)), false);
                 x.st = true;
                 x
             }
@@ -5230,7 +5248,14 @@ impl Elab {
                 _ => return err(l, format!("{} needs an output argument", name)),
             };
             let rhs = ast::mk(AK::SysCall("$sformatf".into(), args[1..].to_vec()), l);
-            return self.stmt(sc, &ast::Stmt { s: SK::Assign(target, rhs, false, None), loc: l });
+            // a vector wider than a string holds the whole result
+            self.sformat_w = match self.expr(sc, &target) {
+                Ok(t) if !t.st && !t.real => t.w,
+                _ => 0,
+            };
+            let r = self.stmt(sc, &ast::Stmt { s: SK::Assign(target, rhs, false, None), loc: l });
+            self.sformat_w = 0;
+            return r;
         }
         let mut a = Vec::new();
         for (k, x) in args.iter().enumerate() {

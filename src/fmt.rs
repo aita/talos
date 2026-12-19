@@ -98,6 +98,41 @@ pub fn fmt_dec(v: &V, w: u32, signed: bool) -> String {
     val::to_dec_string(w, signed, v)
 }
 
+/// An integral time value scaled by 10^`shift` and printed with `prec` digits
+/// after the decimal point (exact decimal arithmetic, so values of any width
+/// and any precision are formatted correctly; the value is truncated).
+pub fn fmt_time_int(v: &V, w: u32, signed: bool, shift: i32, prec: usize) -> String {
+    let dec = val::to_dec_string(w.max(1), signed, v);
+    let (neg, digits) = match dec.strip_prefix('-') {
+        Some(d) => (true, d.to_string()),
+        None => (false, dec),
+    };
+    let (int, frac) = if shift >= 0 {
+        (format!("{}{}", digits, "0".repeat(shift as usize)), String::new())
+    } else {
+        let k = (-shift) as usize;
+        let d = if digits.len() <= k { format!("{}{}", "0".repeat(k + 1 - digits.len()), digits) } else { digits };
+        let (i, f) = d.split_at(d.len() - k);
+        (i.to_string(), f.to_string())
+    };
+    // digits beyond the precision are dropped (an integer time is truncated)
+    let mut fr: Vec<u8> = frac.bytes().take(prec).collect();
+    while fr.len() < prec {
+        fr.push(b'0');
+    }
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    let t = int.trim_start_matches('0');
+    out.push_str(if t.is_empty() { "0" } else { t });
+    if prec > 0 {
+        out.push('.');
+        out.push_str(&String::from_utf8(fr).unwrap());
+    }
+    out
+}
+
 /// format one value with a conversion character. width: None = default, Some(n) = explicit
 pub fn format(conv: char, width: Option<usize>, v: &V, w: u32, signed: bool) -> String {
     let w1 = w.max(1);

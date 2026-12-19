@@ -44,6 +44,20 @@ module t #(parameter P = 1);
 endmodule
 SV
 echo '`define INC 7' > inc/inc.svh
+cat > pa.sv <<'SV'
+module p;
+  reg [7:0] a, b, c, d; reg [15:0] h; reg signed [31:0] n;
+  initial begin
+    a = 0; b = 0;
+    $display("%0d %b", $value$plusargs("a=%d", a), a);
+    $display("%0d %b", $value$plusargs("b=%d", b), b);
+    $display("%0d", $value$plusargs("c=%d", c));
+    $display("%0d", c);
+    $display("%0d %h", $value$plusargs("h=%h", h), h);
+    $display("%0d %0d", $value$plusargs("n=%d", n), n);
+  end
+endmodule
+SV
 cat > fatal.sv <<'SV'
 module f; initial begin $display("before"); $fatal(1, "stop here"); $display("after"); end endmodule
 SV
@@ -99,6 +113,11 @@ same "-V" $TALOS version -- $TALOS -V
 # ------------------------------------------------------------ commands
 expect "run" 0 'P=1 INC=7' $TALOS run -I inc t.sv
 expect "run: plusarg" 0 'hello plusarg' $TALOS run -I inc t.sv +hello
+# $value$plusargs: a value of only underscores has no digit (x); underscores are separators
+expect "plusargs: %d of underscores" 0 '^1 xxxxxxxx$' $TALOS run pa.sv +a=_ +b=__ +c=1_0 +h=ff_ff +n=-1_2
+expect "plusargs: %d with separators" 0 '^10$' $TALOS run pa.sv +a=_ +b=__ +c=1_0 +h=ff_ff +n=-1_2
+expect "plusargs: hex" 0 '^1 ffff$' $TALOS run pa.sv +a=1 +b=2 +c=3 +h=ff_ff +n=-1_2
+expect "plusargs: negative" 0 '^1 -12$' $TALOS run pa.sv +a=1 +b=2 +c=3 +h=ff_ff +n=-1_2
 same "talos FILE = talos run FILE" $TALOS run -I inc t.sv -- $TALOS t.sv -I inc
 same "talos -OPT FILE = talos run" $TALOS run -I inc --jit t.sv -- $TALOS -I inc --jit t.sv
 expect "unknown command" 2 "unknown command 'frob'" $TALOS frob
