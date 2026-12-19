@@ -124,9 +124,11 @@ extern "C" fn rt_pow(a: i64, b: i64, w: i64, flags: i64) -> i64 {
     let sa = if flags & 1 != 0 { val::sext(a as u64, w) } else { a };
     let sb = if flags & 2 != 0 { val::sext(b as u64, bw) } else { b };
     if flags & 2 != 0 && sb < 0 {
+        // (-1 only of a signed base: an unsigned 64-bit base of all ones
+        // is 2**64 - 1, whose negative powers are 0)
         let r: i64 = match sa {
             1 => 1,
-            -1 => {
+            -1 if flags & 1 != 0 => {
                 if sb % 2 == 0 {
                     1
                 } else {
