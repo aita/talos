@@ -24,8 +24,8 @@ compiler or cargo warning (`--no-build` skips this step).
 
 | tier    | suites |
 |---------|--------|
-| `quick` (default) | `cargo-test`, `cli`, `e1`, `e1-jit`, `e2`, `e2-jit`, `dpi`, `dpi-jit`, `sv` |
-| `full`  | quick + `e1-two-state`, `e2-two-state`, `dpi-two-state`, `vpi`, `fst`, `covdb`, `uvm`, `mips-jit`, `fuzz-jit`, `fuzz-ref` |
+| `quick` (default) | `cargo-test`, `cli`, `e1`, `e1-interp`, `e2`, `e2-interp`, `dpi`, `dpi-interp`, `sv` |
+| `full`  | quick + `e1-two-state`, `e2-two-state`, `dpi-two-state`, `vpi`, `fst`, `covdb`, `uvm`, `mips`, `fuzz-jit`, `fuzz-ref` |
 | `ext`   | `sv-tests`, `ivtest` |
 | `all`   | full + ext |
 
@@ -33,15 +33,15 @@ compiler or cargo warning (`--no-build` skips this step).
 |-------|------|-------|
 | `cargo-test` | `cargo test --release` (tests/cli.rs and unit tests) | - |
 | `cli` | `tests/cli.sh`: commands, options, error messages, exit codes | - |
-| `e1`, `e1-jit`, `e1-two-state` | `tests/run_e1.sh` with `FLAGS` = none, `--jit`, `--jit --two-state` | iverilog, vvp |
-| `e2`, `e2-jit`, `e2-two-state` | `tests/run_e2.sh`, same modes | iverilog, vvp |
-| `dpi`, `dpi-jit`, `dpi-two-state` | `tests/run_dpi.sh`, same modes | cc |
-| `sv` | `tests/run_sv.sh`: interpreter and `--jit` | iverilog, vvp |
+| `e1`, `e1-interp`, `e1-two-state` | `tests/run_e1.sh` with `FLAGS` = none (the default engine, the JIT), `--no-jit`, `--two-state` | iverilog, vvp |
+| `e2`, `e2-interp`, `e2-two-state` | `tests/run_e2.sh`, same modes | iverilog, vvp |
+| `dpi`, `dpi-interp`, `dpi-two-state` | `tests/run_dpi.sh`, same modes | cc |
+| `sv` | `tests/run_sv.sh`: `--no-jit` and `--jit` | iverilog, vvp |
 | `vpi` | `tests/run_vpi.sh`: C VPI modules, cocotb | cc; vpi_user.h (iverilog dev files) and cocotb, else those parts are skipped (noted) |
 | `fst` | `tests/run_fst.sh`: FST vs VCD dumps | fst2vcd (GTKWave), python3 |
 | `covdb` | `tests/run_cov_db.sh`: coverage database save/merge/load/report | - |
 | `uvm` | `tests/run_uvm.sh` | `UVM_HOME` (uvm-core 2020.3.1 checkout) |
-| `mips-jit` | `examples/mips/run.sh` with `TALOS_FLAGS=--jit` | iverilog, vvp, python3, clang, ld.lld, llvm-objdump, cc; Verilator optional |
+| `mips` | `examples/mips/run.sh` (default engine) | iverilog, vvp, python3, clang, ld.lld, llvm-objdump, cc; Verilator optional |
 | `fuzz-jit` | `tests/fuzz_jit.py`, seeds 1..200, JIT vs interpreter | python3 |
 | `fuzz-ref` | `tests/fuzz_ref.py`, seeds 0..199, iverilog vs talos (4-state and 2-state designs) | python3, iverilog, vvp |
 | `sv-tests` | `tests/ext/run_sv_tests.py` | python3, sv-tests checkout (`SV_TESTS` or `--sv-tests`) |
@@ -53,8 +53,11 @@ ranges, so a run is reproducible; run the scripts directly for other seeds.
 See [ext/README.md](ext/README.md) for the external suites.
 
 Options: `--only A,B` (a name also selects its mode variants in the tier:
-`--only e2` in `full` runs `e2`, `e2-jit`, `e2-two-state`), `-j N` (suites
-in parallel; the external runners always use all CPUs), `--json FILE`,
+`--only e2` in `full` runs `e2`, `e2-interp`, `e2-two-state`), `-j N` (suites
+in parallel; the external runners always use all CPUs), `--timeout S`
+(each simulator run in the E1/E2/SV/DPI/VPI scripts, `TEST_TIMEOUT`;
+default 20 s, 60 s with `-j` above 1, since parallel suites slow single runs
+down), `--json FILE`,
 `--keep` (keep the work directory), `-v` (print each suite's output),
 `--talos BIN`, `--uvm-home D`, `--sv-tests D`, `--ivtest D`.
 
@@ -89,7 +92,7 @@ names: E1/E2/FST `NAME`; SV `NAME.int`, `NAME.jit`; UVM `NAME.mode` or
 ## Expected failures
 
 `tests/expected/SUITE.txt` lists the tests of a suite that are known to
-fail; the `--jit --two-state` suites use `two-state-e1.txt`,
+fail; the `--two-state` suites use `two-state-e1.txt`,
 `two-state-e2.txt` and `two-state-dpi.txt`, the external suites
 `sv-tests.txt` and `ivtest.txt` (`--list` shows the file of each suite).
 One test per line, a reason after `#`; blank lines and `#` lines are
@@ -119,7 +122,7 @@ a list). `sv-tests.txt` and `ivtest.txt` are placeholders for now.
   as E1; `tests/e2/NAME.args` holds extra command-line options given to both
   iverilog and talos (e.g. `-y lib`, `-f NAME.f`, `-g2005`).
 - **SV** (`tests/sv/NAME.sv`): SystemVerilog features, run in the
-  interpreter and with `--jit`. Reference: `tests/sv/NAME.expect`, else
+  interpreter (`--no-jit`) and with `--jit`. Reference: `tests/sv/NAME.expect`, else
   iverilog. Extra talos options: a `// talos-flags: ...` line in the test.
 - **DPI** (`tests/dpi/NAME.sv` + `NAME.c` + `NAME.expect`): the C file is
   built into a shared library (`cc -shared -fPIC -Icontrib/dpi`) and loaded
@@ -129,7 +132,7 @@ a list). `sv-tests.txt` and `ivtest.txt` are placeholders for now.
   line says `talos-only`.
 - **UVM** (`tests/uvm/NAME.sv`): compared with `NAME.expect`, or with
   `NAME.TEST.expect` for each test named in a `// uvm-tests: T1 T2` line
-  (run with `+UVM_TESTNAME=T`); interpreter and `--jit`. Paths below
+  (run with `+UVM_TESTNAME=T`); `--no-jit` and `--jit`. Paths below
   `UVM_HOME` print as `$UVM_HOME`, `note:` lines are dropped.
 - **FST** (`tests/fst/NAME.sv`): must write `dump.vcd` (`$dumpfile` /
   `$dumpvars`); the VCD and the FST (`--fst`, read back with `fst2vcd`) must
@@ -144,7 +147,7 @@ a list). `sv-tests.txt` and `ivtest.txt` are placeholders for now.
   model in `golden.py`) or `examples/mips/c/*.c`; see `examples/mips`.
 
 After adding a test, run `tests/regress.sh` (or the suite alone, e.g.
-`tests/regress.sh --only sv`). If it fails in `--jit --two-state` only
+`tests/regress.sh --only sv`). If it fails in `--two-state` only
 because its reference output shows x or z values, add it to the matching
 `tests/expected/two-state-*.txt` with the reason.
 

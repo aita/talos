@@ -1,4 +1,4 @@
-# Expected failures of tests/run_e1.sh with FLAGS="--jit --two-state".
+# Expected failures of tests/run_e1.sh with FLAGS="--two-state".
 # 2-state semantics turn x and z into 0, so tests whose reference output
 # shows x or z values differ by design. Format: test-name  # reason
 # (see tests/README.md). Remove a line when the test starts to pass.

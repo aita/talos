@@ -24,18 +24,21 @@ usage: cargo xtask regress [TIER] [OPTIONS]
        tests/regress.sh [TIER] [OPTIONS]
 
 TIER:
-  quick   (default) build, cargo test, cli.sh, E1/E2/DPI (interpreter and
-          --jit), SV
-  full    quick + E1/E2/DPI with --jit --two-state, VPI, FST, COVDB, UVM
-          (if UVM_HOME is set), MIPS with --jit, fuzz_jit and fuzz_ref with
-          fixed seed ranges
+  quick   (default) build, cargo test, cli.sh, E1/E2/DPI (default engine,
+          i.e. the JIT, and --no-jit), SV
+  full    quick + E1/E2/DPI with --two-state, VPI, FST, COVDB, UVM (if
+          UVM_HOME is set), MIPS, fuzz_jit and fuzz_ref with fixed seed
+          ranges
   ext     the external suites sv-tests (SV_TESTS) and ivtest (IVTEST)
   all     full + ext
 
 OPTIONS:
   --only A,B     run only these suites (a name also selects its mode
-                 variants in the tier: e2 = e2, e2-jit, ...)
+                 variants in the tier: e2 = e2, e2-interp, ...)
   -j, --jobs N   run up to N suites in parallel (default 1)
+  --timeout S    timeout of each simulator run in the E1/E2/SV/DPI/VPI
+                 scripts (TEST_TIMEOUT; default 20, or 60 with -j > 1:
+                 parallel suites slow single runs down)
   --json FILE    write all counts and unexpected failures as JSON
   --keep         keep the per-suite temporary directories (logs, outputs)
   -v, --verbose  print each suite's full output when it finishes
@@ -47,7 +50,7 @@ OPTIONS:
   --ivtest D     iverilog's ivtest directory (default $IVTEST)
 
 Expected failures: tests/expected/SUITE.txt (two-state-e1.txt etc. for the
---jit --two-state suites), one `test-name  # reason` per line.
+--two-state suites), one `test-name  # reason` per line.
 ";
 
 struct Opts {
@@ -55,6 +58,7 @@ struct Opts {
     tier_name: String,
     only: Vec<String>,
     jobs: usize,
+    timeout: Option<u32>,
     json: Option<PathBuf>,
     keep: bool,
     verbose: bool,
@@ -72,15 +76,22 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         tier_name: "quick".into(),
         only: Vec::new(),
         jobs: 1,
+        timeout: None,
         json: None,
         keep: false,
         verbose: false,
         build: true,
         list: false,
         talos: std::env::var_os("TALOS").map(PathBuf::from),
-        uvm_home: std::env::var_os("UVM_HOME").filter(|s| !s.is_empty()).map(PathBuf::from),
-        sv_tests: std::env::var_os("SV_TESTS").filter(|s| !s.is_empty()).map(PathBuf::from),
-        ivtest: std::env::var_os("IVTEST").filter(|s| !s.is_empty()).map(PathBuf::from),
+        uvm_home: std::env::var_os("UVM_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        sv_tests: std::env::var_os("SV_TESTS")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        ivtest: std::env::var_os("IVTEST")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
     };
     let mut it = args.iter();
     let mut tier_seen = false;
@@ -92,15 +103,36 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         let mut value = |name: &str| -> Result<String, String> {
             match inline.clone() {
                 Some(v) => Ok(v),
-                None => it.next().cloned().ok_or(format!("option '{name}' needs a value")),
+                None => it
+                    .next()
+                    .cloned()
+                    .ok_or(format!("option '{name}' needs a value")),
             }
         };
         match flag {
             "-h" | "--help" => return Err(String::new()),
-            "--only" => o.only.extend(value(flag)?.split(',').filter(|s| !s.is_empty()).map(String::from)),
-            "-j" | "--jobs" => o.jobs = value(flag)?.parse().map_err(|_| "invalid value for -j".to_string())?,
+            "--only" => o.only.extend(
+                value(flag)?
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+            ),
+            "-j" | "--jobs" => {
+                o.jobs = value(flag)?
+                    .parse()
+                    .map_err(|_| "invalid value for -j".to_string())?
+            }
             j if j.starts_with("-j") && j.len() > 2 => {
-                o.jobs = j[2..].parse().map_err(|_| format!("invalid option '{j}'"))?
+                o.jobs = j[2..]
+                    .parse()
+                    .map_err(|_| format!("invalid option '{j}'"))?
+            }
+            "--timeout" => {
+                o.timeout = Some(
+                    value(flag)?
+                        .parse()
+                        .map_err(|_| "invalid value for --timeout".to_string())?,
+                )
             }
             "--json" => o.json = Some(value(flag)?.into()),
             "--keep" => o.keep = true,
@@ -132,11 +164,16 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
 /// the suites to run: the tier's, narrowed by --only
 fn select(o: &Opts) -> Result<Vec<Suite>, String> {
     let all = suites::all();
-    let in_tier: Vec<Suite> = all.iter().filter(|s| o.tiers.contains(&s.tier)).copied().collect();
+    let in_tier: Vec<Suite> = all
+        .iter()
+        .filter(|s| o.tiers.contains(&s.tier))
+        .copied()
+        .collect();
     if o.only.is_empty() {
         return Ok(in_tier);
     }
-    let matches = |s: &Suite, n: &str| s.id == n || s.id.strip_prefix(n).is_some_and(|r| r.starts_with('-'));
+    let matches =
+        |s: &Suite, n: &str| s.id == n || s.id.strip_prefix(n).is_some_and(|r| r.starts_with('-'));
     let mut sel: Vec<&'static str> = Vec::new();
     for n in &o.only {
         if n == "build" {
@@ -149,7 +186,10 @@ fn select(o: &Opts) -> Result<Vec<Suite>, String> {
         }
         if m.is_empty() {
             let names: Vec<&str> = all.iter().map(|s| s.id).collect();
-            return Err(format!("unknown suite '{n}' (suites: build, {})", names.join(", ")));
+            return Err(format!(
+                "unknown suite '{n}' (suites: build, {})",
+                names.join(", ")
+            ));
         }
         sel.extend(m.iter().map(|s| s.id));
     }
@@ -231,7 +271,11 @@ fn run_suite(s: &Suite, env: &Env, base: &Path) -> Outcome {
     let _ = std::fs::remove_dir_all(&dir);
     if let Err(e) = std::fs::create_dir_all(&dir) {
         o.status = Status::Fail;
-        o.unexpected.push(Test { name: "(setup)".into(), pass: false, detail: vec![format!("{}: {e}", dir.display())] });
+        o.unexpected.push(Test {
+            name: "(setup)".into(),
+            pass: false,
+            detail: vec![format!("{}: {e}", dir.display())],
+        });
         return o;
     }
     let t0 = Instant::now();
@@ -262,7 +306,12 @@ fn run_suite(s: &Suite, env: &Env, base: &Path) -> Outcome {
             (false, false) => o.unexpected.push(t),
         }
     }
-    o.stale = exp.tests.keys().filter(|n| !seen.contains(*n)).cloned().collect();
+    o.stale = exp
+        .tests
+        .keys()
+        .filter(|n| !seen.contains(*n))
+        .cloned()
+        .collect();
     o.status = if !o.warnings.is_empty() || (!o.unexpected.is_empty() && !info) {
         Status::Fail
     } else if !o.unexpected.is_empty() {
@@ -288,7 +337,13 @@ fn fmt_time(s: f64) -> String {
 }
 
 fn line(o: &Outcome) -> String {
-    let n = |v: usize| if o.status == Status::Skipped { "-".to_string() } else { v.to_string() };
+    let n = |v: usize| {
+        if o.status == Status::Skipped {
+            "-".to_string()
+        } else {
+            v.to_string()
+        }
+    };
     format!(
         "{:<14} {:<8} {:>6} {:>5} {:>6} {:>6} {:>5} {:>8}",
         o.id,
@@ -298,7 +353,11 @@ fn line(o: &Outcome) -> String {
         n(o.xfail.len()),
         n(o.xpass.len()),
         n(o.skipped),
-        if o.status == Status::Skipped { "-".into() } else { fmt_time(o.seconds) }
+        if o.status == Status::Skipped {
+            "-".into()
+        } else {
+            fmt_time(o.seconds)
+        }
     )
 }
 
@@ -316,10 +375,22 @@ pub fn main(args: &[String]) -> i32 {
         }
     };
     if o.list {
-        println!("{:<14} {:<6} {:<20} description", "suite", "tier", "expected failures");
-        println!("{:<14} {:<6} {:<20} cargo build --release --workspace, no warnings", "build", "all", "-");
+        println!(
+            "{:<14} {:<6} {:<20} description",
+            "suite", "tier", "expected failures"
+        );
+        println!(
+            "{:<14} {:<6} {:<20} cargo build --release --workspace, no warnings",
+            "build", "all", "-"
+        );
         for s in suites::all() {
-            println!("{:<14} {:<6} {:<20} {}", s.id, s.tier.name(), s.expected_file(), s.desc);
+            println!(
+                "{:<14} {:<6} {:<20} {}",
+                s.id,
+                s.tier.name(),
+                s.expected_file(),
+                s.desc
+            );
         }
         return 0;
     }
@@ -331,16 +402,29 @@ pub fn main(args: &[String]) -> i32 {
         }
     };
     let root = repo_root();
-    let abs = |p: PathBuf| if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_default().join(p) };
+    let abs = |p: PathBuf| {
+        if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir().unwrap_or_default().join(p)
+        }
+    };
     let env = Env {
-        talos: abs(o.talos.clone().unwrap_or_else(|| root.join("target/release/talos"))),
+        talos: abs(o
+            .talos
+            .clone()
+            .unwrap_or_else(|| root.join("target/release/talos"))),
         uvm_home: o.uvm_home.clone().map(abs),
         sv_tests: o.sv_tests.clone().map(abs),
         ivtest: o.ivtest.clone().map(abs),
         inner_jobs: nproc(),
+        test_timeout: o.timeout.unwrap_or(if o.jobs > 1 { 60 } else { 20 }),
         root: root.clone(),
     };
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let base = std::env::temp_dir().join(format!("talos-regress-{}-{stamp}", std::process::id()));
     if let Err(e) = std::fs::create_dir_all(&base) {
         eprintln!("regress: cannot create {}: {e}", base.display());
@@ -348,7 +432,13 @@ pub fn main(args: &[String]) -> i32 {
     }
     let t0 = Instant::now();
     let ids: Vec<&str> = sel.iter().map(|s| s.id).collect();
-    println!("regress {}: {} (-j {}, work dir {})", o.tier_name, ids.join(" "), o.jobs, base.display());
+    println!(
+        "regress {}: {} (-j {}, work dir {})",
+        o.tier_name,
+        ids.join(" "),
+        o.jobs,
+        base.display()
+    );
 
     // ------------------------------------------------------------ build
     let mut build = Outcome::new("build");
@@ -361,12 +451,24 @@ pub fn main(args: &[String]) -> i32 {
         build.warnings = warns;
         build_ok = ok;
         if !ok {
-            let v: Vec<&str> = text.lines().filter(|l| l.starts_with("error")).take(12).collect();
-            build.unexpected.push(Test { name: "cargo build".into(), pass: false, detail: v.iter().map(|s| s.to_string()).collect() });
+            let v: Vec<&str> = text
+                .lines()
+                .filter(|l| l.starts_with("error"))
+                .take(12)
+                .collect();
+            build.unexpected.push(Test {
+                name: "cargo build".into(),
+                pass: false,
+                detail: v.iter().map(|s| s.to_string()).collect(),
+            });
         } else {
             build.passed = 1;
         }
-        build.status = if ok && build.warnings.is_empty() { Status::Ok } else { Status::Fail };
+        build.status = if ok && build.warnings.is_empty() {
+            Status::Ok
+        } else {
+            Status::Fail
+        };
         println!("{}", line(&build));
     } else {
         build.status = Status::Skipped;
@@ -375,7 +477,11 @@ pub fn main(args: &[String]) -> i32 {
     if build_ok && !env.talos.is_file() {
         build_ok = false;
         build.status = Status::Fail;
-        build.unexpected.push(Test { name: "talos binary".into(), pass: false, detail: vec![format!("{} not found", env.talos.display())] });
+        build.unexpected.push(Test {
+            name: "talos binary".into(),
+            pass: false,
+            detail: vec![format!("{} not found", env.talos.display())],
+        });
     }
 
     // ------------------------------------------------------------ suites
@@ -390,7 +496,9 @@ pub fn main(args: &[String]) -> i32 {
         std::thread::scope(|sc| {
             for _ in 0..o.jobs.min(sel.len()) {
                 sc.spawn(|| loop {
-                    let Some(i) = queue.lock().unwrap().next() else { break };
+                    let Some(i) = queue.lock().unwrap().next() else {
+                        break;
+                    };
                     let r = run_suite(&sel[i], &env, &base);
                     {
                         let _g = print.lock().unwrap();
@@ -429,18 +537,35 @@ pub fn main(args: &[String]) -> i32 {
 /// print the final table and details; returns the exit status
 fn report(o: &Opts, outs: &[Outcome], total: f64) -> i32 {
     println!();
-    println!("{:<14} {:<8} {:>6} {:>5} {:>6} {:>6} {:>5} {:>8}", "suite", "status", "pass", "fail", "xfail", "xpass", "skip", "time");
+    println!(
+        "{:<14} {:<8} {:>6} {:>5} {:>6} {:>6} {:>5} {:>8}",
+        "suite", "status", "pass", "fail", "xfail", "xpass", "skip", "time"
+    );
     for r in outs {
         println!("{}", line(r));
     }
     let sum = |f: &dyn Fn(&Outcome) -> usize| outs.iter().map(f).sum::<usize>();
-    let fails = sum(&|r| if r.status == Status::Fail { r.unexpected.len() + r.warnings.len() } else { 0 });
+    let fails = sum(&|r| {
+        if r.status == Status::Fail {
+            r.unexpected.len() + r.warnings.len()
+        } else {
+            0
+        }
+    });
     println!(
         "{:<14} {:<8} {:>6} {:>5} {:>6} {:>6} {:>5} {:>8}",
         "total",
-        if fails > 0 || outs.iter().any(|r| r.status == Status::Fail) { "FAIL" } else { "ok" },
+        if fails > 0 || outs.iter().any(|r| r.status == Status::Fail) {
+            "FAIL"
+        } else {
+            "ok"
+        },
         sum(&|r| r.passed),
-        sum(&|r| if r.status == Status::Fail { r.unexpected.len() } else { 0 }),
+        sum(&|r| if r.status == Status::Fail {
+            r.unexpected.len()
+        } else {
+            0
+        }),
         sum(&|r| r.xfail.len()),
         sum(&|r| r.xpass.len()),
         sum(&|r| r.skipped),
@@ -469,7 +594,11 @@ fn report(o: &Opts, outs: &[Outcome], total: f64) -> i32 {
             }
         }
         if r.status == Status::Info {
-            println!("\n{}: {} failure(s), informational only (not counted)", r.id, r.unexpected.len());
+            println!(
+                "\n{}: {} failure(s), informational only (not counted)",
+                r.id,
+                r.unexpected.len()
+            );
         }
         if !r.xpass.is_empty() {
             let f = r.expected_file.as_deref().unwrap_or("the expected list");
@@ -499,7 +628,11 @@ fn report(o: &Opts, outs: &[Outcome], total: f64) -> i32 {
     if failed && !o.keep {
         println!("\n(rerun with --keep to keep the logs and outputs, -v to print them)");
     }
-    println!("\nregress {}: {}", o.tier_name, if failed { "FAILED" } else { "passed" });
+    println!(
+        "\nregress {}: {}",
+        o.tier_name,
+        if failed { "FAILED" } else { "passed" }
+    );
     i32::from(failed)
 }
 
@@ -510,7 +643,12 @@ fn to_json(o: &Opts, outs: &[Outcome], total: f64, code: i32) -> Json {
             let unexpected = r
                 .unexpected
                 .iter()
-                .map(|t| Json::obj().with("name", Json::str(&t.name)).with("diff", Json::strs(&t.detail)).build())
+                .map(|t| {
+                    Json::obj()
+                        .with("name", Json::str(&t.name))
+                        .with("diff", Json::strs(&t.detail))
+                        .build()
+                })
                 .collect();
             let info = r.status == Status::Info;
             Json::obj()
@@ -519,20 +657,40 @@ fn to_json(o: &Opts, outs: &[Outcome], total: f64, code: i32) -> Json {
                 .with("informational", Json::Bool(info))
                 .with("seconds", Json::Num(r.seconds))
                 .with("passed", Json::int(r.passed))
-                .with("failed_unexpectedly", Json::int(if info { 0 } else { r.unexpected.len() }))
-                .with("failed_informational", Json::int(if info { r.unexpected.len() } else { 0 }))
+                .with(
+                    "failed_unexpectedly",
+                    Json::int(if info { 0 } else { r.unexpected.len() }),
+                )
+                .with(
+                    "failed_informational",
+                    Json::int(if info { r.unexpected.len() } else { 0 }),
+                )
                 .with("failed_as_expected", Json::int(r.xfail.len()))
                 .with("newly_passing", Json::strs(&r.xpass))
                 .with("skipped", Json::int(r.skipped))
                 .with("skip_reasons", Json::strs(&r.skip_reasons))
                 .with("warnings", Json::strs(&r.warnings))
-                .with("expected_list", r.expected_file.as_deref().map(Json::str).unwrap_or(Json::Null))
+                .with(
+                    "expected_list",
+                    r.expected_file
+                        .as_deref()
+                        .map(Json::str)
+                        .unwrap_or(Json::Null),
+                )
                 .with("stale_expected", Json::strs(&r.stale))
                 .with("notes", Json::strs(&r.notes))
                 // informational failures can be thousands: names only
                 .with(
-                    if info { "informational_failures" } else { "unexpected" },
-                    if info { Json::Arr(r.unexpected.iter().map(|t| Json::str(&t.name)).collect()) } else { Json::Arr(unexpected) },
+                    if info {
+                        "informational_failures"
+                    } else {
+                        "unexpected"
+                    },
+                    if info {
+                        Json::Arr(r.unexpected.iter().map(|t| Json::str(&t.name)).collect())
+                    } else {
+                        Json::Arr(unexpected)
+                    },
                 )
                 .build()
         })

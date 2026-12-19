@@ -34,9 +34,14 @@ pub enum Kind {
     /// `cargo test --release`
     CargoTest,
     /// a bash script run with FLAGS set
-    Script { path: &'static str, flags: &'static str },
+    Script {
+        path: &'static str,
+        flags: &'static str,
+    },
     /// examples/mips/run.sh with TALOS_FLAGS set
-    Mips { flags: &'static str },
+    Mips {
+        flags: &'static str,
+    },
     /// tests/fuzz_jit.py with a fixed seed range
     FuzzJit,
     /// tests/fuzz_ref.py with a fixed seed range
@@ -59,7 +64,9 @@ pub struct Suite {
 
 impl Suite {
     pub fn expected_file(&self) -> String {
-        self.expected.map(str::to_string).unwrap_or_else(|| format!("{}.txt", self.id))
+        self.expected
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{}.txt", self.id))
     }
 }
 
@@ -70,30 +77,184 @@ pub const FUZZ_REF_SEEDS: (u64, u64) = (200, 0);
 pub fn all() -> Vec<Suite> {
     use Kind::*;
     use Tier::*;
-    let s = |id, tier, kind, expected, weight, desc| Suite { id, tier, kind, expected, desc, weight };
+    let s = |id, tier, kind, expected, weight, desc| Suite {
+        id,
+        tier,
+        kind,
+        expected,
+        desc,
+        weight,
+    };
     let sc = |path, flags| Script { path, flags };
     vec![
-        s("cargo-test", Quick, CargoTest, None, 3, "cargo test --release (tests/cli.rs, unit tests)"),
-        s("cli", Quick, sc("tests/cli.sh", ""), None, 1, "command line: options, errors, exit codes"),
-        s("e1", Quick, sc("tests/run_e1.sh", ""), None, 2, "E1 Verilog vs iverilog, interpreter"),
-        s("e1-jit", Quick, sc("tests/run_e1.sh", "--jit"), None, 2, "E1 Verilog vs iverilog, --jit"),
-        s("e2", Quick, sc("tests/run_e2.sh", ""), None, 2, "E2 iverilog compatibility, interpreter"),
-        s("e2-jit", Quick, sc("tests/run_e2.sh", "--jit"), None, 2, "E2 iverilog compatibility, --jit"),
-        s("dpi", Quick, sc("tests/run_dpi.sh", ""), None, 2, "DPI-C, interpreter"),
-        s("dpi-jit", Quick, sc("tests/run_dpi.sh", "--jit"), None, 2, "DPI-C, --jit"),
-        s("sv", Quick, sc("tests/run_sv.sh", ""), None, 6, "SystemVerilog features, interpreter and --jit"),
-        s("e1-two-state", Full, sc("tests/run_e1.sh", "--jit --two-state"), Some("two-state-e1.txt"), 2, "E1, --jit --two-state"),
-        s("e2-two-state", Full, sc("tests/run_e2.sh", "--jit --two-state"), Some("two-state-e2.txt"), 2, "E2, --jit --two-state"),
-        s("dpi-two-state", Full, sc("tests/run_dpi.sh", "--jit --two-state"), Some("two-state-dpi.txt"), 2, "DPI-C, --jit --two-state"),
-        s("vpi", Full, sc("tests/run_vpi.sh", ""), None, 3, "VPI C modules and cocotb"),
-        s("fst", Full, sc("tests/run_fst.sh", ""), None, 1, "FST vs VCD dumps"),
-        s("covdb", Full, sc("tests/run_cov_db.sh", ""), None, 1, "coverage database flow"),
-        s("uvm", Full, sc("tests/run_uvm.sh", ""), None, 8, "UVM testbenches (needs UVM_HOME)"),
-        s("mips-jit", Full, Mips { flags: "--jit" }, None, 5, "MIPS example CPU, --jit"),
-        s("fuzz-jit", Full, FuzzJit, None, 4, "JIT vs interpreter fuzzing, fixed seeds"),
-        s("fuzz-ref", Full, FuzzRef, None, 9, "iverilog vs talos fuzzing, fixed seeds"),
-        s("sv-tests", Ext, SvTests, Some("sv-tests.txt"), 20, "CHIPS Alliance sv-tests (SV_TESTS)"),
-        s("ivtest", Ext, Ivtest, Some("ivtest.txt"), 20, "Icarus Verilog ivtest (IVTEST)"),
+        s(
+            "cargo-test",
+            Quick,
+            CargoTest,
+            None,
+            3,
+            "cargo test --release (tests/cli.rs, unit tests)",
+        ),
+        s(
+            "cli",
+            Quick,
+            sc("tests/cli.sh", ""),
+            None,
+            1,
+            "command line: options, errors, exit codes",
+        ),
+        s(
+            "e1",
+            Quick,
+            sc("tests/run_e1.sh", ""),
+            None,
+            2,
+            "E1 Verilog vs iverilog, default engine (JIT)",
+        ),
+        s(
+            "e1-interp",
+            Quick,
+            sc("tests/run_e1.sh", "--no-jit"),
+            None,
+            2,
+            "E1 Verilog vs iverilog, --no-jit",
+        ),
+        s(
+            "e2",
+            Quick,
+            sc("tests/run_e2.sh", ""),
+            None,
+            2,
+            "E2 iverilog compatibility, default engine (JIT)",
+        ),
+        s(
+            "e2-interp",
+            Quick,
+            sc("tests/run_e2.sh", "--no-jit"),
+            None,
+            2,
+            "E2 iverilog compatibility, --no-jit",
+        ),
+        s(
+            "dpi",
+            Quick,
+            sc("tests/run_dpi.sh", ""),
+            None,
+            2,
+            "DPI-C, default engine (JIT)",
+        ),
+        s(
+            "dpi-interp",
+            Quick,
+            sc("tests/run_dpi.sh", "--no-jit"),
+            None,
+            2,
+            "DPI-C, --no-jit",
+        ),
+        s(
+            "sv",
+            Quick,
+            sc("tests/run_sv.sh", ""),
+            None,
+            6,
+            "SystemVerilog features, --no-jit and --jit",
+        ),
+        s(
+            "e1-two-state",
+            Full,
+            sc("tests/run_e1.sh", "--two-state"),
+            Some("two-state-e1.txt"),
+            2,
+            "E1, --two-state",
+        ),
+        s(
+            "e2-two-state",
+            Full,
+            sc("tests/run_e2.sh", "--two-state"),
+            Some("two-state-e2.txt"),
+            2,
+            "E2, --two-state",
+        ),
+        s(
+            "dpi-two-state",
+            Full,
+            sc("tests/run_dpi.sh", "--two-state"),
+            Some("two-state-dpi.txt"),
+            2,
+            "DPI-C, --two-state",
+        ),
+        s(
+            "vpi",
+            Full,
+            sc("tests/run_vpi.sh", ""),
+            None,
+            3,
+            "VPI C modules and cocotb",
+        ),
+        s(
+            "fst",
+            Full,
+            sc("tests/run_fst.sh", ""),
+            None,
+            1,
+            "FST vs VCD dumps",
+        ),
+        s(
+            "covdb",
+            Full,
+            sc("tests/run_cov_db.sh", ""),
+            None,
+            1,
+            "coverage database flow",
+        ),
+        s(
+            "uvm",
+            Full,
+            sc("tests/run_uvm.sh", ""),
+            None,
+            8,
+            "UVM testbenches (needs UVM_HOME)",
+        ),
+        s(
+            "mips",
+            Full,
+            Mips { flags: "" },
+            None,
+            5,
+            "MIPS example CPU, default engine (JIT)",
+        ),
+        s(
+            "fuzz-jit",
+            Full,
+            FuzzJit,
+            None,
+            4,
+            "JIT vs interpreter fuzzing, fixed seeds",
+        ),
+        s(
+            "fuzz-ref",
+            Full,
+            FuzzRef,
+            None,
+            9,
+            "iverilog vs talos fuzzing, fixed seeds",
+        ),
+        s(
+            "sv-tests",
+            Ext,
+            SvTests,
+            Some("sv-tests.txt"),
+            20,
+            "CHIPS Alliance sv-tests (SV_TESTS)",
+        ),
+        s(
+            "ivtest",
+            Ext,
+            Ivtest,
+            Some("ivtest.txt"),
+            20,
+            "Icarus Verilog ivtest (IVTEST)",
+        ),
     ]
 }
 
@@ -106,6 +267,8 @@ pub struct Env {
     pub ivtest: Option<PathBuf>,
     /// parallel jobs inside a suite (external suites)
     pub inner_jobs: usize,
+    /// TEST_TIMEOUT for the scripts (seconds per simulator run)
+    pub test_timeout: u32,
 }
 
 pub struct Test {
@@ -132,11 +295,21 @@ pub fn missing(s: &Suite, env: &Env) -> Vec<String> {
     let mut m = Vec::new();
     let tools: &[&str] = match (s.kind, s.id) {
         (Kind::CargoTest, _) => &["cargo"],
-        (Kind::Script { .. }, id) if id.starts_with("e1") || id.starts_with("e2") || id == "sv" => &["iverilog", "vvp"],
+        (Kind::Script { .. }, id) if id.starts_with("e1") || id.starts_with("e2") || id == "sv" => {
+            &["iverilog", "vvp"]
+        }
         (Kind::Script { .. }, id) if id.starts_with("dpi") || id == "vpi" => &["cc"],
         (Kind::Script { .. }, "fst") => &["fst2vcd", "python3"],
         (Kind::Script { .. }, _) => &[],
-        (Kind::Mips { .. }, _) => &["iverilog", "vvp", "python3", "clang", "ld.lld", "llvm-objdump", "cc"],
+        (Kind::Mips { .. }, _) => &[
+            "iverilog",
+            "vvp",
+            "python3",
+            "clang",
+            "ld.lld",
+            "llvm-objdump",
+            "cc",
+        ],
         (Kind::FuzzJit, _) => &["python3"],
         (Kind::FuzzRef, _) => &["python3", "iverilog", "vvp"],
         (Kind::SvTests | Kind::Ivtest, _) => &["python3"],
@@ -158,14 +331,23 @@ pub fn missing(s: &Suite, env: &Env) -> Vec<String> {
     let dir_ok = |p: &Option<PathBuf>| p.as_ref().is_some_and(|p| p.is_dir());
     match s.kind {
         Kind::Script { .. } if s.id == "uvm" => {
-            if !env.uvm_home.as_ref().is_some_and(|p| p.join("src/uvm_pkg.sv").is_file()) {
-                m.push("UVM_HOME not set or not a uvm-core checkout (set UVM_HOME or --uvm-home)".into());
+            if !env
+                .uvm_home
+                .as_ref()
+                .is_some_and(|p| p.join("src/uvm_pkg.sv").is_file())
+            {
+                m.push(
+                    "UVM_HOME not set or not a uvm-core checkout (set UVM_HOME or --uvm-home)"
+                        .into(),
+                );
             }
         }
         Kind::SvTests if !dir_ok(&env.sv_tests) => {
             m.push("sv-tests checkout not found (set SV_TESTS or --sv-tests)".into())
         }
-        Kind::Ivtest if !dir_ok(&env.ivtest) => m.push("ivtest directory not found (set IVTEST or --ivtest)".into()),
+        Kind::Ivtest if !dir_ok(&env.ivtest) => {
+            m.push("ivtest directory not found (set IVTEST or --ivtest)".into())
+        }
         _ => {}
     }
     m
@@ -189,7 +371,9 @@ pub fn run(s: &Suite, env: &Env, out: &Path) -> Raw {
 /// a command with the common environment: TALOS, private TMPDIR
 fn command(env: &Env, out: &Path, prog: &str) -> Command {
     let mut c = Command::new(prog);
-    c.current_dir(&env.root).env("TALOS", &env.talos).env("TMPDIR", out);
+    c.current_dir(&env.root)
+        .env("TALOS", &env.talos)
+        .env("TMPDIR", out);
     c
 }
 
@@ -197,7 +381,8 @@ fn command(env: &Env, out: &Path, prog: &str) -> Command {
 pub fn build(env: &Env, log: &Path) -> (bool, Vec<String>, String) {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut c = Command::new(cargo);
-    c.current_dir(&env.root).args(["build", "--release", "--workspace"]);
+    c.current_dir(&env.root)
+        .args(["build", "--release", "--workspace"]);
     let ok = run_logged(&mut c, log);
     let text = read_lossy(log);
     (ok, warnings(&text), text)
@@ -207,7 +392,11 @@ pub fn build(env: &Env, log: &Path) -> (bool, Vec<String>, String) {
 /// warnings" summaries)
 fn warnings(text: &str) -> Vec<String> {
     text.lines()
-        .filter(|l| l.starts_with("warning") && !l.contains(" generated ") && !l.contains("warnings emitted"))
+        .filter(|l| {
+            l.starts_with("warning")
+                && !l.contains(" generated ")
+                && !l.contains("warnings emitted")
+        })
         .map(str::to_string)
         .collect()
 }
@@ -218,11 +407,17 @@ fn cargo_test(env: &Env, out: &Path, log: &Path) -> Raw {
     c.args(["test", "--release"]);
     let ok = run_logged(&mut c, log);
     let text = read_lossy(log);
-    let mut r = Raw { warnings: warnings(&text), ..Raw::default() };
+    let mut r = Raw {
+        warnings: warnings(&text),
+        ..Raw::default()
+    };
     // failure output: "---- NAME stdout ----" blocks
     let mut details: Vec<(String, Vec<String>)> = Vec::new();
     for l in text.lines() {
-        if let Some(n) = l.strip_prefix("---- ").and_then(|x| x.strip_suffix(" stdout ----")) {
+        if let Some(n) = l
+            .strip_prefix("---- ")
+            .and_then(|x| x.strip_suffix(" stdout ----"))
+        {
             details.push((n.to_string(), Vec::new()));
         } else if l == "failures:" || l.starts_with("test result:") {
             details.push((String::new(), Vec::new()));
@@ -233,19 +428,39 @@ fn cargo_test(env: &Env, out: &Path, log: &Path) -> Raw {
         }
     }
     for l in text.lines() {
-        let Some(rest) = l.strip_prefix("test ") else { continue };
-        let Some((name, res)) = rest.rsplit_once(" ... ") else { continue };
+        let Some(rest) = l.strip_prefix("test ") else {
+            continue;
+        };
+        let Some((name, res)) = rest.rsplit_once(" ... ") else {
+            continue;
+        };
         match res.trim() {
-            "ok" => r.tests.push(Test { name: name.into(), pass: true, detail: vec![] }),
+            "ok" => r.tests.push(Test {
+                name: name.into(),
+                pass: true,
+                detail: vec![],
+            }),
             "ignored" => r.skipped += 1,
             _ => {
-                let detail = details.iter().find(|d| d.0 == name).map(|d| d.1.clone()).unwrap_or_default();
-                r.tests.push(Test { name: name.into(), pass: false, detail });
+                let detail = details
+                    .iter()
+                    .find(|d| d.0 == name)
+                    .map(|d| d.1.clone())
+                    .unwrap_or_default();
+                r.tests.push(Test {
+                    name: name.into(),
+                    pass: false,
+                    detail,
+                });
             }
         }
     }
     if !ok && r.tests.iter().all(|t| t.pass) {
-        r.tests.push(Test { name: "(cargo test)".into(), pass: false, detail: tail(&text, 12) });
+        r.tests.push(Test {
+            name: "(cargo test)".into(),
+            pass: false,
+            detail: tail(&text, 12),
+        });
     }
     r
 }
@@ -257,7 +472,8 @@ fn script(s: &Suite, env: &Env, out: &Path, log: &Path, path: &str, flags: &str)
         .env("FLAGS", flags)
         .env("OUT", out.join("out"))
         .env("RESULTS", &results)
-        .env("DIFFN", "12");
+        .env("DIFFN", "12")
+        .env("TEST_TIMEOUT", env.test_timeout.to_string());
     if let Some(u) = &env.uvm_home {
         c.env("UVM_HOME", u);
     }
@@ -266,20 +482,42 @@ fn script(s: &Suite, env: &Env, out: &Path, log: &Path, path: &str, flags: &str)
     let blocks = fail_blocks(&text);
     let mut r = Raw::default();
     for l in read_lossy(&results).lines() {
-        let Some((st, name)) = l.split_once(' ') else { continue };
+        let Some((st, name)) = l.split_once(' ') else {
+            continue;
+        };
         let pass = st == "PASS";
-        let detail = if pass { vec![] } else { blocks.iter().find(|b| b.0 == name).map(|b| b.1.clone()).unwrap_or_default() };
-        r.tests.push(Test { name: name.to_string(), pass, detail });
+        let detail = if pass {
+            vec![]
+        } else {
+            blocks
+                .iter()
+                .find(|b| b.0 == name)
+                .map(|b| b.1.clone())
+                .unwrap_or_default()
+        };
+        r.tests.push(Test {
+            name: name.to_string(),
+            pass,
+            detail,
+        });
     }
     // scripts without per-test output: the "--- name" blocks are the
     // failures, "NAME: P passed, F failed" gives the passes
     if r.tests.is_empty() {
         for (name, detail) in &blocks {
-            r.tests.push(Test { name: name.clone(), pass: false, detail: detail.clone() });
+            r.tests.push(Test {
+                name: name.clone(),
+                pass: false,
+                detail: detail.clone(),
+            });
         }
         match summary_counts(&text) {
             Some((p, _, _)) => r.anon_pass = p,
-            None if ok => r.tests.push(Test { name: s.id.into(), pass: true, detail: vec![] }),
+            None if ok => r.tests.push(Test {
+                name: s.id.into(),
+                pass: true,
+                detail: vec![],
+            }),
             None => {}
         }
     }
@@ -292,7 +530,11 @@ fn script(s: &Suite, env: &Env, out: &Path, log: &Path, path: &str, flags: &str)
         }
     }
     if !ok && r.tests.iter().all(|t| t.pass) {
-        r.tests.push(Test { name: format!("({path} exit status)"), pass: false, detail: tail(&text, 12) });
+        r.tests.push(Test {
+            name: format!("({path} exit status)"),
+            pass: false,
+            detail: tail(&text, 12),
+        });
     }
     r
 }
@@ -329,11 +571,15 @@ fn fail_blocks(text: &str) -> Vec<(String, Vec<String>)> {
 /// "NAME: P passed, F failed[, S skipped]"
 fn summary_counts(text: &str) -> Option<(usize, usize, usize)> {
     for l in text.lines().rev() {
-        let Some((_, rest)) = l.split_once(": ") else { continue };
+        let Some((_, rest)) = l.split_once(": ") else {
+            continue;
+        };
         let mut nums = [None; 3];
         for part in rest.split(", ") {
             let mut w = part.split_whitespace();
-            let (Some(n), Some(what), None) = (w.next(), w.next(), w.next()) else { continue };
+            let (Some(n), Some(what), None) = (w.next(), w.next(), w.next()) else {
+                continue;
+            };
             let Ok(n) = n.parse::<usize>() else { continue };
             match what {
                 "passed" => nums[0] = Some(n),
@@ -351,17 +597,24 @@ fn summary_counts(text: &str) -> Option<(usize, usize, usize)> {
 
 fn tail(text: &str, n: usize) -> Vec<String> {
     let v: Vec<&str> = text.lines().collect();
-    v[v.len().saturating_sub(n)..].iter().map(|s| s.to_string()).collect()
+    v[v.len().saturating_sub(n)..]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 fn mips(env: &Env, out: &Path, log: &Path, flags: &str) -> Raw {
     let mut c = command(env, out, "bash");
-    c.arg("examples/mips/run.sh").env("SV", &env.talos).env("TALOS_FLAGS", flags).env("W", out.join("w"));
+    c.arg("examples/mips/run.sh")
+        .env("SV", &env.talos)
+        .env("TALOS_FLAGS", flags)
+        .env("W", out.join("w"));
     let ok = run_logged(&mut c, log);
     let text = read_lossy(log);
     let mut r = Raw::default();
     if which("verilator").is_none() {
-        r.notes.push("verilator not found: Verilator comparison skipped".into());
+        r.notes
+            .push("verilator not found: Verilator comparison skipped".into());
     }
     let mut table = false;
     for l in text.lines() {
@@ -370,17 +623,31 @@ fn mips(env: &Env, out: &Path, log: &Path, flags: &str) -> Raw {
             continue;
         }
         if let Some(p) = l.strip_prefix("asm failed: ") {
-            r.tests.push(Test { name: format!("asm:{p}"), pass: false, detail: vec![l.into()] });
+            r.tests.push(Test {
+                name: format!("asm:{p}"),
+                pass: false,
+                detail: vec![l.into()],
+            });
             continue;
         }
-        let Some(name) = l.split_whitespace().next() else { continue };
+        let Some(name) = l.split_whitespace().next() else {
+            continue;
+        };
         if table {
             let pass = l.trim_end().ends_with(" OK");
-            r.tests.push(Test { name: name.into(), pass, detail: if pass { vec![] } else { vec![l.into()] } });
+            r.tests.push(Test {
+                name: name.into(),
+                pass,
+                detail: if pass { vec![] } else { vec![l.into()] },
+            });
         }
     }
     if !ok && r.tests.iter().all(|t| t.pass) {
-        r.tests.push(Test { name: "(run.sh exit status)".into(), pass: false, detail: tail(&text, 12) });
+        r.tests.push(Test {
+            name: "(run.sh exit status)".into(),
+            pass: false,
+            detail: tail(&text, 12),
+        });
     }
     r
 }
@@ -388,7 +655,13 @@ fn mips(env: &Env, out: &Path, log: &Path, flags: &str) -> Raw {
 fn fuzz_jit(env: &Env, out: &Path, log: &Path) -> Raw {
     let (n, first) = FUZZ_JIT_SEEDS;
     let mut c = command(env, out, "python3");
-    c.args(["-I", "tests/fuzz_jit.py", &n.to_string(), &first.to_string()]).env("FLAGS", "--jit");
+    c.args([
+        "-I",
+        "tests/fuzz_jit.py",
+        &n.to_string(),
+        &first.to_string(),
+    ])
+    .env("FLAGS", "--jit");
     let ok = run_logged(&mut c, log);
     let text = read_lossy(log);
     let mut r = Raw::default();
@@ -396,11 +669,19 @@ fn fuzz_jit(env: &Env, out: &Path, log: &Path) -> Raw {
     for l in text.lines() {
         if let Some(rest) = l.strip_prefix("seed ") {
             if let Some((s, _)) = rest.split_once(':') {
-                r.tests.push(Test { name: format!("seed-{s}"), pass: false, detail: vec![l.into()] });
+                r.tests.push(Test {
+                    name: format!("seed-{s}"),
+                    pass: false,
+                    detail: vec![l.into()],
+                });
             }
         } else if let Some(rest) = l.strip_prefix("fuzz_jit: ") {
             // "N seeds, K skipped (...), B mismatches"
-            if let Some(k) = rest.split(", ").nth(1).and_then(|p| p.split_whitespace().next()) {
+            if let Some(k) = rest
+                .split(", ")
+                .nth(1)
+                .and_then(|p| p.split_whitespace().next())
+            {
                 skipped = k.parse().unwrap_or(0);
             }
         }
@@ -409,7 +690,11 @@ fn fuzz_jit(env: &Env, out: &Path, log: &Path) -> Raw {
     r.anon_pass = (n as usize).saturating_sub(skipped + r.tests.len());
     r.notes.push(format!("seeds {first}..{}", first + n - 1));
     if !ok && r.tests.is_empty() {
-        r.tests.push(Test { name: "(fuzz_jit.py exit status)".into(), pass: false, detail: tail(&text, 12) });
+        r.tests.push(Test {
+            name: "(fuzz_jit.py exit status)".into(),
+            pass: false,
+            detail: tail(&text, 12),
+        });
     }
     r
 }
@@ -417,25 +702,46 @@ fn fuzz_jit(env: &Env, out: &Path, log: &Path) -> Raw {
 fn fuzz_ref(env: &Env, out: &Path, log: &Path) -> Raw {
     let (n, first) = FUZZ_REF_SEEDS;
     let mut c = command(env, out, "python3");
-    c.args(["-I", "tests/fuzz_ref.py", &n.to_string(), &first.to_string()]).env("KEEP", out.join("keep"));
+    c.args([
+        "-I",
+        "tests/fuzz_ref.py",
+        &n.to_string(),
+        &first.to_string(),
+    ])
+    .env("KEEP", out.join("keep"));
     let ok = run_logged(&mut c, log);
     let text = read_lossy(log);
     let mut r = Raw::default();
     // "seed S[t] [mode] message": one failure per design and mode
     let mut designs = BTreeSet::new();
     for l in text.lines() {
-        let Some(rest) = l.strip_prefix("seed ") else { continue };
+        let Some(rest) = l.strip_prefix("seed ") else {
+            continue;
+        };
         let mut w = rest.splitn(3, ' ');
-        let (Some(s), Some(m)) = (w.next(), w.next()) else { continue };
+        let (Some(s), Some(m)) = (w.next(), w.next()) else {
+            continue;
+        };
         designs.insert(s.to_string());
         let m = m.trim_matches(|c| c == '[' || c == ']');
-        r.tests.push(Test { name: format!("seed-{s}:{m}"), pass: false, detail: vec![l.into()] });
+        r.tests.push(Test {
+            name: format!("seed-{s}:{m}"),
+            pass: false,
+            detail: vec![l.into()],
+        });
     }
     // each seed gives a 4-state and a 2-state design
     r.anon_pass = (2 * n as usize).saturating_sub(designs.len());
-    r.notes.push(format!("seeds {first}..{} (4-state and 2-state designs)", first + n - 1));
+    r.notes.push(format!(
+        "seeds {first}..{} (4-state and 2-state designs)",
+        first + n - 1
+    ));
     if !ok && r.tests.is_empty() {
-        r.tests.push(Test { name: "(fuzz_ref.py exit status)".into(), pass: false, detail: tail(&text, 12) });
+        r.tests.push(Test {
+            name: "(fuzz_ref.py exit status)".into(),
+            pass: false,
+            detail: tail(&text, 12),
+        });
     }
     r
 }
@@ -446,11 +752,39 @@ fn ext(env: &Env, out: &Path, log: &Path, sv_tests: bool) -> Raw {
     let mut c = command(env, out, "python3");
     let talos = env.talos.to_string_lossy().into_owned();
     if sv_tests {
-        let p = env.sv_tests.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        c.args(["-I", "tests/ext/run_sv_tests.py", &p, "--talos", &talos, "--jobs", &jobs, "--csv"]).arg(&csv);
+        let p = env
+            .sv_tests
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        c.args([
+            "-I",
+            "tests/ext/run_sv_tests.py",
+            &p,
+            "--talos",
+            &talos,
+            "--jobs",
+            &jobs,
+            "--csv",
+        ])
+        .arg(&csv);
     } else {
-        let p = env.ivtest.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        c.args(["-I", "tests/ext/run_ivtest.py", &p, "--talos", &talos, "-j", &jobs, "-o"]).arg(&csv);
+        let p = env
+            .ivtest
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        c.args([
+            "-I",
+            "tests/ext/run_ivtest.py",
+            &p,
+            "--talos",
+            &talos,
+            "-j",
+            &jobs,
+            "-o",
+        ])
+        .arg(&csv);
     }
     let ok = run_logged(&mut c, log);
     let mut r = Raw::default();
@@ -459,19 +793,36 @@ fn ext(env: &Env, out: &Path, log: &Path, sv_tests: bool) -> Raw {
         let res = get("result");
         let name = get("test").to_string();
         match res {
-            "pass" => r.tests.push(Test { name, pass: true, detail: vec![] }),
+            "pass" => r.tests.push(Test {
+                name,
+                pass: true,
+                detail: vec![],
+            }),
             "skip" => r.skipped += 1,
             _ => {
-                let kind = if sv_tests { get("kind") } else { get("category") };
-                let detail: Vec<String> =
-                    std::iter::once(format!("{res}: {kind}")).chain(get("detail").lines().take(8).map(str::to_string)).collect();
-                r.tests.push(Test { name, pass: false, detail });
+                let kind = if sv_tests {
+                    get("kind")
+                } else {
+                    get("category")
+                };
+                let detail: Vec<String> = std::iter::once(format!("{res}: {kind}"))
+                    .chain(get("detail").lines().take(8).map(str::to_string))
+                    .collect();
+                r.tests.push(Test {
+                    name,
+                    pass: false,
+                    detail,
+                });
             }
         }
     }
     if !ok || r.tests.is_empty() {
         let text = read_lossy(log);
-        r.tests.push(Test { name: "(runner exit status)".into(), pass: false, detail: tail(&text, 12) });
+        r.tests.push(Test {
+            name: "(runner exit status)".into(),
+            pass: false,
+            detail: tail(&text, 12),
+        });
     }
     r
 }
@@ -485,9 +836,21 @@ mod tests {
         assert_eq!(norm_name("arrays (header)"), "arrays:header");
         assert_eq!(norm_name("cc basic_vpi.c"), "cc_basic_vpi.c");
         assert_eq!(norm_name("x.jit"), "x.jit");
-        assert_eq!(summary_counts("E1: 3 passed, 1 failed\n--- a\n"), Some((3, 1, 0)));
-        assert_eq!(summary_counts("VPI: 8 passed, 0 failed, 1 skipped"), Some((8, 0, 1)));
+        assert_eq!(
+            summary_counts("E1: 3 passed, 1 failed\n--- a\n"),
+            Some((3, 1, 0))
+        );
+        assert_eq!(
+            summary_counts("VPI: 8 passed, 0 failed, 1 skipped"),
+            Some((8, 0, 1))
+        );
         let b = fail_blocks("E1: 0 passed, 1 failed\n--- t (cc)\n1c1\n< a\n---\n> b\n");
-        assert_eq!(b, vec![("t:cc".to_string(), vec!["1c1".into(), "< a".into(), "---".into(), "> b".into()])]);
+        assert_eq!(
+            b,
+            vec![(
+                "t:cc".to_string(),
+                vec!["1c1".into(), "< a".into(), "---".into(), "> b".into()]
+            )]
+        );
     }
 }

@@ -56,7 +56,8 @@ mod tests {
 
     #[test]
     fn parse() {
-        let e = Expected::parse("# header\n\nfoo   # x-dependent\nbar.jit\n  # status: placeholder\n");
+        let e =
+            Expected::parse("# header\n\nfoo   # x-dependent\nbar.jit\n  # status: placeholder\n");
         assert!(e.placeholder);
         assert_eq!(e.tests.len(), 2);
         assert_eq!(e.tests["foo"], "x-dependent");

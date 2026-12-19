@@ -18,16 +18,22 @@ pub fn which(tool: &str) -> Option<PathBuf> {
         return is_exec(&p).then_some(p);
     }
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(tool)).find(|p| is_exec(p))
+    std::env::split_paths(&path)
+        .map(|d| d.join(tool))
+        .find(|p| is_exec(p))
 }
 
 fn is_exec(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    p.metadata().map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    p.metadata()
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 pub fn nproc() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
 }
 
 /// run `cmd` with stdout and stderr (interleaved) written to `log`;
@@ -55,7 +61,9 @@ pub fn run_logged(cmd: &mut Command, log: &Path) -> bool {
 
 /// a file's text (lossy UTF-8), or "" if it cannot be read
 pub fn read_lossy(p: &Path) -> String {
-    std::fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+    std::fs::read(p)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default()
 }
 
 /// RFC 4180 CSV: rows of fields (quoted fields may hold commas, quotes as
@@ -101,8 +109,11 @@ pub fn parse_csv(text: &str) -> Vec<Vec<String>> {
 /// CSV rows as (column name -> value) maps, using the first row as header
 pub fn csv_records(text: &str) -> Vec<std::collections::HashMap<String, String>> {
     let mut rows = parse_csv(text).into_iter();
-    let Some(head) = rows.next() else { return Vec::new() };
-    rows.map(|r| head.iter().cloned().zip(r).collect()).collect()
+    let Some(head) = rows.next() else {
+        return Vec::new();
+    };
+    rows.map(|r| head.iter().cloned().zip(r).collect())
+        .collect()
 }
 
 #[cfg(test)]
@@ -112,7 +123,14 @@ mod tests {
     #[test]
     fn csv() {
         let r = parse_csv("a,b\r\n\"x,1\",\"say \"\"hi\"\"\nthere\"\n,\n");
-        assert_eq!(r, vec![vec!["a", "b"], vec!["x,1", "say \"hi\"\nthere"], vec!["", ""]]);
+        assert_eq!(
+            r,
+            vec![
+                vec!["a", "b"],
+                vec!["x,1", "say \"hi\"\nthere"],
+                vec!["", ""]
+            ]
+        );
         let m = csv_records("test,result\nt1,pass\n");
         assert_eq!(m[0]["result"], "pass");
     }
