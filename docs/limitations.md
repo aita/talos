@@ -11,7 +11,7 @@ with a `note:`).
 - **`--two-state` treats initial x/z as 0.** Variables start at 0 instead of
   `x`, and x/z written by compiled code become 0, as in Verilator. Tests that
   depend on x/z propagation behave differently (the E1/E2 suites record these
-  as expected differences). `--two-state` has no effect without `--jit`.
+  as expected differences). `--two-state` implies `--jit`.
 - **Processes calling DPI run interpreted under `--jit`.** A process that
   calls a DPI import (or is reached from an exported task) is not compiled;
   it runs in the interpreter inside an otherwise compiled design.
