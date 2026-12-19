@@ -3,7 +3,7 @@
 # Grouped by category; see "Known failures" in tests/ext/README.md.
 # A listed test that passes is reported as xpass (remove its line).
 
-# ==== Not implemented in Talos (106) ====
+# ==== Not implemented in Talos (105) ====
 always_comb_part_read  # always_comb sensitivity to selected bits (LRM 9.2.2.2.1 allows whole-longest-static-prefix; iverilog is finer)
 always_comb_part_write  # always_comb sensitivity to selected bits (LRM 9.2.2.2.1 allows whole-longest-static-prefix; iverilog is finer)
 array_of_packed_struct  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
@@ -43,7 +43,6 @@ sv_cast_type_dimension  # syntax not parsed: interface ports without a type name
 sv_class_darray_prop_locators  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
 sv_class_param_static_call  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 sv_class_queue_prop_locators  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
-sv_class_static_array  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
 sv_const_string_atox  # constant evaluation of string methods ($__str_*), enum member ranges
 sv_const_string_getc  # constant evaluation of string methods ($__str_*), enum member ranges
 sv_const_string_i_compare  # constant evaluation of string methods ($__str_*), enum member ranges
