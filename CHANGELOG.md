@@ -13,9 +13,15 @@ First release. Platform: Linux x86_64.
 - Cranelift JIT (`--jit`): native code for static processes with 4-state
   semantics identical to the interpreter; `--two-state` for a faster 2-state
   mode; `--jit-report` shows what was compiled and why not.
-- iverilog-compatible command line (`-s`, `-f`/`-c`, `-y`/`-Y`/`-v`,
-  `+incdir+`, `+define+`, `+libext+`, plusargs), `-P` parameter overrides,
-  `--timescale`, `--seed`, `--max-time`, `--stats`, `talos check`.
+- Command line with subcommands: `talos run` (or `talos FILE...`),
+  `check`, `preprocess`, `dpi-header`, `cov merge|report`,
+  `help [COMMAND|env]`, `version`; per-command help, `--opt=value`,
+  suggestions for misspelled options, exit codes 0/1/2 (see `docs/cli.md`).
+  iverilog and Questa spellings (`-s`, `-f`/`-c`, `-y`/`-Y`/`-v`,
+  `+incdir+`, `+define+`, `+libext+`, `-sv_lib`, ...) are accepted as aliases.
+- Language versions: `--std`, `--std-v` (for `.v` files), iverilog's
+  `-g1995` ... `-g2012`, and `` `begin_keywords ``/`` `end_keywords `` for
+  IEEE 1364-1995 through 1800-2023 keyword sets.
 - Preprocessor with macro arguments and defaults, token pasting and `` `" ``
   escapes.
 
@@ -57,7 +63,9 @@ First release. Platform: Linux x86_64.
 - VCD and FST (`--fst`) waveform output.
 - MIPS CPU example with UART test bench (`examples/mips`).
 - Test suites in `tests/` (iverilog/Verilator comparison, SV features, DPI,
-  VPI/cocotb, FST, coverage database, UVM) and a differential JIT fuzzer
-  (`tests/fuzz_jit.py`); `cargo test` runs end-to-end CLI tests.
+  VPI/cocotb, FST, coverage database, UVM) a differential JIT fuzzer
+  (`tests/fuzz_jit.py`) and a differential fuzzer against iverilog
+  (`tests/fuzz_ref.py`, which lists the iverilog deviations it excludes);
+  `cargo test` and `tests/cli.sh` test the command line.
 
 See `docs/limitations.md` for known limitations.
