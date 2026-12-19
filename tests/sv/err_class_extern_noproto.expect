@@ -1,0 +1,1 @@
+tests/sv/err_class_extern_noproto.sv:8: method C::f is defined in the class: it has no extern prototype

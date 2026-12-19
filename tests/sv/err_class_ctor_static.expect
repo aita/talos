@@ -1,0 +1,1 @@
+tests/sv/err_class_ctor_static.sv:4: the constructor of class C cannot be static

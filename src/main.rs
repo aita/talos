@@ -1,6 +1,7 @@
 //! talos: command-line driver.
 
 mod ast;
+mod check;
 mod cli;
 mod cont;
 mod dist;
@@ -145,6 +146,7 @@ fn load(o: &Opts) -> Result<ir::Design, String> {
     };
     files.clear();
     let lib_names: Vec<String> = libs.iter().map(|p| p.display().to_string()).collect();
+    check::check(&mods).map_err(|e| format!("{}:{}: {}", names.get(e.loc.file as usize).cloned().unwrap_or_default(), e.loc.line, e.msg))?;
     let mut el = elab::Elab::new();
     el.cli_params = o.params.clone();
     el.specify = o.specify;

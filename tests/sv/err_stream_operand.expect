@@ -1,0 +1,1 @@
+tests/sv/err_stream_operand.sv:4: a streaming concatenation used as an operand (it can only be assigned, cast or streamed)

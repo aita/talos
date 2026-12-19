@@ -1,0 +1,1 @@
+tests/sv/err_class_extern_mismatch.sv:6: the out-of-block declaration of C::f does not match its prototype: argument a has a different type

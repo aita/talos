@@ -1,0 +1,1 @@
+tests/sv/err_class_static_this.sv:6: non-static member x used in static method C::get

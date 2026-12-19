@@ -1,0 +1,1 @@
+tests/sv/err_class_pure_concrete.sv:4: pure virtual method get in class C, which is not an abstract (virtual) class

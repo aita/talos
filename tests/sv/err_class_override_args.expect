@@ -1,0 +1,1 @@
+tests/sv/err_class_override_args.sv:9: D::f overrides virtual method B::f but has 2 arguments instead of 1

@@ -1,0 +1,1 @@
+tests/sv/err_case_two_defaults.sv:8: more than one default item in a case statement

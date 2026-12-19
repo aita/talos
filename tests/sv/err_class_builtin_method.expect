@@ -1,0 +1,1 @@
+tests/sv/err_class_builtin_method.sv:5: rand_mode is a built-in method and cannot be redefined (class C)

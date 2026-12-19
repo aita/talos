@@ -1,0 +1,1 @@
+tests/sv/err_pattern_two_defaults.sv:4: `default` appears more than once in an assignment pattern

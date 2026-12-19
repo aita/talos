@@ -1,0 +1,1 @@
+tests/sv/err_fork_return.sv:6: `return` inside a fork-join block

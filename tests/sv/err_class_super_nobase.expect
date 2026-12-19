@@ -1,0 +1,1 @@
+tests/sv/err_class_super_nobase.sv:5: `super` used in class C, which has no base class

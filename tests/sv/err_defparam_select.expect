@@ -1,0 +1,1 @@
+tests/sv/err_defparam_select.sv:4: a defparam target must be a parameter, not a select of it

@@ -1,0 +1,1 @@
+tests/sv/err_struct_dup_member.sv:3: member a is declared more than once in this struct

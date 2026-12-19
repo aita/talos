@@ -1,0 +1,1 @@
+tests/sv/err_inst_port_twice.sv:5: port a of instance u is connected more than once

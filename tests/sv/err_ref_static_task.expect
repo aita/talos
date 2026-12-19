@@ -1,0 +1,1 @@
+tests/sv/err_ref_static_task.sv:4: argument x of the static task t is passed by reference: the task must be automatic

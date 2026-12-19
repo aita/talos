@@ -1,0 +1,1 @@
+tests/sv/err_class_dup_member.sv:5: value is declared more than once in class C (as a property and as a function)
