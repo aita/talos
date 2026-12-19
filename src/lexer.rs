@@ -961,7 +961,7 @@ impl Lexer {
                 let line = use_line;
                 // `__LINE__ in the expansion of a call spanning several lines is the
                 // line of its closing parenthesis (as iverilog and Verilator do)
-                let end_line = st.end_line.unwrap_or(0).max(st.line);
+                let end_line = st.end_line.unwrap_or(st.line);
                 let mut sub = Scan {
                     src: body.into_bytes(),
                     i: 0,
