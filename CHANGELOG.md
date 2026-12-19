@@ -73,8 +73,9 @@ First release. Platform: Linux x86_64.
   the variadic VPI and `svdpi.h` entry points.
 - Test suites in `tests/` (iverilog/Verilator comparison, SV features, DPI,
   VPI/cocotb, FST, coverage database, UVM) a differential JIT fuzzer
-  (`tests/fuzz_jit.py`) and a differential fuzzer against iverilog
-  (`tests/fuzz_ref.py`, which lists the iverilog deviations it excludes);
+  (`cargo xtask fuzz-jit`) and a differential fuzzer against iverilog
+  (`cargo xtask fuzz-ref`, which lists the iverilog deviations it
+  excludes);
   `cargo test` and `tests/cli.sh` test the command line.
 
 See `docs/limitations.md` for known limitations.

@@ -46,15 +46,16 @@ compiler or cargo warning (`--no-build` skips this step).
 | `covdb` | `tests/run_cov_db.sh`: coverage database save/merge/load/report | - |
 | `uvm` | `tests/run_uvm.sh` | `UVM_HOME` (uvm-core 2020.3.1 checkout) |
 | `mips` | `examples/mips/run.sh` (default engine; tools: `cargo xtask mips`) | iverilog, vvp, clang, ld.lld, llvm-objdump, cc; Verilator optional |
-| `fuzz-jit` | `tests/fuzz_jit.py`, seeds 1..200, JIT vs interpreter | python3 |
-| `fuzz-ref` | `tests/fuzz_ref.py`, seeds 0..199, iverilog vs talos (4-state and 2-state designs) | python3, iverilog, vvp |
+| `fuzz-jit` | `cargo xtask fuzz-jit`, seeds 1..1000, JIT vs interpreter | - |
+| `fuzz-ref` | `cargo xtask fuzz-ref`, seeds 0..499, iverilog vs talos (4-state and 2-state designs) | iverilog, vvp |
 | `sv-tests` | `cargo xtask sv-tests` | sv-tests checkout (`SV_TESTS` or `--sv-tests`) |
 | `ivtest` | `cargo xtask ivtest` | ivtest directory (`IVTEST` or `--ivtest`) |
 
 A suite whose tools or inputs are missing is reported as `skipped` with the
 missing items named; that does not fail the run. The fuzzers use fixed seed
-ranges, so a run is reproducible; run the scripts directly for other seeds.
-See [ext/README.md](ext/README.md) for the external suites.
+ranges, so a run is reproducible; run them directly for other seeds (see
+[Fuzzers](#fuzzers)). See [ext/README.md](ext/README.md) for the external
+suites.
 
 Options: `--only A,B` (a name also selects its mode variants in the tier:
 `--only e2` in `full` runs `e2`, `e2-interp`, `e2-two-state`), `-j N` (suites
@@ -157,11 +158,48 @@ After adding a test, run `tests/regress.sh` (or the suite alone, e.g.
 because its reference output shows x or z values, add it to the matching
 `tests/expected/two-state-*.txt` with the reason.
 
+## Fuzzers
+
+Two differential fuzzers generate a random design per seed (a seed always
+gives the same design) and compare two simulations of it:
+
+```sh
+cargo xtask fuzz-jit [N_SEEDS] [FIRST_SEED]   # JIT vs interpreter (200 from 1)
+cargo xtask fuzz-ref [N_SEEDS] [FIRST_SEED]   # iverilog vs talos (100 from 0)
+cargo xtask fuzz-ref 1000 -j 8 --keep         # keep the failing designs
+cargo xtask fuzz-ref --emit 42                # print the design of seed 42
+```
+
+- **fuzz-jit**: 4-state designs with clocked and combinational processes,
+  run with `talos run --no-jit` (the reference) and `--jit`; the outputs,
+  including counts of how often processes run, must be equal. Designs the
+  reference rejects or does not finish are skipped. `--flags`,
+  `--ref-flags` and `--ref-talos` (or `FLAGS`, `REF_FLAGS`, `REF_TALOS`)
+  change the two runs, e.g. `--ref-talos old/talos --ref-flags
+  '--jit --two-state' --flags '--jit --two-state'` compares two builds.
+- **fuzz-ref**: Verilog designs (expressions, nets with delays and
+  strengths, clocked processes, parameters and generate blocks) run in
+  `iverilog -g2012 -gstrict-expr-width` and in Talos; each seed gives a
+  4-state design (`--no-jit`, `--jit`) and a 2-state one (`SEEDt`:
+  `--jit --two-state`, `--no-jit`; `--emit-two SEED` prints it).
+  `--modes int,jit,two` (or `MODES`) selects the Talos runs. The
+  generator avoids constructs where iverilog deviates from IEEE
+  1364/1800; the list, with examples, is at the top of
+  `xtask/src/cmd/fuzz/reference.rs`. Add to it (and to the generator in
+  `ref_gen.rs`) when a mismatch turns out to be an iverilog bug.
+
+Both run the seeds in parallel (`-j N`, default: all CPUs), each in a
+private directory below a private work directory (`--dir DIR`, default a
+new one in `$TMPDIR`); `--keep` (or `KEEP=1`) keeps the files of failing
+cases and prints their paths. A failure prints the seed and the first
+differing output line; exit status 1 on a mismatch. `--talos BIN` (or
+`TALOS`) selects the binary, `--timeout S` the timeout of one simulator
+run.
+
 ## Tool requirements
 
-Rust (the version in `Cargo.toml`), bash, python3 (3.8+, standard library;
-cocotb for the VPI cocotb tests), Icarus Verilog 12 (`iverilog`, `vvp`, and
+Rust (the version in `Cargo.toml`), bash, Icarus Verilog 12 (`iverilog`, `vvp`, and
 `vpi_user.h` for the C VPI test), a C compiler (`cc`), GTKWave's `fst2vcd`,
 clang + ld.lld + llvm-objdump with the MIPS target (MIPS C programs);
-optional: Verilator 5.020, a uvm-core checkout (`UVM_HOME`), sv-tests and
-ivtest checkouts.
+optional: python3 with cocotb (the VPI cocotb tests), Verilator 5.020, a
+uvm-core checkout (`UVM_HOME`), sv-tests and ivtest checkouts.

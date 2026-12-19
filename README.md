@@ -187,6 +187,8 @@ bash tests/run_vpi.sh           # VPI C module and cocotb tests
 bash tests/run_fst.sh           # FST vs VCD comparison (needs fst2vcd)
 bash tests/run_cov_db.sh        # coverage database flow
 UVM_HOME=/path/to/uvm-core bash tests/run_uvm.sh
+cargo xtask fuzz-jit 1000       # differential fuzzing: JIT vs interpreter
+cargo xtask fuzz-ref 1000       # differential fuzzing: talos vs iverilog
 ```
 
 The suites run the default engine (the JIT); `FLAGS="--no-jit"` or
