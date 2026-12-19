@@ -14,6 +14,14 @@ usage: cargo xtask COMMAND [ARGS...]
 commands:
   regress [quick|full|ext|all] [OPTIONS]   run the regression suites
                                             (cargo xtask regress --help)
+  sv-tests [DIR] [OPTIONS]                  run sv-tests, write a CSV
+                                            (cargo xtask sv-tests --help)
+  ivtest [DIR] [OPTIONS]                    run ivtest, write a CSV
+                                            (cargo xtask ivtest --help)
+  vcd-cmp A.vcd B.vcd                       compare the value changes of
+                                            two VCD files
+  mips asm|golden|mkhex ...                 the MIPS example's assembler,
+                                            ISA model and ELF converter
   help                                      show this message
 ";
 
@@ -21,6 +29,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
         Some("regress") => cmd::regress::main(&args[1..]),
+        Some("sv-tests") => cmd::sv_tests::main(&args[1..]),
+        Some("ivtest") => cmd::ivtest::main(&args[1..]),
+        Some("vcd-cmp") => cmd::vcd_cmp::main(&args[1..]),
+        Some("mips") => cmd::mips::main(&args[1..]),
         Some("help" | "-h" | "--help") => {
             print!("{USAGE}");
             0
