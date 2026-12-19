@@ -1,0 +1,4 @@
+$var reg 8 ! a [7:0] $end
+$var reg 8 " b [7:0] $end
+limit comment 1, nothing after it 1
+stopped early 1, at the limit 1
