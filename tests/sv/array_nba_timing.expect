@@ -1,0 +1,12 @@
+swap 1 2 3 4
+dir 10 11 12
+t+4 1 2
+t+6 7 8
+t+2 7 8
+t+4 3 4
+before 3 4
+after 5 6
+repeat 1: 5 6
+repeat 2: 3 4
+real 1.500000 2.500000
+real copy 1.250000 2.250000 3.250000

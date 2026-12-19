@@ -3631,7 +3631,7 @@ impl Elab {
                         for (ix, sx) in idxs.iter().zip(sidx.iter()) {
                             let (mut e, _) = self.var_expr(s);
                             e.k = EK::Elem(s, sx.iter().map(|i| Expr::int32(*i)).collect());
-                            let r = to_width(e, var.w);
+                            let r = if t.kind == VKind::Real { to_real(e) } else { to_width(e, var.w) };
                             let lv = LV::Elem(v, ix.iter().map(|i| Expr::int32(*i)).collect());
                             stmts.push(if nb { Stmt::Nba(lv, r, None) } else { Stmt::Assign(lv, r) });
                         }
@@ -3882,7 +3882,13 @@ impl Elab {
                 }
                 if let AK::Id(n) = &lhs.k {
                     if let Some(Sym::Var(v)) = lookup(sc, n) {
-                        if let Some(s) = self.array_assign(sc, v, rhs, *nb)? {
+                        if let Some(mut s) = self.array_assign(sc, v, rhs, *nb)? {
+                            if let (true, Some(tm)) = (*nb, delay) {
+                                // `a <= #d b` of a whole array: each element
+                                // update has the intra-assignment timing
+                                let tm = self.timing(sc, tm)?;
+                                set_nba_timing(&mut s, &tm);
+                            }
                             return Ok(Stmt::Line(l, Box::new(s)));
                         }
                     }
@@ -7119,6 +7125,17 @@ fn mk_slice(be: Expr, ie: Expr, mul: i64, c: i64, w: u32, s: bool) -> Expr {
         }
     }
     Expr::new(EK::Slice { base: Box::new(be), idx: Some(Box::new(ie)), mul, c }, w, s)
+}
+
+/// give the nonblocking assignments of `s` (a whole-array assignment) the
+/// intra-assignment timing `tm`
+fn set_nba_timing(s: &mut Stmt, tm: &Timing) {
+    match s {
+        Stmt::Nba(_, _, t @ None) => *t = Some(tm.clone()),
+        Stmt::Block(_, l) => l.iter_mut().for_each(|x| set_nba_timing(x, tm)),
+        Stmt::Line(_, b) => set_nba_timing(b, tm),
+        _ => {}
+    }
 }
 
 fn lslice(bl: LV, ie: Expr, mul: i64, c: i64, w: u32, bw: u32) -> LV {
