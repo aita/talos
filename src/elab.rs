@@ -567,6 +567,12 @@ pub struct Elab {
     /// instances of each interface, in elaboration order: a virtual
     /// interface value k > 0 names instance k - 1
     vif_insts: HashMap<String, Vec<ScopeRef>>,
+    /// inside a statement on a virtual interface member (vif_dispatch):
+    /// its writes may never reach a given instance, so they are not
+    /// procedural drivers for the check of mixed assignments
+    in_vif_dispatch: u32,
+    /// inside a procedural branch a constant condition never takes
+    dead_code: u32,
     /// interface instance path -> (interface, 1-based index)
     vif_of_path: HashMap<String, (Rc<str>, u32)>,
     /// instance arrays and interface port arrays (by hierarchical name):
@@ -930,6 +936,8 @@ impl Elab {
             cli_params: Vec::new(),
             modules: HashMap::new(),
             vif_insts: HashMap::new(),
+            in_vif_dispatch: 0,
+            dead_code: 0,
             vif_of_path: HashMap::new(),
             inst_arr: HashMap::new(),
             path_scopes: HashMap::new(),
@@ -3451,7 +3459,10 @@ impl Elab {
                 s => s,
             };
             bsc.borrow_mut().tbl.insert("$vifm".into(), sym);
-            let s = mk(self, &bsc)?;
+            self.in_vif_dispatch += 1;
+            let s = mk(self, &bsc);
+            self.in_vif_dispatch -= 1;
+            let s = s?;
             out = if k + 1 == insts.len() {
                 s
             } else {
@@ -3666,7 +3677,7 @@ impl Elab {
                 }
                 let m = self.const_int(sc, m)?;
                 let ls = self.const_int(sc, ls)?;
-                let (off, n, rt) = range_geom(&bt, m, ls, l)?;
+                let (off, n, rt) = range_geom(&bt, m, ls, l, self.dead_code > 0)?;
                 let w = rt.w;
                 let _ = n;
                 Ok((Expr::new(EK::Slice { base: Box::new(be), idx: None, mul: 0, c: off }, w, false), rt))
@@ -4175,7 +4186,7 @@ impl Elab {
                 }
                 let m = self.const_int(sc, m)?;
                 let ls = self.const_int(sc, ls)?;
-                let (off, _, rt) = range_geom(&bt, m, ls, l)?;
+                let (off, _, rt) = range_geom(&bt, m, ls, l, self.dead_code > 0)?;
                 Ok((LV::Slice { base: Box::new(bl), idx: None, mul: 0, c: off, w: rt.w, bw: bt.w }, rt))
             }
             AK::IdxRange(b, st, wd, plus) => {
@@ -4780,7 +4791,24 @@ impl Elab {
         }
         let t = self.var_ty[v as usize].clone();
         let mut vals = Vec::new();
-        self.uarray_elems(sc, &var.udims, &t, rhs, &mut vals)?;
+        if matches!(rhs.k, AK::Call(..) | AK::MethodCall(..)) && t.kind == VKind::Logic && t.cont.is_none() && t.cls.is_none() {
+            // a function returning an array of this shape: its value goes
+            // to a temporary, whose parts drive the elements
+            let r = self.expr(sc, rhs)?;
+            let n = var.elems() as u32;
+            if r.ct.is_some() || r.real || r.st || r.w != n * var.w || !is_arr(&self.expr_ty(&r)) {
+                return err(rhs.loc, "an unpacked array needs an assignment pattern or an array of the same shape");
+            }
+            self.tmp_count += 1;
+            let tmp = self.make_var(sc, &format!("$atmp{}", self.tmp_count), &Rc::new(Ty::bits(r.w, false, false)), vec![], false, rhs.loc);
+            self.cont_assign_drive(sc, LV::Var(tmp), r, l, &ast::Drive::default())?;
+            for k in 0..n as usize {
+                let (b, _) = self.var_expr(tmp);
+                vals.push(Expr::new(EK::Slice { base: Box::new(b), idx: None, mul: 0, c: ((n as usize - 1 - k) as i64) * var.w as i64 }, var.w, var.signed));
+            }
+        } else {
+            self.uarray_elems(sc, &var.udims, &t, rhs, &mut vals)?;
+        }
         for (ix, r) in all_indices(&var.udims).into_iter().zip(vals) {
             let lv = LV::Elem(v, ix.iter().map(|i| Expr::int32(*i)).collect());
             let r = if self.lv_two_state(&lv) && t.kind == VKind::Logic && !r.real { Expr::new(EK::Sys("$__2state".into(), vec![r.clone()]), r.w, r.s) } else { r };
@@ -5346,11 +5374,21 @@ impl Elab {
             SK::If(c, t, e) => {
                 let c = self.expr(sc, c)?;
                 let c = if c.real { c } else { self_det(c) };
-                let t = self.stmt(sc, t)?;
+                // a branch a constant condition never takes (code for other
+                // parameter values) may hold selects that only make sense
+                // there (see range_geom)
+                let known = if pure(&c) { self.eval_const(&c).ok().map(|v| v.is_true()) } else { None };
+                self.dead_code += (known == Some(false)) as u32;
+                let t = self.stmt(sc, t);
+                self.dead_code -= (known == Some(false)) as u32;
+                let t = t?;
+                self.dead_code += (known == Some(true)) as u32;
                 let e = match e {
-                    Some(e) => self.stmt(sc, e)?,
-                    None => Stmt::Null,
+                    Some(e) => self.stmt(sc, e),
+                    None => Ok(Stmt::Null),
                 };
+                self.dead_code -= (known == Some(true)) as u32;
+                let e = e?;
                 Stmt::If(c, Box::new(t), Box::new(e))
             }
             SK::Case(_, ast::Expr { k: AK::Type(dt), .. }, items) => self.type_case(sc, dt, items, l)?,
@@ -5859,6 +5897,9 @@ impl Elab {
                 let fail = gate(crate::sva::IMM_FAIL, fail);
                 // cover: pass action only; assert/assume: if (c) pass else fail;
                 // not evaluated at all while turned off
+                // the expression is true if it is nonzero (an x or z bit
+                // with no 1 makes it fail): !!c == 1
+                let c = if c.w == 1 && !c.real { c } else { Expr::new(EK::Un(UOp::LNot, Box::new(Expr::new(EK::Un(UOp::LNot, Box::new(c)), 1, false))), 1, false) };
                 let tc = Expr::new(EK::Bin(BOp::Eq, Box::new(c), Box::new(Expr::konst(1, false, V::N(1, 0)))), 1, false);
                 Stmt::If(bit(crate::sva::IMM_ON), Box::new(Stmt::If(tc, Box::new(pass), Box::new(fail))), Box::new(Stmt::Null))
             }
@@ -6733,6 +6774,15 @@ impl Elab {
                         self.vif_inits.push((sc.clone(), v, e.clone(), d.loc));
                         continue;
                     }
+                    if let (Some(e), true) = (&d.init, d.kind != DKind::Net && !self.d.vars[v as usize].is_array()) {
+                        if elab_order::names_instance(items, e) {
+                            // `drv d = new(dut_if);`: an initializer naming an
+                            // instance of this scope (an interface passed to
+                            // a class constructor) waits for the instances
+                            self.vif_inits.push((sc.clone(), v, e.clone(), d.loc));
+                            continue;
+                        }
+                    }
                     if let Some(e) = &d.init {
                         if d.kind == DKind::Net {
                             // a net declaration assignment: elaborated with
@@ -7100,7 +7150,9 @@ impl Elab {
             if var.is_net {
                 return err(l, format!("procedural assignment to the net {}", var.name));
             }
-            self.drivers.entry(v).or_default().push((false, r, l));
+            if self.in_vif_dispatch == 0 {
+                self.drivers.entry(v).or_default().push((false, r, l));
+            }
         }
         Ok(())
     }
@@ -9546,12 +9598,14 @@ fn elem_w(t: &Ty) -> (i64, Vec<(i64, i64)>) {
     (ew, dims)
 }
 
-fn range_geom(t: &Rc<Ty>, m: i64, ls: i64, l: Loc) -> R<(i64, u32, Rc<Ty>)> {
+/// `dead`: in a branch a constant condition never takes, where a reversed
+/// part select is accepted (it can never be evaluated)
+fn range_geom(t: &Rc<Ty>, m: i64, ls: i64, l: Loc, dead: bool) -> R<(i64, u32, Rc<Ty>)> {
     select_ok(t, l)?;
     let (ew, dims) = elem_w(t);
     let (dl, dr) = dims[0];
     // the first index addresses the more significant end (IEEE 1364-2005 5.2.1)
-    if m != ls && (dl > dr) != (m > ls) {
+    if m != ls && (dl > dr) != (m > ls) && !dead {
         return err(l, format!("part-select [{}:{}] is reversed with respect to the declared range [{}:{}]", m, ls, dl, dr));
     }
     let n = (m - ls).abs() + 1;

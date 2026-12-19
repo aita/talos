@@ -141,6 +141,14 @@ with a `note:`).
   no value for it). `%p` prints a tagged union as `tagged member value`.
   A conditional expression with pattern matching whose matched expressions
   call functions is evaluated by the interpreter.
+- **Virtual interface accesses** are elaborated once for every instance of
+  the interface that exists at that point. A class method or subroutine
+  that accesses a virtual interface member and is elaborated before a
+  later instance of that interface (for example a class declared in a
+  generate loop whose later iterations instantiate the interface, as in the
+  common_cells `stream_omega_net` and `stream_xbar` test benches) is
+  rejected with `virtual interface access elaborated before all instances
+  of interface ...`; declaring the interface instances earlier avoids it.
 - **Timing (specify blocks and SDF)**: some details of iverilog's
   delayed-signal model (31.9) differ: `$width` and other checks of a
   signal that has a delayed copy use the raw signal; drive strengths do not

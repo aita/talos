@@ -55,6 +55,14 @@ All notable changes to Talos are documented here. The format follows
   such an action block runs as a process of its own (each failure or
   success starts one); that of an `expect` statement runs in the waiting
   process.
+- Elaboration severity tasks (IEEE 1800-2017 20.11): `$fatal`, `$error`,
+  `$warning` and `$info` as module or generate items. `$error` and `$fatal`
+  in a generate branch that is built stop elaboration with their message;
+  `$warning` and `$info` print it before the simulation starts (parameter
+  checks of the PULP common_cells library).
+- `bind` directives (23.11): `bind module inst;` binds into every instance
+  of the module, `bind module : path, ... inst;` and `bind path inst;` into
+  the named instances; a path that names no instance is an error.
 - DPI: exported tasks take open array arguments (`int a[]`); C passes the
   svOpenArrayHandle of a running import (IEEE 1800-2017 35.5.6.1). An
   open array with a descending range reaches the formal left to right, as
@@ -261,6 +269,19 @@ All notable changes to Talos are documented here. The format follows
   generate chain visible from the enclosing scope (27.5); and
   `$value$plusargs` / `$test$plusargs` called as tasks or through
   `void'()`, with a field width in the format (`%0b`).
+- Found running the PULP common_cells and verilog-axi test benches: a
+  class variable initialized with an interface instance of the module
+  (`drv d = new(bus_if);`); a continuous assignment of a function returning
+  an unpacked array; procedural writes through a virtual interface are no
+  longer counted as drivers of the interface net (a continuous assignment
+  to the same net was rejected); `@(posedge clk)` and `wait` on a `ref`
+  argument of a task wait for the actual (they never woke up); immediate
+  assertions of a multi-bit or real expression pass when it is nonzero and
+  known (16.3; they compared it with 1); a reversed constant part-select in
+  a branch a constant condition never takes is no longer an error.
+- JIT: a value deposited by VPI (cocotb) on a net driven by a continuous
+  assignment whose source does not change is no longer overwritten at the
+  next clock edge (the internal FIFO port of verilog-axi `axi_vfifo`).
 
 ## [0.1.0] - 2026-12-17
 

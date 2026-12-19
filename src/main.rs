@@ -22,6 +22,7 @@ mod obj;
 mod rand;
 mod parser;
 mod scan;
+mod refwait;
 mod sdyn;
 mod sim;
 mod sdf;

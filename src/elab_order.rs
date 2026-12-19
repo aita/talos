@@ -170,3 +170,15 @@ impl Elab {
         }
     }
 }
+
+/// whether expression `e` names an instance declared in `items` (by its
+/// simple name)
+pub(super) fn names_instance(items: &[Item], e: &ast::Expr) -> bool {
+    let mut found = false;
+    crate::check::visit_expr(e, &mut |x| {
+        if let AK::Id(n) = &x.k {
+            found |= items.iter().any(|i| matches!(i, Item::Inst(ins) if ins.iname == *n));
+        }
+    });
+    found
+}

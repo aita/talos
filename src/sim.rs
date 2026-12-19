@@ -2767,6 +2767,27 @@ impl Kernel {
         } else {
             terms.clone()
         };
+        // a wait on a reference formal waits on its actual
+        let terms: Rc<Vec<EvTerm>> = if self.ref_tgt.is_empty() {
+            terms
+        } else {
+            let mut v: Option<Vec<EvTerm>> = None;
+            for (i, t) in terms.iter().enumerate() {
+                let e = crate::refwait::rebind(&t.e, &self.ref_tgt, &self.d);
+                let iff = t.iff.as_ref().and_then(|c| crate::refwait::rebind(c, &self.ref_tgt, &self.d));
+                if e.is_none() && iff.is_none() {
+                    continue;
+                }
+                let v = v.get_or_insert_with(|| terms.as_ref().clone());
+                if let Some(x) = e {
+                    v[i].e = x;
+                }
+                if let Some(x) = iff {
+                    v[i].iff = Some(x);
+                }
+            }
+            v.map(Rc::new).unwrap_or(terms)
+        };
         let mut prev = Vec::with_capacity(terms.len());
         for t in terms.iter() {
             prev.push(self.eval_quiet(&t.e));
@@ -2978,14 +2999,20 @@ impl Kernel {
                         continue;
                     }
                     let gen = self.threads[tid as usize].gen;
+                    // a condition on a reference formal waits on its actual
+                    let c = match self.ref_tgt.is_empty() {
+                        true => None,
+                        false => crate::refwait::rebind(c, &self.ref_tgt, &self.d),
+                    }
+                    .unwrap_or_else(|| c.clone());
                     let mut r = Vec::new();
-                    expr_reads(c, &mut r, &self.d);
+                    expr_reads(&c, &mut r, &self.d);
                     for s in r {
                         self.dyn_waiters[s.var as usize].push(DynWaiter { tid, gen });
                         self.jit_flags[s.var as usize] |= 1;
                     }
                     let t = &mut self.threads[tid as usize];
-                    t.wait_cond = Some(c.clone());
+                    t.wait_cond = Some(c);
                     t.pc = pc + 1;
                     self.stats.thread_steps += steps;
                     return Ok(());
