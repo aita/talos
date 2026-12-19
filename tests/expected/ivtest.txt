@@ -3,24 +3,15 @@
 # Grouped by category; see "Known failures" in tests/ext/README.md.
 # A listed test that passes is reported as xpass (remove its line).
 
-# ==== Not implemented in Talos (71) ====
-always_comb_part_read  # always_comb sensitivity to selected bits (LRM 9.2.2.2.1 allows whole-longest-static-prefix; iverilog is finer)
-always_comb_part_write  # always_comb sensitivity to selected bits (LRM 9.2.2.2.1 allows whole-longest-static-prefix; iverilog is finer)
+# ==== Not implemented in Talos (61) ====
 br_gh1554a  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 br_gh1706  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
-countdrivers_bit_select_range  # $countdrivers / $fputc not implemented
-deassign_concat_invalid_array  # force/release/deassign of variable bit selects and concatenations containing arrays or out-of-range selects
-force_concat_invalid_array  # force/release/deassign of variable bit selects and concatenations containing arrays or out-of-range selects
-force_unknown_select  # force/release/deassign of variable bit selects and concatenations containing arrays or out-of-range selects
-function_escaped_name  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 module_no_port_mixed_instances  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 parameter_named_empty  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 port_concat_coercion  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 port_concat_output_coercion  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 port_concat_unconnected  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 program3a  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
-release_concat_invalid_array  # force/release/deassign of variable bit selects and concatenations containing arrays or out-of-range selects
-release_concat_unknown_select  # force/release/deassign of variable bit selects and concatenations containing arrays or out-of-range selects
 sv_assertion_label_disable  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_assertion_label_scope  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_assign_pattern_typed  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
@@ -74,25 +65,12 @@ sv_wildcard_port_order  # scope/name-lookup rules: typedef names reused as ident
 sv_wildcard_port_order_relaxed  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_wildcard_port_position  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 timing_check_syntax  # timing check condition forms (clause 31.3) other than scalar-constant comparison not parsed
-vpi_array_word_select_signedness  # $countdrivers / $fputc not implemented
 
-# ==== Known Talos bug (12) ====
-br_gh1549b  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
-br_gh1898g  # waiting on an event through a null class handle must be a diagnosed run-time error that does not stop the simulation (iverilog continues); Talos terminates with an error
-br_gh1981b  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
-inout_static_part  # bidirectional connection of a part-select inout port: neighbouring bits and release behaviour differ (z resolved as strong)
-param-width  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
-param_test3  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
-partsel_outside_const  # the select already reads xx; the test reads a net in an initial block at time 0, before its continuous assignment ran: initial-vs-continuous-assignment order at time 0 is nondeterministic (IEEE 1800 4.7)
-partsel_outside_expr  # the select already reads xx; the test reads a net in an initial block at time 0, before its continuous assignment ran: initial-vs-continuous-assignment order at time 0 is nondeterministic (IEEE 1800 4.7)
-real_feedback  # timeout: a combinational feedback loop through real arithmetic never settles (iverilog stops propagation when the value is stable); Talos oscillates
-sv_array_cassign10  # continuous assignment to an unpacked array does not preserve drive strength (we0/we1 become strong)
-sv_net_decl_assign  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
-vlog95_port_alias_instance_nested  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
+# ==== Known Talos bug (0) ====
 
 # ==== Invalid code accepted: compile-time check missing in Talos (0) ====
 
-# ==== iverilog-specific behaviour or diagnostics (not required by IEEE 1800-2017) (132) ====
+# ==== iverilog-specific behaviour or diagnostics (not required by IEEE 1800-2017) (135) ====
 always4A  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
 always4B  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
 automatic_static_block_array  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
@@ -109,11 +87,13 @@ br_gh1143h  # iverilog "sorry: not supported yet" rejection of code that is vali
 br_gh1242  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
 br_gh1824  # iverilog "sorry: not supported yet" rejection of code that is valid per IEEE 1800 (or a limitation specific to iverilog); Talos accepts or implements it
 br_gh1848b  # iverilog "sorry: not supported yet" rejection of code that is valid per IEEE 1800 (or a limitation specific to iverilog); Talos accepts or implements it
+br_gh1898g  # waiting on / triggering an event through a null class handle: IEEE 1800-2017 8.4 says the result of an access through a null handle is indeterminate and implementations may issue an error; iverilog reports it and continues, Talos stops with a run-time error
 br_gh1922b  # iverilog "sorry: not supported yet" rejection of code that is valid per IEEE 1800 (or a limitation specific to iverilog); Talos accepts or implements it
 br_gh383d  # iverilog prints a real argument without a format string as %f-style ("3.00000"); IEEE 1800 21.2.1 default is %g-like, Talos prints "3"
 br_gh483a  # hierarchical name in a constant expression: not legal per IEEE 1800 11.2.1 / 6.20; iverilog accepts it as an extension
 ca_time_real  # iverilog prints a real argument without a format string as %f-style ("3.00000"); IEEE 1800 21.2.1 default is %g-like, Talos prints "3"
 comment1  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
+deassign_concat_invalid_array  # deassign of a concatenation holding array elements: IEEE 1800-2017 10.6.1 forbids array elements (memory words) as assign/deassign targets; iverilog ignores the invalid ones, Talos reports an error
 decl_before_use6_warn  # iverilog-specific: calls through a hierarchical function name in $monitor args / -gno-strict-declaration relaxed rules
 early_sig_elab2  # hierarchical name in a constant expression: not legal per IEEE 1800 11.2.1 / 6.20; iverilog accepts it as an extension
 eofmt_percent  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
@@ -124,6 +104,8 @@ initial_null_verilog_fail  # iverilog expects an error: Verilog-vs-SystemVerilog
 line_directive  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
 localparam_type  # iverilog prints a real argument without a format string as %f-style ("3.00000"); IEEE 1800 21.2.1 default is %g-like, Talos prints "3"
 macro_str_esc  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
+param-width  # the gold is iverilog's default lossless sizing of untyped parameter expressions; per IEEE 1800-2017 6.20.2/11.6 an untyped parameter takes the width of its value (3'd4 + 3'd5 is 3 bits), which Talos prints (the param-width_std gold of -gstrict-expr-width)
+param_test3  # more ordered parameter value assignments than the module has parameters: IEEE 1800-2017 23.10.2.1 gives them no meaning; iverilog warns and ignores them, Verilator 5.020 and Talos report an error
 parameter_omit1  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
 parameter_omit2  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
 parameter_omit3  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
@@ -133,8 +115,6 @@ pr1701890  # iverilog prints a real argument without a format string as %f-style
 pr1864110a  # iverilog prints a real argument without a format string as %f-style ("3.00000"); IEEE 1800 21.2.1 default is %g-like, Talos prints "3"
 pr1864110b  # iverilog prints a real argument without a format string as %f-style ("3.00000"); IEEE 1800 21.2.1 default is %g-like, Talos prints "3"
 pr1864115  # iverilog prints a real argument without a format string as %f-style ("3.00000"); IEEE 1800 21.2.1 default is %g-like, Talos prints "3"
-static_func_ret_val1  # iverilog-specific: calls through a hierarchical function name in $monitor args / -gno-strict-declaration relaxed rules
-static_func_ret_val2  # iverilog-specific: calls through a hierarchical function name in $monitor args / -gno-strict-declaration relaxed rules
 sv_array_compare_fail  # iverilog "sorry: not supported yet" rejection of code that is valid per IEEE 1800 (or a limitation specific to iverilog); Talos accepts or implements it
 sv_assign_pattern_auto_force_fail  # iverilog "sorry: not supported yet" rejection of code that is valid per IEEE 1800 (or a limitation specific to iverilog); Talos accepts or implements it
 sv_assign_pattern_default_multidim_fail  # iverilog "sorry: not supported yet" rejection of code that is valid per IEEE 1800 (or a limitation specific to iverilog); Talos accepts or implements it
@@ -176,6 +156,7 @@ sv_queue_sum_with  # sum()/product() with a 1-bit with-expression expected to co
 sv_real_with_reduction  # sum()/product() with a 1-bit with-expression expected to count the matches; IEEE 1800-2017 7.12.3 gives the result the type of the with expression (its example widens with int'(item)), as ivtest's own sv_array_fixed_reduce expects; it also uses a bare `index`
 sv_static_prop_with  # locator method find(value) / find_first(value) with an argument and no with clause; IEEE 1800-2017 7.12.1 requires the with clause (Talos passes the rest of the test)
 sv_str_real_agg_with  # min()/max() with (expr) used as a filter; IEEE 1800-2017 7.12.1 returns the element whose with-expression value is the minimum/maximum (Verilator agrees with Talos)
+vlog95_port_alias_instance_nested  # expects iverilog's port collapsing: forcing z_tied.B, whose input ports A and B are both connected to reg T, must also force A; per IEEE 1800-2017 23.3.3 each input port is its own net continuously assigned from T, so the force leaves A (the release check before it now passes)
 vpi_array_pattern_prefix  # %p of an empty dynamic array expected as `{}`; Talos, like Verilator, prints the assignment pattern `'{}` (IEEE 1800-2017 21.2.1.7)
 vpi_queue_pattern_prefix  # %p of an empty queue expected as `{}`; Talos, like Verilator, prints the assignment pattern `'{}` (IEEE 1800-2017 21.2.1.7)
 br_gh1983b  # constant out-of-range select written by a continuous assignment; IEEE 1800-2017 7.4.6/11.5.1 make the write a no-op, not an error (Verilator only warns); Talos ignores the write
@@ -226,16 +207,16 @@ timing_delayed_bit_wide_fail  # iverilog limitation on $setuphold/$recrem delaye
 width_hdl_edge_unsupported  # iverilog 'supports only' limitation: edge-control specifiers and &&& conditions on $width reference events are legal (IEEE 1800-2017 31.2, 31.4.4, A.7.5.3)
 width_hdl_vector_fail  # iverilog 'supports only' limitation for $width: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
 
-# ==== SDF annotation, INTERCONNECT and specify/timing checks (68) ====
+# ==== SDF annotation, INTERCONNECT and specify/timing checks (67) ====
 br_gh1248  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-delayed_sfunc  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
-modpath_clocked_output_bits  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
-modpath_selected_bits  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
-modpath_selected_condelse  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
-modpath_timezero_edge  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
-paired_timing_gate_history  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
-recrem_falling_control_width  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
-recrem_falling_control_width_fallback  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
+delayed_sfunc  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
+modpath_clocked_output_bits  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
+modpath_selected_bits  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
+modpath_selected_condelse  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
+modpath_timezero_edge  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
+paired_timing_gate_history  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
+recrem_falling_control_width  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
+recrem_falling_control_width_fallback  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
 recrem_falling_removal_sdf  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
 recrem_falling_removal_sdf_late  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
 recrem_falling_removal_sdf_tick  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
@@ -280,23 +261,22 @@ sdf_iopath_empty  # SDF annotation details: escaped instance names, selected bit
 sdf_path_literal_brackets  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
 sdf_selected_bits  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
 sdf_tchk_data_bit  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-setuphold_delayed_aliases  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
-setuphold_hdl_disabled  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
+setuphold_delayed_aliases  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
+setuphold_hdl_disabled  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
 setuphold_sdf_implicit_startup  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
 setuphold_sdf_startup_negative_hold  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-setuphold_shared_delayed_data  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
-specparam_parent_event  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
-specparam_specify_reference_order  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
+setuphold_shared_delayed_data  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
+specparam_parent_event  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
+specparam_specify_reference_order  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
 specparam_wrapper_sdf  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-timing_check_delayed_signals  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
-timing_check_shared_copies  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
-timing_delayed_bit  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
-timing_delayed_bit_nospecify  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
-vlog95_hier_net_reads  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
+timing_check_delayed_signals  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
+timing_check_shared_copies  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
+timing_delayed_bit  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
+timing_delayed_bit_nospecify  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
 vlog95_receiver_event  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-vlog95_tied_input_event  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
+vlog95_tied_input_event  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
 
-# ==== Verilog-AMS and iverilog extensions (27) ====
+# ==== Verilog-AMS and iverilog extensions (26) ====
 begin_keywords_vams_2_3  # VAMS math functions ($abs/$min/$max/$sqrt as plain names), nature/discipline, wreal, from-ranges, va_math VPI module, VAMS keyword versions; not IEEE 1800
 binary_nand_nor1  # -gicarus-misc / iverilog-only syntax or flag (binary ~& ~| operators, -gstrict-ca-eval)
 binary_nand_nor2  # -gicarus-misc / iverilog-only syntax or flag (binary ~& ~| operators, -gstrict-ca-eval)
@@ -305,7 +285,6 @@ br_gh99c  # VAMS math functions ($abs/$min/$max/$sqrt as plain names), nature/di
 cast_int_ams  # VAMS math functions ($abs/$min/$max/$sqrt as plain names), nature/discipline, wreal, from-ranges, va_math VPI module, VAMS keyword versions; not IEEE 1800
 constfunc4_ams  # VAMS math functions ($abs/$min/$max/$sqrt as plain names), nature/discipline, wreal, from-ranges, va_math VPI module, VAMS keyword versions; not IEEE 1800
 constfunc6_ams  # VAMS math functions ($abs/$min/$max/$sqrt as plain names), nature/discipline, wreal, from-ranges, va_math VPI module, VAMS keyword versions; not IEEE 1800
-function_escaped_name_strict  # -gicarus-misc / iverilog-only syntax or flag (binary ~& ~| operators, -gstrict-ca-eval)
 non-polymorphic-abs  # VAMS math functions ($abs/$min/$max/$sqrt as plain names), nature/discipline, wreal, from-ranges, va_math VPI module, VAMS keyword versions; not IEEE 1800
 scaled_real  # VAMS math functions ($abs/$min/$max/$sqrt as plain names), nature/discipline, wreal, from-ranges, va_math VPI module, VAMS keyword versions; not IEEE 1800
 specparam_range_list  # -gicarus-misc / iverilog-only syntax or flag (binary ~& ~| operators, -gstrict-ca-eval)
