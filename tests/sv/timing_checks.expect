@@ -1,0 +1,18 @@
+tests/sv/timing_checks.sv:23: Timing violation in top.u: $setuphold (setup) at 10000ps: interval 1000ps < limit 3000ps
+10.0 notifiers s=x h=x sh=0 c=x w=x p=x rr=x k=x
+tests/sv/timing_checks.sv:21: Timing violation in top.u: $setup at 10000ps: interval 1000ps < limit 3000ps
+10.0 notifiers s=0 h=x sh=0 c=x w=x p=x rr=x k=x
+tests/sv/timing_checks.sv:23: Timing violation in top.u: $setuphold (hold) at 21000ps: interval 1000ps < limit 2000ps
+21.0 notifiers s=0 h=x sh=1 c=x w=x p=x rr=x k=x
+tests/sv/timing_checks.sv:22: Timing violation in top.u: $hold at 21000ps: interval 1000ps < limit 2000ps
+21.0 notifiers s=0 h=0 sh=1 c=x w=x p=x rr=x k=x
+tests/sv/timing_checks.sv:25: Timing violation in top.u: $width at 22000ps: interval 2000ps < limit 4000ps
+22.0 notifiers s=0 h=0 sh=1 c=x w=0 p=x rr=x k=x
+tests/sv/timing_checks.sv:26: Timing violation in top.u: $period at 26000ps: interval 6000ps < limit 10000ps
+26.0 notifiers s=0 h=0 sh=1 c=x w=0 p=0 rr=x k=x
+tests/sv/timing_checks.sv:29: Timing violation in top.u: $skew at 35000ps: interval 9000ps > limit 6000ps
+35.0 notifiers s=0 h=0 sh=1 c=x w=0 p=0 rr=x k=0
+tests/sv/timing_checks.sv:27: Timing violation in top.u: $recovery at 40000ps: interval 3000ps < limit 5000ps
+40.0 notifiers s=0 h=0 sh=1 c=x w=0 p=0 rr=0 k=0
+tests/sv/timing_checks.sv:28: Timing violation in top.u: $removal at 41500ps: interval 1500ps < limit 2000ps
+41.5 notifiers s=0 h=0 sh=1 c=x w=0 p=0 rr=1 k=0

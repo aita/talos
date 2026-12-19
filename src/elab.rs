@@ -24,6 +24,10 @@ mod elab_sva;
 
 #[path = "elab_cover.rs"]
 mod elab_cover;
+#[path = "elab_specify.rs"]
+mod elab_specify;
+#[path = "elab_switch.rs"]
+mod elab_switch;
 #[path = "elab_class.rs"]
 mod elab_class;
 use elab_class::prop_expr;
@@ -298,6 +302,13 @@ pub struct Elab {
     cons_cache: HashMap<(u32, String), Rc<Vec<RC>>>,
     /// built-in classes: (kind, element type key) -> class id
     builtins: HashMap<String, u32>,
+    /// program instance being elaborated (IEEE 1800-2017 §24)
+    cur_program: Option<u32>,
+    /// specify blocks are elaborated (-gspecify); otherwise ignored, as in iverilog
+    pub specify: bool,
+    /// switch primitives other than plain `tran` between whole nets:
+    /// kind, terminals (net, lsb, width), control
+    switches: Vec<(crate::switch::SwKind, (VarId, u32), (VarId, u32), u32, Option<Expr>)>,
 }
 
 fn bop_of(op: &str) -> Option<BOp> {
@@ -473,6 +484,9 @@ impl Elab {
             extern_bodies: HashMap::new(),
             cons_cache: HashMap::new(),
             builtins: HashMap::new(),
+            cur_program: None,
+            specify: false,
+            switches: Vec::new(),
         }
     }
 
@@ -2692,7 +2706,7 @@ impl Elab {
                             _ => {}
                         }
                     }
-                    if name.starts_with("$dump") || name == "$printtimescale" {
+                    if name.starts_with("$dump") || name == "$printtimescale" || name == "$sdf_annotate" {
                         if let Ok(Some(s)) = self.scope_of(sc, x) {
                             a.push(SysArg::Scope(s.borrow().path.clone()));
                             continue;
@@ -2715,6 +2729,35 @@ impl Elab {
     }
 
     // ------------------------------------------------------------ module items
+
+    /// items a program block may not contain (IEEE 1800-2017 §24.3)
+    fn program_check(&self, items: &[Item]) -> R<()> {
+        for it in items {
+            match it {
+                Item::Always(_, b) => return err(b.loc, "always procedures are not allowed in a program"),
+                Item::Inst(i) => {
+                    if self.modules.get(&i.mname).map_or(false, |m| m.kind != UnitKind::Primitive) {
+                        return err(i.loc, format!("a program cannot instantiate {}", i.mname));
+                    }
+                }
+                Item::GenFor(g) => self.program_check(&g.items)?,
+                Item::GenIf(_, a, b) => {
+                    self.program_check(&a.items)?;
+                    if let Some(b) = b {
+                        self.program_check(&b.items)?;
+                    }
+                }
+                Item::GenCase(_, l) => {
+                    for (_, b) in l {
+                        self.program_check(&b.items)?;
+                    }
+                }
+                Item::GenBlock(b) => self.program_check(&b.items)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 
     fn add_proc(&mut self, p: Proc) {
         self.d.procs.push(p);
@@ -2872,7 +2915,19 @@ impl Elab {
                 self.declare_port(sc, p)?;
             }
         }
-        self.elab_items(sc, &m.items, &dirs, &mut ov)?;
+        let p0 = self.d.procs.len();
+        let saved_prog = self.cur_program;
+        let saved_unit = std::mem::replace(&mut self.cover.unit, m.name.clone());
+        if m.kind == UnitKind::Program {
+            self.program_check(&m.items)?;
+            self.cur_program = Some(self.d.n_programs);
+            self.d.n_programs += 1;
+        }
+        let r = self.elab_items(sc, &m.items, &dirs, &mut ov);
+        self.cur_program = saved_prog;
+        self.cover.unit = saved_unit;
+        r?;
+        self.specify_items(sc, m, p0)?;
         let mut out = Vec::new();
         for p in &m.ports {
             if p.iface.is_some() {
@@ -3225,6 +3280,9 @@ impl Elab {
                 Item::Initial(body) => {
                     let b = self.stmt(sc, body)?;
                     let name = format!("{}.initial", sc.borrow().path);
+                    if let Some(pg) = self.cur_program {
+                        self.d.prog_procs.insert(self.d.procs.len() as u32, pg);
+                    }
                     self.add_proc(Proc { kind: PK::Initial, body: b, name, loc: body.loc, sens: None, run_at_start: true });
                 }
                 Item::Final(body) => {
@@ -3634,7 +3692,7 @@ impl Elab {
             }
             None => mods
                 .iter()
-                .filter(|m| m.kind == UnitKind::Module && !instantiated.contains(&m.name) && !self.lib_files.contains(&(m.loc.file as usize)))
+                .filter(|m| matches!(m.kind, UnitKind::Module | UnitKind::Program) && !instantiated.contains(&m.name) && !self.lib_files.contains(&(m.loc.file as usize)))
                 .map(|m| self.modules[&m.name].clone())
                 .collect(),
         };
@@ -3978,7 +4036,10 @@ impl Elab {
                     self.trans.push((vs[0], vs[1]));
                     continue;
                 }
-                "tran" | "rtran" | "tranif0" | "tranif1" | "rtranif0" | "rtranif1" => return err(l, format!("switch primitive {} is not supported (only tran between whole nets)", kind)),
+                "tran" | "rtran" | "tranif0" | "tranif1" | "rtranif0" | "rtranif1" => {
+                    self.switch_inst(sc, kind, terms, n, r, l)?;
+                    continue;
+                }
                 _ => 3,
             };
             if terms.len() < need || (need >= 3 && !matches!(kind, "and" | "nand" | "or" | "nor" | "xor" | "xnor") && terms.len() != need) {
@@ -4184,6 +4245,13 @@ impl Elab {
     }
 
     fn resolve_nets_inner(&mut self) {
+        if !self.switches.is_empty() {
+            // every switch (plain tran included) joins the switch networks
+            for (a, b) in std::mem::take(&mut self.trans) {
+                let w = self.d.vars[a as usize].w;
+                self.switches.push((crate::switch::SwKind::Tran, (a, 0), (b, 0), w, None));
+            }
+        }
         let nv = self.d.vars.len();
         let mut drivers: Vec<Vec<usize>> = vec![Vec::new(); nv];
         let mut other = vec![false; nv];
@@ -4201,7 +4269,8 @@ impl Elab {
                 }
             }
         }
-        let handled = self.resolve_tran_groups(&drivers, &other);
+        let mut handled = self.resolve_tran_groups(&drivers, &other);
+        self.switch_networks(&drivers, &other, &mut handled);
         for v in 0..nv {
             let var = &self.d.vars[v];
             if handled[v] || var.is_array() || var.kind != VKind::Logic || other[v] || var.automatic {

@@ -17,6 +17,8 @@ mod rand;
 mod parser;
 mod scan;
 mod sim;
+mod specify;
+mod switch;
 mod sva;
 mod value;
 mod vpi;
@@ -29,6 +31,9 @@ const USAGE: &str = "talos - a SystemVerilog simulator
 usage:
   talos run [options] files...     elaborate and simulate
   talos check [options] files...   parse and elaborate only
+  talos cov merge [-o OUT] DB...  merge functional coverage databases
+                                   (printed to stdout without -o)
+  talos cov report DB...           coverage report of (merged) databases
   talos version
 
 options:
@@ -52,7 +57,14 @@ options:
                       like Verilator)
   --jit-report        with --jit: list what was compiled and why not
   -g*, -W*, -o FILE   accepted for iverilog compatibility and ignored
+  --specify, -gspecify  enable specify blocks: module path delays, timing
+                      checks and $sdf_annotate (ignored otherwise, as in
+                      iverilog)
+  --fst               write $dumpfile waveforms in the FST format (also
+                      chosen by a .fst file name)
   --coverage          print a functional coverage report at the end
+  --coverage-db FILE  save the functional coverage database to FILE at the
+                      end (as $set_coverage_db_name does)
   --coverage-report F write the functional coverage report to file F
   -M DIR              directory searched for VPI modules (like vvp)
   -m MODULE           load VPI module MODULE (MODULE, MODULE.vpi, .so or .vpl
@@ -87,6 +99,9 @@ struct Opts {
     timescale: Option<(i32, i32)>,
     /// parameter overrides of the top-level modules (-P)
     params: Vec<(String, String)>,
+    fst: bool,
+    coverage_db: Option<String>,
+    specify: bool,
 }
 
 /// parse "1ns/1ps"
@@ -159,6 +174,9 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         vpi_mods: vec![],
         timescale: None,
         params: vec![],
+        fst: false,
+        coverage_db: None,
+        specify: false,
     };
     let mut args: Vec<String> = args.to_vec();
     let mut i = 0;
@@ -189,8 +207,14 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             o.jit_report = true;
         } else if a == "--coverage" {
             o.coverage = true;
+        } else if a == "--coverage-db" {
+            o.coverage_db = Some(next()?);
         } else if a == "--coverage-report" {
             o.coverage_file = Some(next()?);
+        } else if a == "--specify" || a == "-gspecify" {
+            o.specify = true;
+        } else if a == "--fst" || a == "-fst" {
+            o.fst = true;
         } else if a == "--two-state" {
             o.two_state = true;
         } else if a == "--seed" {
@@ -366,6 +390,7 @@ fn load(o: &Opts) -> Result<ir::Design, String> {
     let lib_names: Vec<String> = libs.iter().map(|p| p.display().to_string()).collect();
     let mut el = elab::Elab::new();
     el.cli_params = o.params.clone();
+    el.specify = o.specify;
     for (k, n) in names.iter().enumerate() {
         if lib_names.contains(n) {
             el.lib_files.insert(k);
@@ -374,6 +399,48 @@ fn load(o: &Opts) -> Result<ir::Design, String> {
     el.elaborate(mods, o.top.as_deref(), names.clone())
         .map_err(|e| format!("{}:{}: {}", names.get(e.loc.file as usize).cloned().unwrap_or_default(), e.loc.line, e.msg))?;
     Ok(el.d)
+}
+
+/// `talos cov merge|report`: functional coverage databases
+fn cov_cmd(args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
+    let mut out = None;
+    let mut files = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "-o" && i + 1 < args.len() {
+            out = Some(args[i + 1].clone());
+            i += 2;
+        } else {
+            files.push(args[i].clone());
+            i += 1;
+        }
+    }
+    if !matches!(sub, "merge" | "report") || files.is_empty() {
+        eprint!("{}", USAGE);
+        return 2;
+    }
+    let mut db = cover::db::Db::default();
+    for f in &files {
+        match cover::db::Db::load(f) {
+            Ok(x) => db.merge(&x),
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return 1;
+            }
+        }
+    }
+    let text = if sub == "merge" { db.text() } else { db.report() };
+    match out {
+        Some(o) => {
+            if let Err(e) = std::fs::write(&o, text) {
+                eprintln!("error: {}: {}", o, e);
+                return 1;
+            }
+        }
+        None => print!("{}", text),
+    }
+    0
 }
 
 fn main() {
@@ -417,8 +484,13 @@ fn main() {
                             }
                         }
                         vpi::attach(&mut k);
+                        k.dump_fst = o.fst;
                         let t0 = std::time::Instant::now();
                         let r = k.simulate();
+                        k.finish_dump();
+                        if let Err(e) = cover::db::save_at_end(&k, o.coverage_db.as_deref()) {
+                            eprintln!("error: coverage database: {}", e);
+                        }
                         use std::io::Write;
                         let _ = k.out.flush();
                         if o.coverage || o.coverage_file.is_some() {
@@ -457,6 +529,7 @@ fn main() {
                 2
             }
         },
+        "cov" => cov_cmd(&args[1..]),
         "version" | "--version" => {
             println!("talos {}", env!("CARGO_PKG_VERSION"));
             0

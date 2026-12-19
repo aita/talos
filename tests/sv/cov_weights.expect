@@ -1,0 +1,49 @@
+ma 50.00 mb 31.25 37.50
+ge 66.67 gz 0.00
+total 52.43
+=== functional coverage report ===
+covergroup ge: 66.67% (instance: top.e)
+  coverpoint q: 66.67% (2/3 bins covered)
+    bin b[1]      1
+    bin b[2]      1
+    bin b[3]      0  (uncovered)
+    uncovered bins: b[3]
+covergroup gz: 0.00% (instance: top.g)
+  coverpoint q: 0.00% (0/8 bins covered)
+    bin b[0]      0  (uncovered)
+    bin b[1]      0  (uncovered)
+    bin b[2]      0  (uncovered)
+    bin b[3]      0  (uncovered)
+    bin b[4]      0  (uncovered)
+    bin b[5]      0  (uncovered)
+    bin b[6]      0  (uncovered)
+    bin b[7]      0  (uncovered)
+    uncovered bins: b[0] b[1] b[2] b[3] b[4] b[5] b[6] b[7]
+covergroup ma::cg: 50.00% [goal 40%: met] (instance: top.ua.c)
+  coverpoint cp: 50.00% (2/4 bins covered)
+    bin b[0]      1
+    bin b[1]      1
+    bin b[2]      0  (uncovered)
+    bin b[3]      0  (uncovered)
+    uncovered bins: b[2] b[3]
+covergroup mb::cg: 31.25% (instance: top.ub.c)
+  coverpoint p1: 25.00% (1/4 bins covered)
+    bin b[0]      1
+    bin b[1]      0  (uncovered)
+    bin b[2]      0  (uncovered)
+    bin b[3]      0  (uncovered)
+    uncovered bins: b[1] b[2] b[3]
+  coverpoint p2: 50.00% [goal 50%: met] (1/2 bins covered)
+    bin b[0]      1
+    bin b[1]      0  (uncovered)
+    uncovered bins: b[1]
+  instance top.ub.c: 37.50% [goal 90%: not met]
+    coverpoint p1: 25.00% (1/4 bins covered)
+      bin b[0]      1
+      bin b[1]      0  (uncovered)
+      bin b[2]      0  (uncovered)
+      bin b[3]      0  (uncovered)
+    coverpoint p2: 50.00% (1/2 bins covered)
+      bin b[0]      1
+      bin b[1]      0  (uncovered)
+total coverage: 52.43%

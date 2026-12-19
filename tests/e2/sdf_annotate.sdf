@@ -1,0 +1,26 @@
+(DELAYFILE
+ (SDFVERSION "3.0")
+ (DESIGN "top")
+ (TIMESCALE 1ns)
+ (CELL (CELLTYPE "and2") (INSTANCE u1)
+  (DELAY (ABSOLUTE
+    (IOPATH a y (1:2:3) (4:5:6))
+    (IOPATH b y (3) (3.5))
+  ))
+ )
+ (CELL (CELLTYPE "and2") (INSTANCE u2)
+  (DELAY (ABSOLUTE
+    (IOPATH b y (7) (8))
+  ))
+ )
+ (CELL (CELLTYPE "inv") (INSTANCE i1)
+  (DELAY (ABSOLUTE
+    (IOPATH a y (2.5) (1.5))
+  ))
+ )
+ (CELL (CELLTYPE "inv") (INSTANCE i2)
+  (DELAY (ABSOLUTE
+    (IOPATH a y (2) (3))
+  ))
+ )
+)

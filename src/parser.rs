@@ -18,6 +18,8 @@ type R<T> = Result<T, ParseError>;
 mod sva;
 #[path = "parser_cover.rs"]
 mod cover;
+#[path = "parser_specify.rs"]
+mod specify;
 
 pub fn parse_number(loc: Loc, text: &str) -> R<Num> {
     let text: String = text.chars().filter(|c| *c != '_').collect();
@@ -1912,13 +1914,8 @@ impl Parser {
                 self.expect(";")?;
                 Ok(out)
             }
-            Tok::Kw("specify") => {
-                while !self.at("endspecify") && !matches!(self.tok(), Tok::Eof) {
-                    self.adv();
-                }
-                self.expect("endspecify")?;
-                Ok(vec![Item::Ignored("specify block", l)])
-            }
+            Tok::Kw("specify") => self.specify_block(),
+            Tok::Id(ref s) if s == "specparam" => self.specparams(),
             Tok::Kw("or") => self.gate("or".into()),
             Tok::Id(ref s) if GATES.contains(&s.as_str()) && !self.is_type_name(s) && (self.at_k(1, "(") || self.at_k(1, "#") || self.is_id(1)) => self.gate(s.clone()),
             Tok::Id(ref s)
@@ -2534,6 +2531,7 @@ impl Parser {
             UnitKind::Interface => "endinterface",
             UnitKind::Package => "endpackage",
             UnitKind::Primitive => "endprimitive",
+            UnitKind::Program => "endprogram",
         };
         if kind == UnitKind::Interface {
             self.interfaces.insert(name.clone());
@@ -2619,7 +2617,7 @@ impl Parser {
             } else if self.at("primitive") {
                 mods.push(self.primitive()?);
             } else if self.at("program") {
-                return self.err("program blocks are not supported");
+                mods.push(self.unit(UnitKind::Program)?);
             } else {
                 unit_items.extend(self.module_item()?);
             }

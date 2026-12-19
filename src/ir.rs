@@ -604,6 +604,14 @@ pub struct Design {
     pub var_decls: Vec<VarDecl>,
     /// parameters of non-instance scopes (genvars of generate loops), for VPI
     pub scope_params: Vec<(String, ParamInfo)>,
+    /// initial procedures of program blocks: process -> program instance
+    pub prog_procs: std::collections::HashMap<u32, u32>,
+    /// number of program instances
+    pub n_programs: u32,
+    /// specify blocks: path delays and timing checks
+    pub specify: crate::specify::SpecifyDesign,
+    /// bidirectional switch networks
+    pub switches: crate::switch::SwitchDesign,
 }
 
 /// declared type class of a variable (selects its VPI object type)

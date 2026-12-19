@@ -1,0 +1,39 @@
+r 100.00 20.00
+w 100.00 a 50.00 x 20.00
+=== functional coverage report ===
+covergroup cg: 44.38% (instances: top.c1 top.c2)
+  coverpoint r: 60.00% (hits summed over instances: 5/5 bins covered)
+    bin neg        1
+    bin small      3
+    bin one        1
+    bin mid        1
+    bin big        1
+  coverpoint w: 66.67% (hits summed over instances: 3/3 bins covered)
+    bin lo              1
+    bin top             1
+    bin ww              3
+    ignore_bins ig      2
+  coverpoint a: 37.50% (hits summed over instances: 2/4 bins covered)
+    bin auto[0:1180591620717411303423]                           4
+    bin auto[1180591620717411303424:2361183241434822606847]      3
+    bin auto[2361183241434822606848:3541774862152233910271]      0  (uncovered)
+    bin auto[3541774862152233910272:4722366482869645213695]      0  (uncovered)
+    uncovered bins: auto[2361183241434822606848:3541774862152233910271] auto[3541774862152233910272:4722366482869645213695]
+  cross x: 13.33% (hits summed over instances: 4/15 bins covered)
+    bin <neg,lo>         1
+    bin <neg,top>        0  (uncovered)
+    bin <neg,ww>         0  (uncovered)
+    bin <small,lo>       0  (uncovered)
+    bin <small,top>      1
+    bin <small,ww>       2
+    bin <one,lo>         0  (uncovered)
+    bin <one,top>        0  (uncovered)
+    bin <one,ww>         0  (uncovered)
+    bin <mid,lo>         0  (uncovered)
+    bin <mid,top>        0  (uncovered)
+    bin <mid,ww>         0  (uncovered)
+    bin <big,lo>         0  (uncovered)
+    bin <big,top>        0  (uncovered)
+    bin <big,ww>         1
+    uncovered bins: <neg,top> <neg,ww> <small,lo> <one,lo> <one,top> <one,ww> <mid,lo> <mid,top> <mid,ww> <big,lo> <big,top>
+total coverage: 44.38%

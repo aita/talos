@@ -43,6 +43,9 @@ use crate::value::{self as val, V};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
+#[path = "cover_db.rs"]
+pub mod db;
+
 /// unbounded repetition
 pub const INF: u32 = u32::MAX;
 /// limit on values enumerated for array bins, `with` clauses and cross products
@@ -155,6 +158,8 @@ pub enum BArr {
 #[derive(Debug, Clone)]
 pub enum Rng {
     Val(Expr),
+    /// the elements of a queue or dynamic array (`bins b = arr`)
+    Arr(Expr),
     Range(Option<Expr>, Option<Expr>),
 }
 
@@ -201,6 +206,8 @@ pub struct CpDef {
     pub opts: OptDefs,
     /// the `item` variable of `with` clauses
     pub item: Option<VarId>,
+    /// a real coverpoint: values are ordered keys of the doubles (`rkey`)
+    pub real: bool,
 }
 
 #[derive(Debug)]
@@ -210,11 +217,21 @@ pub enum Sel {
     Not(Box<Sel>),
     And(Box<Sel>, Box<Sel>),
     Or(Box<Sel>, Box<Sel>),
+    /// `with (expr) [matches n]`: the variables standing for the cross items
+    /// in `expr`; matches None = 1, Some(None) = `$` (all value tuples)
+    With(Box<Sel>, Vec<VarId>, Expr, Option<Option<Expr>>),
+    /// cross_set_expression: a queue of packed value tuples, the bit offset
+    /// of each item's field, matches
+    Set(Expr, Vec<u32>, Option<Option<Expr>>),
+    /// every cross product (the cross's own name)
+    All,
 }
 
 #[derive(Debug)]
 pub struct XBinDef {
     pub name: String,
+    /// `bins b[]`: one bin per selected cross product
+    pub arr: bool,
     pub kind: BKind,
     pub sel: Sel,
     pub iff: Option<Expr>,
@@ -282,7 +299,7 @@ impl Opts {
 #[derive(Debug, Clone, Default)]
 struct VSet {
     r: Vec<(i128, i128)>,
-    wild: Vec<(u64, u64)>,
+    wild: Vec<(u128, u128)>,
 }
 
 impl VSet {
@@ -290,7 +307,7 @@ impl VSet {
         self.r.is_empty() && self.wild.is_empty()
     }
     fn contains(&self, v: i128, w: u32) -> bool {
-        let u = (v as u64) & val::mask(w);
+        let u = (v as u128) & mask128(w);
         self.r.iter().any(|&(a, b)| a <= v && v <= b) || self.wild.iter().any(|&(x, m)| u & m == x & m)
     }
     fn single(v: i128) -> VSet {
@@ -316,7 +333,7 @@ impl VSet {
         }
     }
     fn count(&self, w: u32) -> u128 {
-        self.r.iter().map(|&(a, b)| (b - a + 1) as u128).sum::<u128>() + self.wild.iter().map(|&(_, m)| 1u128 << (w - (m & val::mask(w)).count_ones()).min(127)).sum::<u128>()
+        self.r.iter().map(|&(a, b)| (b - a) as u128 + 1).fold(0u128, |x, y| x.saturating_add(y)) + self.wild.iter().map(|&(_, m)| 1u128 << (w - (m & mask128(w)).count_ones()).min(127)).sum::<u128>()
     }
     /// values in order (with duplicates), wildcard patterns expanded
     fn values(&self, w: u32, s: bool, l: Loc) -> Result<Vec<i128>, String> {
@@ -332,9 +349,9 @@ impl VSet {
             }
         }
         for &(x, m) in &self.wild {
-            let m = m & val::mask(w);
+            let m = m & mask128(w);
             let free: Vec<u32> = (0..w).filter(|i| m >> i & 1 == 0).collect();
-            for k in 0..(1u64 << free.len()) {
+            for k in 0..(1u128 << free.len()) {
                 let mut u = x & m;
                 for (j, b) in free.iter().enumerate() {
                     u |= (k >> j & 1) << b;
@@ -362,20 +379,66 @@ impl VSet {
     }
 }
 
-fn from_bits(u: u64, w: u32, s: bool) -> i128 {
-    let u = u & val::mask(w);
+/// the widest coverpoint (values are kept as i128)
+pub const MAX_CP_W: u32 = 127;
+
+fn mask128(w: u32) -> u128 {
+    if w >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << w) - 1
+    }
+}
+
+/// the low 128 bits of the a-plane of a value
+fn v128(v: &V) -> u128 {
+    v.a_word(0) as u128 | (v.a_word(1) as u128) << 64
+}
+
+fn v_of(w: u32, u: u128) -> V {
+    let u = u & mask128(w);
+    V::from_words(w, &[u as u64, (u >> 64) as u64], &[0, 0])
+}
+
+fn from_bits(u: u128, w: u32, s: bool) -> i128 {
+    let w = w.min(MAX_CP_W);
+    let u = u & mask128(w);
     if s && w > 0 && (u >> (w - 1)) & 1 == 1 {
-        u as i128 - (1i128 << w)
+        (u | !mask128(w)) as i128
     } else {
         u as i128
     }
+}
+
+/// an order-preserving integer key of a double (real coverpoints)
+fn rkey(f: f64) -> i128 {
+    let f = if f == 0.0 { 0.0 } else { f };
+    let b = f.to_bits();
+    (if b >> 63 == 1 { !b } else { b | 1 << 63 }) as i128
+}
+
+/// the value of `e` in the value space of coverpoint `cp`; None for x/z
+fn cp_value(k: &mut Kernel, e: &Expr, cp: &CpDef) -> R<Option<i128>> {
+    let v = ev(k, e)?;
+    if v.has_xz() {
+        return Ok(None);
+    }
+    Ok(Some(if cp.real {
+        if e.real {
+            rkey(f64::from_bits(v.lo()))
+        } else {
+            rkey(val::to_f64(e.w, e.s, &v))
+        }
+    } else {
+        from_bits(v128(&v), e.w, e.s)
+    }))
 }
 
 fn domain(w: u32, s: bool) -> (i128, i128) {
     if s {
         (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1)
     } else {
-        (0, (1i128 << w) - 1)
+        (0, i128::MAX >> (127 - w.min(127)))
     }
 }
 
@@ -458,12 +521,16 @@ impl RBin {
 #[derive(Debug)]
 struct PInst {
     opts: Opts,
+    /// type options (`type_option.weight/goal/comment`)
+    topts: Opts,
     on: bool,
     auto: bool,
     bins: Vec<RBin>,
     ignore: Vec<RBin>,
     illegal: Vec<RBin>,
     dflt: Option<RBin>,
+    /// `bins b[] = default`: one bin per value that hit the default bin
+    dvals: Option<Vec<(i128, u64)>>,
     dseq: Option<RBin>,
     /// bins hit by the last sample (for crosses); None: not sampled
     hit: Option<Vec<usize>>,
@@ -480,6 +547,7 @@ struct XBin {
 #[derive(Debug)]
 struct XInst {
     opts: Opts,
+    topts: Opts,
     on: bool,
     dims: Vec<usize>,
     /// automatic cross bins: tuple, hits
@@ -499,6 +567,7 @@ struct Inst {
     args: Vec<V>,
     on: bool,
     opts: Opts,
+    topts: Opts,
     points: Vec<PInst>,
     crosses: Vec<XInst>,
 }
@@ -554,7 +623,7 @@ fn file_line(k: &Kernel, l: Loc) -> String {
 
 fn fmt_val(v: i128, enm: &Option<Rc<EnumInfo>>, w: u32) -> String {
     if let Some(e) = enm {
-        if let Some((n, _)) = e.items.iter().find(|(_, x)| x.to_u64().map(|u| u & val::mask(w)) == Some((v as u64) & val::mask(w))) {
+        if let Some((n, _)) = e.items.iter().find(|(_, x)| x.to_u64().map(|u| u as u128 & mask128(w)) == Some((v as u128) & mask128(w))) {
             return n.clone();
         }
     }
@@ -586,27 +655,44 @@ fn eval_set(k: &mut Kernel, rs: &[Rng], cp: &CpDef, wildcard: bool) -> R<VSet> {
     for r in rs {
         match r {
             Rng::Val(e) => {
-                let v = ev(k, e)?;
-                if v.has_xz() {
-                    if wildcard {
-                        let (a, b) = v.words(e.w);
-                        let care = !b.first().copied().unwrap_or(0);
-                        out.wild.push((a.first().copied().unwrap_or(0) & care, care & val::mask(cp.w)));
+                let x = match cp_value(k, e, cp)? {
+                    Some(x) => x,
+                    None => {
+                        if wildcard && !cp.real {
+                            let v = ev(k, e)?;
+                            let a = v.a_word(0) as u128 | (v.a_word(1) as u128) << 64;
+                            let b = v.b_word(0) as u128 | (v.b_word(1) as u128) << 64;
+                            let care = !b;
+                            out.wild.push((a & care, care & mask128(cp.w)));
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                let x = crate::eval::to_i64(&v, e.w, e.s).unwrap_or(0) as i128;
+                };
                 if x >= dmin && x <= dmax {
                     out.r.push((x, x));
                 }
             }
+            Rng::Arr(e) => {
+                let (ew, es) = e.ct.as_ref().map(|c| (c.ew, c.es)).unwrap_or((e.w, e.s));
+                if let crate::heap::Obj::Seq(q) = Ev::new(k).eval_cont(e)? {
+                    for v in q {
+                        if v.has_xz() {
+                            continue;
+                        }
+                        let x = if cp.real { rkey(val::to_f64(ew, es, &v)) } else { from_bits(v128(&v), ew, es) };
+                        if x >= dmin && x <= dmax {
+                            out.r.push((x, x));
+                        }
+                    }
+                }
+            }
             Rng::Range(a, b) => {
                 let lo = match a {
-                    Some(e) => ev_i64(k, e)? as i128,
+                    Some(e) => cp_value(k, e, cp)?.ok_or("x/z value in a coverage expression")?,
                     None => dmin,
                 };
                 let hi = match b {
-                    Some(e) => ev_i64(k, e)? as i128,
+                    Some(e) => cp_value(k, e, cp)?.ok_or("x/z value in a coverage expression")?,
                     None => dmax,
                 };
                 let (lo, hi) = (lo.max(dmin), hi.min(dmax));
@@ -621,7 +707,7 @@ fn eval_set(k: &mut Kernel, rs: &[Rng], cp: &CpDef, wildcard: bool) -> R<VSet> {
 
 fn domain_set(cp: &CpDef) -> VSet {
     match &cp.enm {
-        Some(e) => VSet { r: e.items.iter().filter_map(|(_, v)| v.to_u64()).map(|u| from_bits(u, cp.w, cp.s)).map(|v| (v, v)).collect(), wild: vec![] },
+        Some(e) => VSet { r: e.items.iter().filter_map(|(_, v)| v.to_u64()).map(|u| from_bits(u as u128, cp.w, cp.s)).map(|v| (v, v)).collect(), wild: vec![] },
         None => {
             let (a, b) = domain(cp.w, cp.s);
             VSet { r: vec![(a, b)], wild: vec![] }
@@ -634,7 +720,7 @@ fn filter_with(k: &mut Kernel, set: &VSet, cp: &CpDef, with: &Expr, l: Loc) -> R
     let item = cp.item.ok_or("with clause without an item variable")?;
     let mut out = VSet::default();
     for v in set.values(cp.w, cp.s, l)? {
-        k.put(item, 0, V::from_u64(cp.w, v as u64 & val::mask(cp.w)));
+        k.put(item, 0, v_of(cp.w, v as u128));
         if ev(k, with)?.is_true() {
             match out.r.last_mut() {
                 Some(last) if last.1 + 1 == v => last.1 = v,
@@ -700,14 +786,17 @@ fn rep_text(rep: RepKind, lo: u32, hi: u32) -> String {
 
 fn build_point(k: &mut Kernel, cp: &CpDef, gopts: &Opts, tyname: &str) -> R<PInst> {
     let mut opts = Opts { at_least: gopts.at_least, auto_bin_max: gopts.auto_bin_max, ..Opts::default() };
+    let mut topts = Opts::default();
     let mut nm = None;
     for (o, is_type, e) in &cp.opts {
-        if !*is_type {
-            let v = ev(k, e)?;
+        let v = ev(k, e)?;
+        if *is_type {
+            topts.set(*o, &v, e.w, &mut nm);
+        } else {
             opts.set(*o, &v, e.w, &mut nm);
         }
     }
-    let mut p = PInst { opts, on: true, auto: false, bins: vec![], ignore: vec![], illegal: vec![], dflt: None, dseq: None, hit: None };
+    let mut p = PInst { opts, topts, on: true, auto: false, bins: vec![], ignore: vec![], illegal: vec![], dflt: None, dvals: None, dseq: None, hit: None };
     // values excluded from all bins: unconditional, non-wildcard ignore/illegal value bins
     let mut excl: Vec<(i128, i128)> = Vec::new();
     for b in &cp.bins {
@@ -731,6 +820,9 @@ fn build_point(k: &mut Kernel, cp: &CpDef, gopts: &Opts, tyname: &str) -> R<PIns
         match &b.spec {
             BSpec::Default => {
                 p.dflt = Some(mk(b.name.clone(), M::Default));
+                if !matches!(b.arr, BArr::One) {
+                    p.dvals = Some(Vec::new());
+                }
                 continue;
             }
             BSpec::DefaultSeq => {
@@ -852,13 +944,16 @@ fn build_point(k: &mut Kernel, cp: &CpDef, gopts: &Opts, tyname: &str) -> R<PIns
             BKind::Illegal => p.illegal.extend(out),
         }
     }
+    if !explicit && cp.real {
+        return Err("a real coverpoint needs explicit bins".into());
+    }
     if !explicit {
         // automatic bins (§19.5.3)
         p.auto = true;
         if let Some(e) = &cp.enm {
             for (n, v) in &e.items {
                 if let Some(u) = v.to_u64() {
-                    let mut s = VSet::single(from_bits(u, w, cp.s));
+                    let mut s = VSet::single(from_bits(u as u128, w, cp.s));
                     s.subtract(&excl);
                     p.bins.push(RBin { name: format!("auto[{}]", n), def: usize::MAX, m: M::Set(s), hits: 0 });
                 }
@@ -883,7 +978,15 @@ fn build_point(k: &mut Kernel, cp: &CpDef, gopts: &Opts, tyname: &str) -> R<PIns
     Ok(p)
 }
 
-fn sel_eval(sel: &Sel, tuple: &[usize], pts: &[&PInst], cps: &[&CpDef], sets: &[Vec<Option<VSet>>], path: &mut usize) -> bool {
+/// precomputed data of a selection node, in visiting order
+enum SelData {
+    /// binsof: the intersect set
+    Isect(Option<VSet>),
+    /// with / cross set: the selected cross products
+    Tuples(Vec<bool>),
+}
+
+fn sel_eval(sel: &Sel, t: usize, tuple: &[usize], pts: &[&PInst], cps: &[&CpDef], sets: &[SelData], path: &mut usize) -> bool {
     match sel {
         Sel::Binsof(i, bn, _) => {
             let idx = *path;
@@ -894,40 +997,192 @@ fn sel_eval(sel: &Sel, tuple: &[usize], pts: &[&PInst], cps: &[&CpDef], sets: &[
                 None => true,
             };
             name_ok
-                && match &sets[idx][0] {
-                    Some(s) => b.intersects(s, cps[*i].w, cps[*i].s),
-                    None => true,
+                && match &sets[idx] {
+                    SelData::Isect(Some(s)) => b.intersects(s, cps[*i].w, cps[*i].s),
+                    _ => true,
                 }
         }
-        Sel::Not(a) => !sel_eval(a, tuple, pts, cps, sets, path),
+        Sel::Not(a) => !sel_eval(a, t, tuple, pts, cps, sets, path),
         Sel::And(a, b) => {
-            let x = sel_eval(a, tuple, pts, cps, sets, path);
-            let y = sel_eval(b, tuple, pts, cps, sets, path);
+            let x = sel_eval(a, t, tuple, pts, cps, sets, path);
+            let y = sel_eval(b, t, tuple, pts, cps, sets, path);
             x && y
         }
         Sel::Or(a, b) => {
-            let x = sel_eval(a, tuple, pts, cps, sets, path);
-            let y = sel_eval(b, tuple, pts, cps, sets, path);
+            let x = sel_eval(a, t, tuple, pts, cps, sets, path);
+            let y = sel_eval(b, t, tuple, pts, cps, sets, path);
             x || y
         }
+        Sel::With(a, ..) => {
+            let x = sel_eval(a, t, tuple, pts, cps, sets, path);
+            let idx = *path;
+            *path += 1;
+            x && matches!(&sets[idx], SelData::Tuples(v) if v[t])
+        }
+        Sel::Set(..) => {
+            let idx = *path;
+            *path += 1;
+            matches!(&sets[idx], SelData::Tuples(v) if v[t])
+        }
+        Sel::All => true,
     }
 }
 
-/// evaluate the intersect sets of a selection, in visiting order
-fn sel_sets(k: &mut Kernel, sel: &Sel, cps: &[&CpDef], out: &mut Vec<Vec<Option<VSet>>>) -> R<()> {
+/// the values of a bin (none for transition bins)
+fn bin_values(b: &RBin, cp: &CpDef) -> R<Vec<i128>> {
+    match &b.m {
+        M::Set(s) => s.values(cp.w, cp.s, cp.loc),
+        _ => Ok(vec![]),
+    }
+}
+
+fn threshold(k: &mut Kernel, m: &Option<Option<Expr>>) -> R<Option<u128>> {
+    Ok(match m {
+        None => Some(1),
+        Some(None) => None,
+        Some(Some(e)) => Some(ev_i64(k, e)?.max(0) as u128),
+    })
+}
+
+/// precompute the data of the nodes of a selection, in visiting order
+fn sel_sets(k: &mut Kernel, sel: &Sel, pts: &[&PInst], cps: &[&CpDef], dims: &[usize], out: &mut Vec<SelData>) -> R<()> {
     match sel {
         Sel::Binsof(i, _, is) => {
             let s = match is {
                 Some(rs) => Some(eval_set(k, rs, cps[*i], false)?),
                 None => None,
             };
-            out.push(vec![s]);
+            out.push(SelData::Isect(s));
         }
-        Sel::Not(a) => sel_sets(k, a, cps, out)?,
+        Sel::Not(a) => sel_sets(k, a, pts, cps, dims, out)?,
         Sel::And(a, b) | Sel::Or(a, b) => {
-            sel_sets(k, a, cps, out)?;
-            sel_sets(k, b, cps, out)?;
+            sel_sets(k, a, pts, cps, dims, out)?;
+            sel_sets(k, b, pts, cps, dims, out)?;
         }
+        Sel::With(a, vars, e, m) => {
+            let start = out.len();
+            sel_sets(k, a, pts, cps, dims, out)?;
+            let thr = threshold(k, m)?;
+            let total: usize = dims.iter().product();
+            let mut sel = vec![false; total];
+            let mut tuple = Vec::new();
+            for t in 0..total {
+                decode(t, dims, &mut tuple);
+                let mut path = start;
+                if !sel_eval(a, t, &tuple, pts, cps, out, &mut path) {
+                    continue;
+                }
+                // value tuples of this cross product
+                let mut vals = Vec::new();
+                let mut n: u128 = 1;
+                for (i, p) in pts.iter().enumerate() {
+                    let v = bin_values(&p.bins[tuple[i]], cps[i])?;
+                    n = n.saturating_mul(v.len() as u128);
+                    vals.push(v);
+                }
+                if n > MAX_ENUM {
+                    return Err("cross bin with clause: too many value tuples".into());
+                }
+                let need = thr.unwrap_or(n);
+                if n == 0 || need > n {
+                    continue;
+                }
+                let mut idx = vec![0usize; vals.len()];
+                let (mut ok, mut seen) = (0u128, 0u128);
+                loop {
+                    for (i, v) in vars.iter().enumerate() {
+                        k.put(*v, 0, v_of(cps[i].w, vals[i][idx[i]] as u128));
+                    }
+                    seen += 1;
+                    if ev(k, e)?.is_true() {
+                        ok += 1;
+                    }
+                    // stop when decided
+                    if ok >= need || n - seen + ok < need {
+                        break;
+                    }
+                    let mut j = idx.len();
+                    while j > 0 {
+                        j -= 1;
+                        idx[j] += 1;
+                        if idx[j] < vals[j].len() {
+                            break;
+                        }
+                        idx[j] = 0;
+                    }
+                }
+                sel[t] = ok >= need;
+            }
+            out.push(SelData::Tuples(sel));
+        }
+        Sel::Set(e, offs, m) => {
+            let thr = threshold(k, m)?;
+            let total: usize = dims.iter().product();
+            let ew = e.ct.as_ref().map(|c| c.ew).unwrap_or(e.w);
+            let mut q = match Ev::new(k).eval_cont(e)? {
+                crate::heap::Obj::Seq(q) => q.into_iter().filter(|v| !v.has_xz()).map(|v| v.words(ew).0).collect::<Vec<_>>(),
+                _ => vec![],
+            };
+            q.sort();
+            q.dedup();
+            // per cross product: the number of its value tuples in the set
+            let mut cnt = vec![0u128; total];
+            for words in &q {
+                let v = V::from_words(ew, words, &vec![0; words.len()]);
+                let mut lists: Vec<Vec<usize>> = Vec::new();
+                for (i, p) in pts.iter().enumerate() {
+                    let f = val::get_bits(&v, ew, offs[i] as i64, cps[i].w);
+                    let x = from_bits(v128(&f), cps[i].w, cps[i].s);
+                    lists.push((0..p.bins.len()).filter(|&b| p.bins[b].set_contains(x, cps[i].w)).collect());
+                }
+                // every combination of matching bins
+                let mut idx = vec![0usize; lists.len()];
+                if lists.iter().any(|l| l.is_empty()) {
+                    continue;
+                }
+                loop {
+                    let mut t = 0;
+                    for i in 0..lists.len() {
+                        t = t * dims[i] + lists[i][idx[i]];
+                    }
+                    cnt[t] += 1;
+                    let mut j = idx.len();
+                    let mut done = true;
+                    while j > 0 {
+                        j -= 1;
+                        idx[j] += 1;
+                        if idx[j] < lists[j].len() {
+                            done = false;
+                            break;
+                        }
+                        idx[j] = 0;
+                    }
+                    if done {
+                        break;
+                    }
+                }
+            }
+            let mut tuple = Vec::new();
+            let mut sel = vec![false; total];
+            for t in 0..total {
+                if cnt[t] == 0 {
+                    continue;
+                }
+                sel[t] = match thr {
+                    Some(n) => cnt[t] >= n,
+                    None => {
+                        decode(t, dims, &mut tuple);
+                        let mut n: u128 = 1;
+                        for (i, p) in pts.iter().enumerate() {
+                            n = n.saturating_mul(bin_values(&p.bins[tuple[i]], cps[i])?.len() as u128);
+                        }
+                        cnt[t] >= n
+                    }
+                };
+            }
+            out.push(SelData::Tuples(sel));
+        }
+        Sel::All => {}
     }
     Ok(())
 }
@@ -943,10 +1198,13 @@ fn decode(mut t: usize, dims: &[usize], out: &mut Vec<usize>) {
 
 fn build_cross(k: &mut Kernel, x: &CrossDef, ty: &CgType, points: &[PInst], gopts: &Opts) -> R<XInst> {
     let mut opts = Opts { at_least: gopts.at_least, ..Opts::default() };
+    let mut topts = Opts::default();
     let mut nm = None;
     for (o, is_type, e) in &x.opts {
-        if !*is_type {
-            let v = ev(k, e)?;
+        let v = ev(k, e)?;
+        if *is_type {
+            topts.set(*o, &v, e.w, &mut nm);
+        } else {
             opts.set(*o, &v, e.w, &mut nm);
         }
     }
@@ -954,30 +1212,44 @@ fn build_cross(k: &mut Kernel, x: &CrossDef, ty: &CgType, points: &[PInst], gopt
     let cps: Vec<&CpDef> = x.items.iter().map(|&i| &ty.points[i]).collect();
     let dims: Vec<usize> = pts.iter().map(|p| p.bins.len()).collect();
     let total = dims.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).filter(|&n| n as u128 <= MAX_ENUM).ok_or_else(|| format!("cross {}: too many cross products", x.name))?;
-    let mut xi = XInst { opts, on: true, dims: dims.clone(), auto: vec![], auto_of: vec![u32::MAX; total], user: vec![], ignore: vec![], illegal: vec![] };
+    let mut xi = XInst { opts, topts, on: true, dims: dims.clone(), auto: vec![], auto_of: vec![u32::MAX; total], user: vec![], ignore: vec![], illegal: vec![] };
     let mut claimed = vec![false; total];
     let mut tuple = Vec::new();
     for (di, b) in x.bins.iter().enumerate() {
         let mut sets = Vec::new();
-        sel_sets(k, &b.sel, &cps, &mut sets)?;
+        sel_sets(k, &b.sel, &pts, &cps, &dims, &mut sets)?;
         let mut tuples = Vec::new();
         for t in 0..total {
             decode(t, &dims, &mut tuple);
             let mut path = 0;
-            if sel_eval(&b.sel, &tuple, &pts, &cps, &sets, &mut path) {
+            if sel_eval(&b.sel, t, &tuple, &pts, &cps, &sets, &mut path) {
                 tuples.push(t);
                 claimed[t] = true;
             }
         }
-        let xb = XBin { name: b.name.clone(), def: di, tuples, hits: 0 };
-        match b.kind {
-            BKind::Bins => {
-                if !xb.tuples.is_empty() {
-                    xi.user.push(xb)
+        let xbs = if b.arr {
+            // one bin per cross product, named by its bins
+            tuples
+                .iter()
+                .map(|&t| {
+                    decode(t, &dims, &mut tuple);
+                    let names: Vec<&str> = pts.iter().zip(&tuple).map(|(p, &i)| p.bins[i].name.as_str()).collect();
+                    XBin { name: format!("{}[<{}>]", b.name, names.join(",")), def: di, tuples: vec![t], hits: 0 }
+                })
+                .collect()
+        } else {
+            vec![XBin { name: b.name.clone(), def: di, tuples, hits: 0 }]
+        };
+        for xb in xbs {
+            match b.kind {
+                BKind::Bins => {
+                    if !xb.tuples.is_empty() {
+                        xi.user.push(xb)
+                    }
                 }
+                BKind::Ignore => xi.ignore.push(xb),
+                BKind::Illegal => xi.illegal.push(xb),
             }
-            BKind::Ignore => xi.ignore.push(xb),
-            BKind::Illegal => xi.illegal.push(xb),
         }
     }
     for t in 0..total {
@@ -995,11 +1267,12 @@ fn create(k: &mut Kernel, c: &mut Cover, site: usize, args: Vec<V>, idx: Vec<i64
     let ty = &d.cover.types[st.ty];
     bind_args(k, &d, st.ty, &args, Some(&st.refs))?;
     let mut opts = Opts::default();
+    let mut topts = Opts::default();
     let mut name = None;
     for (o, is_type, e) in &ty.opts {
         let v = ev(k, e)?;
         if *is_type {
-            // type options: only merge_instances changes the computation
+            topts.set(*o, &v, e.w, &mut None);
             if *o == Opt::MergeInstances {
                 opts.set(*o, &v, e.w, &mut None);
             }
@@ -1026,7 +1299,19 @@ fn create(k: &mut Kernel, c: &mut Cover, site: usize, args: Vec<V>, idx: Vec<i64
         }
         n
     });
-    c.insts.push(Inst { ty: st.ty, site, name, args, on: true, opts, points, crosses });
+    // type options set at run time by an earlier instance apply to the new one
+    if let Some(prev) = c.insts.iter().find(|i| d.cover.types[i.ty].group == ty.group) {
+        topts = prev.topts.clone();
+        opts.merge = prev.opts.merge;
+        for (p, q) in points.iter_mut().zip(&prev.points) {
+            p.topts = q.topts.clone();
+        }
+        for (x, y) in crosses.iter_mut().zip(&prev.crosses) {
+            x.topts = y.topts.clone();
+        }
+    }
+    c.insts.push(Inst { ty: st.ty, site, name, args, on: true, opts, topts, points, crosses });
+    db::on_create(&d, c);
     Ok(c.insts.len() as u64)
 }
 
@@ -1059,7 +1344,15 @@ fn sample(k: &mut Kernel, c: &mut Cover, ii: usize, sargs: &[V]) -> R<()> {
         if x.has_xz() {
             continue;
         }
-        let v = from_bits(x.lo(), cp.w, cp.s);
+        let v = if cp.real {
+            let f = f64::from_bits(x.lo());
+            if f.is_nan() {
+                continue;
+            }
+            rkey(f)
+        } else {
+            from_bits(v128(&x), cp.w, cp.s)
+        };
         let w = cp.w;
         // bin guards
         let mut guard = vec![true; cp.bins.len()];
@@ -1127,6 +1420,12 @@ fn sample(k: &mut Kernel, c: &mut Cover, ii: usize, sargs: &[V]) -> R<()> {
             if let Some(b) = &mut p.dflt {
                 if guard[b.def] {
                     b.hits += 1;
+                    if let Some(dv) = &mut p.dvals {
+                        match dv.binary_search_by_key(&v, |x| x.0) {
+                            Ok(i) => dv[i].1 += 1,
+                            Err(i) => dv.insert(i, (v, 1)),
+                        }
+                    }
                 }
             }
         }
@@ -1298,6 +1597,15 @@ fn merged_bins(insts: &[&Inst], it: usize) -> Vec<(String, u64)> {
     out
 }
 
+fn item_topts(i: &Inst, it: usize) -> Option<&Opts> {
+    let np = i.points.len();
+    if it < np {
+        Some(&i.points[it].topts)
+    } else {
+        i.crosses.get(it - np).map(|x| &x.topts)
+    }
+}
+
 fn item_opts(i: &Inst, it: usize) -> Option<&Opts> {
     let np = i.points.len();
     if it < np {
@@ -1336,9 +1644,11 @@ impl Cover {
             Some(f) => f,
             None => return 0.0,
         };
-        if first.opts.merge {
-            let n = first.points.len() + first.crosses.len();
-            wavg((0..n).map(|it| (item_opts(first, it).map(|o| o.weight).unwrap_or(1), self.type_item_cov(d, g, it))))
+        let n = first.points.len() + first.crosses.len();
+        // items weighted by type_option.weight (§19.7.1)
+        let typed = (0..n).any(|it| item_topts(first, it).map_or(false, |o| o.weight != 1));
+        if first.opts.merge || typed {
+            wavg((0..n).map(|it| (item_topts(first, it).map(|o| o.weight).unwrap_or(1), self.type_item_cov(d, g, it))))
         } else {
             let all_zero = insts.iter().all(|i| i.opts.weight <= 0);
             wavg(insts.iter().map(|i| (if all_zero { 1 } else { i.opts.weight }, Some(inst_cov(i)))))
@@ -1347,7 +1657,8 @@ impl Cover {
 
     fn total_cov(&self, d: &Design) -> f64 {
         let gs: Vec<usize> = (0..d.cover.groups.len()).filter(|g| !self.group_insts(d, *g).is_empty()).collect();
-        wavg(gs.iter().map(|g| (1, Some(self.type_cov(d, *g)))))
+        // covergroup types weighted by type_option.weight
+        wavg(gs.iter().map(|g| (self.group_insts(d, *g)[0].topts.weight, Some(self.type_cov(d, *g)))))
     }
 
     fn inst(&self, h: u64, what: &str) -> R<usize> {
@@ -1404,12 +1715,65 @@ pub fn systask(k: &mut Kernel, name: &str, args: &[SysArg]) -> Result<Flow, Stri
                 Ok(())
             })?;
         }
+        "$__cg_tick_site" => {
+            // the instances created by one `new` call, with an optional guard
+            let site = ev_i64(k, es[0])? as usize;
+            let guard = es.get(1).map(|e| (*e).clone());
+            let d = k.d.clone();
+            with_cover(k, |k, c| {
+                for ii in 0..c.insts.len() {
+                    if c.insts[ii].site != site {
+                        continue;
+                    }
+                    if let Some(g) = &guard {
+                        let args = c.insts[ii].args.clone();
+                        bind_args(k, &d, c.insts[ii].ty, &args, Some(&d.cover.sites[site].refs))?;
+                        if !c.insts[ii].on || !ev_true(k, &Some(g.clone()))? {
+                            continue;
+                        }
+                    }
+                    sample(k, c, ii, &[])?;
+                }
+                Ok(())
+            })?;
+        }
         "$__cg_opt" => {
             let h = ev(k, es[0])?.lo();
             let item = ev_i64(k, es[1])?;
             let o = Opt::from_code(ev_i64(k, es[2])?);
             let v = ev(k, es[3])?;
             let w = es[3].w;
+            let is_type = match es.get(4) {
+                Some(e) => ev_i64(k, e)? != 0,
+                None => false,
+            };
+            if is_type {
+                let d = k.d.clone();
+                return with_cover(k, |_, c| {
+                    let ii = c.inst(h, "option assignment")?;
+                    let g = d.cover.types[c.insts[ii].ty].group;
+                    for inst in c.insts.iter_mut().filter(|i| d.cover.types[i.ty].group == g) {
+                        let t = if item < 0 {
+                            if o == Opt::MergeInstances {
+                                inst.opts.set(o, &v, w, &mut None);
+                            }
+                            &mut inst.topts
+                        } else if item & CROSS_BIT != 0 {
+                            match inst.crosses.get_mut((item & !CROSS_BIT) as usize) {
+                                Some(x) => &mut x.topts,
+                                None => continue,
+                            }
+                        } else {
+                            match inst.points.get_mut(item as usize) {
+                                Some(p) => &mut p.topts,
+                                None => continue,
+                            }
+                        };
+                        t.set(o, &v, w, &mut None);
+                    }
+                    Ok(Flow::Normal)
+                });
+            }
             with_cover(k, |_, c| {
                 let ii = c.inst(h, "option assignment")?;
                 let inst = &mut c.insts[ii];
@@ -1479,8 +1843,19 @@ pub fn sysfunc(k: &mut Kernel, name: &str, args: &[Expr], _w: u32) -> Result<V, 
             let inst_only = ev_i64(k, &args[1])? != 0;
             let item = ev_i64(k, &args[2])?;
             let d = k.d.clone();
+            let mut cnt = (0, 0);
             let f = with_cover(k, |_, c| {
                 let ii = c.inst(h, "get_coverage()")?;
+                if args.len() == 5 {
+                    let it = if item < 0 {
+                        None
+                    } else if item & CROSS_BIT != 0 {
+                        Some(c.insts[ii].points.len() + (item & !CROSS_BIT) as usize)
+                    } else {
+                        Some(item as usize)
+                    };
+                    cnt = db::counts(&d, c, ii, inst_only, it);
+                }
                 let i = &c.insts[ii];
                 let g = d.cover.types[i.ty].group;
                 let it = if item < 0 {
@@ -1497,8 +1872,19 @@ pub fn sysfunc(k: &mut Kernel, name: &str, args: &[Expr], _w: u32) -> Result<V, 
                     (false, Some(it)) => c.type_item_cov(&d, g, it).unwrap_or(0.0),
                 })
             })?;
+            // get_coverage(ref covered, ref total)
+            for (e, n) in args.iter().skip(3).zip([cnt.0, cnt.1]) {
+                let lv = match &e.k {
+                    EK::Var(v) => LV::Var(*v),
+                    EK::Elem(v, i) => LV::Elem(*v, i.clone()),
+                    _ => continue,
+                };
+                let mut ev = Ev::new(k);
+                ev.assign_val(&lv, V::from_u64(32, n as u64), 32)?;
+            }
             Ok(real(f))
         }
+        "$__cg_db" => db::sysfunc(k, args),
         "$__cg_tcov" => {
             let ty = ev_i64(k, &args[0])? as usize;
             let d = k.d.clone();
@@ -1556,6 +1942,9 @@ pub fn sysfunc(k: &mut Kernel, name: &str, args: &[Expr], _w: u32) -> Result<V, 
                             1 => i.on = false,
                             2 => {
                                 for p in i.points.iter_mut() {
+                                    if let Some(dv) = &mut p.dvals {
+                                        dv.clear();
+                                    }
                                     for b in p.bins.iter_mut().chain(p.ignore.iter_mut()).chain(p.illegal.iter_mut()).chain(p.dflt.iter_mut()).chain(p.dseq.iter_mut()) {
                                         b.hits = 0;
                                         if let M::Trans(_, s) = &mut b.m {
@@ -1605,7 +1994,14 @@ fn item_bins(ty: &CgType, i: &Inst, it: usize) -> Vec<(&'static str, String, u64
     if it < np {
         let p = &i.points[it];
         out.extend(p.bins.iter().map(|b| ("bin", b.name.clone(), b.hits)));
-        out.extend(p.dflt.iter().chain(p.dseq.iter()).map(|b| ("default", b.name.clone(), b.hits)));
+        match (&p.dflt, &p.dvals) {
+            (Some(b), Some(dv)) => {
+                let cp = &ty.points[it];
+                out.extend(dv.iter().map(|(v, h)| ("default", format!("{}[{}]", b.name, fmt_val(*v, &cp.enm, cp.w)), *h)));
+            }
+            _ => out.extend(p.dflt.iter().map(|b| ("default", b.name.clone(), b.hits))),
+        }
+        out.extend(p.dseq.iter().map(|b| ("default", b.name.clone(), b.hits)));
         out.extend(p.ignore.iter().map(|b| ("ignore_bins", b.name.clone(), b.hits)));
         out.extend(p.illegal.iter().map(|b| ("illegal_bins", b.name.clone(), b.hits)));
     } else {
@@ -1617,6 +2013,15 @@ fn item_bins(ty: &CgType, i: &Inst, it: usize) -> Vec<(&'static str, String, u64
         out.extend(xi.illegal.iter().map(|b| ("illegal_bins", b.name.clone(), b.hits)));
     }
     out
+}
+
+/// ` [goal G%: met|not met]` for a goal other than the default 100
+fn goal_note(goal: i64, p: Option<f64>) -> String {
+    if goal == 100 {
+        return String::new();
+    }
+    let met = p.map_or(false, |p| p + 1e-9 >= goal as f64);
+    format!(" [goal {}%: {}]", goal, if met { "met" } else { "not met" })
 }
 
 fn fmt_pct(p: Option<f64>) -> String {
@@ -1661,7 +2066,8 @@ pub fn report(k: &Kernel) -> String {
         };
         let ty = &d.cover.types[first.ty];
         let names: Vec<&str> = insts.iter().map(|i| i.name.as_str()).collect();
-        let _ = writeln!(out, "covergroup {}: {} (instance{}: {}{})", gname, fmt_pct(Some(c.type_cov(d, g))), if insts.len() == 1 { "" } else { "s" }, names.join(" "), if first.opts.merge { "; merged" } else { "" });
+        let tc = Some(c.type_cov(d, g));
+        let _ = writeln!(out, "covergroup {}: {}{} (instance{}: {}{})", gname, fmt_pct(tc), goal_note(first.topts.goal, tc), if insts.len() == 1 { "" } else { "s" }, names.join(" "), if first.opts.merge { "; merged" } else { "" });
         if insts.len() == 1 && !first.opts.comment.is_empty() {
             let _ = writeln!(out, "  comment: {}", first.opts.comment);
         }
@@ -1682,7 +2088,8 @@ pub fn report(k: &Kernel) -> String {
             let nb = bins.iter().filter(|b| b.0 == "bin").count();
             let cov = bins.iter().filter(|b| b.0 == "bin" && covered(b.2, al)).count();
             let summed = if insts.len() > 1 && !first.opts.merge { "hits summed over instances: " } else { "" };
-            let _ = writeln!(out, "  {} {}: {} ({}{}/{} bins covered)", kind, name, fmt_pct(c.type_item_cov(d, g, it)), summed, cov, nb);
+            let ic = c.type_item_cov(d, g, it);
+            let _ = writeln!(out, "  {} {}: {}{} ({}{}/{} bins covered)", kind, name, fmt_pct(ic), goal_note(item_topts(first, it).map_or(100, |o| o.goal), ic), summed, cov, nb);
             report_bins(&mut out, &bins, al, "    ");
             let unc: Vec<&str> = bins.iter().filter(|b| b.0 == "bin" && !covered(b.2, al)).map(|b| b.1.as_str()).collect();
             if !unc.is_empty() {
@@ -1694,7 +2101,8 @@ pub fn report(k: &Kernel) -> String {
                 continue;
             }
             let ity = &d.cover.types[i.ty];
-            let _ = writeln!(out, "  instance {}: {}", i.name, fmt_pct(Some(inst_cov(i))));
+            let ic = Some(inst_cov(i));
+            let _ = writeln!(out, "  instance {}: {}{}", i.name, fmt_pct(ic), goal_note(i.opts.goal, ic));
             if !i.opts.comment.is_empty() {
                 let _ = writeln!(out, "    comment: {}", i.opts.comment);
             }
@@ -1702,7 +2110,7 @@ pub fn report(k: &Kernel) -> String {
                 let (kind, name) = if it < np { ("coverpoint", &ity.points[it].name) } else { ("cross", &ity.crosses[it - np].name) };
                 let (cv, tot) = items(i)[it].1;
                 let al = item_opts(i, it).map(|o| o.at_least).unwrap_or(1);
-                let _ = writeln!(out, "    {} {}: {} ({}/{} bins covered)", kind, name, fmt_pct(pct(cv, tot)), cv, tot);
+                let _ = writeln!(out, "    {} {}: {}{} ({}/{} bins covered)", kind, name, fmt_pct(pct(cv, tot)), goal_note(item_opts(i, it).map_or(100, |o| o.goal), pct(cv, tot)), cv, tot);
                 report_bins(&mut out, &item_bins(ity, i, it), al, "      ");
             }
         }

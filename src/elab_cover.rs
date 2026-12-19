@@ -19,6 +19,99 @@ pub struct CoverCtx {
     types: Vec<(ScopeRef, Rc<Covergroup>, Vec<String>, Vec<String>)>,
     /// declaration -> group
     decls: Vec<(*const Covergroup, usize)>,
+    /// name of the module being elaborated
+    pub unit: String,
+    /// per group: declared name and module
+    gnames: Vec<(String, String)>,
+    /// sampling events that use constructor arguments: type id, event terms
+    site_events: Vec<(usize, Vec<EvTerm>, Loc)>,
+}
+
+/// `e` with the variables of `m` replaced by expressions; None if `e` uses
+/// a variable of `bad` or a construct not handled here
+fn subst_vars(e: &Expr, m: &[(VarId, Expr)], bad: &[VarId]) -> Option<Expr> {
+    let b = |x: &Expr| subst_vars(x, m, bad).map(Box::new);
+    let k = match &e.k {
+        EK::Var(v) => {
+            if let Some((_, x)) = m.iter().find(|p| p.0 == *v) {
+                let mut x = to_width(x.clone(), e.w);
+                x.s = e.s;
+                return Some(x);
+            }
+            if bad.contains(v) {
+                return None;
+            }
+            EK::Var(*v)
+        }
+        EK::Const(_) => e.k.clone(),
+        EK::Slice { base, idx, mul, c } => EK::Slice {
+            base: b(base)?,
+            idx: match idx {
+                Some(i) => Some(b(i)?),
+                None => None,
+            },
+            mul: *mul,
+            c: *c,
+        },
+        EK::Un(o, a) => EK::Un(*o, b(a)?),
+        EK::Bin(o, x, y) => EK::Bin(*o, b(x)?, b(y)?),
+        EK::Cond(x, y, z) => EK::Cond(b(x)?, b(y)?, b(z)?),
+        EK::Ext(a) => EK::Ext(b(a)?),
+        EK::Concat(l) => EK::Concat(l.iter().map(|x| subst_vars(x, m, bad)).collect::<Option<Vec<_>>>()?),
+        EK::Elem(v, ix) if !m.iter().any(|p| p.0 == *v) && !bad.contains(v) => EK::Elem(*v, ix.iter().map(|x| subst_vars(x, m, bad)).collect::<Option<Vec<_>>>()?),
+        _ => {
+            let mut r = Vec::new();
+            expr_reads(e, &mut r, &Design::default());
+            if r.iter().any(|s| bad.contains(&s.var) || m.iter().any(|p| p.0 == s.var)) {
+                return None;
+            }
+            e.k.clone()
+        }
+    };
+    Some(Expr { k, ..e.clone() })
+}
+
+/// put `tick` before every `return` of a function or task body
+fn tick_on_return(s: &mut Stmt, tick: &Stmt) {
+    match s {
+        Stmt::Return(_) => {
+            let r = std::mem::replace(s, Stmt::Null);
+            *s = Stmt::Block(None, vec![tick.clone(), r]);
+        }
+        Stmt::Block(_, l) | Stmt::Fork(_, l) => l.iter_mut().for_each(|x| tick_on_return(x, tick)),
+        Stmt::If(_, a, b) => {
+            tick_on_return(a, tick);
+            tick_on_return(b, tick);
+        }
+        Stmt::Case(_, _, arms, d) => {
+            arms.iter_mut().for_each(|(_, x)| tick_on_return(x, tick));
+            tick_on_return(d, tick);
+        }
+        Stmt::For(a, _, b, c) => {
+            tick_on_return(a, tick);
+            tick_on_return(b, tick);
+            tick_on_return(c, tick);
+        }
+        Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Repeat(_, b) | Stmt::Forever(b) | Stmt::Timed(_, b) | Stmt::Wait(_, b) | Stmt::Line(_, b) => tick_on_return(b, tick),
+        _ => {}
+    }
+}
+
+/// scopes and value tuple layout of a cross body
+struct XCtx {
+    xsc: ScopeRef,
+    wsc: ScopeRef,
+    wvars: Vec<VarId>,
+    offs: Vec<u32>,
+}
+
+fn sel_has_set(s: &SelectExpr) -> bool {
+    match s {
+        SelectExpr::Set(..) => true,
+        SelectExpr::Not(a) | SelectExpr::With(a, ..) => sel_has_set(a),
+        SelectExpr::And(a, b) | SelectExpr::Or(a, b) => sel_has_set(a) || sel_has_set(b),
+        SelectExpr::Binsof(..) => false,
+    }
 }
 
 fn point_name(cp: &ast::Coverpoint, k: usize) -> String {
@@ -132,6 +225,18 @@ impl Elab {
             None => {
                 self.d.cover.groups.push(cg.name.clone());
                 let g = self.d.cover.groups.len() - 1;
+                // covergroup types of the same name in different modules are
+                // kept apart and reported as module::name
+                let unit = self.cover.unit.clone();
+                if self.cover.gnames.iter().any(|(n, u)| *n == cg.name && *u != unit) {
+                    for (i, (n, u)) in self.cover.gnames.iter().enumerate() {
+                        if *n == cg.name {
+                            self.d.cover.groups[i] = format!("{}::{}", u, n);
+                        }
+                    }
+                    self.d.cover.groups[g] = format!("{}::{}", unit, cg.name);
+                }
+                self.cover.gnames.push((cg.name.clone(), unit));
                 self.cover.decls.push((ptr, g));
                 g
             }
@@ -223,6 +328,33 @@ impl Elab {
         Ok(out)
     }
 
+    /// `bins b = array`: the elements of a fixed-size unpacked array, a
+    /// queue or a dynamic array (§19.5.1, set_covergroup_expression)
+    fn cg_array_rngs(&mut self, sc: &ScopeRef, x: &ast::Expr, bname: &str) -> R<Vec<Rng>> {
+        if let AK::Id(n) = &x.k {
+            if let Some(Sym::Var(v)) = lookup(sc, n) {
+                let var = &self.d.vars[v as usize];
+                if var.ct.is_none() && var.udims.len() == 1 {
+                    let (a, b) = var.udims[0];
+                    let idx: Vec<i64> = if a <= b { (a..=b).collect() } else { (b..=a).rev().collect() };
+                    let mut out = Vec::new();
+                    for i in idx {
+                        let num = ast::mk(AK::Num(crate::parser::parse_number(x.loc, &i.to_string()).unwrap()), x.loc);
+                        let el = ast::mk(AK::Index(Box::new(x.clone()), Box::new(num)), x.loc);
+                        out.push(Rng::Val(self_det(self.expr(sc, &el)?)));
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+        let e = self.expr(sc, x)?;
+        match &e.ct {
+            Some(c) if matches!(c.kind, CKind::Queue(_) | CKind::Dyn) && c.econt.is_none() && !c.ereal => Ok(vec![Rng::Arr(e)]),
+            Some(_) => err(x.loc, format!("bins {}: the array must be a fixed-size array, queue or dynamic array of integral values", bname)),
+            None => Ok(vec![Rng::Val(self_det(e))]),
+        }
+    }
+
     /// phase C: elaborate the body of the covergroup declared by `cg` in `sc`
     pub(super) fn cover_body(&mut self, sc: &ScopeRef, cg: &Rc<Covergroup>) -> R<()> {
         let path = sc.borrow().path.clone();
@@ -238,6 +370,16 @@ impl Elab {
             CgEvent::Clock(ast::EventSpec::Events(evs)) if owner && self.cg_class_event(&csc, evs).is_some() => {
                 // an event property of the object: sampled when it is triggered
                 self.d.cover.types[id].ev_prop = self.cg_class_event(&csc, evs);
+            }
+            CgEvent::Clock(ast::EventSpec::Events(evs)) if self.ev_uses_args(&csc, id, evs)? => {
+                // an event using constructor arguments: one process per `new`
+                let terms = self.ev_terms(&csc, evs)?;
+                self.cover.site_events.push((id, terms, l));
+                for site in 0..self.d.cover.sites.len() {
+                    if self.d.cover.sites[site].ty == id {
+                        self.cg_site_proc(id, site)?;
+                    }
+                }
             }
             CgEvent::Clock(ast::EventSpec::Events(evs)) => {
                 let terms = self.ev_terms(&csc, evs)?;
@@ -278,7 +420,11 @@ impl Elab {
                 };
                 let fid = self.func_ir(&fe)? as usize;
                 let tick = Stmt::Sys("$__cg_tick".into(), vec![SysArg::E(int(id as i64))], Rc::from(path.as_str()), l);
-                let body = std::mem::replace(&mut self.d.funcs[fid].body, Stmt::Null);
+                let mut body = std::mem::replace(&mut self.d.funcs[fid].body, Stmt::Null);
+                if !*begin {
+                    // an early `return` also ends the execution of the body
+                    tick_on_return(&mut body, &tick);
+                }
                 self.d.funcs[fid].body = Stmt::Block(None, if *begin { vec![tick, body] } else { vec![body, tick] });
             }
             _ => {}
@@ -290,8 +436,17 @@ impl Elab {
             let name = point_name(cp, k);
             let (mut e, t) = self.select_or_expr(&csc, &cp.e)?;
             let mut enm = t.enm.clone();
-            if e.real || e.ct.is_some() || t.kind != VKind::Logic {
-                return err(cp.loc, format!("coverpoint {}: only integral coverpoints are supported", name));
+            // a real coverpoint (IEEE 1800-2023 §19.5): explicit bins only
+            let real = e.real && cp.dt.is_none();
+            if !real && (e.real || e.ct.is_some() || t.kind != VKind::Logic) {
+                return err(cp.loc, format!("coverpoint {}: only integral and real coverpoints are supported", name));
+            }
+            if real {
+                for b in &cp.bins {
+                    if b.arr.is_some() || b.with.is_some() || b.wildcard || matches!(b.spec, BinsSpec::Trans(_)) {
+                        return err(b.loc, format!("coverpoint {}: bin {}: arrays of bins, with, wildcard and transition bins are not supported on a real coverpoint", name, b.name));
+                    }
+                }
             }
             e = self_det(e);
             if let Some(dt) = &cp.dt {
@@ -300,8 +455,8 @@ impl Elab {
                 e.s = ct.s;
                 enm = ct.enm.clone();
             }
-            if e.w > 64 {
-                return err(cp.loc, format!("coverpoint {}: coverpoints wider than 64 bits are not supported", name));
+            if e.w > crate::cover::MAX_CP_W {
+                return err(cp.loc, format!("coverpoint {}: coverpoints wider than {} bits are not supported", name, crate::cover::MAX_CP_W));
             }
             let iff = match &cp.iff {
                 Some(x) => Some(self_det(self.expr(&csc, x)?)),
@@ -335,7 +490,7 @@ impl Elab {
                     BinsSpec::DefaultSeq => BSpec::DefaultSeq,
                     BinsSpec::Point(p) if *p == name => BSpec::Domain,
                     BinsSpec::Point(p) => return err(b.loc, format!("bins {}: {} is not this coverpoint", b.name, p)),
-                    BinsSpec::Expr(_) => return err(b.loc, format!("bins {}: bins from an array expression are not supported", b.name)),
+                    BinsSpec::Expr(x) => BSpec::Values(self.cg_array_rngs(&csc, x, &b.name)?),
                     BinsSpec::Trans(sets) => {
                         let mut out = Vec::new();
                         for set in sets {
@@ -377,7 +532,8 @@ impl Elab {
                 bins.push(BinDef { name: b.name.clone(), kind, wildcard: b.wildcard, arr, spec, with, iff, loc: b.loc });
             }
             let copts = self.cg_opts(&csc, &cp.opts)?;
-            points.push(CpDef { name, loc: cp.loc, w: e.w, s: e.s, e, enm, iff, bins, opts: copts, item });
+            let (w, s) = if real { (64, false) } else { (e.w, e.s) };
+            points.push(CpDef { name, loc: cp.loc, w, s, e, enm, iff, bins, opts: copts, item, real });
         }
         // crosses (variables in a cross get an implicit coverpoint)
         let mut crosses = Vec::new();
@@ -393,11 +549,11 @@ impl Elab {
                             Ok(r) => r,
                             Err(_) => return err(x.loc, format!("cross {}: {} is neither a coverpoint nor a variable", name, it)),
                         };
-                        if e.real || t.kind != VKind::Logic || e.w > 64 {
-                            return err(x.loc, format!("cross {}: {} is not an integral variable of at most 64 bits", name, it));
+                        if e.real || t.kind != VKind::Logic || e.w > crate::cover::MAX_CP_W {
+                            return err(x.loc, format!("cross {}: {} is not an integral variable of at most {} bits", name, it, crate::cover::MAX_CP_W));
                         }
                         let e = self_det(e);
-                        points.push(CpDef { name: it.clone(), loc: x.loc, w: e.w, s: e.s, e, enm: t.enm.clone(), iff: None, bins: vec![], opts: vec![], item: None });
+                        points.push(CpDef { name: it.clone(), loc: x.loc, w: e.w, s: e.s, e, enm: t.enm.clone(), iff: None, bins: vec![], opts: vec![], item: None, real: false });
                         points.len() - 1
                     }
                 };
@@ -407,6 +563,7 @@ impl Elab {
                 Some(c) => Some(self_det(self.expr(&csc, c)?)),
                 None => None,
             };
+            let xc = self.cross_ctx(&csc, x, &name, &items, &points)?;
             let mut bins = Vec::new();
             for b in &x.bins {
                 let kind = match b.kind {
@@ -414,12 +571,12 @@ impl Elab {
                     "ignore_bins" => BKind::Ignore,
                     _ => BKind::Illegal,
                 };
-                let sel = self.cg_select(&csc, &b.sel, &x.items, &name)?;
+                let sel = self.cg_select(&xc, &b.sel, &x.items, &name)?;
                 let iff = match &b.iff {
                     Some(c) => Some(self_det(self.expr(&csc, c)?)),
                     None => None,
                 };
-                bins.push(XBinDef { name: b.name.clone(), kind, sel, iff, loc: b.loc });
+                bins.push(XBinDef { name: b.name.clone(), arr: b.arr, kind, sel, iff, loc: b.loc });
             }
             let xopts = self.cg_opts(&csc, &x.opts)?;
             crosses.push(CrossDef { name, loc: x.loc, items, iff, bins, opts: xopts });
@@ -448,7 +605,58 @@ impl Elab {
         }
     }
 
-    fn cg_select(&mut self, sc: &ScopeRef, s: &SelectExpr, items: &[String], xname: &str) -> R<Sel> {
+    /// the scopes of a cross body: functions and the CrossValType /
+    /// CrossQueueType types (§19.6.1.1), and the coverpoint value variables
+    /// of `with` clauses
+    fn cross_ctx(&mut self, csc: &ScopeRef, x: &ast::Cross, name: &str, items: &[usize], points: &[CpDef]) -> R<XCtx> {
+        let path = format!("{}.{}", csc.borrow().path, name);
+        let xsc = new_scope(Some(csc), &path);
+        let wsc = new_scope(Some(&xsc), &path);
+        let l = x.loc;
+        let mut wvars = Vec::new();
+        let mut offs = vec![0u32; items.len()];
+        let mut off = 0;
+        for (k, &i) in items.iter().enumerate().rev() {
+            offs[k] = off;
+            off += points[i].w;
+        }
+        let mut fields = Vec::new();
+        for (k, &i) in items.iter().enumerate() {
+            let cp = &points[i];
+            let t = Rc::new(Ty { enm: cp.enm.clone(), ..Ty::bits(cp.w, cp.s, true) });
+            let v = self.make_var(&wsc, &x.items[k], &t, vec![], false, l);
+            self.declare(&wsc, &x.items[k], Sym::Var(v), l)?;
+            wvars.push(v);
+            let num = |n: i64| ast::mk(AK::Num(crate::parser::parse_number(l, &n.to_string()).unwrap()), l);
+            let packed = if cp.w > 1 { vec![(num(cp.w as i64 - 1), num(0))] } else { vec![] };
+            fields.push(ast::StructField { dt: ast::DataType { kind: ast::TypeKind::Base("bit"), signed: Some(cp.s), packed, loc: l }, name: x.items[k].clone(), udims: vec![] });
+        }
+        let uses_sets = x.bins.iter().any(|b| sel_has_set(&b.sel));
+        if uses_sets || !x.funcs.is_empty() {
+            let vt = ast::DataType { kind: ast::TypeKind::Struct { packed: true, union: false, fields }, signed: None, packed: vec![], loc: l };
+            let (t, _) = self.resolve_type_un(&xsc, &vt)?;
+            self.declare(&xsc, "CrossValType", Sym::Type(t), l)?;
+            let qt = ast::DataType { kind: ast::TypeKind::Named(None, "CrossValType".into()), signed: None, packed: vec![], loc: l };
+            let (t, _) = self.resolve_type_un(&xsc, &qt)?;
+            let un = self.uds(&xsc, &[ast::UDim::Queue(None)])?;
+            self.declare(&xsc, "CrossQueueType", Sym::Type(Rc::new(Ty { un, ..(*t).clone() })), l)?;
+            for f in &x.funcs {
+                let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(f.clone()), scope: xsc.clone(), id: None, cls: None, is_static: false, slot: None, pure_: false }));
+                self.declare(&xsc, &f.name, Sym::Func(fe), f.loc)?;
+            }
+        }
+        Ok(XCtx { xsc, wsc, wvars, offs })
+    }
+
+    fn cg_select(&mut self, xc: &XCtx, s: &SelectExpr, items: &[String], xname: &str) -> R<Sel> {
+        let sc = &xc.xsc;
+        let matches = |el: &mut Elab, m: &Option<ast::Expr>| -> R<Option<Option<Expr>>> {
+            Ok(match m {
+                None => None,
+                Some(e) if matches!(e.k, AK::Dollar) => Some(None),
+                Some(e) => Some(Some(self_det(el.expr(sc, e)?))),
+            })
+        };
         Ok(match s {
             SelectExpr::Binsof(p, b, is, l) => {
                 let i = match items.iter().position(|x| x == p) {
@@ -461,10 +669,92 @@ impl Elab {
                 };
                 Sel::Binsof(i, b.clone(), is)
             }
-            SelectExpr::Not(a) => Sel::Not(Box::new(self.cg_select(sc, a, items, xname)?)),
-            SelectExpr::And(a, b) => Sel::And(Box::new(self.cg_select(sc, a, items, xname)?), Box::new(self.cg_select(sc, b, items, xname)?)),
-            SelectExpr::Or(a, b) => Sel::Or(Box::new(self.cg_select(sc, a, items, xname)?), Box::new(self.cg_select(sc, b, items, xname)?)),
+            SelectExpr::Not(a) => Sel::Not(Box::new(self.cg_select(xc, a, items, xname)?)),
+            SelectExpr::And(a, b) => Sel::And(Box::new(self.cg_select(xc, a, items, xname)?), Box::new(self.cg_select(xc, b, items, xname)?)),
+            SelectExpr::Or(a, b) => Sel::Or(Box::new(self.cg_select(xc, a, items, xname)?), Box::new(self.cg_select(xc, b, items, xname)?)),
+            SelectExpr::With(a, e, m, _) => {
+                let inner = self.cg_select(xc, a, items, xname)?;
+                let c = self.expr(&xc.wsc, e)?;
+                if c.real {
+                    return err(e.loc, format!("cross {}: the with expression must be integral", xname));
+                }
+                let c = self_det(c);
+                Sel::With(Box::new(inner), xc.wvars.clone(), c, matches(self, m)?)
+            }
+            SelectExpr::Set(e, m, l) => {
+                if let AK::Id(n) = &e.k {
+                    if n == xname && m.is_none() {
+                        return Ok(Sel::All);
+                    }
+                }
+                let x = self.expr(sc, e)?;
+                match &x.ct {
+                    Some(c) if matches!(c.kind, CKind::Queue(_) | CKind::Dyn) && c.econt.is_none() && !c.ereal => {}
+                    _ => return err(*l, format!("cross {}: a cross set expression must be a queue of CrossValType value tuples", xname)),
+                }
+                let m = matches(self, m)?;
+                Sel::Set(x, xc.offs.clone(), m)
+            }
         })
+    }
+
+    /// does a sampling event use constructor arguments of type `ty`?
+    fn ev_uses_args(&mut self, csc: &ScopeRef, ty: usize, evs: &[(ast::Edge, ast::Expr, Option<ast::Expr>)]) -> R<bool> {
+        if self.d.cover.types[ty].formals.is_empty() {
+            return Ok(false);
+        }
+        let fs: Vec<VarId> = self.d.cover.types[ty].formals.iter().map(|f| f.1).collect();
+        let terms = self.ev_terms(csc, evs)?;
+        let mut r = Vec::new();
+        for t in &terms {
+            expr_reads(&t.e, &mut r, &self.d);
+            if let Some(c) = &t.iff {
+                expr_reads(c, &mut r, &self.d);
+            }
+        }
+        Ok(r.iter().any(|s| fs.contains(&s.var)))
+    }
+
+    /// the sampling process of the instances created by `new` call `site`:
+    /// `ref` arguments in the event are replaced by their actuals; an `iff`
+    /// using arguments is checked per instance when the event occurs
+    fn cg_site_proc(&mut self, ty: usize, site: usize) -> R<()> {
+        let (_, terms, l) = self.cover.site_events.iter().find(|x| x.0 == ty).cloned().unwrap();
+        let formals = self.d.cover.types[ty].formals.clone();
+        let refs = self.d.cover.sites[site].refs.clone();
+        let m: Vec<(VarId, Expr)> = formals.iter().zip(&refs).filter_map(|((_, v), r)| r.clone().map(|e| (*v, e))).collect();
+        let bad: Vec<VarId> = formals.iter().filter(|f| !f.0).map(|f| f.1).collect();
+        let all: Vec<VarId> = formals.iter().map(|f| f.1).collect();
+        let mut out = Vec::new();
+        let mut guard = None;
+        let n = terms.len();
+        for t in terms {
+            let e = match subst_vars(&t.e, &m, &bad) {
+                Some(e) => e,
+                None => return err(l, "covergroup sampling event: an event expression may use ref arguments only"),
+            };
+            let iff = match t.iff {
+                Some(c) => match subst_vars(&c, &[], &all) {
+                    Some(c) => Some(c),
+                    None if n == 1 => {
+                        guard = Some(c);
+                        None
+                    }
+                    None => return err(l, "covergroup sampling event: iff with constructor arguments in an event with several terms"),
+                },
+                None => None,
+            };
+            out.push(EvTerm { edge: t.edge, e, iff });
+        }
+        let path = self.d.cover.types[ty].scope.clone();
+        let mut a = vec![SysArg::E(int(site as i64))];
+        if let Some(g) = guard {
+            a.push(SysArg::E(g));
+        }
+        let tick = Stmt::Sys("$__cg_tick_site".into(), a, Rc::from(path.as_str()), l);
+        let name = format!("{}.{}.__sample{}", path, self.d.cover.types[ty].name, site);
+        self.add_proc(Proc { kind: PK::Always, body: Stmt::Timed(Timing::Event(out), Box::new(tick)), name, loc: l, sens: None, run_at_start: true });
+        Ok(())
     }
 
     /// `new(args)` for covergroup type `ty`, creating an instance named `name`
@@ -510,6 +800,9 @@ impl Elab {
         let nidx = idx.len();
         ins.extend(idx);
         self.d.cover.sites.push(NewSite { ty, name, nidx, refs, loc: l });
+        if self.cover.site_events.iter().any(|x| x.0 == ty) {
+            self.cg_site_proc(ty, site)?;
+        }
         Ok(Expr::new(EK::Sys("$__cg_new".into(), ins), 64, false))
     }
 
@@ -588,7 +881,7 @@ impl Elab {
                     let v = self.expr(sc, rhs)?;
                     let v = if v.real { Expr::new(EK::FromReal(Box::new(v)), 32, true) } else { self_det(v) };
                     let path = sc.borrow().path.clone();
-                    let a = vec![SysArg::E(h), SysArg::E(int(item)), SysArg::E(int(o.code())), SysArg::E(v)];
+                    let a = vec![SysArg::E(h), SysArg::E(int(item)), SysArg::E(int(o.code())), SysArg::E(v), SysArg::E(int((which == "type_option") as i64))];
                     return Ok(Some(Stmt::Sys("$__cg_opt".into(), a, Rc::from(path.as_str()), l)));
                 }
             }
@@ -656,10 +949,19 @@ impl Elab {
                 Expr::new(EK::Sys("$__cg_sample".into(), a), 1, false)
             }
             "get_coverage" | "get_inst_coverage" => {
-                if !args.is_empty() {
-                    return err(l, format!("{}() with covered/total arguments is not supported", m));
+                let mut a = vec![h, int((m == "get_inst_coverage") as i64), int(item)];
+                match args.len() {
+                    0 => {}
+                    // get_coverage(ref int covered_bins, ref int total_bins) (§19.8)
+                    2 => {
+                        for x in args {
+                            let (lv, _) = self.lval(sc, x)?;
+                            a.push(lv_as_expr(&lv));
+                        }
+                    }
+                    _ => return err(l, format!("{}() takes no or two (covered, total) arguments", m)),
                 }
-                real_e(EK::Sys("$__cg_cov".into(), vec![h, int((m == "get_inst_coverage") as i64), int(item)]))
+                real_e(EK::Sys("$__cg_cov".into(), a))
             }
             "start" | "stop" => Expr::new(EK::Sys("$__cg_ctl".into(), vec![h, int(item), int((m == "stop") as i64)]), 1, false),
             "set_inst_name" if item < 0 && args.len() == 1 => {
@@ -696,8 +998,31 @@ impl Elab {
                 };
                 Expr::new(EK::Sys("$__cg_control".into(), vec![c]), 32, true)
             }
-            // coverage databases are not supported: report success / no data
-            "$coverage_get_max" | "$coverage_get" | "$coverage_merge" | "$coverage_save" => Expr::int32(0),
+            // coverage databases (see cover_db.rs)
+            "$coverage_get_max" | "$coverage_get" | "$coverage_merge" | "$coverage_save" | "$set_coverage_db_name" | "$load_coverage_db" => {
+                let op = match name {
+                    "$set_coverage_db_name" => 0,
+                    "$load_coverage_db" => 1,
+                    "$coverage_save" => 2,
+                    "$coverage_merge" => 3,
+                    "$coverage_get_max" => 4,
+                    _ => 5,
+                };
+                let mut a = vec![int(op)];
+                // $coverage_get(_max) take (type, scope_def, modules_or_instance):
+                // only the coverage type is used
+                let need = if op == 2 || op == 3 { 2 } else { 1 };
+                for x in args.iter().take(need) {
+                    match x {
+                        Some(x) => a.push(self_det(self.expr(sc, x)?)),
+                        None => return err(l, format!("{}: missing argument", name)),
+                    }
+                }
+                if a.len() != need + 1 {
+                    return err(l, format!("{}: missing argument", name));
+                }
+                Expr::new(EK::Sys("$__cg_db".into(), a), 32, true)
+            }
             _ => return Ok(None),
         }))
     }
@@ -707,9 +1032,8 @@ impl Elab {
     /// coverage system tasks; None: not one
     pub(super) fn cover_systask(&mut self, sc: &ScopeRef, name: &str, args: &[Option<ast::Expr>], l: Loc) -> R<Option<Stmt>> {
         Ok(match name {
-            "$set_coverage_db_name" | "$load_coverage_db" => Some(Stmt::Null),
             // a function called as a task: evaluate it for its effect
-            "$coverage_control" => {
+            "$coverage_control" | "$set_coverage_db_name" | "$load_coverage_db" | "$coverage_save" | "$coverage_merge" => {
                 let e = self.cover_sysfunc(sc, name, args, l)?.unwrap();
                 Some(Stmt::If(e, Box::new(Stmt::Null), Box::new(Stmt::Null)))
             }

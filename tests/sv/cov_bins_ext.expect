@@ -1,0 +1,41 @@
+g1 50.00
+x 50.00 y 50.00
+=== functional coverage report ===
+covergroup g1: 50.00% (instance: top.c1)
+  coverpoint pa: 50.00% (2/4 bins covered)
+    bin fixed[1]           1
+    bin fixed[3]           0  (uncovered)
+    bin fixed[5]           0  (uncovered)
+    bin qq                 1
+    default others[0]      1
+    default others[2]      1
+    default others[4]      2
+    uncovered bins: fixed[3] fixed[5]
+covergroup g2: 62.50% (instance: top.c2)
+  coverpoint ca: 50.00% (2/4 bins covered)
+    bin v[0]      1
+    bin v[1]      1
+    bin v[2]      0  (uncovered)
+    bin v[3]      0  (uncovered)
+    uncovered bins: v[2] v[3]
+  coverpoint cb: 100.00% (2/2 bins covered)
+    bin lo      1
+    bin hi      1
+  cross x: 50.00% (3/6 bins covered)
+    bin sum_small              1
+    bin all_lt                 1
+    bin any_lt[<v[0],hi>]      0  (uncovered)
+    bin any_lt[<v[1],hi>]      1
+    bin any_lt[<v[2],hi>]      0  (uncovered)
+    bin <v[2],lo>              0  (uncovered)
+    ignore_bins ig             0
+    uncovered bins: any_lt[<v[0],hi>] any_lt[<v[2],hi>] <v[2],lo>
+  cross y: 50.00% (3/6 bins covered)
+    bin diag           1
+    bin d2             1
+    bin <v[1],hi>      1
+    bin <v[2],hi>      0  (uncovered)
+    bin <v[3],lo>      0  (uncovered)
+    bin <v[3],hi>      0  (uncovered)
+    uncovered bins: <v[2],hi> <v[3],lo> <v[3],hi>
+total coverage: 56.25%

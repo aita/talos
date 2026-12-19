@@ -1,0 +1,73 @@
+$timescale
+	1s
+$end
+$scope module top $end
+$var reg 4 ! a [3:0] $end
+$var wire 4 " b [3:0] $end
+$var integer 32 # fd [31:0] $end
+$var integer 32 $ i [31:0] $end
+$var integer 32 % n [31:0] $end
+$var real 1 & r $end
+$scope module s $end
+$scope module u $end
+$var reg 2 ' deep [1:0] $end
+$upscope $end
+$upscope $end
+$var reg 8 ( w [7:0] $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+b0 !
+bx "
+bx #
+b11 $
+bx %
+r1.5 &
+b10 '
+b1x01 (
+$end
+#5
+b11 !
+b100 "
+#10
+$dumpoff
+bx !
+bx "
+bx #
+bx $
+bx %
+rNaN &
+bx '
+bx (
+$end
+#20
+$dumpon
+b100 !
+b101 "
+bx #
+b11 $
+bx %
+r1.5 &
+b10 '
+b1x01 (
+$end
+#25
+b101 !
+r2.5 &
+b110 "
+#30
+$dumpall
+b101 !
+b110 "
+bx #
+b11 $
+bx %
+r2.5 &
+b10 '
+b1x01 (
+$end
+#35
+b110 !
+bz0000 (
+b111 "

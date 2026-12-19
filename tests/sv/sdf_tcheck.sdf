@@ -1,0 +1,13 @@
+(DELAYFILE
+ (SDFVERSION "3.0")
+ (DESIGN "top")
+ (DIVIDER /)
+ (TIMESCALE 100ps)
+ (CELL (CELLTYPE "ff") (INSTANCE u)
+  (DELAY (INCREMENT (IOPATH d y (10) (20))))
+  (TIMINGCHECK
+    (SETUP d (posedge clk) (5))
+    (HOLD (posedge clk) d (25))
+  )
+ )
+)

@@ -14,6 +14,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::rc::Rc;
 
+#[path = "wave.rs"]
+mod wave;
+
 pub type ProcId = u32;
 pub type ThreadId = u32;
 
@@ -450,6 +453,9 @@ struct Thread {
     ev_terms: Option<Rc<Vec<EvTerm>>>,
     wait_cond: Option<Expr>,
     name: Rc<str>,
+    /// a thread of a program block: scheduled in the reactive region set
+    /// (Reactive / Re-Inactive / Re-NBA, IEEE 1800-2017 §4.4.3)
+    prog: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -497,12 +503,6 @@ struct Monitor {
     last: Option<Vec<V>>,
 }
 
-struct Vcd {
-    out: std::io::BufWriter<std::fs::File>,
-    ids: HashMap<VarId, String>,
-    last_time: Option<u64>,
-    on: bool,
-}
 
 pub struct Kernel {
     pub d: Rc<Design>,
@@ -552,7 +552,13 @@ pub struct Kernel {
     read_files: HashMap<u32, (Vec<u8>, usize)>,
     next_fd: u32,
     plusargs: Vec<String>,
-    vcd: Option<Vcd>,
+    vcd: Option<wave::Wave>,
+    /// variables selected by $dumpvars; the dump starts in the postponed region
+    dump_sel: Option<wave::DumpSel>,
+    /// $dumplimit
+    dump_limit: Option<u64>,
+    /// --fst: dump files are written in the FST format
+    pub dump_fst: bool,
     vcd_path: String,
     dirty: Vec<VarId>,
     dirty_mark: Vec<bool>,
@@ -600,6 +606,14 @@ pub struct Kernel {
     pub vpi_changes: Vec<(VarId, usize)>,
     /// VPI: forced values of variables forced through vpi_put_value
     vpi_forced: HashMap<VarId, V>,
+    /// reactive region set: threads of program blocks
+    reactive_q: VecDeque<Item>,
+    re_inactive: VecDeque<Item>,
+    re_nba: Vec<Nba>,
+    /// per program instance: initial procedures still running
+    prog_live: Vec<u32>,
+    /// specify blocks: path delay and timing check state
+    pub specify: Option<Box<crate::specify::SpecRt>>,
 }
 
 /// Interface for natively compiled static processes.
@@ -706,6 +720,9 @@ impl Kernel {
             next_fd: 3,
             plusargs: opts.plusargs,
             vcd: None,
+            dump_sel: None,
+            dump_limit: None,
+            dump_fst: false,
             vcd_path: "dump.vcd".into(),
             dirty: Vec::new(),
             dirty_mark: vec![false; nvars],
@@ -732,6 +749,11 @@ impl Kernel {
             vpi_watch: Vec::new(),
             vpi_changes: Vec::new(),
             vpi_forced: HashMap::new(),
+            reactive_q: VecDeque::new(),
+            re_inactive: VecDeque::new(),
+            re_nba: Vec::new(),
+            prog_live: vec![0; d.n_programs as usize],
+            specify: crate::specify::SpecRt::new(&d),
             d,
         };
         for (pi, p) in k.d.procs.iter().enumerate() {
@@ -883,6 +905,7 @@ impl Kernel {
             ev_terms: None,
             wait_cond: None,
             name,
+            prog: parent.and_then(|p| self.threads[p as usize].prog),
         };
         let id = match self.free_threads.pop() {
             Some(id) => {
@@ -1041,7 +1064,37 @@ impl Kernel {
         t.ev_terms = None;
         t.wait_cond = None;
         t.ev_prev.clear();
-        self.active.push_back(Item::Thread(tid));
+        self.ready(tid);
+    }
+
+    /// a thread becomes runnable: the Active region, or the Reactive region
+    /// for threads of program blocks
+    fn ready(&mut self, tid: ThreadId) {
+        if self.threads[tid as usize].prog.is_some() {
+            self.reactive_q.push_back(Item::Thread(tid));
+        } else {
+            self.active.push_back(Item::Thread(tid));
+        }
+    }
+
+    /// the current thread belongs to a program block
+    fn in_program(&self) -> bool {
+        self.running && self.cur_thread.map_or(false, |t| self.threads[t as usize].prog.is_some())
+    }
+
+    /// all initial procedures of program `pg` ended (or $exit): its remaining
+    /// threads are killed; when every program has ended, $finish is implied
+    /// (IEEE 1800-2017 §24.7)
+    fn program_ended(&mut self, pg: u32) {
+        self.prog_live[pg as usize] = 0;
+        for t in 0..self.threads.len() {
+            if self.threads[t].alive && self.threads[t].prog == Some(pg) {
+                self.kill_tree(t as ThreadId);
+            }
+        }
+        if self.prog_live.iter().all(|n| *n == 0) {
+            self.finished = true;
+        }
     }
 
     /// re-evaluate complex waits after a process step
@@ -1113,7 +1166,11 @@ impl Kernel {
             } else if let Some(e) = self.entries[i] {
                 let name: Rc<str> = Rc::from(p.name.as_str());
                 let t = self.spawn(e, None, name);
-                self.active.push_back(Item::Thread(t));
+                if let Some(pg) = self.d.prog_procs.get(&(i as u32)).copied() {
+                    self.threads[t as usize].prog = Some(pg);
+                    self.prog_live[pg as usize] += 1;
+                }
+                self.ready(t);
             }
         }
     }
@@ -1153,7 +1210,7 @@ impl Kernel {
                 match e {
                     Future::Wake(t) => {
                         if self.threads[t as usize].alive {
-                            self.active.push_back(Item::Thread(t));
+                            self.ready(t);
                         }
                     }
                     Future::Nba(ws) => self.nba.extend(ws.into_iter().map(|(t, x)| Nba::W(t, x))),
@@ -1170,10 +1227,10 @@ impl Kernel {
         }
         crate::sva::finish(self)?;
         self.run_finals()?;
-        if let Some(v) = &mut self.vcd {
-            let _ = writeln!(v.out, "#{}", self.time);
-            let _ = v.out.flush();
+        if self.dump_sel.is_some() {
+            self.vcd_dump();
         }
+        self.finish_dump();
         let _ = self.out.flush();
         for f in self.files.values_mut() {
             let _ = f.flush();
@@ -1302,9 +1359,58 @@ impl Kernel {
                     continue;
                 }
             }
+            // reactive region set: threads of program blocks (IEEE 1800-2017 §4.4.3, §24.3)
+            if !self.reactive_q.is_empty() || !self.re_inactive.is_empty() || !self.re_nba.is_empty() {
+                self.run_reactive()?;
+                if self.finished {
+                    return self.postponed();
+                }
+                continue;
+            }
             break;
         }
         self.postponed()
+    }
+
+    /// Reactive, Re-Inactive and Re-NBA regions, iterated until all are empty
+    fn run_reactive(&mut self) -> Result<(), String> {
+        loop {
+            while let Some(it) = self.reactive_q.pop_front() {
+                match it {
+                    Item::Proc(p) => {
+                        self.proc_scheduled[p as usize] = false;
+                        self.run_proc(p)?;
+                    }
+                    Item::Thread(t) => self.run_thread(t)?,
+                }
+                self.safe_point();
+                if !self.to_check.is_empty() {
+                    self.check_waits();
+                }
+                if self.finished {
+                    return Ok(());
+                }
+            }
+            if !self.re_inactive.is_empty() {
+                std::mem::swap(&mut self.reactive_q, &mut self.re_inactive);
+                continue;
+            }
+            if !self.re_nba.is_empty() {
+                let ws = std::mem::take(&mut self.re_nba);
+                self.stats.nba += ws.len() as u64;
+                for it in ws {
+                    if let Nba::W(t, x) = it {
+                        let mut ev = Ev::new(self);
+                        ev.store(&t, x);
+                    }
+                }
+                if !self.to_check.is_empty() {
+                    self.check_waits();
+                }
+                continue;
+            }
+            return Ok(());
+        }
     }
 
     fn postponed(&mut self) -> Result<(), String> {
@@ -1346,7 +1452,7 @@ impl Kernel {
             let s = ev.format(&a, conv, &scope)?;
             let _ = writeln!(self.out, "{}", s);
         }
-        if self.vcd.is_some() {
+        if self.vcd.is_some() || self.dump_sel.is_some() {
             self.vcd_dump();
         }
         if self.sva.is_some() {
@@ -1415,7 +1521,15 @@ impl Kernel {
             if resume && pt.alive {
                 pt.join = None;
                 pt.waiting_fork = false;
-                self.active.push_back(Item::Thread(p));
+                self.ready(p);
+            }
+        } else if let Some(pg) = self.threads[tid as usize].prog {
+            // an initial procedure of a program ended
+            if self.d.prog_procs.values().any(|x| *x == pg) && self.prog_live[pg as usize] > 0 {
+                self.prog_live[pg as usize] -= 1;
+                if self.prog_live[pg as usize] == 0 {
+                    self.program_ended(pg);
+                }
             }
         }
     }
@@ -1600,7 +1714,11 @@ impl Kernel {
                     let d = eval::delay_ticks(e, &v);
                     self.threads[tid as usize].pc = pc + 1;
                     if d == 0 {
-                        self.inactive.push_back(Item::Thread(tid));
+                        if self.threads[tid as usize].prog.is_some() {
+                            self.re_inactive.push_back(Item::Thread(tid));
+                        } else {
+                            self.inactive.push_back(Item::Thread(tid));
+                        }
                     } else {
                         self.future.entry(self.time + d).or_default().push(Future::Wake(tid));
                     }
@@ -1694,7 +1812,7 @@ impl Kernel {
                     // children run in the active region after the parent suspends (or immediately for join_none,
                     // after the parent's next blocking point)
                     for c in &kids {
-                        self.active.push_back(Item::Thread(*c));
+                        self.ready(*c);
                     }
                     let t = &mut self.threads[tid as usize];
                     t.children.extend(kids.iter().copied());
@@ -2041,7 +2159,8 @@ impl Kernel {
         };
         match name {
             "$__sva_tick" | "$__sva_queue" | "$assertoff" | "$asserton" | "$assertkill" | "$assertcontrol" => return crate::sva::systask(self, name, args, scope),
-            "$__cg_tick" | "$__cg_opt" => return crate::cover::systask(self, name, args),
+            "$__cg_tick" | "$__cg_tick_site" | "$__cg_opt" => return crate::cover::systask(self, name, args),
+            "$__sp_tchk" | "$sdf_annotate" => return crate::specify::systask(self, name, args, scope),
             "$display" | "$displayb" | "$displayh" | "$displayo" | "$write" | "$writeb" | "$writeh" | "$writeo" => {
                 let a = self.display_args(args);
                 let mut ev = Ev::new(self);
@@ -2078,6 +2197,13 @@ impl Kernel {
             "$monitoroff" => self.monitor_on = false,
             "$finish" | "$stop" => {
                 return Ok(Flow::Finish);
+            }
+            "$exit" => {
+                // end the program of the calling thread (IEEE 1800-2017 §24.7)
+                match self.cur_thread.and_then(|t| if self.running { self.threads[t as usize].prog } else { None }) {
+                    Some(pg) => self.program_ended(pg),
+                    None => return Ok(Flow::Finish),
+                }
             }
             "$info" | "$warning" | "$error" | "$fatal" => {
                 let skip = if name == "$fatal" && matches!(args.first(), Some(SysArg::E(e)) if !e.st) { 1 } else { 0 };
@@ -2127,16 +2253,7 @@ impl Kernel {
                 }
             }
             "$dumpvars" => self.dumpvars(args)?,
-            "$dumpon" => {
-                if let Some(v) = &mut self.vcd {
-                    v.on = true;
-                }
-            }
-            "$dumpoff" => {
-                if let Some(v) = &mut self.vcd {
-                    v.on = false;
-                }
-            }
+            "$dumpon" | "$dumpoff" | "$dumpall" | "$dumplimit" | "$dumpflush" => self.dump_control(name, args)?,
             "$timeformat" => {
                 let mut ev = Ev::new(self);
                 let mut vals = Vec::new();
@@ -2162,7 +2279,6 @@ impl Kernel {
                 let inst = self.d.time_units.iter().filter(|(n, _)| sc == *n || sc.starts_with(&format!("{}.", n))).map(|(n, _)| n.clone()).max_by_key(|n| n.len()).unwrap_or(sc);
                 let _ = writeln!(self.out, "Time scale of ({}) is {} / {}", inst, unit_str(u), unit_str(p));
             }
-            "$dumpall" | "$dumpflush" | "$dumplimit" => {}
             "$__fill" => {}
             "$system" | "$fscanf" | "$sscanf" | "$fgets" | "$fread" | "$fseek" | "$rewind" | "$ungetc" => {
                 // a system function called as a task: the result is discarded
@@ -2304,113 +2420,6 @@ impl Kernel {
 
     // ------------------------------------------------------------ VCD
 
-    fn dumpvars(&mut self, args: &[SysArg]) -> Result<(), String> {
-        if self.vcd.is_some() {
-            return Ok(());
-        }
-        let mut sel: Vec<VarId> = Vec::new();
-        let mut scopes: Vec<String> = Vec::new();
-        for a in args.iter().skip(1) {
-            match a {
-                SysArg::Scope(s) => scopes.push(s.clone()),
-                SysArg::E(e) => {
-                    if let EK::Var(v) = e.k {
-                        sel.push(v)
-                    }
-                }
-                SysArg::Arr(v) => sel.push(*v),
-                _ => {}
-            }
-        }
-        let all = args.len() <= 1;
-        for (i, v) in self.d.vars.iter().enumerate() {
-            if v.name.contains('$') || v.is_array() || v.kind == VKind::Handle {
-                continue;
-            }
-            let in_scope = all || scopes.iter().any(|s| v.name.starts_with(&format!("{}.", s)));
-            if in_scope && !sel.contains(&(i as VarId)) {
-                sel.push(i as VarId);
-            }
-        }
-        let f = std::fs::File::create(&self.vcd_path).map_err(|e| format!("{}: {}", self.vcd_path, e))?;
-        let mut out = std::io::BufWriter::new(f);
-        let _ = writeln!(out, "$date\n\ttoday\n$end\n$version\n\tTalos {}\n$end\n$timescale\n\t{}\n$end", env!("CARGO_PKG_VERSION"), unit_str(self.d.precision));
-        // build the scope tree from hierarchical names
-        let mut ids = HashMap::new();
-        let mut items: Vec<(Vec<String>, VarId)> = sel
-            .iter()
-            .map(|v| (self.d.vars[*v as usize].name.split('.').map(|s| s.to_string()).collect::<Vec<_>>(), *v))
-            .collect();
-        for (name, v) in &self.d.aliases {
-            let in_scope = all || scopes.iter().any(|s| name.starts_with(&format!("{}.", s)));
-            if in_scope && sel.contains(v) {
-                items.push((name.split('.').map(|s| s.to_string()).collect(), *v));
-            }
-        }
-        items.sort();
-        let mut cur: Vec<String> = Vec::new();
-        for (k, (path, v)) in items.iter().enumerate() {
-            let scope = &path[..path.len() - 1];
-            let mut common = 0;
-            while common < cur.len() && common < scope.len() && cur[common] == scope[common] {
-                common += 1;
-            }
-            for _ in common..cur.len() {
-                let _ = writeln!(out, "$upscope $end");
-            }
-            for s in &scope[common..] {
-                let _ = writeln!(out, "$scope module {} $end", s);
-            }
-            cur = scope.to_vec();
-            let id = ids.get(v).cloned().unwrap_or_else(|| vcd_id(k));
-            let var = &self.d.vars[*v as usize];
-            let kind = if var.kind == VKind::Real { "real" } else if var.is_net { "wire" } else { "reg" };
-            let range = if var.w > 1 && var.kind != VKind::Real { format!(" [{}:0]", var.w - 1) } else { String::new() };
-            let _ = writeln!(out, "$var {} {} {} {}{} $end", kind, if var.kind == VKind::Real { 64 } else { var.w }, id, path.last().unwrap(), range);
-            ids.insert(*v, id);
-        }
-        for _ in 0..cur.len() {
-            let _ = writeln!(out, "$upscope $end");
-        }
-        let _ = writeln!(out, "$enddefinitions $end");
-        let _ = writeln!(out, "#{}\n$dumpvars", self.time);
-        let mut vcd = Vcd { out, ids, last_time: Some(self.time), on: true };
-        let mut list: Vec<(VarId, String)> = vcd.ids.iter().map(|(a, b)| (*a, b.clone())).collect();
-        list.sort();
-        for (v, id) in list {
-            let x = self.get(v, 0);
-            vcd_value(&mut vcd.out, &self.d.vars[v as usize], &x, &id);
-        }
-        let _ = writeln!(vcd.out, "$end");
-        self.vcd = Some(vcd);
-        for f in self.jit_flags.iter_mut() {
-            *f |= 1;
-        }
-        Ok(())
-    }
-
-    fn vcd_dump(&mut self) {
-        let dirty = std::mem::take(&mut self.dirty);
-        for v in &dirty {
-            self.dirty_mark[*v as usize] = false;
-        }
-        let mut vcd = self.vcd.take().unwrap();
-        if vcd.on {
-            let mut wrote_time = false;
-            for v in dirty {
-                if let Some(id) = vcd.ids.get(&v).cloned() {
-                    if !wrote_time && vcd.last_time != Some(self.time) {
-                        let _ = writeln!(vcd.out, "#{}", self.time);
-                        vcd.last_time = Some(self.time);
-                    }
-                    wrote_time = true;
-                    let x = self.get(v, 0);
-                    vcd_value(&mut vcd.out, &self.d.vars[v as usize], &x, &id);
-                }
-            }
-        }
-        self.vcd = Some(vcd);
-    }
 }
 
 
@@ -2440,35 +2449,6 @@ fn vcd_id(mut k: usize) -> String {
         }
     }
     s
-}
-
-fn vcd_value(out: &mut impl Write, var: &Var, x: &V, id: &str) {
-    if var.kind == VKind::Real {
-        let _ = writeln!(out, "r{} {}", f64::from_bits(x.lo()), id);
-        return;
-    }
-    if var.w == 1 {
-        let c = match x.bit(0) {
-            (false, false) => '0',
-            (true, false) => '1',
-            (true, true) => 'x',
-            (false, true) => 'z',
-        };
-        let _ = writeln!(out, "{}{}", c, id);
-    } else {
-        let mut s = String::with_capacity(var.w as usize);
-        for i in (0..var.w).rev() {
-            s.push(match x.bit(i) {
-                (false, false) => '0',
-                (true, false) => '1',
-                (true, true) => 'x',
-                (false, true) => 'z',
-            });
-        }
-        let t = s.trim_start_matches('0');
-        let t = if t.is_empty() { "0" } else { t };
-        let _ = writeln!(out, "b{} {}", t, id);
-    }
 }
 
 fn strip_comments(text: &str) -> String {
@@ -3078,6 +3058,8 @@ impl Env for Kernel {
             }
             n if n.starts_with("$__sva_") => crate::sva::sysfunc(self, n, args, w),
             n if n.starts_with("$__cg_") => crate::cover::sysfunc(self, n, args, w),
+            n if n.starts_with("$__sp_") => crate::specify::sysfunc(self, n, args, w),
+            n if n.starts_with("$__sw_") => crate::switch::sysfunc(self, n, args, w),
             "$__h_proc_self" => {
                 self.procs_used = true;
                 let tid = self.cur_thread.unwrap_or(0);
@@ -3115,7 +3097,7 @@ impl Env for Kernel {
                                     if resume && pt.alive && Some(p) != self.cur_thread {
                                         pt.join = None;
                                         pt.waiting_fork = false;
-                                        self.active.push_back(Item::Thread(p));
+                                        self.ready(p);
                                     }
                                 }
                             }
@@ -3154,6 +3136,7 @@ impl Env for Kernel {
             }
         }
         match delay {
+            None | Some(0) if self.in_program() => self.re_nba.extend(targets.into_iter().map(|(t, x)| Nba::W(t, x))),
             None | Some(0) => self.nba.extend(targets.into_iter().map(|(t, x)| Nba::W(t, x))),
             Some(d) => self.future.entry(self.time + d).or_default().push(Future::Nba(targets)),
         }

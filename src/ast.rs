@@ -418,6 +418,61 @@ pub enum Item {
     /// covergroup declaration
     Covergroup(std::rc::Rc<Covergroup>),
     Class(std::rc::Rc<ClassDecl>),
+    /// specify block: module path delays and timing checks
+    Specify(std::rc::Rc<Specify>),
+}
+
+// ------------------------------------------------------------------ specify blocks (IEEE 1800-2017 §30, §31)
+
+/// transitions of an edge-control specifier as a mask: bit k = (from, to)
+/// in TC_EDGES order
+pub const TC_EDGES: [(u8, u8); 6] = [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)];
+pub const TC_POS: u8 = 0b100011;
+pub const TC_NEG: u8 = 0b011100;
+pub const TC_ANY: u8 = 0b111111;
+
+#[derive(Debug, Clone)]
+pub struct SpecPath {
+    /// `if (cond)`; `ifnone` paths have `ifnone` set
+    pub cond: Option<Expr>,
+    pub ifnone: bool,
+    /// edge of an edge-sensitive path (`posedge clk => ...`)
+    pub edge: Edge,
+    pub srcs: Vec<Expr>,
+    /// `*>` (full) or `=>` (parallel)
+    pub full: bool,
+    pub dsts: Vec<Expr>,
+    /// delay values (1, 2, 3, 6 or 12; the typical of min:typ:max)
+    pub delays: Vec<Expr>,
+    pub loc: Loc,
+}
+
+/// a timing check event: edges (TC_* mask), signal, `&&&` condition
+#[derive(Debug, Clone)]
+pub struct TcEvent {
+    pub edges: u8,
+    pub e: Expr,
+    pub cond: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub enum TcArg {
+    Event(TcEvent),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub struct TimingCheck {
+    /// `$setup`, `$hold` ...
+    pub name: String,
+    pub args: Vec<Option<TcArg>>,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Specify {
+    pub paths: Vec<SpecPath>,
+    pub checks: Vec<TimingCheck>,
 }
 
 // ------------------------------------------------------------------ assertions (IEEE 1800-2017 §16)
@@ -577,12 +632,19 @@ pub enum SelectExpr {
     Not(Box<SelectExpr>),
     And(Box<SelectExpr>, Box<SelectExpr>),
     Or(Box<SelectExpr>, Box<SelectExpr>),
+    /// `select with (expr) [matches n]` (n: `$` = all value tuples)
+    With(Box<SelectExpr>, Expr, Option<Expr>, Loc),
+    /// cross_set_expression `[matches n]`: a queue of value tuples
+    /// (CrossQueueType), or the name of the cross itself
+    Set(Expr, Option<Expr>, Loc),
 }
 
 #[derive(Debug, Clone)]
 pub struct CrossBins {
     pub kind: &'static str,
     pub name: String,
+    /// `bins b[] = ...`: one bin per selected cross product
+    pub arr: bool,
     pub sel: SelectExpr,
     pub iff: Option<Expr>,
     pub loc: Loc,
@@ -595,6 +657,8 @@ pub struct Cross {
     pub iff: Option<Expr>,
     pub bins: Vec<CrossBins>,
     pub opts: Vec<CgOption>,
+    /// functions declared in the cross body
+    pub funcs: Vec<Func>,
     pub loc: Loc,
 }
 
@@ -615,6 +679,8 @@ pub enum UnitKind {
     Interface,
     Package,
     Primitive,
+    /// a program block (IEEE 1800-2017 §24)
+    Program,
 }
 
 /// a user-defined primitive

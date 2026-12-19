@@ -1,0 +1,7 @@
+0.0 d=0 y=x
+3.0 d=0 y=0
+9.0 d=1 y=0
+11.0 d=1 y=1
+tests/sv/sdf_tcheck.sv:17: Timing violation in top.u: $hold at 22000ps: interval 2000ps < limit 2500ps
+22.0 d=0 y=1
+25.0 d=0 y=0

@@ -190,7 +190,7 @@ impl Parser {
                     items.push(self.ident()?);
                 }
                 let iff = self.cv_iff()?;
-                let mut cr = Cross { name: label, items, iff, bins: vec![], opts: vec![], loc: il };
+                let mut cr = Cross { name: label, items, iff, bins: vec![], opts: vec![], funcs: vec![], loc: il };
                 if self.accept("{") {
                     while !self.accept("}") {
                         if matches!(self.tok(), Tok::Eof) {
@@ -200,7 +200,11 @@ impl Parser {
                             continue;
                         }
                         if self.at("function") {
-                            return self.err("functions in cross bodies are not supported");
+                            // the implicit types of a cross body (§19.6.1.1)
+                            self.typedefs.insert("CrossValType".into());
+                            self.typedefs.insert("CrossQueueType".into());
+                            cr.funcs.push(self.func()?);
+                            continue;
                         }
                         if self.cv_word(0, "option") || self.cv_word(0, "type_option") {
                             cr.opts.push(self.cv_option()?);
@@ -208,13 +212,15 @@ impl Parser {
                             let bl = self.loc();
                             let kind = self.cv_bins_kw()?;
                             let name = self.ident()?;
+                            let arr = self.accept("[");
+                            if arr {
+                                self.expect("]")?;
+                            }
                             self.expect("=")?;
                             let sel = self.cv_select()?;
-                            if self.cv_word(0, "with") || self.at("matches") {
-                                return self.err("'with' and 'matches' in cross bin selections are not supported");
-                            }
+                            let sel = self.cv_select_with(sel)?;
                             let iff = self.cv_iff()?;
-                            cr.bins.push(CrossBins { kind, name, sel, iff, loc: bl });
+                            cr.bins.push(CrossBins { kind, name, arr, sel, iff, loc: bl });
                         }
                         self.expect(";")?;
                     }
@@ -352,6 +358,31 @@ impl Parser {
         Ok(a)
     }
 
+    /// `select with (expr) [matches n]`, repeated
+    fn cv_select_with(&mut self, mut s: SelectExpr) -> R<SelectExpr> {
+        while self.cv_word(0, "with") {
+            let l = self.loc();
+            self.adv();
+            self.expect("(")?;
+            let e = self.expr()?;
+            self.expect(")")?;
+            let m = self.cv_matches()?;
+            s = SelectExpr::With(Box::new(s), e, m, l);
+        }
+        Ok(s)
+    }
+
+    fn cv_matches(&mut self) -> R<Option<Expr>> {
+        if !self.accept("matches") {
+            return Ok(None);
+        }
+        let l = self.loc();
+        if self.accept("$") {
+            return Ok(Some(mk(ExprKind::Dollar, l)));
+        }
+        Ok(Some(self.unary()?))
+    }
+
     fn cv_select_and(&mut self) -> R<SelectExpr> {
         let mut a = self.cv_select_un()?;
         while self.accept("&&") {
@@ -368,15 +399,21 @@ impl Parser {
         if self.accept("(") {
             let s = self.cv_select()?;
             self.expect(")")?;
-            return Ok(s);
+            return self.cv_select_with(s);
         }
         let l = self.loc();
+        if !self.cv_word(0, "binsof") {
+            // cross_set_expression
+            let e = self.unary()?;
+            let m = self.cv_matches()?;
+            return Ok(SelectExpr::Set(e, m, l));
+        }
         self.cv_expect("binsof")?;
         self.expect("(")?;
         let p = self.ident()?;
         let b = if self.accept(".") { Some(self.ident()?) } else { None };
         self.expect(")")?;
         let isect = if self.cv_accept("intersect") { Some(self.inside_set()?) } else { None };
-        Ok(SelectExpr::Binsof(p, b, isect, l))
+        self.cv_select_with(SelectExpr::Binsof(p, b, isect, l))
     }
 }

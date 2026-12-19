@@ -42,7 +42,7 @@ pub const KEYWORDS: &[&str] = &[
     "import", "export", "struct", "union", "packed", "string", "foreach", "inside", "assert",
     "assume", "cover", "const", "interface", "endinterface", "modport", "real", "realtime",
     "shortreal", "disable", "type", "event", "iff", "matches", "tagged", "wand", "wor", "uwire",
-    "triand", "trior", "tri0", "tri1", "ref", "null", "timeunit", "timeprecision", "trireg", "scalared", "vectored", "defparam", "primitive", "endprimitive", "table", "endtable", "specify", "endspecify", "force", "release", "deassign",
+    "triand", "trior", "tri0", "tri1", "ref", "null", "timeunit", "timeprecision", "trireg", "scalared", "vectored", "defparam", "primitive", "endprimitive", "table", "endtable", "specify", "endspecify", "program", "endprogram", "force", "release", "deassign",
 ];
 
 fn kw(s: &str) -> Option<&'static str> {

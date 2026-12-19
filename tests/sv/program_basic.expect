@@ -1,0 +1,9 @@
+5 module sees q=0
+5 program sees q=1
+15 after blocking write mirror=0
+15 program sees q=2
+15 after #0 mirror=0
+16 cnt=2 mirror=20
+23 second initial done
+program final: 2 clock edges seen
+final at 23 q=2 cnt=2 mirror=20

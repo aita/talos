@@ -1,0 +1,30 @@
+cov 41.67
+covered 5 of 14
+cp: 2 of 4
+x: 2 of 8
+coverage_get 5 max 14 stmt 0
+save 1
+after reset 0.00
+merge 1: 41.67
+merge 1: 41.67
+missing 0
+talos-coverage 1
+group	cg
+inst	top.c
+item	point	1	1	cp
+bin	bin	2	auto[0]
+bin	bin	2	auto[1]
+bin	bin	0	auto[2]
+bin	bin	0	auto[3]
+item	point	1	1	cb
+bin	bin	4	auto[0]
+bin	bin	0	auto[1]
+item	cross	1	1	x
+bin	bin	2	<auto[0],auto[0]>
+bin	bin	0	<auto[0],auto[1]>
+bin	bin	2	<auto[1],auto[0]>
+bin	bin	0	<auto[1],auto[1]>
+bin	bin	0	<auto[2],auto[0]>
+bin	bin	0	<auto[2],auto[1]>
+bin	bin	0	<auto[3],auto[0]>
+bin	bin	0	<auto[3],auto[1]>
