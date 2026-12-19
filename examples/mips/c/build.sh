@@ -5,6 +5,7 @@
 # usage: c/build.sh [prog...]      (default: every *.c except lib.c)
 set -e
 cd "$(dirname "$0")"
+. ../xtask.sh
 OUT=../build/c; mkdir -p $OUT
 CC=${CC:-clang}
 CFLAGS="--target=mipsel-unknown-elf -march=mips32 -O2 -fomit-frame-pointer -mno-abicalls -fno-pic -G0
@@ -16,6 +17,6 @@ for p in $PROGS; do
   $CC $CFLAGS -c $p.c -o $OUT/$p.o
   ld.lld -m elf32ltsmip -T link.ld --no-relax -o $OUT/$p.elf $OUT/crt0.o $OUT/$p.o $OUT/lib.o
   llvm-objdump -d --no-show-raw-insn $OUT/$p.elf > $OUT/$p.dis
-  python3 mkhex.py $OUT/$p.elf $OUT/$p.imem.hex $OUT/$p.dmem.hex
+  $XTASK mips mkhex $OUT/$p.elf $OUT/$p.imem.hex $OUT/$p.dmem.hex
   ${HOSTCC:-cc} -O1 -DHOST -fno-builtin -w -o $OUT/$p.host $p.c lib.c
 done

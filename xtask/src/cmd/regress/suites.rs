@@ -299,12 +299,11 @@ pub fn missing(s: &Suite, env: &Env) -> Vec<String> {
             &["iverilog", "vvp"]
         }
         (Kind::Script { .. }, id) if id.starts_with("dpi") || id == "vpi" => &["cc"],
-        (Kind::Script { .. }, "fst") => &["fst2vcd", "python3"],
+        (Kind::Script { .. }, "fst") => &["fst2vcd"],
         (Kind::Script { .. }, _) => &[],
         (Kind::Mips { .. }, _) => &[
             "iverilog",
             "vvp",
-            "python3",
             "clang",
             "ld.lld",
             "llvm-objdump",
@@ -312,7 +311,7 @@ pub fn missing(s: &Suite, env: &Env) -> Vec<String> {
         ],
         (Kind::FuzzJit, _) => &["python3"],
         (Kind::FuzzRef, _) => &["python3", "iverilog", "vvp"],
-        (Kind::SvTests | Kind::Ivtest, _) => &["python3"],
+        (Kind::SvTests | Kind::Ivtest, _) => &[],
     };
     let mut tools: Vec<&str> = tools.to_vec();
     tools.push("bash");
@@ -368,11 +367,24 @@ pub fn run(s: &Suite, env: &Env, out: &Path) -> Raw {
     }
 }
 
-/// a command with the common environment: TALOS, private TMPDIR
+/// this xtask binary (the scripts run its tools through $XTASK). After
+/// the initial build replaced the file, /proc/self/exe names it
+/// "PATH (deleted)"; the new binary is at PATH.
+fn xtask_exe() -> PathBuf {
+    let p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("xtask"));
+    let s = p.to_string_lossy();
+    match s.strip_suffix(" (deleted)") {
+        Some(orig) => PathBuf::from(orig),
+        None => p,
+    }
+}
+
+/// a command with the common environment: TALOS, XTASK, private TMPDIR
 fn command(env: &Env, out: &Path, prog: &str) -> Command {
     let mut c = Command::new(prog);
     c.current_dir(&env.root)
         .env("TALOS", &env.talos)
+        .env("XTASK", xtask_exe())
         .env("TMPDIR", out);
     c
 }
@@ -749,7 +761,7 @@ fn fuzz_ref(env: &Env, out: &Path, log: &Path) -> Raw {
 fn ext(env: &Env, out: &Path, log: &Path, sv_tests: bool) -> Raw {
     let csv = out.join("results.csv");
     let jobs = env.inner_jobs.to_string();
-    let mut c = command(env, out, "python3");
+    let mut c = command(env, out, &xtask_exe().to_string_lossy());
     let talos = env.talos.to_string_lossy().into_owned();
     if sv_tests {
         let p = env
@@ -757,34 +769,16 @@ fn ext(env: &Env, out: &Path, log: &Path, sv_tests: bool) -> Raw {
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        c.args([
-            "-I",
-            "tests/ext/run_sv_tests.py",
-            &p,
-            "--talos",
-            &talos,
-            "--jobs",
-            &jobs,
-            "--csv",
-        ])
-        .arg(&csv);
+        c.args(["sv-tests", &p, "--talos", &talos, "--jobs", &jobs, "--csv"])
+            .arg(&csv);
     } else {
         let p = env
             .ivtest
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        c.args([
-            "-I",
-            "tests/ext/run_ivtest.py",
-            &p,
-            "--talos",
-            &talos,
-            "-j",
-            &jobs,
-            "-o",
-        ])
-        .arg(&csv);
+        c.args(["ivtest", &p, "--talos", &talos, "-j", &jobs, "-o"])
+            .arg(&csv);
     }
     let ok = run_logged(&mut c, log);
     let mut r = Raw::default();

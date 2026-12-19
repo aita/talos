@@ -1,13 +1,15 @@
 #!/bin/bash
 # Run every program (hand-written asm in progs/, C in c/) on talos, iverilog (vvp) and Verilator and check:
-#   - each simulator's output == golden.py (ISA reference model) output
-#   - instret reported by the RTL == instructions retired by golden.py
+#   - each simulator's output == the golden ISA reference model's output (cargo xtask mips golden)
+#   - instret reported by the RTL == instructions retired by the golden model
 #   - cycles identical on all three simulators
-#   - golden itself against an independent reference: Python-computed values (asm) / the host-compiled C (C)
+#   - golden itself against an independent reference: independently computed values (asm) / the host-compiled C (C)
 # then run the UART testbench (tb_uart.sv) on each simulator.
-# env: SV (talos binary), TALOS_FLAGS (e.g. --no-jit), W (work dir, default build/run), PROGS / CPROGS (subsets), NO_C=1, NO_VL=1
+# env: SV (talos binary), TALOS_FLAGS (e.g. --no-jit), W (work dir, default build/run), PROGS / CPROGS (subsets), NO_C=1, NO_VL=1,
+#      XTASK (a built xtask binary, for the assembler / golden model / ELF converter; default: built here)
 cd "$(dirname "$0")"
 ROOT=$PWD
+. ./xtask.sh || exit 1
 SV=${SV:-$ROOT/../../target/release/talos}
 W=${W:-build/run}; mkdir -p $W; W=$(cd $W && pwd)
 SRC="$ROOT/mips_cpu.sv $ROOT/tb.sv"
@@ -36,11 +38,11 @@ printf "%-11s %10s %10s %5s %8s %8s %8s %8s  %s\n" prog cycles instret CPI golde
 run_one() {  # name imem.hex dmem.hex refkind(asm|c)
   local name=$1 imem=$2 dmem=$3 ref=$4 ok=OK p=${1//\//_}
   cp $imem $W/prog.hex; if [ -n "$dmem" ]; then cp $dmem $W/data.hex; else echo 00000000 > $W/data.hex; fi
-  local tg=$(t sh -c "python3 $ROOT/golden.py run prog.hex data.hex 2>$W/gold.err")
+  local tg=$(t sh -c "$XTASK mips golden run prog.hex data.hex 2>$W/gold.err")
   cp $W/out.tmp $W/$p.gold
   local gi=$(sed -n 's/^golden: instret=//p' $W/gold.err)
   # independent reference for golden itself
-  if [ $ref = asm ]; then python3 golden.py expect $name > $W/$p.ref
+  if [ $ref = asm ]; then $XTASK mips golden expect $name > $W/$p.ref
   else ./build/$name.host > $W/$p.ref; fi
   diff -q $W/$p.gold $W/$p.ref >/dev/null || ok="golden!=ref"
   local ts=$(t $SV run $TALOS_FLAGS $SRC); grep -v -E '^\$finish' $W/out.tmp > $W/$p.talos
@@ -59,7 +61,7 @@ run_one() {  # name imem.hex dmem.hex refkind(asm|c)
   printf "%-11s %10s %10s %5s %8s %8s %8s %8s  %s\n" $name "$cyc" "$ins" "$cpi" $tg $ts $tv $tl "$ok"
 }
 for p in ${PROGS:-hello fib sort sieve isa}; do
-  python3 asm.py progs/$p.s progs/$p.hex 2>/dev/null || { echo "asm failed: $p"; fail=1; continue; }
+  $XTASK mips asm progs/$p.s progs/$p.hex 2>/dev/null || { echo "asm failed: $p"; fail=1; continue; }
   run_one $p progs/$p.hex "" asm
 done
 if [ -z "$NO_C" ]; then
