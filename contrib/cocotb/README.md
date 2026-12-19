@@ -16,7 +16,8 @@ talos run --vpi path/to/lib.so:entry ...    # calls entry() instead
 directory, then the path as given (`.vpi` and `.so` suffixes are tried).
 The `talos` binary exports all `vpi_*` symbols (it is linked with
 `-rdynamic`), so modules resolve them against the running simulator.
-VPI works with the interpreter and with `--jit` (also `--jit --two-state`).
+VPI works with the interpreter (the default when a VPI module is loaded) and
+with `--jit` (also `--two-state`).
 
 Related options useful for test benches:
 

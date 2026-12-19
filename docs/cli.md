@@ -27,7 +27,7 @@ Examples:
 
 ```sh
 talos run -I rtl -D SIM=1 --top tb rtl/*.sv tb.sv +VERBOSE
-talos tb.sv --jit --max-time=1000000          # talos run
+talos tb.sv --no-jit --max-time=1000000         # talos run
 talos check -f files.f                        # syntax / elaboration check
 talos preprocess -I rtl top.sv -o top.pp.sv   # macros expanded
 talos dpi-header tb.sv -o dpi.h               # C prototypes for DPI-C
@@ -87,12 +87,16 @@ Simulation:
                               to stderr
 
 Engine:
-  --jit                       compile processes to native code (same 4-state
-                              results as the interpreter)
-  --two-state                 2-state simulation, implies --jit; faster (x/z
+  --jit                       compile processes to native code (the default;
+                              same 4-state results as the interpreter); also
+                              with VPI modules, where it is off by default
+  --no-jit                    interpret every process (the reference engine;
+                              the default when a VPI module is loaded, as a VPI
+                              force can be lost under the JIT)
+  --two-state                 2-state simulation (needs the JIT); faster (x/z
                               initial values and x/z written by compiled code
                               become 0, like Verilator)
-  --jit-report                list what was compiled and why not; implies --jit
+  --jit-report                list what was compiled and why not
 
 Waveforms:
   --fst                       write $dumpfile / $dumpvars waveforms as FST
@@ -226,7 +230,7 @@ Debugging aids:
   TALOS_TRACE_CALLS   print every function and task call of the interpreter
   TALOS_RAND_DEBUG    print constraint solver statistics for randomize()
 
-JIT debugging and tuning (only with --jit; for developers, may change):
+JIT debugging and tuning (not with --no-jit; for developers, may change):
   TALOS_JIT_TIME      print JIT compilation times to stderr
   TALOS_JIT_DUMP=NAME print the Cranelift IR and disassembly of the compiled
                       function NAME to stderr

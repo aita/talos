@@ -980,11 +980,11 @@ def check(seed, two_state):
     ref = drop_same_monitor(clean_ivl(ref))
     modes = []
     if not two_state:
-        if "int" in MODES: modes.append(("int", []))
+        if "int" in MODES: modes.append(("int", ["--no-jit"]))
         if "jit" in MODES: modes.append(("jit", ["--jit"]))
     else:
         if "two" in MODES: modes.append(("two", ["--jit", "--two-state"]))
-        if "int" in MODES: modes.append(("int", []))
+        if "int" in MODES: modes.append(("int", ["--no-jit"]))
     bad = []
     for name, fl in modes:
         rc, out = run([TALOS, "run"] + fl + [base + ".v"])

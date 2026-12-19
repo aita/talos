@@ -9,7 +9,7 @@ they run.
 
 usage: tests/fuzz_jit.py [N_SEEDS] [FIRST_SEED]   (env TALOS, FLAGS, KEEP)
 
-The reference is the interpreter (talos run); with REF_FLAGS (and REF_TALOS,
+The reference is the interpreter (talos run --no-jit); with REF_FLAGS (and REF_TALOS,
 another build, say) it is REF_TALOS run REF_FLAGS instead, e.g. to compare
 --jit --two-state against an earlier build:
   REF_TALOS=old/talos REF_FLAGS="--jit --two-state" FLAGS="--jit --two-state" tests/fuzz_jit.py
@@ -19,7 +19,7 @@ import os, random, subprocess, sys, tempfile
 TALOS = os.environ.get("TALOS", "./target/release/talos")
 FLAGS = os.environ.get("FLAGS", "--jit").split()
 REF_TALOS = os.environ.get("REF_TALOS", TALOS)
-REF_FLAGS = os.environ.get("REF_FLAGS", "").split()
+REF_FLAGS = os.environ.get("REF_FLAGS", "--no-jit").split()
 
 
 def gen(rng):

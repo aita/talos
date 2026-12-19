@@ -1,5 +1,5 @@
 #!/bin/bash
-# SystemVerilog feature tests: talos (interpreter and --jit) against iverilog
+# SystemVerilog feature tests: talos (--no-jit and the JIT) against iverilog
 # (or tests/sv/NAME.expect where iverilog lacks the feature).
 cd "$(dirname "$0")/.."
 TALOS=${TALOS:-./target/release/talos}
@@ -12,7 +12,7 @@ for f in tests/sv/*.sv; do
   # extra options: a `// talos-flags: ...` line in the test
   extra=$(sed -n 's,^// talos-flags: ,,p' "$f" | head -1)
   for mode in int jit; do
-    flag=; [ $mode = jit ] && flag=--jit
+    flag=--no-jit; [ $mode = jit ] && flag=--jit
     timeout 20 $TALOS run $flag $extra "$f" > "$OUT/$n.$mode" 2>&1
     if diff -q "$OUT/$n.ref" "$OUT/$n.$mode" >/dev/null; then pass=$((pass+1)); else fail=$((fail+1)); failed+=("$n.$mode"); fi
   done

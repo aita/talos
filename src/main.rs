@@ -430,7 +430,7 @@ fn run(o: &Opts) -> Result<i32, String> {
     dpi::attach(&d);
     let d_files = d.files.clone();
     let mut k = sim::Kernel::new(d, sim::SimOptions { two_state: o.two_state, max_time: o.max_time, plusargs: o.plusargs.clone() });
-    if o.jit {
+    if o.use_jit() {
         match jit::install(&mut k) {
             Ok(rep) => {
                 if o.jit_report {

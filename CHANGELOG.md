@@ -10,9 +10,11 @@ First release. Platform: Linux x86_64.
 ### Simulation core
 - Event-driven 4-state kernel with active/inactive/NBA/observed regions,
   per-thread automatic frames, timescales and per-module time units.
-- Cranelift JIT (`--jit`): native code for static processes with 4-state
-  semantics identical to the interpreter; `--two-state` for a faster 2-state
-  mode; `--jit-report` shows what was compiled and why not.
+- Cranelift JIT, on by default: native code for static processes with
+  4-state semantics identical to the interpreter (`--no-jit` interprets
+  everything; the JIT is off by default when a VPI module is loaded);
+  `--two-state` for a faster 2-state mode; `--jit-report` shows what was
+  compiled and why not.
 - Command line with subcommands: `talos run` (or `talos FILE...`),
   `check`, `preprocess`, `dpi-header`, `cov merge|report`,
   `help [COMMAND|env]`, `version`; per-command help, `--opt=value`,

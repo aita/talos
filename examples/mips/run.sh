@@ -5,7 +5,7 @@
 #   - cycles identical on all three simulators
 #   - golden itself against an independent reference: Python-computed values (asm) / the host-compiled C (C)
 # then run the UART testbench (tb_uart.sv) on each simulator.
-# env: SV (talos binary), TALOS_FLAGS (e.g. --jit), W (work dir, default build/run), PROGS / CPROGS (subsets), NO_C=1, NO_VL=1
+# env: SV (talos binary), TALOS_FLAGS (e.g. --no-jit), W (work dir, default build/run), PROGS / CPROGS (subsets), NO_C=1, NO_VL=1
 cd "$(dirname "$0")"
 ROOT=$PWD
 SV=${SV:-$ROOT/../../target/release/talos}

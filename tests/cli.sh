@@ -144,6 +144,12 @@ if grep -q 't=' out.txt; then bad "--max-time 3 did not stop"; else ok; fi
 same "--seed N = +ntb_random_seed=N" $TALOS run -I inc --seed 5 t.sv -- $TALOS run -I inc +ntb_random_seed=5 t.sv
 same "--timescale = +timescale+" $TALOS check --timescale=1ns/1ps fatal.sv -- $TALOS check +timescale+1ns/1ps fatal.sv
 same "--two-state = --jit --two-state" $TALOS run --two-state -I inc t.sv -- $TALOS run --jit --two-state -I inc t.sv
+same "default engine = --jit" $TALOS run -I inc t.sv -- $TALOS run --jit -I inc t.sv
+same "--no-jit = --interp" $TALOS run --no-jit -I inc t.sv -- $TALOS run --interp -I inc t.sv
+same "--no-jit: same output" $TALOS run --no-jit -I inc t.sv -- $TALOS run -I inc t.sv
+expect "--no-jit --two-state" 2 '--two-state needs the JIT' $TALOS run --no-jit --two-state -I inc t.sv
+expect "--no-jit --jit-report" 2 '--jit-report needs the JIT' $TALOS run --jit-report --no-jit -I inc t.sv
+expect "--no-jit --jit: last wins" 0 '^jit: ' $TALOS run --no-jit --jit --jit-report -I inc t.sv
 expect "--two-state: no warning" 0 '' $TALOS run --two-state -I inc t.sv
 if grep -q warning out.txt; then bad "--two-state warns"; else ok; fi
 same "-fst = --fst" $TALOS run -fst -I inc t.sv -- $TALOS run --fst -I inc t.sv
@@ -173,7 +179,7 @@ expect "missing command file" 2 'nofile.f' $TALOS run -f nofile.f
 expect "missing source file" 1 '' $TALOS run nofile.sv
 expect "\$fatal exits 1" 1 'FATAL: .*stop here' $TALOS run fatal.sv
 if grep -q after out.txt; then bad "\$fatal did not stop"; else ok; fi
-expect "\$fatal exits 1 (--jit)" 1 'stop here' $TALOS run --jit fatal.sv
+expect "\$fatal exits 1 (--no-jit)" 1 'stop here' $TALOS run --no-jit fatal.sv
 expect "\$error exits 0" 0 'ERROR: .*reported' $TALOS run err.sv
 expect "cov: no subcommand" 2 'missing subcommand' $TALOS cov
 expect "cov: typo" 2 "did you mean 'merge'" $TALOS cov mrege a.db

@@ -24,9 +24,9 @@ cargo install --path .         # installs talos into ~/.cargo/bin
 ## Quick start
 
 ```
-talos run design.sv                  # interpreter, 4-state
-talos run --jit -s top a.sv b.sv     # compile processes to native code, choose the top module
-talos run --jit --two-state d.sv     # 2-state JIT (fastest; x/z become 0, like Verilator)
+talos run design.sv                  # 4-state, processes compiled to native code (JIT)
+talos run --no-jit -s top a.sv b.sv  # interpreter only, choose the top module
+talos run --two-state d.sv           # 2-state JIT (fastest; x/z become 0, like Verilator)
 talos check design.sv                # parse and elaborate only
 talos cov report all.db              # report of a coverage database
 talos preprocess -o out.sv design.sv # preprocessed source
@@ -109,7 +109,7 @@ helpers) is not needed for typical testbenches; disable it with
 `-DUVM_NO_DPI`:
 
 ```
-talos run [--jit] +incdir+$UVM_HOME/src -DUVM_NO_DPI \
+talos run +incdir+$UVM_HOME/src -DUVM_NO_DPI \
     $UVM_HOME/src/uvm_pkg.sv tb.sv +UVM_TESTNAME=my_test
 ```
 
@@ -133,8 +133,8 @@ talos run [--jit] +incdir+$UVM_HOME/src -DUVM_NO_DPI \
 - Garbage-collected class objects, per-process random number generators
   (IEEE 1800-2017 18.14), `$random`/`$urandom` results compatible with
   iverilog.
-- Cranelift JIT (`--jit`) with 4-state code by default and a `--two-state`
-  fast mode.
+- Cranelift JIT, on by default (`--no-jit` interprets), with 4-state code
+  and a `--two-state` fast mode.
 - VPI (including cocotb), DPI-C, VCD and FST waveforms, functional coverage
   databases.
 
@@ -152,7 +152,7 @@ against iverilog/Verilator) is in [examples/mips](examples/mips).
   design to C++ and is generally faster on large synthesizable designs.
   Talos is an event-driven 4-state simulator: it handles x/z, delays,
   gate/switch models, classes and testbench code without a C++ compile step.
-  `--jit --two-state` gives Verilator-like 2-state semantics.
+  `--two-state` gives Verilator-like 2-state semantics.
 - Both comparisons are about design intent, not benchmarks; see
   [docs/limitations.md](docs/limitations.md) for what Talos does not (fully)
   support.
@@ -167,7 +167,7 @@ to `$OUT` (a directory below `/tmp` by default).
 cargo test --release            # integration tests (tests/cli.rs), no external tools
 bash tests/run_e1.sh            # Verilog tests vs iverilog (or .expect files)
 bash tests/run_e2.sh            # more iverilog-compat tests
-bash tests/run_sv.sh            # SystemVerilog feature tests, interpreter and --jit
+bash tests/run_sv.sh            # SystemVerilog feature tests, --no-jit and JIT
 bash tests/run_dpi.sh           # DPI-C tests (needs cc)
 bash tests/run_vpi.sh           # VPI C module and cocotb tests
 bash tests/run_fst.sh           # FST vs VCD comparison (needs fst2vcd, python3)
@@ -175,8 +175,8 @@ bash tests/run_cov_db.sh        # coverage database flow
 UVM_HOME=/path/to/uvm-core bash tests/run_uvm.sh
 ```
 
-`FLAGS="--jit"` or `FLAGS="--jit --two-state"` runs the E1/E2/DPI suites in
-those modes (some tests that rely on x/z initial values are expected to
+The suites run the default engine (the JIT); `FLAGS="--no-jit"` or
+`FLAGS="--two-state"` runs the E1/E2/DPI suites in those modes (some tests that rely on x/z initial values are expected to
 differ under `--two-state`). Required tools: iverilog 12 (E1, E2, SV
 suites), a C compiler; optional: Verilator 5.020 (`VERILATOR=1` in
 `run_dpi.sh`, `examples/mips`), cocotb (VPI test), and a checkout of

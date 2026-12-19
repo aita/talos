@@ -60,7 +60,8 @@ pub struct Opts {
     pub libexts: Vec<String>,
     pub libfiles: Vec<PathBuf>,
     pub stats: bool,
-    pub jit: bool,
+    /// --jit / --no-jit; None: the JIT unless a VPI module is loaded (see use_jit)
+    pub jit: Option<bool>,
     pub jit_report: bool,
     pub coverage: bool,
     pub coverage_file: Option<String>,
@@ -100,7 +101,7 @@ impl Opts {
             libexts: vec![],
             libfiles: vec![],
             stats: false,
-            jit: false,
+            jit: None,
             jit_report: false,
             coverage: false,
             coverage_file: None,
@@ -153,6 +154,7 @@ enum Act {
     Seed,
     Stats,
     Jit,
+    NoJit,
     TwoState,
     JitReport,
     Fst,
@@ -271,11 +273,13 @@ static SPECS: &[Spec] = &[
       "print kernel statistics and an assertion summary to stderr"),
     // ------------------------------------------------------------ Engine
     s(&["--jit"], false, Act::Jit, Grp::Engine, RUN, "--jit",
-      "compile processes to native code (same 4-state results as the\ninterpreter)"),
+      "compile processes to native code (the default; same 4-state results as\nthe interpreter); also with VPI modules, where it is off by default"),
+    s(&["--no-jit", "--interp"], false, Act::NoJit, Grp::Engine, RUN, "--no-jit",
+      "interpret every process (the reference engine; the default when a VPI\nmodule is loaded, as a VPI force can be lost under the JIT)"),
     s(&["--two-state"], false, Act::TwoState, Grp::Engine, RUN, "--two-state",
-      "2-state simulation, implies --jit; faster (x/z initial values and x/z\nwritten by compiled code become 0, like Verilator)"),
+      "2-state simulation (needs the JIT); faster (x/z initial values and x/z\nwritten by compiled code become 0, like Verilator)"),
     s(&["--jit-report"], false, Act::JitReport, Grp::Engine, RUN, "--jit-report",
-      "list what was compiled and why not; implies --jit"),
+      "list what was compiled and why not"),
     // --------------------------------------------------------- Waveforms
     s(&["--fst", "-fst"], false, Act::Fst, Grp::Wave, RUN, "--fst",
       "write $dumpfile / $dumpvars waveforms as FST instead of VCD (a .fst\nfile name also selects FST); waveforms are written only when the\ndesign calls $dumpvars"),
@@ -520,15 +524,10 @@ fn apply(o: &mut Opts, act: Act, opt: &str, v: String) -> Result<(), CliErr> {
             o.plusargs.push(format!("ntb_random_seed={}", n));
         }
         Act::Stats => o.stats = true,
-        Act::Jit => o.jit = true,
-        Act::TwoState => {
-            o.jit = true;
-            o.two_state = true;
-        }
-        Act::JitReport => {
-            o.jit = true;
-            o.jit_report = true;
-        }
+        Act::Jit => o.jit = Some(true),
+        Act::NoJit => o.jit = Some(false),
+        Act::TwoState => o.two_state = true,
+        Act::JitReport => o.jit_report = true,
         Act::Fst => o.fst = true,
         Act::Specify => o.specify = true,
         Act::Coverage => o.coverage = true,
@@ -670,7 +669,23 @@ pub fn parse(cmd: Cmd, args: &[String]) -> Result<Opts, CliErr> {
     if o.libexts.is_empty() {
         o.libexts = vec![".v".into(), ".sv".into()];
     }
+    if o.jit == Some(false) {
+        if o.two_state {
+            return Err("--two-state needs the JIT; drop --no-jit".to_string().into());
+        }
+        if o.jit_report {
+            return Err("--jit-report needs the JIT; drop --no-jit".to_string().into());
+        }
+    }
     Ok(o)
+}
+
+impl Opts {
+    /// whether to install the JIT: on unless --no-jit, or a VPI module is
+    /// loaded and neither --jit, --two-state nor --jit-report asks for it
+    pub fn use_jit(&self) -> bool {
+        self.jit.unwrap_or(self.vpi_mods.is_empty() || self.two_state || self.jit_report)
+    }
 }
 
 /// print a usage error and return the exit code
@@ -834,7 +849,7 @@ Debugging aids:
   TALOS_TRACE_CALLS   print every function and task call of the interpreter
   TALOS_RAND_DEBUG    print constraint solver statistics for randomize()
 
-JIT debugging and tuning (only with --jit; for developers, may change):
+JIT debugging and tuning (not with --no-jit; for developers, may change):
   TALOS_JIT_TIME      print JIT compilation times to stderr
   TALOS_JIT_DUMP=NAME print the Cranelift IR and disassembly of the compiled
                       function NAME to stderr
