@@ -1,0 +1,4 @@
+tests/sv/tc_edge_desc.sv:15: Timing violation in top.u: $setup at 10000ps: interval 1000ps < limit 3000ps
+tests/sv/tc_edge_desc.sv:16: Timing violation in top.u: $hold at 16000ps: interval 1000ps < limit 2000ps
+tests/sv/tc_edge_desc.sv:15: Timing violation in top.u: $setup at 20000ps: interval 1000ps < limit 3000ps
+tests/sv/tc_edge_desc.sv:16: Timing violation in top.u: $hold at 26000ps: interval 1000ps < limit 2000ps
