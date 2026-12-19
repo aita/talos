@@ -460,7 +460,7 @@ impl Parser {
 
     // ---------------------------------------------------------------- expressions
     pub fn expr(&mut self) -> R<Expr> {
-        let c = self.binary(0)?;
+        let c = self.cond_pred()?;
         if self.at("?") {
             let l = self.loc();
             self.adv();
@@ -470,6 +470,75 @@ impl Parser {
             return Ok(mk(ExprKind::Cond(Box::new(c), Box::new(t), Box::new(f)), l));
         }
         Ok(c)
+    }
+
+    /// `expression [matches pattern] { &&& expression [matches pattern] }`
+    /// (IEEE 1800-2017 12.6, cond_predicate): a plain expression unless it
+    /// has a pattern match or `&&&`
+    fn cond_pred(&mut self) -> R<Expr> {
+        let l = self.loc();
+        let mut items = Vec::new();
+        loop {
+            let e = self.binary(0)?;
+            let p = if self.accept("matches") { Some(self.pattern()?) } else { None };
+            items.push((e, p));
+            if !self.accept("&&&") {
+                break;
+            }
+        }
+        if items.len() == 1 && items[0].1.is_none() {
+            return Ok(items.pop().unwrap().0);
+        }
+        Ok(mk(ExprKind::CondPred(items), l))
+    }
+
+    /// a token that ends a pattern (or a pattern-less `tagged member`)
+    fn pattern_end(&self, k: usize) -> bool {
+        matches!(self.peek(k), Tok::Eof) || [":", "&&&", ")", ",", "}", "?", ";", "]"].iter().any(|t| self.at_k(k, t)) || self.at_k(k, "endcase")
+    }
+
+    /// a pattern (IEEE 1800-2017 12.6)
+    pub(crate) fn pattern(&mut self) -> R<Pat> {
+        let l = self.loc();
+        let k = if self.accept(".*") {
+            PatKind::Wild
+        } else if self.at(".") && self.is_id(1) {
+            self.adv();
+            PatKind::Var(self.ident()?)
+        } else if self.accept("tagged") {
+            let m = self.ident()?;
+            let sub = if self.pattern_end(0) { None } else { Some(Box::new(self.pattern()?)) };
+            PatKind::Tagged(m, sub)
+        } else if self.accept("'{") {
+            let mut items = Vec::new();
+            loop {
+                let name = if self.is_id(0) && self.at_k(1, ":") {
+                    let n = self.ident()?;
+                    self.adv();
+                    Some(n)
+                } else {
+                    None
+                };
+                items.push((name, self.pattern()?));
+                if !self.accept(",") {
+                    break;
+                }
+            }
+            self.expect("}")?;
+            if items.iter().any(|i| i.0.is_some()) && items.iter().any(|i| i.0.is_none()) {
+                return self.err("a structure pattern mixes named and positional members");
+            }
+            PatKind::Struct(items)
+        } else if self.at("(") && self.paren_close(0).is_some_and(|j| self.pattern_end(j)) {
+            // ( pattern )
+            self.adv();
+            let p = self.pattern()?;
+            self.expect(")")?;
+            return Ok(p);
+        } else {
+            PatKind::Const(self.binary(0)?)
+        };
+        Ok(Pat { k, loc: l })
     }
 
     fn binary(&mut self, minp: i32) -> R<Expr> {
@@ -621,6 +690,19 @@ impl Parser {
             Tok::Str(s) => {
                 self.adv();
                 mk(ExprKind::Str(s), l)
+            }
+            Tok::Kw("tagged") => {
+                // tagged union expression `tagged member [primary]` (11.9)
+                self.adv();
+                let m = self.ident()?;
+                let starts = match self.tok() {
+                    Tok::Num(_) | Tok::Id(_) | Tok::Str(_) | Tok::Sys(_) | Tok::Time(_) | Tok::Kw("tagged" | "this" | "super" | "null") => true,
+                    // (a void member's `tagged m` is never an operand of a binary operator)
+                    Tok::Op(o) => matches!(*o, "(" | "'{" | "{") || UNARY_OPS.contains(o),
+                    _ => false,
+                };
+                let v = if starts { Some(Box::new(self.unary()?)) } else { None };
+                return Ok(mk(ExprKind::Tagged(m, v), l));
             }
             Tok::Sys(s) => {
                 self.adv();
@@ -1041,8 +1123,12 @@ impl Parser {
             }
             Tok::Kw(k @ ("struct" | "union")) => {
                 self.adv();
+                // union [tagged] [packed [signing]] (`packed tagged` is accepted too)
+                let mut tagged = k == "union" && self.accept("tagged");
                 let packed = self.accept("packed");
-                let _ = self.accept("tagged");
+                if k == "union" && !tagged {
+                    tagged = self.accept("tagged");
+                }
                 let signed = if self.accept("signed") {
                     Some(true)
                 } else if self.accept("unsigned") {
@@ -1057,7 +1143,14 @@ impl Parser {
                     if self.word_k(0, "rand") || self.word_k(0, "randc") {
                         self.adv();
                     }
-                    let dt = self.data_type()?;
+                    let dt = if tagged && self.at("void") {
+                        // a void member of a tagged union (7.3.2)
+                        let vl = self.loc();
+                        self.adv();
+                        DataType { kind: TypeKind::Base("void"), signed: None, packed: vec![], loc: vl }
+                    } else {
+                        self.data_type()?
+                    };
                     loop {
                         let n = self.ident()?;
                         let ud = self.udims()?;
@@ -1069,7 +1162,7 @@ impl Parser {
                     self.expect(";")?;
                 }
                 let pd = self.packed_dims()?;
-                Ok(Some(mkdt(TypeKind::Struct { packed, union: k == "union", fields }, signed, pd)))
+                Ok(Some(mkdt(TypeKind::Struct { packed, union: k == "union", tagged, fields }, signed, pd)))
             }
             Tok::Kw("string") => {
                 self.adv();
@@ -1690,6 +1783,22 @@ impl Parser {
                         _ => CaseKind::Case,
                     }
                 };
+                if kind != CaseKind::Inside && self.accept("matches") {
+                    // case_pattern_item: pattern [&&& expression] : statement (12.6.1)
+                    let mut items = Vec::new();
+                    while !self.accept("endcase") {
+                        if self.accept("default") {
+                            let _ = self.accept(":");
+                            items.push((None, self.stmt_or_null()?));
+                        } else {
+                            let p = self.pattern()?;
+                            let g = if self.accept("&&&") { Some(self.expr()?) } else { None };
+                            self.expect(":")?;
+                            items.push((Some((p, g)), self.stmt_or_null()?));
+                        }
+                    }
+                    return Ok(mks(StmtKind::CaseMatches(kind, e, items)));
+                }
                 let mut items = Vec::new();
                 while !self.accept("endcase") {
                     if self.accept("default") {

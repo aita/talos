@@ -1,9 +1,10 @@
 //! Parsing of specify blocks (IEEE 1800-2017 §30, §31): specparams, module
 //! path declarations and timing checks.
 //!
-//! A child module of `parser`. The lexer has no `=>`, `*>` or `&&&`
-//! operators; their token sequences are found before an operand list is
-//! parsed and the first token is replaced by `;`, which ends the expression.
+//! A child module of `parser`. The lexer has no `=>` or `*>` operators
+//! (and `&&&` may be written `&& &`); their token sequences are found before
+//! an operand list is parsed and the first token is replaced by `;`, which
+//! ends the expression.
 
 use super::*;
 use std::rc::Rc;
@@ -268,7 +269,7 @@ impl Parser {
             self.expect("]")?;
             edges = Some(m);
         }
-        let amp = self.sp_find_upto(&[&["&&", "&"]], true);
+        let amp = self.sp_find_upto(&[&["&&&"], &["&&", "&"]], true);
         let e = match amp {
             Some(p) => {
                 let first = std::mem::replace(&mut self.toks[p].t, Tok::Op(";"));
@@ -279,8 +280,10 @@ impl Parser {
             None => self.expr()?,
         };
         if amp.is_some() {
-            self.expect("&&")?;
-            self.expect("&")?;
+            if !self.accept("&&&") {
+                self.expect("&&")?;
+                self.expect("&")?;
+            }
             let c = self.expr()?;
             tc_cond_check(&c)?;
             return Ok(TcArg::Event(TcEvent { edges: edges.unwrap_or(TC_ANY), e, cond: Some(c) }));

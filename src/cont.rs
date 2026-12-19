@@ -1283,6 +1283,41 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
                 format!("'{{{}}}", parts.join(", "))
             }
+            b'T' => {
+                // a tagged union: `tagged member value` of the current member
+                let tw = num(p);
+                eat(p); // ,
+                let tagw = num(p);
+                eat(p); // (
+                let tag = if tagw == 0 { Some(0) } else { Some(val::get_bits(x, w, (lo + tw - tagw) as i64, tagw)).filter(|t| !t.has_xz()).map(|t| t.lo()) };
+                let mut cur = None;
+                let mut k = 0u64;
+                loop {
+                    let n = p.iter().take_while(|c| **c != b':').count();
+                    let name = String::from_utf8_lossy(&p[..n]).into_owned();
+                    *p = &p[n..];
+                    eat(p);
+                    let v = if p.first() == Some(&b'V') {
+                        eat(p);
+                        None
+                    } else {
+                        Some(self.fmt_desc_at(p, x, w, lo))
+                    };
+                    if tag == Some(k) {
+                        cur = Some(match v {
+                            Some(v) => format!("tagged {} {}", name, v),
+                            None => format!("tagged {}", name),
+                        });
+                    }
+                    k += 1;
+                    let c = p.first().copied();
+                    eat(p);
+                    if c != Some(b';') {
+                        break;
+                    }
+                }
+                cur.unwrap_or_else(|| fmt_p(&val::get_bits(x, w, lo as i64, tw), tw, false, false, false))
+            }
             b'A' => {
                 let n = num(p);
                 eat(p); // ,

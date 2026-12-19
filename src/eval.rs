@@ -857,6 +857,36 @@ impl<'a, E: Env> Ev<'a, E> {
             },
             "$time" | "$stime" => V::from_u64(w, self.env.time()),
             "$realtime" => real_v(self.env.time() as f64),
+            "$__tagget" | "$__tagchk" => {
+                // member read / write of a tagged union (IEEE 1800-2017 11.9):
+                // (value, member index, member names); the tag is in the
+                // most significant bits, the member's value in the least
+                let b = arg(0)?;
+                let x = self.eval(b)?;
+                let k = to_i64(&self.eval(arg(1)?)?, 32, true).unwrap_or(0) as usize;
+                let ne = arg(2)?;
+                let names = val::to_str(ne.w, &self.eval(ne)?);
+                let names: Vec<&str> = names.split(',').collect();
+                let n = names.len();
+                let tagw = if n <= 1 { 0 } else { usize::BITS - (n - 1).leading_zeros() };
+                if tagw > 0 && tagw <= b.w {
+                    let t = val::get_bits(&x, b.w, (b.w - tagw) as i64, tagw);
+                    let cur = if t.has_xz() { None } else { Some(t.lo() as usize) };
+                    if cur != Some(k) {
+                        let what = if name == "$__tagget" { "read" } else { "written" };
+                        let now = match cur.and_then(|c| names.get(c)) {
+                            Some(c) => format!("the tag is {}", c),
+                            None => "the tag is unknown".to_string(),
+                        };
+                        return Err(format!("tagged union member {} {} while {}", names.get(k).unwrap_or(&"?"), what, now));
+                    }
+                }
+                if name == "$__tagchk" {
+                    V::bool1(true)
+                } else {
+                    val::get_bits(&x, b.w, 0, w)
+                }
+            }
             "$__time" | "$__stime" | "$__realtime" => {
                 // time in a unit 10^k ticks: integers are rounded
                 let k = to_i64(&self.eval(arg(0)?)?, 32, true).unwrap_or(0) as i32;

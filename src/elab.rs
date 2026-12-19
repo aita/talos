@@ -32,6 +32,8 @@ mod elab_switch;
 mod elab_class;
 #[path = "elab_dpi.rs"]
 mod elab_dpi;
+#[path = "elab_tagged.rs"]
+mod elab_tagged;
 use elab_class::prop_expr;
 
 #[derive(Debug)]
@@ -55,6 +57,11 @@ pub struct StructInfo {
     pub fields: Vec<(String, i64, Rc<Ty>)>,
     pub union: bool,
     pub packed: bool,
+    /// a tagged union: the number of tag bits (IEEE 1800-2017 7.3.2). The
+    /// tag (the member's index in declaration order) is in the most
+    /// significant bits, the member's value right-justified below it; a
+    /// void member has a 0-bit type
+    pub tag: Option<u32>,
 }
 
 impl Ty {
@@ -185,6 +192,23 @@ pub fn pfmt_str(t: &Ty) -> (String, bool) {
     fn go(t: &Ty, out: &mut String) -> bool {
         if t.cont.is_some() {
             return false;
+        }
+        if let Some(si) = t.strukt.as_ref().filter(|s| s.tag.is_some()) {
+            // a tagged union: the current member (void ones are `V`)
+            out.push_str(&format!("T{},{}(", t.w, si.tag.unwrap_or(0)));
+            for (k, (n, _, ft)) in si.fields.iter().enumerate() {
+                if k > 0 {
+                    out.push(';');
+                }
+                out.push_str(&format!("{}:", n));
+                if ft.w == 0 {
+                    out.push('V');
+                } else {
+                    go(ft, out);
+                }
+            }
+            out.push(')');
+            return true;
         }
         if let Some(si) = &t.strukt {
             out.push_str(&format!("S{}(", t.w));
@@ -543,6 +567,9 @@ pub struct Elab {
     defparam_locs: HashMap<String, Loc>,
     /// `uwire` nets
     uwires: std::collections::HashSet<VarId>,
+    /// tag checks of the tagged union members written by the statement
+    /// being elaborated (see elab_tagged.rs)
+    tag_writes: Vec<Expr>,
 }
 
 /// the part of a variable written by an assignment: the element (None:
@@ -777,6 +804,7 @@ impl Elab {
             bind_this: None,
             const_vars: Default::default(),
             stream_lv: false,
+            tag_writes: Vec::new(),
             drivers: HashMap::new(),
             local_defparam: None,
             defparam_locs: HashMap::new(),
@@ -957,12 +985,19 @@ impl Elab {
                 }
                 t
             }
-            TypeKind::Struct { packed, union, fields } => {
+            TypeKind::Struct { packed, union, tagged, fields } => {
                 if !packed {
                     // unpacked structs are laid out like packed ones (no padding semantics differ for simulation)
                 }
                 let mut ftys = Vec::new();
                 for f in fields {
+                    if matches!(f.dt.kind, TypeKind::Base("void")) {
+                        if !f.udims.is_empty() {
+                            return err(dt.loc, format!("void member {} cannot have unpacked dimensions", f.name));
+                        }
+                        ftys.push((f.name.clone(), Rc::new(Ty { w: 0, dims: vec![], ..Ty::bits(1, false, true) })));
+                        continue;
+                    }
                     let (b, tun) = self.resolve_type_un(sc, &f.dt)?;
                     let mut all = self.uds(sc, &f.udims)?;
                     all.extend(tun);
@@ -972,7 +1007,9 @@ impl Elab {
                     }
                     ftys.push((f.name.clone(), ft));
                 }
-                let total: u32 = if *union { ftys.iter().map(|f| f.1.w).max().unwrap_or(1) } else { ftys.iter().map(|f| f.1.w).sum() };
+                let tag = tagged.then(|| elab_tagged::tag_bits(ftys.len()));
+                let total: u32 = if *union { ftys.iter().map(|f| f.1.w).max().unwrap_or(1) + tag.unwrap_or(0) } else { ftys.iter().map(|f| f.1.w).sum() };
+                let total = total.max(1);
                 let mut out = Vec::new();
                 let mut pos = total as i64;
                 for (n, t) in ftys {
@@ -986,7 +1023,7 @@ impl Elab {
                 let two = out.iter().all(|f| f.2.two);
                 let s = dt.signed.unwrap_or(false);
                 let anon = self.anon_name(sc, if *union { "u" } else { "s" });
-                Rc::new(Ty { w: total, s, two, kind: VKind::Logic, dims: vec![], elem: None, strukt: Some(Rc::new(StructInfo { name: anon, fields: out, union: *union, packed: *packed })), enm: None, cont: None, un: vec![], cls: None, vif: None, tn: None })
+                Rc::new(Ty { w: total, s, two, kind: VKind::Logic, dims: vec![], elem: None, strukt: Some(Rc::new(StructInfo { name: anon, fields: out, union: *union, packed: *packed, tag })), enm: None, cont: None, un: vec![], cls: None, vif: None, tn: None })
             }
             TypeKind::ClassSpec(pkg, n, args) => self.class_spec_type(sc, pkg.as_deref(), n, args, dt.loc)?,
             TypeKind::Scoped(..) | TypeKind::Named(..) => {
@@ -1244,6 +1281,8 @@ impl Elab {
                 x
             }
             AK::Null => Expr::konst(32, false, V::zero(32)),
+            AK::Tagged(m, _) => return err(l, format!("the type of `tagged {}` cannot be determined from its context", m)),
+            AK::CondPred(_) => return err(l, "a pattern match (`matches`) or `&&&` is only allowed in the condition of an if statement or a conditional expression"),
             AK::NamedArg(n, _) => return err(l, format!("named argument .{}() not allowed here", n)),
             AK::Omitted => return err(l, "omitted argument"),
             AK::Id(_) | AK::Scoped(..) | AK::TScoped(..) | AK::Index(..) | AK::Range(..) | AK::IdxRange(..) | AK::Member(..) => self.select(sc, e)?.0,
@@ -1282,6 +1321,19 @@ impl Elab {
             AK::Binop(op, a, b) => {
                 let bop = bop_of(op).ok_or_else(|| ElabError { loc: l, msg: format!("unknown operator {}", op) })?;
                 if matches!(bop, BOp::Eq | BOp::Ne | BOp::Ceq | BOp::Cne) {
+                    // `x == tagged m v`: the tagged expression has the type of x
+                    if let (AK::Tagged(..), _) | (_, AK::Tagged(..)) = (&a.k, &b.k) {
+                        let (ta, tb) = if let AK::Tagged(..) = &a.k {
+                            let (xb, t) = self.select_or_expr(sc, b)?;
+                            (self.assign_rhs_ty(sc, &t, a)?, xb)
+                        } else {
+                            let (xa, t) = self.select_or_expr(sc, a)?;
+                            let xb = self.assign_rhs_ty(sc, &t, b)?;
+                            (xa, xb)
+                        };
+                        let w = ta.w.max(tb.w);
+                        return Ok(Expr::new(EK::Bin(bop, Box::new(to_width(ta, w)), Box::new(to_width(tb, w))), 1, false));
+                    }
                     if let Some(x) = self.array_eq(sc, bop, a, b, l)? {
                         return Ok(x);
                     }
@@ -1354,32 +1406,50 @@ impl Elab {
                 }
             }
             AK::Cond(c, t, f) => {
-                let tt = self.expr(sc, t)?;
-                let tf = self.expr(sc, f)?;
-                let c = self.expr(sc, c)?;
+                let mut pre = None;
+                let (tt, tf, c) = if let AK::CondPred(items) = &c.k {
+                    // pattern variables are visible in the first operand only (12.6.3)
+                    let (st, m, bsc) = self.cond_pred(sc, items, l)?;
+                    pre = Some(st);
+                    (self.expr(&bsc, t)?, self.expr(sc, f)?, m)
+                } else {
+                    let tt = self.expr(sc, t)?;
+                    let tf = self.expr(sc, f)?;
+                    (tt, tf, self.expr(sc, c)?)
+                };
                 let c = if c.real { c } else { self_det(c) };
-                if tt.ct.is_some() || tf.ct.is_some() {
-                    if tt.ct.is_none() || tf.ct.is_none() {
-                        return err(l, "?: mixes a container and a value");
+                let x = 'cx: {
+                    if tt.ct.is_some() || tf.ct.is_some() {
+                        if tt.ct.is_none() || tf.ct.is_none() {
+                            return err(l, "?: mixes a container and a value");
+                        }
+                        let ct = tt.ct.clone();
+                        let mut x = Expr::new(EK::Cond(Box::new(c), Box::new(tt), Box::new(tf)), 64, false);
+                        x.ct = ct;
+                        break 'cx x;
                     }
-                    let ct = tt.ct.clone();
-                    let mut x = Expr::new(EK::Cond(Box::new(c), Box::new(tt), Box::new(tf)), 64, false);
-                    x.ct = ct;
-                    return Ok(x);
+                    if tt.real || tf.real {
+                        let mut x = Expr::new(EK::Cond(Box::new(c), Box::new(to_real(tt)), Box::new(to_real(tf))), 64, true);
+                        x.real = true;
+                        break 'cx x;
+                    }
+                    let w = tt.w.max(tf.w);
+                    let s = tt.s && tf.s;
+                    let st = tt.st || tf.st;
+                    let cls = tt.cls.or(tf.cls);
+                    let mut x = Expr::new(EK::Cond(Box::new(c), Box::new(tt), Box::new(tf)), w, s);
+                    x.st = st;
+                    x.cls = cls;
+                    x
+                };
+                match pre {
+                    Some(st) => {
+                        let mut y = x.clone();
+                        y.k = EK::Seq(Box::new(st), Box::new(x));
+                        y
+                    }
+                    None => x,
                 }
-                if tt.real || tf.real {
-                    let mut x = Expr::new(EK::Cond(Box::new(c), Box::new(to_real(tt)), Box::new(to_real(tf))), 64, true);
-                    x.real = true;
-                    return Ok(x);
-                }
-                let w = tt.w.max(tf.w);
-                let s = tt.s && tf.s;
-                let st = tt.st || tf.st;
-                let cls = tt.cls.or(tf.cls);
-                let mut x = Expr::new(EK::Cond(Box::new(c), Box::new(tt), Box::new(tf)), w, s);
-                x.st = st;
-                x.cls = cls;
-                x
             }
             AK::Concat(parts) => {
                 let mut ps = Vec::new();
@@ -2413,6 +2483,9 @@ impl Elab {
         }
         if let Some(si) = &t.strukt {
             let mut out = String::from(if si.union { "union" } else { "struct" });
+            if si.tag.is_some() {
+                out.push_str(" tagged");
+            }
             if si.packed {
                 out.push_str(" packed");
             }
@@ -2421,6 +2494,10 @@ impl Elab {
             }
             out.push('{');
             for (n, _, ft) in si.fields.iter() {
+                if si.tag.is_some() && ft.w == 0 {
+                    out.push_str(&format!("void {};", n));
+                    continue;
+                }
                 out.push_str(&format!("{} {};", self.ty_name(ft), n));
             }
             out.push('}');
@@ -2777,6 +2854,13 @@ impl Elab {
                     return Ok((ex, t));
                 }
                 match &bt.strukt {
+                    Some(si) if si.tag.is_some() => match si.fields.iter().position(|x| x.0 == *f) {
+                        Some(k) => {
+                            let x = self.tagged_read(be, si, k, l)?;
+                            Ok((x, si.fields[k].2.clone()))
+                        }
+                        None => err(l, format!("{} is not a member of the tagged union type {}", f, si.name)),
+                    },
                     Some(si) => match si.fields.iter().find(|x| x.0 == *f) {
                         Some((_, off, ft)) => {
                             let mut x = Expr::new(EK::Slice { base: Box::new(be), idx: None, mul: 0, c: *off }, ft.w, ft.s);
@@ -3263,6 +3347,15 @@ impl Elab {
                     };
                 }
                 let (bl, bt) = self.lval(sc, b)?;
+                if let Some(si) = elab_tagged::tagged_info(&bt) {
+                    let Some(k) = si.fields.iter().position(|x| x.0 == *f) else {
+                        return err(l, format!("{} is not a member of the tagged union type {}", f, si.name));
+                    };
+                    let si = si.clone();
+                    self.tagged_write(sc, b, &si, k, l)?;
+                    let ft = si.fields[k].2.clone();
+                    return Ok((LV::Slice { base: Box::new(bl), idx: None, mul: 0, c: 0, w: ft.w, bw: bt.w }, ft));
+                }
                 match &bt.strukt {
                     Some(si) => match si.fields.iter().find(|x| x.0 == *f) {
                         Some((_, off, ft)) => Ok((LV::Slice { base: Box::new(bl), idx: None, mul: 0, c: *off, w: ft.w, bw: bt.w }, ft.clone())),
@@ -3422,7 +3515,37 @@ impl Elab {
                 return err(rhs.loc, format!("a {}-bit stream assigned to a {}-bit target", r.w, t.w));
             }
         }
+        if let AK::Tagged(m, v) = &rhs.k {
+            return self.tagged_expr(sc, t, m, v.as_deref(), rhs.loc);
+        }
+        if let (AK::Cond(c, a, b), Some(_)) = (&rhs.k, elab_tagged::tagged_info(t)) {
+            // the operands of ?: get the tagged union type of the target (11.9)
+            let (pre, c, asc) = match &c.k {
+                AK::CondPred(items) => {
+                    let (st, m, bsc) = self.cond_pred(sc, items, rhs.loc)?;
+                    (Some(st), m, bsc)
+                }
+                _ => {
+                    let c = self.expr(sc, c)?;
+                    (None, if c.real { c } else { self_det(c) }, sc.clone())
+                }
+            };
+            let ta = self.assign_rhs_ty(&asc, t, a)?;
+            let tb = self.assign_rhs_ty(sc, t, b)?;
+            let x = Expr::new(EK::Cond(Box::new(c), Box::new(to_width(ta, t.w)), Box::new(to_width(tb, t.w))), t.w, false);
+            return Ok(match pre {
+                Some(st) => {
+                    let mut y = x.clone();
+                    y.k = EK::Seq(Box::new(st), Box::new(x));
+                    y
+                }
+                None => x,
+            });
+        }
         if let AK::Pattern(items) = &rhs.k {
+            if let Some(si) = elab_tagged::tagged_info(t) {
+                return err(rhs.loc, format!("an assignment pattern cannot be assigned to the tagged union type {}: use a tagged expression", si.name));
+            }
             return self.pattern(sc, t, items, rhs.loc);
         }
         if let Some(info) = &t.enm {
@@ -3982,6 +4105,16 @@ impl Elab {
     }
 
     pub fn stmt(&mut self, sc: &ScopeRef, st: &ast::Stmt) -> R<Stmt> {
+        let mark = self.tag_writes.len();
+        let s = self.stmt_inner(sc, st);
+        if self.tag_writes.len() > mark {
+            let s = s?;
+            return Ok(self.tag_guard(mark, s, st.loc));
+        }
+        s
+    }
+
+    fn stmt_inner(&mut self, sc: &ScopeRef, st: &ast::Stmt) -> R<Stmt> {
         let l = st.loc;
         let s = match &st.s {
             SK::Block(name, decls, body) => {
@@ -4224,6 +4357,8 @@ impl Elab {
                 pre.push(s);
                 Stmt::Block(None, pre)
             }
+            SK::If(ast::Expr { k: AK::CondPred(items), .. }, t, e) => self.if_matches(sc, items, t, e.as_deref(), l)?,
+            SK::CaseMatches(kind, e, items) => self.case_matches(sc, *kind, e, items, l)?,
             SK::If(c, t, e) => {
                 let c = self.expr(sc, c)?;
                 let c = if c.real { c } else { self_det(c) };
@@ -7452,7 +7587,7 @@ fn reads_var(e: &Expr, v: VarId) -> bool {
 /// a packed struct with both two-state and four-state members
 fn mixed_two_state(t: &Ty) -> bool {
     match &t.strukt {
-        Some(si) if !t.two && t.kind == VKind::Logic => {
+        Some(si) if !t.two && t.kind == VKind::Logic && si.tag.is_none() => {
             si.fields.iter().map(|f| f.2.w).sum::<u32>() == t.w && si.fields.iter().any(|f| f.2.two || mixed_two_state(&f.2))
         }
         _ => false,

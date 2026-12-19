@@ -864,8 +864,14 @@ pub fn expr_reads(e: &Expr, out: &mut Vec<Sens>, des: &Design) {
             expr_reads(a, out, des);
         }
         EK::Seq(st, x) => {
-            stmt_reads_depth(st, out, des, 1);
-            expr_reads(x, out, des);
+            // variables the statement sets (temporaries, pattern variables,
+            // output arguments) are written before they are read here
+            let mut rs = Vec::new();
+            stmt_reads_depth(st, &mut rs, des, 1);
+            expr_reads(x, &mut rs, des);
+            let mut ws = Vec::new();
+            stmt_writes(st, &mut ws, des);
+            out.extend(rs.into_iter().filter(|r| !ws.iter().any(|w| w.var == r.var && w.elem.is_none() && !des.vars[w.var as usize].is_array())));
         }
         EK::Randomize(rc) => {
             if let Some(o) = &rc.obj {

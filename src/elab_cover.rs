@@ -647,7 +647,7 @@ impl Elab {
         }
         let uses_sets = x.bins.iter().any(|b| sel_has_set(&b.sel));
         if uses_sets || !x.funcs.is_empty() {
-            let vt = ast::DataType { kind: ast::TypeKind::Struct { packed: true, union: false, fields }, signed: None, packed: vec![], loc: l };
+            let vt = ast::DataType { kind: ast::TypeKind::Struct { packed: true, union: false, tagged: false, fields }, signed: None, packed: vec![], loc: l };
             let (t, _) = self.resolve_type_un(&xsc, &vt)?;
             self.declare(&xsc, "CrossValType", Sym::Type(t), l)?;
             let qt = ast::DataType { kind: ast::TypeKind::Named(None, "CrossValType".into()), signed: None, packed: vec![], loc: l };

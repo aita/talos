@@ -94,6 +94,33 @@ pub enum ExprKind {
     NamedArg(String, Option<Box<Expr>>),
     /// `randomize(...) with [(ids)] { constraints }`: the call and the inline constraints
     RandWith(Box<Expr>, Option<Vec<String>>, Vec<Cons>),
+    /// tagged union expression `tagged member [value]` (IEEE 1800-2017 11.9)
+    Tagged(String, Option<Box<Expr>>),
+    /// a conditional predicate with pattern matches or `&&&` (12.6): its
+    /// items, each an expression or `expression matches pattern`; only the
+    /// condition of an `if` or of `?:`
+    CondPred(Vec<(Expr, Option<Pat>)>),
+}
+
+/// a pattern (IEEE 1800-2017 12.6)
+#[derive(Debug, Clone)]
+pub struct Pat {
+    pub k: PatKind,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone)]
+pub enum PatKind {
+    /// `.name`: a pattern variable
+    Var(String),
+    /// `.*`
+    Wild,
+    /// a constant expression
+    Const(Expr),
+    /// `tagged member [pattern]`
+    Tagged(String, Option<Box<Pat>>),
+    /// `'{p, ...}` (names None) or `'{name: p, ...}`
+    Struct(Vec<(Option<String>, Pat)>),
 }
 
 /// a constraint item (IEEE 1800-2017 18.5)
@@ -187,7 +214,9 @@ pub enum TypeKind {
     /// a parameterized class specialization `C #(args)`: package, name, (param name, type or value)
     ClassSpec(Option<String>, String, Vec<(Option<String>, ParamArg)>),
     Enum(Option<Box<DataType>>, Vec<(String, Option<Expr>)>),
-    Struct { packed: bool, union: bool, fields: Vec<StructField> },
+    /// a struct or union; `tagged`: a tagged union (void members have
+    /// the type `Base("void")`)
+    Struct { packed: bool, union: bool, tagged: bool, fields: Vec<StructField> },
     String,
     Real,
     Event,
@@ -285,6 +314,8 @@ pub enum StmtKind {
     OpAssign(Expr, &'static str, Expr),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     Case(CaseKind, Expr, Vec<(Option<Vec<Expr>>, Stmt)>),
+    /// `case (e) matches`: items (pattern and `&&&` guard; None = default)
+    CaseMatches(CaseKind, Expr, Vec<(Option<(Pat, Option<Expr>)>, Stmt)>),
     For(Vec<Stmt>, Option<Expr>, Vec<Stmt>, Box<Stmt>),
     Foreach(Expr, Vec<Option<String>>, Box<Stmt>),
     While(Expr, Box<Stmt>),
