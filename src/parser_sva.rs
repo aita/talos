@@ -177,24 +177,50 @@ impl Parser {
         if self.accept("(") {
             let mut last_kind = "untyped";
             let mut last_ty: Option<DataType> = None;
+            let mut last_dir = "input";
+            let mut last_local: Option<&'static str> = None;
             while !self.at(")") {
-                let _ = self.accept_word("local");
-                let _ = self.accept("input");
+                let mut local = if self.accept_word("local") {
+                    // the direction defaults to the previous local formal's
+                    for d in ["input", "inout", "output"] {
+                        if self.accept(d) {
+                            last_dir = d;
+                        }
+                    }
+                    Some(last_dir)
+                } else {
+                    if self.at("inout") || self.at("output") {
+                        return self.err("a direction other than input needs a local variable formal argument ('local')");
+                    }
+                    let _ = self.accept("input");
+                    None
+                };
                 let (kind, ty) = if let Some(k) = ["untyped", "sequence", "property", "event"].iter().find(|k| self.word(k)) {
                     self.adv();
                     (*k, None)
                 } else if self.is_id(0) && (self.at_k(1, ",") || self.at_k(1, ")") || self.at_k(1, "=") || self.at_k(1, "[")) {
-                    // no type: same as the previous formal
+                    // no type: same as the previous formal (also its local
+                    // qualifier and direction, 16.8.2)
+                    if local.is_none() {
+                        local = last_local;
+                    }
                     (last_kind, last_ty.clone())
                 } else {
                     ("data", Some(self.data_type()?))
                 };
                 last_kind = kind;
                 last_ty = ty.clone();
+                last_local = local;
                 let n = self.ident()?;
                 let _ = self.udims()?;
                 let default = if self.accept("=") { Some(self.p_prop()?) } else { None };
-                args.push(PropArg { name: n, kind, ty, default });
+                if local.is_some() && kind != "data" {
+                    return self.err(format!("local variable formal argument {} needs a data type", n));
+                }
+                if local.is_some_and(|d| d != "input") && default.is_some() {
+                    return self.err(format!("local {} formal argument {} cannot have a default", local.unwrap_or(""), n));
+                }
+                args.push(PropArg { name: n, kind, ty, default, local });
                 if !self.accept(",") {
                     break;
                 }
@@ -202,15 +228,16 @@ impl Parser {
             self.expect(")")?;
         }
         self.expect(";")?;
-        // local variable declarations are not supported
-        if self.is_decl_start() && !self.at("(") {
-            return self.err("local variables in sequences/properties are not supported");
+        // local variable declarations (16.10)
+        let mut locals = Vec::new();
+        while self.is_decl_start() && !self.at("(") {
+            locals.extend(self.decl()?);
         }
         let body = self.prop_spec()?;
         let _ = self.accept(";");
         self.expect_word(endw)?;
         self.end_label();
-        Ok(Item::PropDecl(std::rc::Rc::new(PropDecl { name, is_seq, args, body, loc: l })))
+        Ok(Item::PropDecl(std::rc::Rc::new(PropDecl { name, is_seq, args, locals, body, loc: l })))
     }
 
     /// `[default] clocking [name] @(ev); ... endclocking`, `default clocking name;`,
@@ -481,9 +508,7 @@ impl Parser {
             self.i = save;
             self.adv();
             let p = self.prop_spec()?;
-            if self.at(",") {
-                return self.err("sequence match items are not supported");
-            }
+            let p = self.match_items(p)?;
             self.expect(")")?;
             return Ok(p);
         }
@@ -510,9 +535,7 @@ impl Parser {
             if self.word(op) && self.at_k(1, "(") {
                 self.i += 2;
                 let p = self.p_prop()?;
-                if self.at(",") {
-                    return self.err("sequence match items are not supported");
-                }
+                let p = if op == "first_match" { self.match_items(p)? } else { p };
                 self.expect(")")?;
                 return Ok(PExpr::Un(op, Box::new(p)));
             }
@@ -547,6 +570,55 @@ impl Parser {
             }
         }
         Ok(PExpr::Bool(self.expr()?))
+    }
+
+    /// `, sequence_match_item ...` after a sequence expression in parentheses
+    fn match_items(&mut self, p: PExpr) -> R<PExpr> {
+        let mut items = Vec::new();
+        while self.accept(",") {
+            items.push(self.match_item()?);
+        }
+        Ok(if items.is_empty() { p } else { PExpr::Match(Box::new(p), items) })
+    }
+
+    /// operator assignment, increment / decrement, or subroutine call
+    fn match_item(&mut self) -> R<Stmt> {
+        let l = self.loc();
+        if let Tok::Sys(name) = self.tok().clone() {
+            self.adv();
+            let mut args = Vec::new();
+            if self.accept("(") {
+                if !self.at(")") {
+                    loop {
+                        if self.at(",") || self.at(")") {
+                            args.push(None);
+                        } else {
+                            args.push(Some(self.expr()?));
+                        }
+                        if !self.accept(",") {
+                            break;
+                        }
+                    }
+                }
+                self.expect(")")?;
+            }
+            return Ok(Stmt { s: StmtKind::SysTask(name, args), loc: l });
+        }
+        if self.is_id(0) {
+            // a task or void function call: name(...) / a.b(...) followed by , or )
+            let save = self.i;
+            if let Ok(e) = self.expr() {
+                if self.at(",") || self.at(")") {
+                    match e.k {
+                        ExprKind::Call(f, a) => return Ok(Stmt { s: StmtKind::Call(*f, a), loc: l }),
+                        ExprKind::MethodCall(o, m, a) => return Ok(Stmt { s: StmtKind::MethodCall(*o, m, a), loc: l }),
+                        _ => {}
+                    }
+                }
+            }
+            self.i = save;
+        }
+        self.simple_assign(false)
     }
 
     /// at `name(`: do the arguments fail to parse as expressions (i.e. are

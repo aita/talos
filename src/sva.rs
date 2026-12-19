@@ -82,6 +82,10 @@ fn dec(n: u32) -> u32 {
 
 // ------------------------------------------------------------------ elaborated form
 
+/// merge descriptor of `and` / `intersect` in an assertion without local
+/// variables
+pub const NOM: u32 = u32::MAX;
+
 /// sequence (never matches empty)
 #[derive(Debug, Clone)]
 pub enum SeqE {
@@ -93,13 +97,18 @@ pub enum SeqE {
     /// ##[lo:hi] b: b starts lo..hi ticks after the attempt starts
     Delay(u32, u32, Box<SeqE>),
     Or(Vec<SeqE>),
-    And(Box<SeqE>, Box<SeqE>),
-    Inter(Box<SeqE>, Box<SeqE>),
+    /// a and b; the merge descriptor (index into AssertDef::merges, or NOM)
+    And(Box<SeqE>, Box<SeqE>, u32),
+    Inter(Box<SeqE>, Box<SeqE>, u32),
     First(Box<SeqE>),
     /// leaf throughout seq
     Thru(u32, Box<SeqE>),
     /// consecutive repetition [*lo:hi], lo >= 1
     Rep(Box<SeqE>, u32, u32),
+    /// match items (index into AssertDef::blocks) run at each match
+    Match(Box<SeqE>, u32),
+    /// assignments run when the sequence starts
+    Init(u32, Box<SeqE>),
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +126,26 @@ pub enum PropE {
     Always(u32, u32, Box<PropE>, bool),
     Eventually(u32, u32, Box<PropE>, bool),
     Next(u32, Box<PropE>, bool),
+    /// assignments run when the property starts
+    Init(u32, Box<PropE>),
+}
+
+/// a sequence match item (IEEE 1800-2017 16.10, 16.11)
+#[derive(Debug, Clone)]
+pub enum MatchItem {
+    /// an assignment to a local variable (run at once)
+    Assign(Stmt),
+    /// a subroutine call (index into AssertDef::calls)
+    Call(u32),
+}
+
+/// a subroutine call attached to a sequence: its arguments are evaluated at
+/// the match (sampled values, local variables) into `args`' variables; the
+/// call runs later, in the Reactive region, like an action block
+#[derive(Debug, Clone)]
+pub struct CallDef {
+    pub args: Vec<(VarId, Expr)>,
+    pub stmt: Stmt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +177,16 @@ pub struct AssertDef {
     /// `expect`: set to 1 when the attempt completes (the waiting process
     /// resumes); a tracked sequence: incremented at each match (`@seq`)
     pub done: Option<VarId>,
+    /// local variables (16.10): every thread of an attempt carries its own
+    /// copy of their values (a valuation); the variables only hold a
+    /// valuation while a leaf or match item is evaluated
+    pub locals: Vec<VarId>,
+    /// match item and initialization blocks
+    pub blocks: Vec<Vec<MatchItem>>,
+    pub calls: Vec<CallDef>,
+    /// per `and` / `intersect`: the local variables (indices into `locals`)
+    /// whose value after the match comes from the right operand
+    pub merges: Vec<Vec<u32>>,
 }
 
 /// history of a sampled expression at the ticks of a clock ($past, $rose ...)
@@ -199,6 +238,13 @@ impl SvaDesign {
 }
 
 // ------------------------------------------------------------------ hash-consed terms
+//
+// Local variables: a term is stepped with a valuation (an interned vector of
+// local variable values; 0 is the empty valuation of assertions without
+// local variables). A step returns a *closed* residual, whose own steps do
+// not depend on the valuation they are given: the valuation a thread needs
+// later is stored in the term (`With`), and matches carry the valuations of
+// the threads that matched. Residuals are stepped with valuation 0.
 
 const DEAD: u32 = u32::MAX;
 
@@ -209,11 +255,22 @@ enum S {
     Then(u32, u32, u32, u32),
     Delay(u32, u32, u32),
     Or(Vec<u32>),
-    And(u32, u32),
-    Inter(u32, u32),
+    And(u32, u32, u32),
+    Inter(u32, u32, u32),
     First(u32),
     Thru(u32, u32),
+    /// residual of throughout: the leaf is evaluated with the valuation
+    /// given (the one at the start), the residual sequence is closed
+    ThruR(u32, u32),
     Rep(u32, u32, u32),
+    /// step the term with this valuation
+    With(u32, u32),
+    /// `and` whose operand matched with valuation .0 and whose other
+    /// operand's residual .1 runs on: merge descriptor, matched operand is
+    /// the left one
+    AndW(u32, u32, u32, bool),
+    Match(u32, u32),
+    Init(u32, u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -229,6 +286,8 @@ enum P {
     Always(u32, u32, u32, bool),
     Eventually(u32, u32, u32, bool),
     Next(u32, u32, bool),
+    With(u32, u32),
+    Init(u32, u32),
 }
 
 /// result of a property step: true (nonvacuous?), false, pending residual
@@ -239,28 +298,153 @@ enum PR {
     Pend(u32),
 }
 
+/// a subroutine call of a match item: call index, argument values
+type PendCall = (u32, Rc<[V]>);
+
+/// evaluation of the leaves and match items of one assertion at a tick
+trait SEval {
+    fn leaf(&mut self, l: u32, vals: &[V]) -> bool;
+    /// run a block of match items on a valuation: the new valuation; the
+    /// subroutine calls go to `calls`
+    fn items(&mut self, blk: u32, vals: &[V], calls: &mut Vec<PendCall>) -> Vec<V>;
+}
+
 #[derive(Default)]
 struct Arena {
     s: Vec<S>,
     s_ix: FxMap<S, u32>,
     p: Vec<P>,
     p_ix: FxMap<P, u32>,
-    /// per-tick memo of steps, valid when the stamp equals `stamp`
-    s_memo: Vec<(u32, u32, bool)>,
+    /// valuations (0: empty)
+    vals: Vec<Rc<[V]>>,
+    vals_ix: FxMap<Rc<[V]>, u32>,
+    /// sets of matching valuations (0: no match, 1: the empty valuation)
+    msets: Vec<Rc<[u32]>>,
+    ms_ix: FxMap<Rc<[u32]>, u32>,
+    /// merge descriptors of the assertion
+    merges: Vec<Vec<u32>>,
+    /// per-tick memo of steps with valuation 0, valid when the stamp equals
+    /// `stamp`: residual, matches
+    s_memo: Vec<(u32, u32, u32)>,
     p_memo: Vec<(u32, PR)>,
+    /// the range of subroutine calls made by the memoized steps (only kept
+    /// when the assertion has match items with calls)
+    s_memo_log: Vec<(u32, u32)>,
+    p_memo_log: Vec<(u32, u32)>,
+    has_calls: bool,
+    /// per-tick memo of steps with other valuations
+    s_memo_v: FxMap<(u32, u32), (u32, u32, u32, u32)>,
+    p_memo_v: FxMap<(u32, u32), (PR, u32, u32)>,
+    items_memo: FxMap<(u32, u32), (u32, u32, u32)>,
     /// leaf values of the current tick (stamp, value)
     leaf: Vec<(u32, bool)>,
+    leaf_v: FxMap<(u32, u32), bool>,
+    /// subroutine calls of the current tick; a memoized step that is
+    /// reused repeats its calls (each thread runs them)
+    log: Vec<PendCall>,
     stamp: u32,
 }
 
-/// leaf evaluator
-type LeafFn<'a> = dyn FnMut(u32) -> bool + 'a;
-
 impl Arena {
+    fn new(merges: Vec<Vec<u32>>, has_calls: bool) -> Arena {
+        let mut a = Arena { merges, has_calls, ..Default::default() };
+        a.val(Vec::new());
+        a.mset(Vec::new());
+        a.mset(vec![0]);
+        a
+    }
+
+    fn val(&mut self, v: Vec<V>) -> u32 {
+        let v: Rc<[V]> = v.into();
+        if let Some(&id) = self.vals_ix.get(&v) {
+            return id;
+        }
+        let id = self.vals.len() as u32;
+        self.vals.push(v.clone());
+        self.vals_ix.insert(v, id);
+        id
+    }
+
+    fn mset(&mut self, mut v: Vec<u32>) -> u32 {
+        v.sort_unstable();
+        v.dedup();
+        let v: Rc<[u32]> = v.into();
+        if let Some(&id) = self.ms_ix.get(&v) {
+            return id;
+        }
+        let id = self.msets.len() as u32;
+        self.msets.push(v.clone());
+        self.ms_ix.insert(v, id);
+        id
+    }
+
+    fn one(&mut self, v: u32) -> u32 {
+        if v == 0 {
+            1
+        } else {
+            self.mset(vec![v])
+        }
+    }
+
+    fn munion(&mut self, a: u32, b: u32) -> u32 {
+        if a == 0 || a == b {
+            b
+        } else if b == 0 {
+            a
+        } else {
+            let mut v = self.msets[a as usize].to_vec();
+            v.extend(self.msets[b as usize].iter().copied());
+            self.mset(v)
+        }
+    }
+
+    fn mlist(&self, m: u32) -> Rc<[u32]> {
+        self.msets[m as usize].clone()
+    }
+
+    /// valuation after `and`/`intersect`: the left operand's values, with
+    /// those of the variables listed in the descriptor taken from the right
+    fn merge(&mut self, l: u32, r: u32, mid: u32) -> u32 {
+        let list = &self.merges[mid as usize];
+        if list.is_empty() || l == r {
+            return l;
+        }
+        let mut v = self.vals[l as usize].to_vec();
+        let rv = &self.vals[r as usize];
+        for &i in list {
+            v[i as usize] = rv[i as usize].clone();
+        }
+        self.val(v)
+    }
+
+    /// matches of `and`/`intersect` when both operands match at this tick
+    fn merge_all(&mut self, ma: u32, mb: u32, mid: u32) -> u32 {
+        if ma == 0 || mb == 0 {
+            return 0;
+        }
+        if mid == NOM {
+            return ma;
+        }
+        let (la, lb) = (self.mlist(ma), self.mlist(mb));
+        let mut out = Vec::with_capacity(la.len() * lb.len());
+        for &x in la.iter() {
+            for &y in lb.iter() {
+                out.push(self.merge(x, y, mid));
+            }
+        }
+        self.mset(out)
+    }
+
     fn ms(&mut self, s: S) -> u32 {
         // normalizations
         let s = match s {
             S::Delay(0, 0, b) => return b,
+            S::With(_, DEAD) => return DEAD,
+            S::With(0, x) => return x,
+            S::With(v, x) => match &self.s[x as usize] {
+                S::With(..) => return x,
+                _ => S::With(v, x),
+            },
             S::Or(mut v) => {
                 let mut flat = Vec::with_capacity(v.len());
                 for x in v.drain(..) {
@@ -280,8 +464,8 @@ impl Arena {
                     _ => S::Or(flat),
                 }
             }
-            S::And(a, b) if a > b => S::And(b, a),
-            S::Inter(a, b) if a > b => S::Inter(b, a),
+            S::And(a, b, NOM) if a > b => S::And(b, a, NOM),
+            S::Inter(a, b, NOM) if a > b => S::Inter(b, a, NOM),
             s => s,
         };
         if let Some(&id) = self.s_ix.get(&s) {
@@ -304,8 +488,17 @@ impl Arena {
         }
     }
 
+    fn with(&mut self, v: u32, x: u32) -> u32 {
+        self.ms(S::With(v, x))
+    }
+
     fn mp(&mut self, p: P) -> u32 {
         let p = match p {
+            P::With(0, x) => return x,
+            P::With(v, x) => match &self.p[x as usize] {
+                P::With(..) => return x,
+                _ => P::With(v, x),
+            },
             P::And(a, b) if a > b => P::And(b, a),
             P::Or(a, b) if a > b => P::Or(b, a),
             p => p,
@@ -317,6 +510,10 @@ impl Arena {
         self.p.push(p.clone());
         self.p_ix.insert(p, id);
         id
+    }
+
+    fn pwith(&mut self, v: u32, x: u32) -> u32 {
+        self.mp(P::With(v, x))
     }
 
     fn build_s(&mut self, e: &SeqE) -> u32 {
@@ -338,17 +535,19 @@ impl Arena {
                 let v = l.iter().map(|x| self.build_s(x)).collect();
                 S::Or(v)
             }
-            SeqE::And(a, b) => {
+            SeqE::And(a, b, m) => {
                 let (a, b) = (self.build_s(a), self.build_s(b));
-                S::And(a, b)
+                S::And(a, b, *m)
             }
-            SeqE::Inter(a, b) => {
+            SeqE::Inter(a, b, m) => {
                 let (a, b) = (self.build_s(a), self.build_s(b));
-                S::Inter(a, b)
+                S::Inter(a, b, *m)
             }
             SeqE::First(a) => S::First(self.build_s(a)),
             SeqE::Thru(l, a) => S::Thru(*l, self.build_s(a)),
             SeqE::Rep(a, lo, hi) => S::Rep(self.build_s(a), *lo, *hi),
+            SeqE::Match(a, b) => S::Match(self.build_s(a), *b),
+            SeqE::Init(b, a) => S::Init(*b, self.build_s(a)),
         };
         self.ms(s)
     }
@@ -381,6 +580,7 @@ impl Arena {
             PropE::Always(lo, hi, a, s) => P::Always(*lo, *hi, self.build_p(a), *s),
             PropE::Eventually(lo, hi, a, s) => P::Eventually(*lo, *hi, self.build_p(a), *s),
             PropE::Next(n, a, s) => P::Next(*n, self.build_p(a), *s),
+            PropE::Init(b, a) => P::Init(*b, self.build_p(a)),
         };
         self.mp(p)
     }
@@ -397,80 +597,139 @@ impl Arena {
         if self.leaf.len() < nleaves {
             self.leaf.resize(nleaves, (0, false));
         }
+        if self.vals.len() > 1 || !self.items_memo.is_empty() {
+            self.s_memo_v.clear();
+            self.p_memo_v.clear();
+            self.items_memo.clear();
+            self.leaf_v.clear();
+        }
+        self.log.clear();
     }
 
-    fn leaf(&mut self, l: u32, ev: &mut LeafFn) -> bool {
-        let (st, v) = self.leaf[l as usize];
-        if st == self.stamp {
-            return v;
+    fn replay(&mut self, lo: u32, hi: u32) {
+        for i in lo..hi {
+            let c = self.log[i as usize].clone();
+            self.log.push(c);
         }
-        let b = ev(l);
+    }
+
+    fn leaf(&mut self, l: u32, v: u32, ev: &mut dyn SEval) -> bool {
+        if v != 0 {
+            if let Some(&b) = self.leaf_v.get(&(l, v)) {
+                return b;
+            }
+            let vals = self.vals[v as usize].clone();
+            let b = ev.leaf(l, &vals);
+            self.leaf_v.insert((l, v), b);
+            return b;
+        }
+        let (st, x) = self.leaf[l as usize];
+        if st == self.stamp {
+            return x;
+        }
+        let b = ev.leaf(l, &[]);
         self.leaf[l as usize] = (self.stamp, b);
         b
     }
 
-    /// start b lo..hi ticks from now
-    fn step_delay(&mut self, lo: u32, hi: u32, b: u32, ev: &mut LeafFn) -> (u32, bool) {
-        let (mut r, mut m) = (DEAD, false);
+    /// run a block of match items on valuation v
+    fn items(&mut self, blk: u32, v: u32, ev: &mut dyn SEval) -> u32 {
+        if let Some(&(r, lo, hi)) = self.items_memo.get(&(blk, v)) {
+            self.replay(lo, hi);
+            return r;
+        }
+        let lo = self.log.len() as u32;
+        let vals = self.vals[v as usize].clone();
+        let out = ev.items(blk, &vals, &mut self.log);
+        let r = self.val(out);
+        self.items_memo.insert((blk, v), (r, lo, self.log.len() as u32));
+        r
+    }
+
+    /// start b lo..hi ticks from now, with valuation v
+    fn step_delay(&mut self, lo: u32, hi: u32, b: u32, v: u32, ev: &mut dyn SEval) -> (u32, u32) {
+        let (mut r, mut m) = (DEAD, 0);
         if lo == 0 {
-            (r, m) = self.step_s(b, ev);
+            (r, m) = self.step_s(b, v, ev);
         }
         if hi > 0 {
             let d = self.ms(S::Delay(lo.saturating_sub(1), dec(hi), b));
+            let d = self.with(v, d);
             r = self.or2(r, d);
         }
         (r, m)
     }
 
-    /// consume the current tick: (residual starting next tick, match ending now)
-    fn step_s(&mut self, id: u32, ev: &mut LeafFn) -> (u32, bool) {
+    /// consume the current tick with valuation v: (closed residual starting
+    /// next tick, valuations of the matches ending now)
+    fn step_s(&mut self, id: u32, v: u32, ev: &mut dyn SEval) -> (u32, u32) {
         if id == DEAD {
-            return (DEAD, false);
+            return (DEAD, 0);
         }
-        if let Some(&(st, r, m)) = self.s_memo.get(id as usize) {
-            if st == self.stamp {
-                return (r, m);
+        if v == 0 {
+            if let Some(&(st, r, m)) = self.s_memo.get(id as usize) {
+                if st == self.stamp {
+                    if self.has_calls {
+                        let (lo, hi) = self.s_memo_log[id as usize];
+                        self.replay(lo, hi);
+                    }
+                    return (r, m);
+                }
             }
+        } else if let Some(&(r, m, lo, hi)) = self.s_memo_v.get(&(id, v)) {
+            self.replay(lo, hi);
+            return (r, m);
         }
+        let log0 = self.log.len() as u32;
         let node = match &self.s[id as usize] {
             S::Or(_) => S::Or(Vec::new()),
             n => n.clone(),
         };
         let r = match node {
-            S::True => (DEAD, true),
-            S::Bool(l) => (DEAD, self.leaf(l, ev)),
+            S::True => (DEAD, self.one(v)),
+            S::Bool(l) => {
+                let m = if self.leaf(l, v, ev) { self.one(v) } else { 0 };
+                (DEAD, m)
+            }
             S::Then(a, lo, hi, b) => {
-                let (ra, ma) = self.step_s(a, ev);
+                let (ra, ma) = self.step_s(a, v, ev);
                 let mut r = DEAD;
-                let mut m = false;
+                let mut m = 0;
                 if ra != DEAD {
                     r = self.ms(S::Then(ra, lo, hi, b));
                 }
-                if ma {
-                    let (rd, md) = self.step_delay(lo, hi, b, ev);
+                if ma == 1 {
+                    // the common case: one match, no local variables
+                    let (rd, md) = self.step_delay(lo, hi, b, 0, ev);
                     r = self.or2(r, rd);
                     m = md;
+                } else if ma != 0 {
+                    for &mv in self.mlist(ma).iter() {
+                        let (rd, md) = self.step_delay(lo, hi, b, mv, ev);
+                        r = self.or2(r, rd);
+                        m = self.munion(m, md);
+                    }
                 }
                 (r, m)
             }
-            S::Delay(lo, hi, b) => self.step_delay(lo, hi, b, ev),
+            S::Delay(lo, hi, b) => self.step_delay(lo, hi, b, v, ev),
             S::Or(_) => {
                 let n = match &self.s[id as usize] {
                     S::Or(l) => l.len(),
                     _ => 0,
                 };
                 let mut res = Vec::with_capacity(n);
-                let mut m = false;
+                let mut m = 0;
                 for i in 0..n {
                     let x = match &self.s[id as usize] {
                         S::Or(l) => l[i],
                         _ => DEAD,
                     };
-                    let (r, mx) = self.step_s(x, ev);
+                    let (r, mx) = self.step_s(x, v, ev);
                     if r != DEAD {
                         res.push(r);
                     }
-                    m |= mx;
+                    m = self.munion(m, mx);
                 }
                 let r = match res.len() {
                     0 => DEAD,
@@ -480,50 +739,79 @@ impl Arena {
                 };
                 (r, m)
             }
-            S::And(a, b) => {
-                let (ra, ma) = self.step_s(a, ev);
-                let (rb, mb) = self.step_s(b, ev);
+            S::And(a, b, mid) => {
+                let (ra, ma) = self.step_s(a, v, ev);
+                let (rb, mb) = self.step_s(b, v, ev);
                 let mut res = Vec::new();
                 if ra != DEAD && rb != DEAD {
-                    res.push(self.ms(S::And(ra, rb)));
+                    res.push(self.ms(S::And(ra, rb, mid)));
                 }
-                if ma {
-                    res.push(rb);
+                if mid == NOM {
+                    if ma != 0 {
+                        res.push(rb);
+                    }
+                    if mb != 0 {
+                        res.push(ra);
+                    }
+                } else {
+                    if rb != DEAD {
+                        for &x in self.mlist(ma).iter() {
+                            res.push(self.ms(S::AndW(x, rb, mid, true)));
+                        }
+                    }
+                    if ra != DEAD {
+                        for &y in self.mlist(mb).iter() {
+                            res.push(self.ms(S::AndW(y, ra, mid, false)));
+                        }
+                    }
                 }
-                if mb {
-                    res.push(ra);
-                }
-                (self.ms(S::Or(res)), ma && mb)
+                let m = self.merge_all(ma, mb, mid);
+                (self.ms(S::Or(res)), m)
             }
-            S::Inter(a, b) => {
-                let (ra, ma) = self.step_s(a, ev);
-                let (rb, mb) = self.step_s(b, ev);
-                let r = if ra != DEAD && rb != DEAD { self.ms(S::Inter(ra, rb)) } else { DEAD };
-                (r, ma && mb)
+            S::AndW(x, rb, mid, left) => {
+                let (r, mb) = self.step_s(rb, 0, ev);
+                let res = if r == DEAD { DEAD } else { self.ms(S::AndW(x, r, mid, left)) };
+                let mut out = Vec::new();
+                for &y in self.mlist(mb).iter() {
+                    out.push(if left { self.merge(x, y, mid) } else { self.merge(y, x, mid) });
+                }
+                (res, self.mset(out))
+            }
+            S::Inter(a, b, mid) => {
+                let (ra, ma) = self.step_s(a, v, ev);
+                let (rb, mb) = self.step_s(b, v, ev);
+                let r = if ra != DEAD && rb != DEAD { self.ms(S::Inter(ra, rb, mid)) } else { DEAD };
+                (r, self.merge_all(ma, mb, mid))
             }
             S::First(a) => {
-                let (ra, ma) = self.step_s(a, ev);
-                if ma {
-                    (DEAD, true)
+                let (ra, ma) = self.step_s(a, v, ev);
+                if ma != 0 {
+                    (DEAD, ma)
                 } else if ra == DEAD {
-                    (DEAD, false)
+                    (DEAD, 0)
                 } else {
-                    (self.ms(S::First(ra)), false)
+                    (self.ms(S::First(ra)), 0)
                 }
             }
-            S::Thru(l, a) => {
-                if !self.leaf(l, ev) {
-                    (DEAD, false)
+            S::Thru(l, a) | S::ThruR(l, a) => {
+                if !self.leaf(l, v, ev) {
+                    (DEAD, 0)
                 } else {
-                    let (ra, ma) = self.step_s(a, ev);
-                    let r = if ra == DEAD { DEAD } else { self.ms(S::Thru(l, ra)) };
+                    let resid = matches!(node, S::ThruR(..));
+                    let (ra, ma) = self.step_s(a, if resid { 0 } else { v }, ev);
+                    let r = if ra == DEAD {
+                        DEAD
+                    } else {
+                        let t = self.ms(S::ThruR(l, ra));
+                        self.with(v, t)
+                    };
                     (r, ma)
                 }
             }
             S::Rep(a, lo, hi) => {
-                let (ra, ma) = self.step_s(a, ev);
+                let (ra, ma) = self.step_s(a, v, ev);
                 let mut res = Vec::new();
-                let mut m = false;
+                let mut m = 0;
                 let next = if hi > 1 { Some(self.ms(S::Rep(a, lo.saturating_sub(1).max(1), dec(hi)))) } else { None };
                 if ra != DEAD {
                     if let Some(n) = next {
@@ -533,21 +821,48 @@ impl Arena {
                         res.push(ra);
                     }
                 }
-                if ma {
+                if ma != 0 {
                     if lo <= 1 {
-                        m = true;
+                        m = ma;
                     }
                     if let Some(n) = next {
-                        res.push(n);
+                        for &x in self.mlist(ma).iter() {
+                            res.push(self.with(x, n));
+                        }
                     }
                 }
                 (self.ms(S::Or(res)), m)
             }
+            S::With(w, x) => self.step_s(x, w, ev),
+            S::Match(a, blk) => {
+                let (ra, ma) = self.step_s(a, v, ev);
+                let r = if ra == DEAD { DEAD } else { self.ms(S::Match(ra, blk)) };
+                let mut out = Vec::new();
+                for &x in self.mlist(ma).iter() {
+                    out.push(self.items(blk, x, ev));
+                }
+                (r, self.mset(out))
+            }
+            S::Init(blk, a) => {
+                let v2 = self.items(blk, v, ev);
+                self.step_s(a, v2, ev)
+            }
         };
-        if self.s_memo.len() <= id as usize {
-            self.s_memo.resize(self.s.len().max(id as usize + 1), (0, 0, false));
+        let log1 = self.log.len() as u32;
+        if v == 0 {
+            if self.s_memo.len() <= id as usize {
+                self.s_memo.resize(self.s.len().max(id as usize + 1), (0, 0, 0));
+            }
+            self.s_memo[id as usize] = (self.stamp, r.0, r.1);
+            if self.has_calls {
+                if self.s_memo_log.len() <= id as usize {
+                    self.s_memo_log.resize(self.s.len().max(id as usize + 1), (0, 0));
+                }
+                self.s_memo_log[id as usize] = (log0, log1);
+            }
+        } else {
+            self.s_memo_v.insert((id, v), (r.0, r.1, log0, log1));
         }
-        self.s_memo[id as usize] = (self.stamp, r.0, r.1);
         r
     }
 
@@ -569,16 +884,26 @@ impl Arena {
         }
     }
 
-    fn step_p(&mut self, id: u32, ev: &mut LeafFn) -> PR {
-        if let Some(&(st, r)) = self.p_memo.get(id as usize) {
-            if st == self.stamp {
-                return r;
+    fn step_p(&mut self, id: u32, v: u32, ev: &mut dyn SEval) -> PR {
+        if v == 0 {
+            if let Some(&(st, r)) = self.p_memo.get(id as usize) {
+                if st == self.stamp {
+                    if self.has_calls {
+                        let (lo, hi) = self.p_memo_log[id as usize];
+                        self.replay(lo, hi);
+                    }
+                    return r;
+                }
             }
+        } else if let Some(&(r, lo, hi)) = self.p_memo_v.get(&(id, v)) {
+            self.replay(lo, hi);
+            return r;
         }
+        let log0 = self.log.len() as u32;
         let r = match self.p[id as usize].clone() {
             P::Seq(s, strong) => {
-                let (r, m) = self.step_s(s, ev);
-                if m {
+                let (r, m) = self.step_s(s, v, ev);
+                if m != 0 {
                     PR::T(true)
                 } else if r == DEAD {
                     PR::F
@@ -586,27 +911,35 @@ impl Arena {
                     PR::Pend(self.mp(P::Seq(r, strong)))
                 }
             }
-            P::Not(a) => match self.step_p(a, ev) {
+            P::Not(a) => match self.step_p(a, v, ev) {
                 PR::T(_) => PR::F,
                 PR::F => PR::T(true),
                 PR::Pend(q) => PR::Pend(self.mp(P::Not(q))),
             },
             P::And(a, b) => {
-                let x = self.step_p(a, ev);
-                let y = self.step_p(b, ev);
+                let x = self.step_p(a, v, ev);
+                let y = self.step_p(b, v, ev);
                 self.and_r(x, y)
             }
             P::Or(a, b) => {
-                let x = self.step_p(a, ev);
-                let y = self.step_p(b, ev);
+                let x = self.step_p(a, v, ev);
+                let y = self.step_p(b, v, ev);
                 self.or_r(x, y)
             }
             P::Imp(s, p, ov, nv) => {
-                let (r, m) = self.step_s(s, ev);
-                let ante = if r == DEAD { PR::T(nv || m) } else { PR::Pend(self.mp(P::Imp(r, p, ov, nv || m))) };
-                if m {
-                    let cons = if ov { self.step_p(p, ev) } else { PR::Pend(p) };
-                    match (ante, cons) {
+                let (r, m) = self.step_s(s, v, ev);
+                let ante = if r == DEAD { PR::T(nv || m != 0) } else { PR::Pend(self.mp(P::Imp(r, p, ov, nv || m != 0))) };
+                if m != 0 {
+                    // the consequent starts with the valuation of each match
+                    let mut cons: Option<PR> = None;
+                    for &x in self.mlist(m).iter() {
+                        let c = if ov { self.step_p(p, x, ev) } else { PR::Pend(self.pwith(x, p)) };
+                        cons = Some(match cons {
+                            None => c,
+                            Some(o) => self.and_r(o, c),
+                        });
+                    }
+                    match (ante, cons.unwrap_or(PR::T(true))) {
                         (PR::T(_), PR::T(_)) => PR::T(true),
                         (a, c) => self.and_r(a, c),
                     }
@@ -615,56 +948,76 @@ impl Arena {
                 }
             }
             P::If(l, a, b) => {
-                if self.leaf(l, ev) {
-                    self.step_p(a, ev)
+                if self.leaf(l, v, ev) {
+                    self.step_p(a, v, ev)
                 } else {
                     match b {
-                        Some(b) => self.step_p(b, ev),
+                        Some(b) => self.step_p(b, v, ev),
                         None => PR::T(false),
                     }
                 }
             }
             P::Until(a, b, _strong, with) => {
-                let rq = self.step_p(b, ev);
-                let rp = self.step_p(a, ev);
+                let rq = self.step_p(b, v, ev);
+                let rp = self.step_p(a, v, ev);
+                let again = PR::Pend(self.pwith(v, id));
                 if with {
-                    let o = self.or_r(rq, PR::Pend(id));
+                    let o = self.or_r(rq, again);
                     self.and_r(rp, o)
                 } else {
-                    let o = self.and_r(rp, PR::Pend(id));
+                    let o = self.and_r(rp, again);
                     self.or_r(rq, o)
                 }
             }
             P::Always(lo, hi, a, strong) => {
-                let now = if lo == 0 { self.step_p(a, ev) } else { PR::T(false) };
+                let now = if lo == 0 { self.step_p(a, v, ev) } else { PR::T(false) };
                 if hi == 0 {
                     now
                 } else {
-                    let rest = PR::Pend(self.mp(P::Always(lo.saturating_sub(1), dec(hi), a, strong)));
+                    let n = self.mp(P::Always(lo.saturating_sub(1), dec(hi), a, strong));
+                    let rest = PR::Pend(self.pwith(v, n));
                     self.and_r(now, rest)
                 }
             }
             P::Eventually(lo, hi, a, strong) => {
-                let now = if lo == 0 { self.step_p(a, ev) } else { PR::F };
+                let now = if lo == 0 { self.step_p(a, v, ev) } else { PR::F };
                 if hi == 0 {
                     now
                 } else {
-                    let rest = PR::Pend(self.mp(P::Eventually(lo.saturating_sub(1), dec(hi), a, strong)));
+                    let n = self.mp(P::Eventually(lo.saturating_sub(1), dec(hi), a, strong));
+                    let rest = PR::Pend(self.pwith(v, n));
                     self.or_r(now, rest)
                 }
             }
             P::Next(n, a, strong) => {
                 if n == 0 {
-                    self.step_p(a, ev)
+                    self.step_p(a, v, ev)
                 } else {
-                    PR::Pend(self.mp(P::Next(n - 1, a, strong)))
+                    let x = self.mp(P::Next(n - 1, a, strong));
+                    PR::Pend(self.pwith(v, x))
                 }
             }
+            P::With(w, x) => self.step_p(x, w, ev),
+            P::Init(blk, a) => {
+                let v2 = self.items(blk, v, ev);
+                self.step_p(a, v2, ev)
+            }
         };
-        if self.p_memo.len() <= id as usize {
-            self.p_memo.resize(self.p.len().max(id as usize + 1), (0, PR::F));
+        let log1 = self.log.len() as u32;
+        if v == 0 {
+            if self.p_memo.len() <= id as usize {
+                self.p_memo.resize(self.p.len().max(id as usize + 1), (0, PR::F));
+            }
+            self.p_memo[id as usize] = (self.stamp, r);
+            if self.has_calls {
+                if self.p_memo_log.len() <= id as usize {
+                    self.p_memo_log.resize(self.p.len().max(id as usize + 1), (0, 0));
+                }
+                self.p_memo_log[id as usize] = (log0, log1);
+            }
+        } else {
+            self.p_memo_v.insert((id, v), (r, log0, log1));
         }
-        self.p_memo[id as usize] = (self.stamp, r);
         r
     }
 
@@ -676,8 +1029,104 @@ impl Arena {
             P::Not(a) => !self.end_value(*a),
             P::And(a, b) => self.end_value(*a) && self.end_value(*b),
             P::Or(a, b) => self.end_value(*a) || self.end_value(*b),
+            P::With(_, a) | P::Init(_, a) => self.end_value(*a),
             P::Imp(..) | P::If(..) => true,
         }
+    }
+
+    fn size(&self) -> usize {
+        self.s.len() + self.p.len() + self.vals.len() + self.msets.len()
+    }
+
+    /// Copy the terms reachable from `roots` (property ids) and `sroots`
+    /// (sequence ids) and the valuations `vroots` into a fresh arena: terms
+    /// with local variable values accumulate as the simulation runs.
+    fn compact(&mut self, roots: &mut [&mut u32], sroots: &mut [&mut u32], vroots: &mut [&mut u32]) {
+        let mut n = Arena::new(std::mem::take(&mut self.merges), self.has_calls);
+        let mut cp = Copier { s: FxMap::default(), p: FxMap::default(), v: FxMap::default() };
+        for r in roots.iter_mut() {
+            **r = cp.p(self, &mut n, **r);
+        }
+        for r in sroots.iter_mut() {
+            **r = cp.s(self, &mut n, **r);
+        }
+        for r in vroots.iter_mut() {
+            **r = cp.v(self, &mut n, **r);
+        }
+        n.stamp = self.stamp.wrapping_add(1).max(1);
+        *self = n;
+    }
+}
+
+struct Copier {
+    s: FxMap<u32, u32>,
+    p: FxMap<u32, u32>,
+    v: FxMap<u32, u32>,
+}
+
+impl Copier {
+    fn v(&mut self, o: &Arena, n: &mut Arena, id: u32) -> u32 {
+        if id == 0 {
+            return 0;
+        }
+        if let Some(&x) = self.v.get(&id) {
+            return x;
+        }
+        let x = n.val(o.vals[id as usize].to_vec());
+        self.v.insert(id, x);
+        x
+    }
+
+    fn s(&mut self, o: &Arena, n: &mut Arena, id: u32) -> u32 {
+        if id == DEAD {
+            return DEAD;
+        }
+        if let Some(&x) = self.s.get(&id) {
+            return x;
+        }
+        let t = match o.s[id as usize].clone() {
+            S::True => S::True,
+            S::Bool(l) => S::Bool(l),
+            S::Then(a, lo, hi, b) => S::Then(self.s(o, n, a), lo, hi, self.s(o, n, b)),
+            S::Delay(lo, hi, b) => S::Delay(lo, hi, self.s(o, n, b)),
+            S::Or(l) => S::Or(l.iter().map(|&x| self.s(o, n, x)).collect()),
+            S::And(a, b, m) => S::And(self.s(o, n, a), self.s(o, n, b), m),
+            S::Inter(a, b, m) => S::Inter(self.s(o, n, a), self.s(o, n, b), m),
+            S::First(a) => S::First(self.s(o, n, a)),
+            S::Thru(l, a) => S::Thru(l, self.s(o, n, a)),
+            S::ThruR(l, a) => S::ThruR(l, self.s(o, n, a)),
+            S::Rep(a, lo, hi) => S::Rep(self.s(o, n, a), lo, hi),
+            S::With(v, a) => S::With(self.v(o, n, v), self.s(o, n, a)),
+            S::AndW(v, a, m, l) => S::AndW(self.v(o, n, v), self.s(o, n, a), m, l),
+            S::Match(a, b) => S::Match(self.s(o, n, a), b),
+            S::Init(b, a) => S::Init(b, self.s(o, n, a)),
+        };
+        let x = n.ms(t);
+        self.s.insert(id, x);
+        x
+    }
+
+    fn p(&mut self, o: &Arena, n: &mut Arena, id: u32) -> u32 {
+        if let Some(&x) = self.p.get(&id) {
+            return x;
+        }
+        let t = match o.p[id as usize].clone() {
+            P::Seq(s, st) => P::Seq(self.s(o, n, s), st),
+            P::Not(a) => P::Not(self.p(o, n, a)),
+            P::And(a, b) => P::And(self.p(o, n, a), self.p(o, n, b)),
+            P::Or(a, b) => P::Or(self.p(o, n, a), self.p(o, n, b)),
+            P::Imp(s, p, ov, nv) => P::Imp(self.s(o, n, s), self.p(o, n, p), ov, nv),
+            P::If(l, a, b) => P::If(l, self.p(o, n, a), b.map(|b| self.p(o, n, b))),
+            P::Until(a, b, s, w) => P::Until(self.p(o, n, a), self.p(o, n, b), s, w),
+            P::Always(lo, hi, a, s) => P::Always(lo, hi, self.p(o, n, a), s),
+            P::Eventually(lo, hi, a, s) => P::Eventually(lo, hi, self.p(o, n, a), s),
+            P::Next(k, a, s) => P::Next(k, self.p(o, n, a), s),
+            P::With(v, a) => P::With(self.v(o, n, v), self.p(o, n, a)),
+            P::Init(b, a) => P::Init(b, self.p(o, n, a)),
+        };
+        let x = n.mp(t);
+        self.p.insert(id, x);
+        x
     }
 }
 
@@ -708,6 +1157,10 @@ struct ARt {
     /// Track: residual of all running threads, and the time of the last match
     track: u32,
     track_root: u32,
+    /// initial valuation of the local variables
+    v0: u32,
+    /// arena size that triggers the next compaction
+    gc_at: usize,
 }
 
 /// sampled (Preponed) copies of the variables assertions read
@@ -744,6 +1197,8 @@ pub struct Sva {
     next: Vec<(u32, Vec<u64>)>,
     ix: FxMap<u32, usize>,
     actions: Vec<Action>,
+    /// subroutine calls of match items to run (assertion, call, arguments)
+    calls: Vec<(usize, u32, Rc<[V]>)>,
 }
 
 enum Outcome {
@@ -768,6 +1223,16 @@ impl Sva {
             for l in &a.leaves {
                 expr_reads(l, &mut reads, &d);
             }
+            for it in a.blocks.iter().flatten() {
+                if let MatchItem::Assign(st) = it {
+                    stmt_reads(st, &mut reads, &d);
+                }
+            }
+            for c in &a.calls {
+                for (_, e) in &c.args {
+                    expr_reads(e, &mut reads, &d);
+                }
+            }
         }
         for s in &sd.samplers {
             expr_reads(&s.e, &mut reads, &d);
@@ -778,7 +1243,19 @@ impl Sva {
         for e in &sd.extra_sampled {
             expr_reads(e, &mut reads, &d);
         }
-        let mut vars: Vec<VarId> = reads.iter().map(|s| s.var).collect();
+        // local variables hold valuations, not sampled values
+        let mut lv = vec![false; d.vars.len()];
+        for a in &sd.asserts {
+            for &v in &a.locals {
+                lv[v as usize] = true;
+            }
+            for c in &a.calls {
+                for (v, _) in &c.args {
+                    lv[*v as usize] = true;
+                }
+            }
+        }
+        let mut vars: Vec<VarId> = reads.iter().map(|s| s.var).filter(|&v| !lv[v as usize]).collect();
         vars.sort_unstable();
         vars.dedup();
         let mut at = vec![u32::MAX; d.vars.len()];
@@ -802,6 +1279,7 @@ impl Sva {
             next: Vec::new(),
             ix: FxMap::default(),
             actions: Vec::new(),
+            calls: Vec::new(),
         };
         sva.sampled.snap.take(k);
         // initial history: the default sampled values (values at time 0)
@@ -814,13 +1292,16 @@ impl Sva {
             sva.samplers_by_clock[s.clock as usize].push(i);
         }
         for (i, a) in sd.asserts.iter().enumerate() {
-            let mut arena = Arena::default();
+            let mut arena = Arena::new(a.merges.clone(), !a.calls.is_empty());
             let root = arena.build_p(&a.prop);
             let track_root = match &a.prop {
                 PropE::Seq(s, _) if a.kind == AKind::Track => arena.build_s(s),
                 _ => DEAD,
             };
-            sva.rts.push(ARt { arena, root, attempts: Vec::new(), enabled: true, locked: false, pass_nv: true, pass_v: true, fail_on: true, counts: Counts::default(), track: DEAD, track_root });
+            // unassigned local variables start with their type's default
+            let v0 = if a.locals.is_empty() { 0 } else { arena.val(a.locals.iter().map(|&v| d.vars[v as usize].init.clone()).collect()) };
+            let gc_at = arena.size() + 4096;
+            sva.rts.push(ARt { arena, root, attempts: Vec::new(), enabled: true, locked: false, pass_nv: true, pass_v: true, fail_on: true, counts: Counts::default(), track: DEAD, track_root, v0, gc_at });
             let _ = i;
         }
         for kind_first in [true, false] {
@@ -956,6 +1437,59 @@ fn truth(e: &Expr, x: &V) -> bool {
         f64::from_bits(x.lo()) != 0.0
     } else {
         x.truth() == Some(true)
+    }
+}
+
+/// the leaves and match items of an assertion, evaluated with sampled
+/// values; local variables are loaded with the valuation of the thread
+struct AEval<'a> {
+    k: &'a mut Kernel,
+    s: &'a Sampled,
+    def: &'a AssertDef,
+}
+
+impl AEval<'_> {
+    #[inline]
+    fn load(&mut self, vals: &[V]) {
+        for (&v, x) in self.def.locals.iter().zip(vals) {
+            self.k.put(v, 0, x.clone());
+        }
+    }
+
+    #[inline]
+    fn eval(&mut self, e: &Expr) -> Result<V, String> {
+        let mut env = SEnv { k: self.k, s: self.s };
+        Ev::new(&mut env).eval(e)
+    }
+}
+
+impl SEval for AEval<'_> {
+    fn leaf(&mut self, l: u32, vals: &[V]) -> bool {
+        self.load(vals);
+        let e = &self.def.leaves[l as usize];
+        match self.eval(e) {
+            Ok(x) => truth(e, &x),
+            Err(_) => false,
+        }
+    }
+
+    fn items(&mut self, blk: u32, vals: &[V], calls: &mut Vec<PendCall>) -> Vec<V> {
+        self.load(vals);
+        let def = self.def;
+        for it in &def.blocks[blk as usize] {
+            match it {
+                MatchItem::Assign(st) => {
+                    let mut env = SEnv { k: self.k, s: self.s };
+                    let _ = Ev::new(&mut env).exec(st);
+                }
+                MatchItem::Call(c) => {
+                    let cd = &def.calls[*c as usize];
+                    let args: Vec<V> = cd.args.iter().map(|(_, e)| self.eval(e).unwrap_or_else(|_| V::xall(e.w.max(1)))).collect();
+                    calls.push((*c, args.into()));
+                }
+            }
+        }
+        def.locals.iter().map(|&v| self.k.get(v, 0)).collect()
     }
 }
 
@@ -1225,22 +1759,29 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
                 }
                 continue;
             }
-            let Sva { sampled, rts, next, ix, queued, .. } = &mut *sva;
+            let Sva { sampled, rts, next, ix, queued, calls, .. } = &mut *sva;
             let rt = &mut rts[ai];
             rt.arena.new_tick(def.leaves.len());
-            let mut evf = |l: u32| -> bool {
-                let e = &def.leaves[l as usize];
-                let mut env = SEnv { k, s: sampled };
-                match Ev::new(&mut env).eval(e) {
-                    Ok(x) => truth(e, &x),
-                    Err(_) => false,
+            let mut evf = AEval { k, s: sampled, def };
+            // subroutine calls of match items made by the steps of `n`
+            // attempts (the log entries from `lo` on)
+            let take_calls = |rt: &mut ARt, calls: &mut Vec<(usize, u32, Rc<[V]>)>, lo: usize, n: usize| {
+                if rt.arena.log.len() > lo {
+                    for _ in 0..n {
+                        calls.extend(rt.arena.log[lo..].iter().map(|(c, a)| (ai, *c, a.clone())));
+                    }
                 }
             };
             if def.kind == AKind::Track {
-                let (r1, m1) = rt.arena.step_s(rt.track, &mut evf);
-                let (r2, m2) = rt.arena.step_s(rt.track_root, &mut evf);
+                let (r1, m1) = rt.arena.step_s(rt.track, 0, &mut evf);
+                let (r2, m2) = rt.arena.step_s(rt.track_root, rt.v0, &mut evf);
                 rt.track = rt.arena.or2(r1, r2);
-                if m1 || m2 {
+                take_calls(rt, calls, 0, 1);
+                if rt.arena.size() > rt.gc_at {
+                    rt.arena.compact(&mut [&mut rt.root], &mut [&mut rt.track, &mut rt.track_root], &mut [&mut rt.v0]);
+                    rt.gc_at = 2 * rt.arena.size() + 4096;
+                }
+                if m1 != 0 || m2 != 0 {
                     sampled.trig[ai] = Some(now);
                     if def.done.is_some() {
                         actions.push(Action { a: ai, start: now, out: Outcome::Pass(true) });
@@ -1283,7 +1824,10 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
             ix.clear();
             let old = std::mem::take(&mut rt.attempts);
             for (pid, starts) in old {
-                match rt.arena.step_p(pid, &mut evf) {
+                let lo = rt.arena.log.len();
+                let r = rt.arena.step_p(pid, 0, &mut evf);
+                take_calls(rt, calls, lo, starts.len());
+                match r {
                     PR::Pend(q) => match ix.get(&q) {
                         Some(&i) => next[i].1.extend(starts),
                         None => {
@@ -1305,7 +1849,10 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
             }
             if rt.enabled && go {
                 rt.counts.attempts += 1;
-                match rt.arena.step_p(rt.root, &mut evf) {
+                let lo = rt.arena.log.len();
+                let r = rt.arena.step_p(rt.root, rt.v0, &mut evf);
+                take_calls(rt, calls, lo, 1);
+                match r {
                     PR::Pend(q) => match ix.get(&q) {
                         Some(&i) => next[i].1.push(now),
                         None => next.push((q, vec![now])),
@@ -1314,6 +1861,13 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
                 }
             }
             std::mem::swap(&mut rt.attempts, next);
+            if rt.arena.size() > rt.gc_at {
+                let ARt { arena, root, attempts, track, track_root, v0, .. } = rt;
+                let mut roots: Vec<&mut u32> = attempts.iter_mut().map(|a| &mut a.0).collect();
+                roots.push(root);
+                arena.compact(&mut roots, &mut [track, track_root], &mut [v0]);
+                rt.gc_at = 2 * rt.arena.size() + 4096;
+            }
         }
         // update the histories of the sampled-value functions on this clock
         for oi in 0..sva.samplers_by_clock[c].len() {
@@ -1353,7 +1907,9 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
     }
     // report in start-time order within each assertion
     actions.sort_by_key(|a| (a.a, a.start));
+    let calls = std::mem::take(&mut sva.calls);
     k.sva = Some(sva);
+    run_calls(k, &calls)?;
     let r = run_actions(k, &actions);
     if let Some(s) = &mut k.sva {
         s.actions = actions;
@@ -1369,6 +1925,31 @@ fn check_disable(k: &mut Kernel, def: &AssertDef) -> bool {
         },
         None => false,
     }
+}
+
+/// subroutine calls of match items (16.11): the arguments were evaluated
+/// at the match
+fn run_calls(k: &mut Kernel, calls: &[(usize, u32, Rc<[V]>)]) -> Result<(), String> {
+    if calls.is_empty() {
+        return Ok(());
+    }
+    let d = k.d.clone();
+    for (ai, c, args) in calls {
+        let def = &d.sva.asserts[*ai];
+        let cd = &def.calls[*c as usize];
+        for ((v, _), x) in cd.args.iter().zip(args.iter()) {
+            k.put(*v, 0, x.clone());
+        }
+        match Ev::new(k).exec(&cd.stmt) {
+            Ok(Flow::Finish) => {
+                k.finished = true;
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("{}: {}", def.name, e)),
+        }
+    }
+    Ok(())
 }
 
 fn run_actions(k: &mut Kernel, actions: &[Action]) -> Result<(), String> {

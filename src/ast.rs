@@ -614,6 +614,13 @@ pub enum PExpr {
     /// nexttime s_nexttime always s_always eventually s_eventually with an optional range
     Ranged(&'static str, Option<PRange>, Box<PExpr>),
     If(Expr, Box<PExpr>, Option<Box<PExpr>>),
+    /// `(seq, item, ...)`: sequence match items (local variable assignments,
+    /// subroutine calls) run at each match of the sequence (16.10, 16.11)
+    Match(Box<PExpr>, Vec<Stmt>),
+    /// assignments to local variables run when the sequence or property
+    /// starts (declaration assignments, local input formals); made by
+    /// instance expansion
+    Init(Vec<Stmt>, Box<PExpr>),
 }
 
 #[derive(Debug, Clone)]
@@ -634,6 +641,9 @@ pub struct PropArg {
     pub kind: &'static str,
     pub ty: Option<DataType>,
     pub default: Option<PExpr>,
+    /// a local variable formal argument (16.8.2): its direction
+    /// (input, inout, output)
+    pub local: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -641,6 +651,8 @@ pub struct PropDecl {
     pub name: String,
     pub is_seq: bool,
     pub args: Vec<PropArg>,
+    /// local variable declarations (16.10)
+    pub locals: Vec<Decl>,
     pub body: PExpr,
     pub loc: Loc,
 }

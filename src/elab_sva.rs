@@ -9,7 +9,8 @@
 
 use super::*;
 use crate::ast::{ConcAssert, EventSpec, PExpr, PRange, PropDecl, RangeHi, RepKind};
-use crate::sva::{AKind, AssertDef, PropE, SamplerDef, SeqE, INF};
+use crate::sva::{AKind, AssertDef, CallDef, MatchItem, PropE, SamplerDef, SeqE, INF, NOM};
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Default)]
 pub struct SvaCtx {
@@ -29,6 +30,11 @@ pub struct SvaCtx {
     clock_keys: Vec<String>,
     samplers: HashMap<String, usize>,
     trackers: HashMap<String, u32>,
+    /// local variables of sequences and properties, one per expanded
+    /// declaration (internal name, variable), in creation order
+    lv: Vec<(String, VarId)>,
+    lv_names: HashSet<String>,
+    lv_count: u32,
 }
 
 /// boolean leaves of one assertion
@@ -37,6 +43,151 @@ struct Conv {
     leaves: Vec<Expr>,
     keys: HashMap<String, u32>,
     clock: u32,
+    /// local variables: internal name -> index in `locals`
+    lv: HashMap<String, u32>,
+    locals: Vec<VarId>,
+    blocks: Vec<Vec<MatchItem>>,
+    calls: Vec<CallDef>,
+    merges: Vec<Vec<u32>>,
+}
+
+/// the user's name of a local variable from its internal name
+fn lv_user(n: &str) -> &str {
+    n.rsplit_once("$lv").map(|x| x.0).unwrap_or(n)
+}
+
+/// identifiers referenced in an expression
+fn ast_ids(e: &ast::Expr, out: &mut Vec<String>) {
+    let _ = map_ast(e, &mut |x| {
+        match &x.k {
+            AK::Id(n) => out.push(n.clone()),
+            AK::Call(_, args) => {
+                // the callee is not a variable reference
+                for a in args.iter().flatten() {
+                    ast_ids(a, out);
+                }
+                return Ok(Some(x.clone()));
+            }
+            _ => {}
+        }
+        Ok(None)
+    });
+}
+
+/// the variable at the root of an lvalue
+fn lv_root(e: &ast::Expr) -> Option<&str> {
+    match &e.k {
+        AK::Id(n) => Some(n),
+        AK::Index(b, _) | AK::Range(b, ..) | AK::IdxRange(b, ..) | AK::Member(b, _) => lv_root(b),
+        _ => None,
+    }
+}
+
+/// the names a match item reads, and the local variable it assigns
+fn item_rw(st: &ast::Stmt) -> (Vec<String>, Option<String>) {
+    let mut r = Vec::new();
+    let w = match &st.s {
+        SK::Assign(lhs, rhs, ..) => {
+            ast_ids(rhs, &mut r);
+            let mut l = Vec::new();
+            ast_ids(lhs, &mut l);
+            let root = lv_root(lhs).map(|x| x.to_string());
+            r.extend(l.into_iter().filter(|n| Some(n) != root.as_ref()));
+            root
+        }
+        SK::IncDec(lhs, _) => {
+            ast_ids(lhs, &mut r);
+            lv_root(lhs).map(|x| x.to_string())
+        }
+        SK::OpAssign(lhs, _, rhs) => {
+            ast_ids(lhs, &mut r);
+            ast_ids(rhs, &mut r);
+            lv_root(lhs).map(|x| x.to_string())
+        }
+        SK::SysTask(_, args) | SK::Call(_, args) => {
+            for a in args.iter().flatten() {
+                ast_ids(a, &mut r);
+            }
+            None
+        }
+        SK::MethodCall(o, _, args) => {
+            ast_ids(o, &mut r);
+            for a in args {
+                ast_ids(a, &mut r);
+            }
+            None
+        }
+        _ => None,
+    };
+    (r, w)
+}
+
+fn subst_stmt(st: &ast::Stmt, m: &HashMap<String, PExpr>) -> R<ast::Stmt> {
+    let o = |x: &Option<ast::Expr>| x.as_ref().map(|x| subst_e(x, m)).transpose();
+    let s = match &st.s {
+        SK::Assign(a, b, nb, t) => SK::Assign(subst_e(a, m)?, subst_e(b, m)?, *nb, t.clone()),
+        SK::IncDec(a, op) => SK::IncDec(subst_e(a, m)?, op),
+        SK::OpAssign(a, op, b) => SK::OpAssign(subst_e(a, m)?, op, subst_e(b, m)?),
+        SK::SysTask(n, args) => SK::SysTask(n.clone(), args.iter().map(o).collect::<R<_>>()?),
+        SK::Call(f, args) => SK::Call(f.clone(), args.iter().map(o).collect::<R<_>>()?),
+        SK::MethodCall(ob, n, args) => SK::MethodCall(subst_e(ob, m)?, n.clone(), args.iter().map(|a| subst_e(a, m)).collect::<R<_>>()?),
+        other => other.clone(),
+    };
+    Ok(ast::Stmt { s, loc: st.loc })
+}
+
+/// put initialization assignments below the leading clocking event and
+/// disable iff of a body
+fn wrap_init(p: PExpr, init: Vec<ast::Stmt>) -> PExpr {
+    if init.is_empty() {
+        return p;
+    }
+    match p {
+        PExpr::Clocked(ev, x) => PExpr::Clocked(ev, Box::new(wrap_init(*x, init))),
+        PExpr::DisableIff(e, x) => PExpr::DisableIff(e, Box::new(wrap_init(*x, init))),
+        p => PExpr::Init(init, Box::new(p)),
+    }
+}
+
+/// local variables assigned anywhere in a sequence
+fn lv_assigned(p: &PExpr, out: &mut BTreeSet<String>) {
+    match p {
+        PExpr::Match(a, items) => {
+            lv_assigned(a, out);
+            out.extend(items.iter().filter_map(|i| item_rw(i).1));
+        }
+        PExpr::Init(items, a) => {
+            out.extend(items.iter().filter_map(|i| item_rw(i).1));
+            lv_assigned(a, out);
+        }
+        PExpr::Bool(_) | PExpr::Inst(..) => {}
+        PExpr::Clocked(_, x) | PExpr::DisableIff(_, x) | PExpr::Rep(x, ..) | PExpr::Un(_, x) | PExpr::Ranged(_, _, x) => lv_assigned(x, out),
+        PExpr::Delay(l, _, x) => {
+            if let Some(l) = l {
+                lv_assigned(l, out);
+            }
+            lv_assigned(x, out);
+        }
+        PExpr::Bin(_, a, b) => {
+            lv_assigned(a, out);
+            lv_assigned(b, out);
+        }
+        PExpr::If(_, t, e) => {
+            lv_assigned(t, out);
+            if let Some(e) = e {
+                lv_assigned(e, out);
+            }
+        }
+    }
+}
+
+/// local variable flow state (16.10): the variables assigned (flowing) at
+/// a point, and those blocked by an `and`/`intersect` that assigned them in
+/// both operands
+#[derive(Clone, Default)]
+struct Flow2 {
+    d: BTreeSet<String>,
+    b: BTreeSet<String>,
 }
 
 type SR = R<(Option<SeqE>, bool)>;
@@ -188,6 +339,8 @@ fn subst_p(p: &PExpr, m: &HashMap<String, PExpr>) -> R<PExpr> {
         PExpr::Un(o, a) => PExpr::Un(o, bx(a)?),
         PExpr::Ranged(o, r, x) => PExpr::Ranged(o, r.as_ref().map(|r| subst_range(r, m)).transpose()?, bx(x)?),
         PExpr::If(c, t, e) => PExpr::If(subst_e(c, m)?, bx(t)?, e.as_ref().map(|e| bx(e)).transpose()?),
+        PExpr::Match(a, items) => PExpr::Match(bx(a)?, items.iter().map(|i| subst_stmt(i, m)).collect::<R<_>>()?),
+        PExpr::Init(items, a) => PExpr::Init(items.iter().map(|i| subst_stmt(i, m)).collect::<R<_>>()?, bx(a)?),
     })
 }
 
@@ -196,7 +349,7 @@ fn find_clock(p: &PExpr) -> Option<&EventSpec> {
     match p {
         PExpr::Clocked(ev, _) => Some(ev),
         PExpr::Bool(_) | PExpr::Inst(..) => None,
-        PExpr::DisableIff(_, x) | PExpr::Rep(x, ..) | PExpr::Un(_, x) | PExpr::Ranged(_, _, x) => find_clock(x),
+        PExpr::DisableIff(_, x) | PExpr::Rep(x, ..) | PExpr::Un(_, x) | PExpr::Ranged(_, _, x) | PExpr::Match(x, _) | PExpr::Init(_, x) => find_clock(x),
         PExpr::Delay(l, _, x) => l.as_deref().and_then(find_clock).or_else(|| find_clock(x)),
         PExpr::Bin(_, a, b) => find_clock(a).or_else(|| find_clock(b)),
         PExpr::If(_, t, e) => find_clock(t).or_else(|| e.as_deref().and_then(find_clock)),
@@ -386,6 +539,8 @@ impl Elab {
                 };
                 PExpr::If(c.clone(), bx(self, t)?, e)
             }
+            PExpr::Match(a, items) => PExpr::Match(bx(self, a)?, items.clone()),
+            PExpr::Init(items, a) => PExpr::Init(items.clone(), bx(self, a)?),
         })
     }
 
@@ -416,7 +571,7 @@ impl Elab {
                 let a = self.sva_expand(sc, a, depth + 1)?;
                 let a = match (&f.ty, a) {
                     // typed formal: the actual is cast to the formal's type
-                    (Some(t), PExpr::Bool(e)) if f.kind == "data" => {
+                    (Some(t), PExpr::Bool(e)) if f.kind == "data" && f.local.is_none() => {
                         let loc = e.loc;
                         PExpr::Bool(ast::mk(AK::Cast(Box::new(ast::Cast::Type(t.clone())), Box::new(e)), loc))
                     }
@@ -436,8 +591,302 @@ impl Elab {
                 }
             }
         }
-        let body = subst_p(&d.body, &m)?;
+        // local variables (16.10): fresh variables for this instance
+        let mut init = Vec::new();
+        let mut outs = Vec::new();
+        let id = |n: &str| ast::mk(AK::Id(n.to_string()), l);
+        for f in &d.args {
+            let dir = match f.local {
+                Some(dir) => dir,
+                None => continue,
+            };
+            if !d.is_seq && dir != "input" {
+                return err(l, format!("local variable formal argument {} of property {} must have direction input", f.name, n));
+            }
+            let ty = match &f.ty {
+                Some(t) => t.clone(),
+                None => return err(l, format!("local variable formal argument {} needs a data type", f.name)),
+            };
+            let fresh = self.sva_new_local(sc, &f.name, &ty, &[], d.loc)?;
+            let actual = match m.remove(&f.name) {
+                Some(PExpr::Bool(e)) => e,
+                _ => return err(l, format!("the actual argument for local variable formal {} of {} must be an expression", f.name, n)),
+            };
+            if dir != "output" {
+                init.push(ast::Stmt { s: SK::Assign(id(&fresh), actual.clone(), false, None), loc: l });
+            }
+            if dir != "input" {
+                match &actual.k {
+                    AK::Id(a) if self.sva.lv_names.contains(a) => {}
+                    _ => return err(l, format!("the actual argument for local {} formal {} of {} must be a local variable", dir, f.name, n)),
+                }
+                outs.push(ast::Stmt { s: SK::Assign(actual, id(&fresh), false, None), loc: l });
+            }
+            m.insert(f.name.clone(), PExpr::Bool(id(&fresh)));
+        }
+        for dl in &d.locals {
+            if dl.kind != DKind::Var {
+                return err(dl.loc, format!("unexpected declaration of {} in {}", dl.name, n));
+            }
+            let fresh = self.sva_new_local(sc, &dl.name, &dl.dt, &dl.udims, dl.loc)?;
+            if let Some(iv) = &dl.init {
+                init.push(ast::Stmt { s: SK::Assign(id(&fresh), subst_e(iv, &m)?, false, None), loc: dl.loc });
+            }
+            m.insert(dl.name.clone(), PExpr::Bool(id(&fresh)));
+        }
+        let mut body = wrap_init(subst_p(&d.body, &m)?, init);
+        if !outs.is_empty() {
+            body = PExpr::Match(Box::new(body), outs);
+        }
         self.sva_expand(sc, &body, depth + 1)
+    }
+
+    /// a variable for a local variable of an expanded sequence or property
+    fn sva_new_local(&mut self, sc: &ScopeRef, name: &str, dt: &ast::DataType, udims: &[UDim], loc: Loc) -> R<String> {
+        self.sva.lv_count += 1;
+        let fresh = format!("{}$lv{}", name, self.sva.lv_count);
+        let decl = ast::Decl { kind: DKind::Var, dt: dt.clone(), name: fresh.clone(), udims: udims.to_vec(), init: None, loc, is_const: false, automatic: false, is_static: false, drive: Default::default() };
+        let (sa, ss) = (self.auto_locals.take(), self.static_autos.take());
+        let v = self.declare_local(sc, &decl);
+        (self.auto_locals, self.static_autos) = (sa, ss);
+        let v = v?;
+        let var = &self.d.vars[v as usize];
+        let t = &self.var_ty[v as usize];
+        if var.is_array() || var.ct.is_some() || !var.evo.is_empty() || t.cls.is_some() || t.vif.is_some() {
+            return err(loc, format!("local variable {}: only integral, real and string types are supported", name));
+        }
+        self.sva.lv.push((fresh.clone(), v));
+        self.sva.lv_names.insert(fresh.clone());
+        Ok(fresh)
+    }
+
+    /// Conversion state for an assertion whose local variables are
+    /// `self.sva.lv[from..]`
+    fn conv_ctx(&self, clock: u32, from: usize) -> Conv {
+        let mine = &self.sva.lv[from..];
+        Conv {
+            clock,
+            lv: mine.iter().enumerate().map(|(i, (n, _))| (n.clone(), i as u32)).collect(),
+            locals: mine.iter().map(|x| x.1).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// does an elaborated expression read a local variable
+    fn reads_lv(&self, e: &ast::Expr) -> Option<String> {
+        let mut ids = Vec::new();
+        ast_ids(e, &mut ids);
+        ids.into_iter().find(|n| self.sva.lv_names.contains(n))
+    }
+
+    /// Check the use of local variables (16.10): a local variable is only
+    /// referenced where it has been assigned (it flows in), and the
+    /// assignments that flow out of `or`, `and`, `intersect`. Returns the
+    /// state after the sequence (properties have none).
+    fn lv_flow(&mut self, sc: &ScopeRef, p: &PExpr, st: &Flow2, cx: &Conv, check: bool) -> R<Flow2> {
+        let reads = |el: &Elab, e: &ast::Expr, st: &Flow2| -> R<()> {
+            if !check {
+                return Ok(());
+            }
+            let mut ids = Vec::new();
+            ast_ids(e, &mut ids);
+            for n in ids {
+                if cx.lv.contains_key(&n) && !st.d.contains(&n) {
+                    let _ = el;
+                    let why = if st.b.contains(&n) { "after an and/intersect that assigns it in both operands" } else { "before it is assigned" };
+                    return err(e.loc, format!("local variable {} is referenced {} (IEEE 1800-2017 16.10)", lv_user(&n), why));
+                }
+            }
+            Ok(())
+        };
+        let items = |el: &Elab, list: &[ast::Stmt], st: &mut Flow2| -> R<()> {
+            for it in list {
+                let (r, w) = item_rw(it);
+                if check {
+                    for n in &r {
+                        if cx.lv.contains_key(n) && !st.d.contains(n) {
+                            let why = if st.b.contains(n) { "after an and/intersect that assigns it in both operands" } else { "before it is assigned" };
+                            return err(it.loc, format!("local variable {} is referenced {} (IEEE 1800-2017 16.10)", lv_user(n), why));
+                        }
+                    }
+                }
+                if let Some(w) = w {
+                    if !el.sva.lv_names.contains(&w) {
+                        return err(it.loc, format!("{}: a sequence match item can only assign a local variable", w));
+                    }
+                    st.b.remove(&w);
+                    st.d.insert(w);
+                }
+            }
+            Ok(())
+        };
+        Ok(match p {
+            PExpr::Bool(e) => {
+                reads(self, e, st)?;
+                st.clone()
+            }
+            PExpr::Inst(..) => st.clone(),
+            PExpr::Match(a, list) => {
+                let mut s2 = self.lv_flow(sc, a, st, cx, check)?;
+                items(self, list, &mut s2)?;
+                s2
+            }
+            PExpr::Init(list, a) => {
+                let mut s2 = st.clone();
+                items(self, list, &mut s2)?;
+                self.lv_flow(sc, a, &s2, cx, check)?
+            }
+            PExpr::Clocked(_, x) => self.lv_flow(sc, x, st, cx, check)?,
+            PExpr::DisableIff(e, x) => {
+                if let Some(n) = self.reads_lv(e) {
+                    return err(e.loc, format!("disable iff cannot reference local variable {} (IEEE 1800-2017 16.12)", lv_user(&n)));
+                }
+                self.lv_flow(sc, x, st, cx, check)?
+            }
+            PExpr::Delay(l, _, x) => {
+                let s1 = match l {
+                    Some(l) => self.lv_flow(sc, l, st, cx, check)?,
+                    None => st.clone(),
+                };
+                self.lv_flow(sc, x, &s1, cx, check)?
+            }
+            PExpr::Rep(x, RepKind::Consec, r) => {
+                let (lo, hi) = self.range(sc, r)?;
+                let s1 = self.lv_flow(sc, x, st, cx, check)?;
+                let s2 = if hi > 1 { self.lv_flow(sc, x, &s1, cx, check)? } else { s1.clone() };
+                // the state after any number of iterations (or none)
+                let base = if lo == 0 { st } else { &s1 };
+                Flow2 { d: base.d.intersection(&s1.d).filter(|n| s2.d.contains(*n)).cloned().collect(), b: &(&base.b | &s1.b) | &s2.b }
+            }
+            PExpr::Rep(x, _, _) => self.lv_flow(sc, x, st, cx, check)?,
+            PExpr::Bin("or", a, b) => {
+                let (x, y) = (self.lv_flow(sc, a, st, cx, check)?, self.lv_flow(sc, b, st, cx, check)?);
+                Flow2 { d: &x.d & &y.d, b: &x.b | &y.b }
+            }
+            PExpr::Bin(op @ ("and" | "intersect" | "within"), a, b) => {
+                let (x, y) = (self.lv_flow(sc, a, st, cx, check)?, self.lv_flow(sc, b, st, cx, check)?);
+                let _ = op;
+                let (mut aa, mut ab) = (BTreeSet::new(), BTreeSet::new());
+                lv_assigned(a, &mut aa);
+                lv_assigned(b, &mut ab);
+                let mut blocked = &x.b | &y.b;
+                for n in aa.intersection(&ab) {
+                    if x.d.contains(n) && y.d.contains(n) {
+                        blocked.insert(n.clone());
+                    }
+                }
+                Flow2 { d: (&x.d | &y.d).difference(&blocked).cloned().collect(), b: blocked }
+            }
+            PExpr::Bin("throughout", a, b) => {
+                self.lv_flow(sc, a, st, cx, check)?;
+                self.lv_flow(sc, b, st, cx, check)?
+            }
+            PExpr::Bin("|->" | "|=>" | "#-#" | "#=#", a, b) => {
+                let s1 = self.lv_flow(sc, a, st, cx, check)?;
+                self.lv_flow(sc, b, &s1, cx, check)?;
+                st.clone()
+            }
+            PExpr::Bin(_, a, b) => {
+                self.lv_flow(sc, a, st, cx, check)?;
+                self.lv_flow(sc, b, st, cx, check)?;
+                st.clone()
+            }
+            PExpr::Un("first_match", a) => self.lv_flow(sc, a, st, cx, check)?,
+            PExpr::Un(_, a) | PExpr::Ranged(_, _, a) => {
+                self.lv_flow(sc, a, st, cx, check)?;
+                st.clone()
+            }
+            PExpr::If(c, t, e) => {
+                reads(self, c, st)?;
+                self.lv_flow(sc, t, st, cx, check)?;
+                if let Some(e) = e {
+                    self.lv_flow(sc, e, st, cx, check)?;
+                }
+                st.clone()
+            }
+        })
+    }
+
+    /// merge descriptor of `a and b` / `a intersect b`: the local variables
+    /// whose value after the match comes from b (assigned in b and not
+    /// flowing out of a)
+    fn lv_merge(&mut self, sc: &ScopeRef, a: &PExpr, b: &PExpr, cx: &mut Conv) -> R<u32> {
+        if cx.locals.is_empty() {
+            return Ok(NOM);
+        }
+        let (mut aa, mut ab) = (BTreeSet::new(), BTreeSet::new());
+        lv_assigned(a, &mut aa);
+        lv_assigned(b, &mut ab);
+        let fa = self.lv_flow(sc, a, &Flow2::default(), cx, false)?;
+        let mut take: Vec<u32> = ab.iter().filter(|n| !aa.contains(*n) || !fa.d.contains(*n)).filter_map(|n| cx.lv.get(n).copied()).collect();
+        take.sort_unstable();
+        cx.merges.push(take);
+        Ok(cx.merges.len() as u32 - 1)
+    }
+
+    /// a block of match items (or initializations)
+    fn sva_block(&mut self, sc: &ScopeRef, list: &[ast::Stmt], cx: &mut Conv) -> R<u32> {
+        let mut out = Vec::new();
+        for it in list {
+            match &it.s {
+                SK::Assign(lhs, ..) | SK::IncDec(lhs, _) | SK::OpAssign(lhs, ..) => {
+                    match lv_root(lhs) {
+                        Some(n) if cx.lv.contains_key(n) => {}
+                        Some(n) => return err(it.loc, format!("{}: a sequence match item can only assign a local variable", lv_user(n))),
+                        None => return err(it.loc, "a sequence match item can only assign a local variable"),
+                    }
+                    let st = self.stmt(sc, it)?;
+                    out.push(MatchItem::Assign(st));
+                }
+                SK::SysTask(..) | SK::Call(..) | SK::MethodCall(..) => {
+                    let c = self.sva_call(sc, it)?;
+                    cx.calls.push(c);
+                    out.push(MatchItem::Call(cx.calls.len() as u32 - 1));
+                }
+                _ => return err(it.loc, "unsupported sequence match item"),
+            }
+        }
+        cx.blocks.push(out);
+        Ok(cx.blocks.len() as u32 - 1)
+    }
+
+    /// a subroutine call attached to a sequence (16.11): each argument that
+    /// is not a literal is evaluated at the match into a variable of its own
+    fn sva_call(&mut self, sc: &ScopeRef, it: &ast::Stmt) -> R<CallDef> {
+        let mut args = Vec::new();
+        fn tmp(el: &mut Elab, sc: &ScopeRef, args: &mut Vec<(VarId, Expr)>, e: &ast::Expr) -> R<ast::Expr> {
+            if matches!(e.k, AK::Num(_) | AK::Str(_)) {
+                return Ok(e.clone());
+            }
+            let x = el.expr(sc, e)?;
+            if x.ct.is_some() || x.cls.is_some() {
+                return err(e.loc, "subroutine calls in sequence match items: only integral, real and string arguments are supported");
+            }
+            let t = if x.real {
+                el.resolve_type(sc, &ast::DataType { kind: TypeKind::Real, signed: None, packed: vec![], loc: e.loc })?
+            } else if x.st {
+                el.resolve_type(sc, &ast::DataType { kind: TypeKind::String, signed: None, packed: vec![], loc: e.loc })?
+            } else {
+                Rc::new(Ty::bits(x.w.max(1), x.s, false))
+            };
+            el.sva.lv_count += 1;
+            let name = format!("arg$lv{}", el.sva.lv_count);
+            let (sa, ss) = (el.auto_locals.take(), el.static_autos.take());
+            let v = el.make_var(sc, &name, &t, vec![], false, e.loc);
+            (el.auto_locals, el.static_autos) = (sa, ss);
+            el.declare(sc, &name, Sym::Var(v), e.loc)?;
+            args.push((v, x));
+            Ok(ast::mk(AK::Id(name), e.loc))
+        }
+        let opt = |el: &mut Elab, args: &mut Vec<(VarId, Expr)>, a: &Option<ast::Expr>| -> R<Option<ast::Expr>> { a.as_ref().map(|a| tmp(el, sc, args, a)).transpose() };
+        let s = match &it.s {
+            SK::SysTask(n, a) => SK::SysTask(n.clone(), a.iter().map(|x| opt(self, &mut args, x)).collect::<R<_>>()?),
+            SK::Call(f, a) => SK::Call(f.clone(), a.iter().map(|x| opt(self, &mut args, x)).collect::<R<_>>()?),
+            SK::MethodCall(o, n, a) => SK::MethodCall(o.clone(), n.clone(), a.iter().map(|x| tmp(self, sc, &mut args, x)).collect::<R<_>>()?),
+            _ => unreachable!(),
+        };
+        let stmt = self.sva_action(sc, &ast::Stmt { s, loc: it.loc })?;
+        Ok(CallDef { args, stmt })
     }
 
     // ------------------------------------------------------------ assertions
@@ -498,9 +947,13 @@ impl Elab {
     fn sva_assert_def(&mut self, sc: &ScopeRef, a: &ConcAssert, procedural: bool) -> R<usize> {
         let path = sc.borrow().path.clone();
         let l = a.loc;
+        let lv0 = self.sva.lv.len();
         let p = self.sva_expand(sc, &a.prop, 0)?;
         let (mut clk, mut dis) = (None, None);
         let body = Self::split_top(p, &mut clk, &mut dis);
+        if let Some((n, e)) = dis.as_ref().and_then(|e| self.reads_lv(e).map(|n| (n, e))) {
+            return err(e.loc, format!("disable iff cannot reference local variable {} (IEEE 1800-2017 16.12)", lv_user(&n)));
+        }
         let inferred = if procedural { self.sva.proc_ev.clone() } else { None };
         let clk = match clk.or_else(|| find_clock(&body).cloned()).or(inferred).or_else(|| self.default_clock(&path)) {
             Some(c) => c,
@@ -511,7 +964,10 @@ impl Elab {
             Some(e) => Some(self_det(self.expr(sc, &e)?)),
             None => None,
         };
-        let mut cx = Conv { clock, ..Default::default() };
+        let mut cx = self.conv_ctx(clock, lv0);
+        if !cx.locals.is_empty() {
+            self.lv_flow(sc, &body, &Flow2::default(), &cx, true)?;
+        }
         let prev = self.sva.cur_clock.replace(clock);
         let prop = self.conv_p(sc, &body, &mut cx, a.kind == "cover");
         self.sva.cur_clock = prev;
@@ -543,7 +999,24 @@ impl Elab {
             "assume" => AKind::Assume,
             _ => AKind::Cover,
         };
-        self.d.sva.asserts.push(AssertDef { kind, name, loc: l, scope: Rc::from(path.as_str()), clock, disable, prop, leaves: cx.leaves, pass, fail, procedural, done: None });
+        self.d.sva.asserts.push(AssertDef {
+            kind,
+            name,
+            loc: l,
+            scope: Rc::from(path.as_str()),
+            clock,
+            disable,
+            prop,
+            leaves: cx.leaves,
+            pass,
+            fail,
+            procedural,
+            done: None,
+            locals: cx.locals,
+            blocks: cx.blocks,
+            calls: cx.calls,
+            merges: cx.merges,
+        });
         Ok(self.d.sva.asserts.len() - 1)
     }
 
@@ -634,6 +1107,16 @@ impl Elab {
         if let Some(&id) = self.sva.trackers.get(&key) {
             return Ok(id);
         }
+        if let PExpr::Inst(_, args, _) = &inst {
+            for a in args.iter().filter_map(|a| a.1.as_ref()) {
+                if let PExpr::Bool(e) = a {
+                    if let Some(n) = self.reads_lv(e) {
+                        return err(l, format!("local variable {} as an argument of a sequence whose triggered/matched is used: not supported", lv_user(&n)));
+                    }
+                }
+            }
+        }
+        let lv0 = self.sva.lv.len();
         let p = self.sva_expand(sc, &inst, 0)?;
         let (mut clk, mut dis) = (None, None);
         let body = Self::split_top(p, &mut clk, &mut dis);
@@ -642,7 +1125,10 @@ impl Elab {
             None => return err(l, "sequence without a clock"),
         };
         let clock = self.sva_clock_id(sc, &clk, l)?;
-        let mut cx = Conv { clock, ..Default::default() };
+        let mut cx = self.conv_ctx(clock, lv0);
+        if !cx.locals.is_empty() {
+            self.lv_flow(sc, &body, &Flow2::default(), &cx, true)?;
+        }
         let prev = self.sva.cur_clock.replace(clock);
         let s = self.conv_s(sc, &body, &mut cx);
         self.sva.cur_clock = prev;
@@ -664,6 +1150,10 @@ impl Elab {
             fail: None,
             procedural: false,
             done: None,
+            locals: cx.locals,
+            blocks: cx.blocks,
+            calls: cx.calls,
+            merges: cx.merges,
         });
         self.sva.trackers.insert(key, id);
         Ok(id)
@@ -781,11 +1271,12 @@ impl Elab {
                 self.conv_s(sc, &PExpr::Delay(Some(Box::new(goto)), rng(1, Some(1), l), Box::new(tail)), cx)?
             }
             PExpr::Bin("and", a, b) => {
+                let mid = self.lv_merge(sc, a, b, cx)?;
                 let (na, ea) = self.conv_s(sc, a, cx)?;
                 let (nb, eb) = self.conv_s(sc, b, cx)?;
                 let mut alts = Vec::new();
                 if let (Some(x), Some(y)) = (&na, &nb) {
-                    alts.push(SeqE::And(Box::new(x.clone()), Box::new(y.clone())));
+                    alts.push(SeqE::And(Box::new(x.clone()), Box::new(y.clone()), mid));
                 }
                 if ea {
                     alts.extend(nb.clone());
@@ -801,10 +1292,11 @@ impl Elab {
                 (or_of(na.into_iter().chain(nb).collect()), ea || eb)
             }
             PExpr::Bin("intersect", a, b) => {
+                let mid = self.lv_merge(sc, a, b, cx)?;
                 let (na, ea) = self.conv_s(sc, a, cx)?;
                 let (nb, eb) = self.conv_s(sc, b, cx)?;
                 let n = match (na, nb) {
-                    (Some(x), Some(y)) => Some(SeqE::Inter(Box::new(x), Box::new(y))),
+                    (Some(x), Some(y)) => Some(SeqE::Inter(Box::new(x), Box::new(y), mid)),
                     _ => None,
                 };
                 (n, ea && eb)
@@ -833,6 +1325,19 @@ impl Elab {
                 } else {
                     (n.map(|n| SeqE::First(Box::new(n))), false)
                 }
+            }
+            PExpr::Match(a, items) => {
+                let (n, e) = self.conv_s(sc, a, cx)?;
+                if e {
+                    return err(find_loc(a), "sequence match items cannot be attached to a sequence that can match empty");
+                }
+                let blk = self.sva_block(sc, items, cx)?;
+                (n.map(|n| SeqE::Match(Box::new(n), blk)), false)
+            }
+            PExpr::Init(items, a) => {
+                let blk = self.sva_block(sc, items, cx)?;
+                let (n, e) = self.conv_s(sc, a, cx)?;
+                (n.map(|n| SeqE::Init(blk, Box::new(n))), e)
             }
             PExpr::Bin(op, a, _) | PExpr::Un(op, a) | PExpr::Ranged(op, _, a) => return err(find_loc(a), format!("property operator '{}' used in a sequence", op)),
             PExpr::If(c, ..) => return err(c.loc, "property if/else used in a sequence"),
@@ -912,6 +1417,10 @@ impl Elab {
                 }
                 PropE::Eventually(lo, hi, Box::new(self.conv_p(sc, a, cx, cover)?), *op == "s_eventually")
             }
+            PExpr::Init(items, a) => {
+                let blk = self.sva_block(sc, items, cx)?;
+                PropE::Init(blk, Box::new(self.conv_p(sc, a, cx, cover)?))
+            }
             PExpr::If(c, t, e) => {
                 let leaf = self.leaf(sc, c, cx)?;
                 let t = Box::new(self.conv_p(sc, t, cx, cover)?);
@@ -952,6 +1461,9 @@ impl Elab {
             Some(Some(e)) => e,
             _ => return err(l, format!("{} needs an argument", name)),
         };
+        if let Some(n) = args.iter().flatten().find_map(|a| self.reads_lv(a)) {
+            return err(l, format!("{} of local variable {}: sampled value functions of local variables are not supported", name, lv_user(&n)));
+        }
         let x = self.expr(sc, arg0)?;
         let x = if x.real { x } else { self_det(x) };
         if name == "$sampled" {
@@ -1087,7 +1599,7 @@ fn find_loc(p: &PExpr) -> Loc {
     match p {
         PExpr::Bool(e) | PExpr::DisableIff(e, _) | PExpr::If(e, ..) => e.loc,
         PExpr::Inst(_, _, l) => *l,
-        PExpr::Clocked(_, x) | PExpr::Rep(x, ..) | PExpr::Un(_, x) | PExpr::Ranged(_, _, x) | PExpr::Bin(_, x, _) => find_loc(x),
+        PExpr::Clocked(_, x) | PExpr::Rep(x, ..) | PExpr::Un(_, x) | PExpr::Ranged(_, _, x) | PExpr::Bin(_, x, _) | PExpr::Match(x, _) | PExpr::Init(_, x) => find_loc(x),
         PExpr::Delay(l, r, x) => l.as_deref().map(find_loc).unwrap_or(if r.lo.loc.line > 0 { r.lo.loc } else { find_loc(x) }),
     }
 }

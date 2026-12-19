@@ -8,7 +8,7 @@
 use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum V {
     N(u64, u64),
     W(Box<[u64]>, Box<[u64]>),
