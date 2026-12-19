@@ -145,7 +145,6 @@ string_fmt_partial_byte  # system-task edge cases: %u/%s with very wide values, 
 sv_array_cassign10  # continuous assignment to an unpacked array does not preserve drive strength (we0/we1 become strong)
 sv_assoc_iter_width  # first()/last()/next()/prev() with an index variable wider or narrower than the index type (IEEE 1800 7.9.8) give the wrong key
 sv_func_output_args  # output/inout arguments of a static function: result is truncated (fd instead of fffd), width/sign adjustment of the actual is wrong (IEEE 1800 13.5)
-sv_input_port_context_width  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
 sv_lval_concat_class_property  # concatenated l-value with class properties (direct and nested) assigns the wrong bit slices (IEEE 1800 11.4.12)
 sv_net_decl_assign  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
 timeformat_neg_width  # system-task edge cases: %u/%s with very wide values, partial top byte, $value$plusargs %d of only underscores, negative $timeformat width
