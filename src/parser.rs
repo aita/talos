@@ -1455,14 +1455,14 @@ impl Parser {
     fn param_assign(&mut self, dt: Option<DataType>, local: bool, is_type: bool) -> R<Param> {
         let l = self.loc();
         let name = self.ident()?;
-        let _ = self.udims()?;
+        let udims = self.udims()?;
         if is_type {
             self.type_params.insert(name.clone());
             let tv = if self.accept("=") { Some(self.data_type()?) } else { None };
-            return Ok(Param { name, dt: None, val: None, local, is_type: true, type_val: tv, loc: l });
+            return Ok(Param { name, dt: None, udims, val: None, local, is_type: true, type_val: tv, loc: l });
         }
         let val = if self.accept("=") { Some(self.expr()?) } else { None };
-        Ok(Param { name, dt, val, local, is_type: false, type_val: None, loc: l })
+        Ok(Param { name, dt, udims, val, local, is_type: false, type_val: None, loc: l })
     }
 
     fn module_item(&mut self) -> R<Vec<Item>> {

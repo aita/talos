@@ -1637,6 +1637,12 @@ impl Kernel {
             .iter()
             .map(|v| (self.d.vars[*v as usize].name.split('.').map(|s| s.to_string()).collect::<Vec<_>>(), *v))
             .collect();
+        for (name, v) in &self.d.aliases {
+            let in_scope = all || scopes.iter().any(|s| name.starts_with(&format!("{}.", s)));
+            if in_scope && sel.contains(v) {
+                items.push((name.split('.').map(|s| s.to_string()).collect(), *v));
+            }
+        }
         items.sort();
         let mut cur: Vec<String> = Vec::new();
         for (k, (path, v)) in items.iter().enumerate() {
@@ -1652,7 +1658,7 @@ impl Kernel {
                 let _ = writeln!(out, "$scope module {} $end", s);
             }
             cur = scope.to_vec();
-            let id = vcd_id(k);
+            let id = ids.get(v).cloned().unwrap_or_else(|| vcd_id(k));
             let var = &self.d.vars[*v as usize];
             let kind = if var.kind == VKind::Real { "real" } else if var.is_net { "wire" } else { "reg" };
             let range = if var.w > 1 && var.kind != VKind::Real { format!(" [{}:0]", var.w - 1) } else { String::new() };

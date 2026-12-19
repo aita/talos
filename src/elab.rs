@@ -2218,6 +2218,7 @@ impl Elab {
                 let var = &self.d.vars[pv as usize];
                 if pt.w == t.w && pt.s == t.s && pt.two == t.two && pt.kind == t.kind && t.kind == VKind::Logic && t.dims == pt.dims && t.strukt.is_none() && t.enm.is_none() && !var.is_array() {
                     // the port is the connected variable itself: no copy process
+                    self.d.aliases.push((hname(sc, &p.name), pv));
                     return self.declare(sc, &p.name, Sym::Var(pv), p.loc);
                 }
             }
@@ -2256,6 +2257,14 @@ impl Elab {
         // phase A: declarations
         for it in items {
             match it {
+                Item::Param(p) if !p.udims.is_empty() && !p.is_type => {
+                    // a constant array: an initialized, read-only array variable
+                    if !sc.borrow().tbl.contains_key(&p.name) {
+                        let dt = p.dt.clone().unwrap_or(ast::DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: p.loc });
+                        let d = ast::Decl { kind: DKind::Var, dt, name: p.name.clone(), udims: p.udims.clone(), init: p.val.clone(), loc: p.loc, is_const: true, automatic: false };
+                        self.elab_items(sc, &[Item::Decl(d)], ports, ov)?;
+                    }
+                }
                 Item::Param(p) => {
                     if !sc.borrow().tbl.contains_key(&p.name) {
                         let s = self.param_value(sc, p, ov.get(&p.name))?;

@@ -198,6 +198,8 @@ pub enum EventSpec {
 pub struct Param {
     pub name: String,
     pub dt: Option<DataType>,
+    /// unpacked dimensions: a constant array
+    pub udims: Vec<UDim>,
     pub val: Option<Expr>,
     pub local: bool,
     pub is_type: bool,

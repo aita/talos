@@ -292,6 +292,8 @@ pub struct Design {
     pub files: Vec<String>,
     /// hierarchical scopes (for $dumpvars / the debugger): scope path -> var ids
     pub scopes: Vec<(String, Vec<VarId>)>,
+    /// extra hierarchical names of variables (ports bound to the connected variable)
+    pub aliases: Vec<(String, VarId)>,
     pub notes: Vec<String>,
 }
 
