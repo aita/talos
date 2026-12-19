@@ -1,0 +1,1 @@
+tests/sv/real_net_multidriver_bad.sv:4: net top.r of type real has no resolution function and cannot have multiple drivers

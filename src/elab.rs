@@ -5727,7 +5727,7 @@ impl Elab {
             return err(l, format!("defparam {}: a local parameter cannot be overridden", k));
         }
         self.check_drivers()?;
-        self.resolve_nets();
+        self.resolve_nets()?;
         self.dpi_finalize()?;
         self.finalize_classes()?;
         for (n, (k, l)) in &self.vif_used {
@@ -6361,13 +6361,14 @@ impl Elab {
     /// Nets with several drivers (or a resolving net type, or drive strengths):
     /// each driver writes its own hidden variable and a resolution process
     /// computes the net value from all of them.
-    fn resolve_nets(&mut self) {
-        self.resolve_nets_inner();
+    fn resolve_nets(&mut self) -> R<()> {
+        self.resolve_nets_inner()?;
         self.d.four_state.sort_unstable();
         self.d.four_state.dedup();
+        Ok(())
     }
 
-    fn resolve_nets_inner(&mut self) {
+    fn resolve_nets_inner(&mut self) -> R<()> {
         if !self.switches.is_empty() || !self.trans.is_empty() {
             // every switch (plain tran included) joins the switch networks
             for (a, b) in std::mem::take(&mut self.trans) {
@@ -6390,6 +6391,16 @@ impl Elab {
                 } else {
                     other[v] = true;
                 }
+            }
+        }
+        // a net whose data type is not 4-state integral (wire real, wire bit:
+        // an extension of IEEE 1800-2017 6.7.1) has no resolution function,
+        // so like an unresolved user-defined nettype (6.6.7) it takes at
+        // most one continuous driver
+        for (v, ds) in drivers.iter().enumerate() {
+            let var = &self.d.vars[v];
+            if var.is_net && ds.len() >= 2 && (var.kind == VKind::Real || var.two_state) {
+                return err(var.loc, format!("net {} of type {} has no resolution function and cannot have multiple drivers", var.name, if var.kind == VKind::Real { "real" } else { "bit" }));
             }
         }
         let mut handled = self.resolve_tran_groups(&drivers, &other);
@@ -6507,6 +6518,7 @@ impl Elab {
             let loc = self.d.vars[n as usize].loc;
             self.add_proc(Proc { kind: PK::Assign, body, name, loc, sens: Some(vec![Sens { var: n, edge: Edge::Any, elem: None }]), run_at_start: true });
         }
+        Ok(())
     }
 
     /// the hidden strength variable of net `v` (8 bits per bit, see switch::enc)
