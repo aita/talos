@@ -198,6 +198,83 @@ expect "cov merge: no databases" 2 'no coverage databases' $TALOS cov merge
 expect "cov report: missing database" 1 '' $TALOS cov report nofile.db
 expect "cov: unknown option" 2 "unknown option '--frob'" $TALOS cov merge --frob a.db
 
+# ------------------------------------------------- more run options
+mkdir -p lib2
+printf 'module leaf; initial $display("leaf from .vl"); endmodule\n' > lib2/leaf.vl
+printf 'module top; leaf u(); endmodule\n' > libtop.sv
+expect "--lib-ext" 0 'leaf from .vl' $TALOS run -y lib2 --lib-ext .vl libtop.sv
+same "+libext+ = --lib-ext" $TALOS run -y lib2 +libext+.vl libtop.sv -- $TALOS run -y lib2 --lib-ext .vl libtop.sv
+expect "-y without the extension" 1 'unknown module leaf' $TALOS run -y lib2 libtop.sv
+printf -- '-I ${INCDIR}\n' > envb.f
+printf -- '-I $(INCDIR)\n' > envp.f
+INCDIR=inc INCDIR=inc alias_ok "-f FILE with \$(VAR)" -f envp.f -D FOO=3 -P P=4 t.sv
+printf -- '-f loop.f\n' > loop.f
+expect "-f loop" 2 'command files nested too deeply' $TALOS run -f loop.f t.sv
+printf 'module s; logic clk = 0, x = 1; always #1 clk = ~clk;\n  ap: assert property (@(posedge clk) x); cp: cover property (@(posedge clk) x);\n  initial #4 $finish; endmodule\n' > stats.sv
+expect "--stats" 0 '^time=4 wall=' $TALOS run --stats stats.sv
+expect "--stats: assertion summary" 0 'attempts 2, passed 2 \(\+0 vacuous\), failed 0' $TALOS run --stats stats.sv
+expect "--stats: cover summary" 0 'cover s.cp: 2 hits in 2 attempts' $TALOS run --no-jit --stats stats.sv
+printf 'covergroup cg with function sample(int v); coverpoint v { bins lo = {[0:3]}; bins hi = {[4:7]}; } endgroup\nmodule c; cg g = new; initial begin g.sample(1); g.sample(2); end endmodule\n' > cg.sv
+expect "--coverage-report FILE" 0 '' $TALOS run --coverage-report rep.txt cg.sv
+if grep -q 'uncovered bins: hi' rep.txt && ! grep -q 'coverage report' out.txt; then ok; else bad "--coverage-report: file content"; fi
+$TALOS run --coverage cg.sv > cov.txt 2>&1
+if diff -q rep.txt cov.txt > /dev/null; then ok; else bad "--coverage-report = --coverage"; fi
+expect "--coverage-report: unwritable" 1 'cannot write nodir/rep.txt' $TALOS run --coverage-report nodir/rep.txt cg.sv
+expect "--coverage-db: unwritable" 1 'error: coverage database: ' $TALOS run --coverage-db nodir/cov.db cg.sv
+expect "help: suggestion" 2 "no help on 'rnu' \(did you mean 'run'\?\)" $TALOS help rnu
+expect "help: unknown" 2 "no help on 'frob' \(commands: " $TALOS help frob
+printf 'module p; wire \\a+b = 1; initial $display("t\\t\\\\ \\001 %%0d", \\a+b ); endmodule\n' > esc.sv
+$TALOS preprocess esc.sv -o esc_pp.sv > /dev/null 2>&1
+same "preprocess: escaped names and string escapes" $TALOS run esc.sv -- $TALOS run esc_pp.sv
+
+# ------------------------------------------------- preprocessor errors
+pp() { # NAME LINE MESSAGE SOURCE: talos check fails with FILE:LINE: MESSAGE
+  printf '%s\n' "$4" > pp.sv
+  expect "preprocessor: $1" 1 "^pp.sv:$2: $3" $TALOS check pp.sv
+}
+pp "unterminated \`ifdef" 3 'unterminated `ifdef' '`ifdef A
+module m; endmodule'
+pp "\`else without \`ifdef" 2 '`else without `ifdef' 'module m; endmodule
+`else'
+pp "\`elsif without \`ifdef" 2 '`elsif without `ifdef' 'module m; endmodule
+`elsif B'
+pp "\`endif without \`ifdef" 2 '`endif without `ifdef' 'module m; endmodule
+`endif'
+pp "line count after a skipped string" 5 '`endif without `ifdef' '`ifdef A
+"skipped
+`endif
+module m; endmodule
+`endif'
+pp "undefined macro" 1 'undefined macro `NOPE' 'module m; initial $display(`NOPE); endmodule'
+pp "macro needs arguments" 2 'macro `F needs arguments' '`define F(a) a
+module m; initial $display(`F); endmodule'
+pp "too many macro arguments" 2 'too many arguments to macro `F' '`define F(a) a
+module m; initial $display(`F(1,2)); endmodule'
+pp "missing macro argument" 2 'missing argument b of macro `F' '`define F(a,b) a+b
+module m; initial $display(`F(1)); endmodule'
+pp "bad macro parameters" 2 'bad macro parameters' 'module m; endmodule
+`define F(a b'
+pp "directive as macro name" 1 '`ifdef is a compiler directive' '`define ifdef 1
+module m; endmodule'
+pp "bad \`include" 1 'bad `include' '`include foo
+module m; endmodule'
+pp "missing include file" 1 'cannot find include file nofile.svh' '`include "nofile.svh"
+module m; endmodule'
+pp "unterminated comment" 3 'unterminated comment' 'module m; /* never closed
+endmodule'
+pp "unterminated attribute" 1 'unterminated attribute instance' '(* a = 1
+module m; endmodule'
+pp "\`end_keywords alone" 1 '`end_keywords without `begin_keywords' '`end_keywords
+module m; endmodule'
+pp "bad \`timescale" 1 'bad `timescale 3ns/1ps' '`timescale 3ns/1ps
+module m; endmodule'
+pp "newline in a string" 1 'unterminated string literal \(a newline' 'module m; initial $display("abc
+"); endmodule'
+printf 'module m; initial $display("abc' > ppeof.sv
+expect "preprocessor: string at end of file" 1 '^ppeof.sv:1: unterminated string literal$' $TALOS check ppeof.sv
+printf 'module m; initial $display("a\\\nb"); endmodule\n' > ppnl.sv
+expect "escaped newline in a string" 0 '^ab$' $TALOS run ppnl.sv
+
 echo "CLI: $pass passed, $fail failed"
 for n in "${failed[@]}"; do echo "--- $n"; done
 [ $fail = 0 ]

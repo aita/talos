@@ -375,11 +375,19 @@ impl Lexer {
                     while st.i < st.src.len() && st.src[st.i] != b'"' && st.src[st.i] != b'\n' {
                         if st.src[st.i] == b'\\' {
                             st.i += 1;
+                            if st.src.get(st.i) == Some(&b'\n') {
+                                st.line += 1;
+                            }
                         }
                         st.i += 1;
                     }
+                    // the closing quote; a newline is left to be counted
+                    if st.src.get(st.i) == Some(&b'"') {
+                        st.i += 1;
+                    }
+                } else {
+                    st.i += 1;
                 }
-                st.i += 1;
             } else if st.starts("(*") && st.src.get(st.skip_ws_nl(st.i + 2)) != Some(&b')') {
                 // an attribute instance (* name [= value], ... *): accepted in
                 // any position and ignored (IEEE 1800-2017 5.12); `(*)` is
@@ -447,11 +455,16 @@ impl Lexer {
                         st.i += 2;
                     } else {
                         if st.src[st.i] == b'\n' {
-                            st.line += 1;
+                            // only an escaped newline continues a string
+                            // literal on the next line (IEEE 1800-2017 5.9)
+                            return Err(self.err(st, "unterminated string literal (a newline in a string must be escaped with \\)"));
                         }
                         buf.push(st.src[st.i]);
                         st.i += 1;
                     }
+                }
+                if st.i >= st.src.len() {
+                    return Err(self.err(st, "unterminated string literal"));
                 }
                 st.i += 1;
                 self.push(st, Tok::Str(String::from_utf8_lossy(&buf).into_owned()));
@@ -658,11 +671,10 @@ impl Lexer {
                     "ifdef" => st.cond.push(Cond::new(st.active(), def)),
                     "ifndef" => st.cond.push(Cond::new(st.active(), !def)),
                     _ => {
-                        let c = st.cond.last_mut().ok_or_else(|| LexError {
-                            file: String::new(),
-                            line: st.line,
-                            msg: "`elsif without `ifdef".into(),
-                        })?;
+                        if st.cond.is_empty() {
+                            return Err(self.err(st, "`elsif without `ifdef"));
+                        }
+                        let c = st.cond.last_mut().unwrap();
                         if c.taken {
                             c.on = false;
                         } else {
@@ -673,11 +685,10 @@ impl Lexer {
                 }
             }
             "else" => {
-                let c = st.cond.last_mut().ok_or_else(|| LexError {
-                    file: String::new(),
-                    line: st.line,
-                    msg: "`else without `ifdef".into(),
-                })?;
+                if st.cond.is_empty() {
+                    return Err(self.err(st, "`else without `ifdef"));
+                }
+                let c = st.cond.last_mut().unwrap();
                 c.on = !c.taken;
                 c.taken = true;
             }

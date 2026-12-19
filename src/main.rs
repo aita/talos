@@ -451,8 +451,11 @@ fn run(o: &Opts) -> Result<i32, String> {
     let t0 = std::time::Instant::now();
     let r = k.simulate();
     k.finish_dump();
+    // an output file that cannot be written makes the exit status 1
+    let mut write_failed = false;
     if let Err(e) = cover::db::save_at_end(&k, o.coverage_db.as_deref()) {
         eprintln!("error: coverage database: {}", e);
+        write_failed = true;
     }
     use std::io::Write;
     let _ = k.out.flush();
@@ -464,6 +467,7 @@ fn run(o: &Opts) -> Result<i32, String> {
         if let Some(f) = &o.coverage_file {
             if let Err(e) = std::fs::write(f, &rep) {
                 eprintln!("error: cannot write {}: {}", f, e);
+                write_failed = true;
             }
         }
     }
@@ -474,7 +478,7 @@ fn run(o: &Opts) -> Result<i32, String> {
         }
     }
     match r {
-        Ok(()) => Ok(if k.fatal { 1 } else { 0 }),
+        Ok(()) => Ok(if k.fatal || write_failed { 1 } else { 0 }),
         Err(e) => {
             // name the file of a run-time error location
             let e = match e.find(" [at file ") {
