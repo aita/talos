@@ -1,0 +1,1 @@
+tests/sv/err_vif_case_eq.sv:10: the === operator cannot be used with a virtual interface

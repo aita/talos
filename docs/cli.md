@@ -67,6 +67,9 @@ Input:
                               instantiated are used
   --lib-ext EXT               file extension of --lib-dir modules (repeatable;
                               default .v and .sv)
+  --relaxed-declaration-order allow a net, variable or parameter to be used
+                              before its declaration (an error by default;
+                              iverilog -gno-strict-declaration)
   -s, --top NAME              top-level module (repeatable; default: every
                               module that is not instantiated)
   -P, --param [TOP.]NAME=VALUE
@@ -154,6 +157,9 @@ Compatibility aliases (iverilog / vvp / Questa / Xcelium spellings):
   -l FILE                     --lib-file FILE
   -sNAME                      --top NAME
   -gspecify                   --specify
+  -gno-strict-declaration     --relaxed-declaration-order (iverilog; also
+                              -gno-strict-net-var-declaration and
+                              -gno-strict-parameter-declaration)
   -E                          talos preprocess (iverilog)
   -o FILE                     ignored (iverilog output file); with -E: --output
   other -g*, -W*, -V, -i, -u, -Mall=*

@@ -31,7 +31,8 @@ impl Parser {
         let mut out = Vec::new();
         loop {
             // PATHPULSE$ specparams may have a (reject, error) value list
-            let p = self.param_assign(None, true, false)?;
+            let mut p = self.param_assign(None, true, false)?;
+            p.spec = true;
             out.push(Item::Param(p));
             if !self.accept(",") {
                 break;

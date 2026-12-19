@@ -1,0 +1,1 @@
+tests/sv/err_tc_hier_terminal.sv:9: the data event of $setup must be a port or signal of module top, not a hierarchical name or an expression

@@ -1,0 +1,1 @@
+tests/sv/err_final_task.sv:7: a final procedure cannot contain a task call (it executes in zero time)

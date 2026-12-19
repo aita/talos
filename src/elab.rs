@@ -888,6 +888,19 @@ impl Elab {
         }
     }
 
+    /// a variable or net named in `e` (`e` is then not a constant expression)
+    fn var_in(sc: &ScopeRef, e: &ast::Expr) -> Option<String> {
+        let mut out = None;
+        crate::check::visit_expr(e, &mut |x| {
+            if let AK::Id(n) = &x.k {
+                if out.is_none() && matches!(lookup(sc, n), Some(Sym::Var(_))) {
+                    out = Some(n.clone());
+                }
+            }
+        });
+        out
+    }
+
     fn const_int(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<i64> {
         let ie = self.expr(sc, e)?;
         let ie = if ie.real { to_width(ie, 64) } else { self_det(ie) };
@@ -1109,6 +1122,11 @@ impl Elab {
                     return Ok(t);
                 }
                 match sym {
+                    // IEEE 1800-2017 7.4.1: packed dimensions apply to packed
+                    // (or integral) types only
+                    Some(Sym::Type(t)) if !dims.is_empty() && (!t.un.is_empty() || t.cont.is_some() || t.cls.is_some() || t.kind == VKind::Real || t.kind == VKind::Str || t.strukt.as_ref().is_some_and(|s| !s.packed)) => {
+                        return err(dt.loc, format!("packed dimensions on {}, which is not a packed type", n));
+                    }
                     Some(Sym::Type(t)) if !t.un.is_empty() => {
                         let un = t.un.clone();
                         let b = Rc::new(Ty { un: vec![], ..(*t).clone() });
@@ -1379,6 +1397,9 @@ impl Elab {
             }
             AK::Id(_) | AK::Scoped(..) | AK::TScoped(..) | AK::Index(..) | AK::Range(..) | AK::IdxRange(..) | AK::Member(..) => self.select(sc, e)?.0,
             AK::Unop(op, a) => {
+                if matches!(a.k, AK::Null) {
+                    return err(l, format!("null cannot be an operand of the {} operator", op));
+                }
                 let ta = self.expr(sc, a)?;
                 if ta.ct.is_some() {
                     return err(l, format!("operator {} on a dynamic array, queue or associative array", op));
@@ -1412,6 +1433,22 @@ impl Elab {
             }
             AK::Binop(op, a, b) => {
                 let bop = bop_of(op).ok_or_else(|| ElabError { loc: l, msg: format!("unknown operator {}", op) })?;
+                // IEEE 1800-2017 25.9: virtual interfaces support == and !=
+                // only (with another virtual interface, an interface
+                // instance or null)
+                if matches!(bop, BOp::Ceq | BOp::Cne) && (self.vif_value(sc, a).is_some() || self.vif_value(sc, b).is_some()) {
+                    return err(l, format!("the {} operator cannot be used with a virtual interface", op));
+                }
+                // IEEE 1800-2017 8.4, 6.14: `null` is a class handle /
+                // chandle / event / virtual interface value: it can only be
+                // compared for equality with another such value
+                if matches!(a.k, AK::Null) || matches!(b.k, AK::Null) {
+                    let other = if matches!(a.k, AK::Null) { b } else { a };
+                    let eq = matches!(bop, BOp::Eq | BOp::Ne | BOp::Ceq | BOp::Cne);
+                    if !eq || matches!(other.k, AK::Num(_) | AK::Real(_) | AK::Str(_) | AK::Unop(..) | AK::Binop(..) | AK::Concat(_) | AK::Repl(..)) {
+                        return err(l, format!("null cannot be an operand of the {} operator here", op));
+                    }
+                }
                 if matches!(bop, BOp::Eq | BOp::Ne | BOp::Ceq | BOp::Cne) {
                     // `x == tagged m v`: the tagged expression has the type of x
                     if let (AK::Tagged(..), _) | (_, AK::Tagged(..)) = (&a.k, &b.k) {
@@ -1680,6 +1717,12 @@ impl Elab {
                             return Ok(Expr::new(EK::Sys("$__2state".into(), vec![x]), t.w, t.s));
                         }
                         if t.kind == VKind::Real {
+                            // IEEE 1800-2017 6.24.1: a real type is not a
+                            // bit-stream type (6.24.3): the operand of a cast
+                            // to it is integral or real
+                            if ta.ct.is_some() || ta.cls.is_some() || (ta.st && !matches!(ta.k, EK::Const(_))) {
+                                return err(l, "a cast to a real type needs an integral or real operand (not a string, array or class handle)");
+                            }
                             return Ok(to_real(ta));
                         }
                         if ta.real {
@@ -3586,7 +3629,7 @@ impl Elab {
     /// a parameter declared in a block or function: a named constant
     fn local_param(&mut self, sc: &ScopeRef, d: &ast::Decl) -> R<()> {
         let explicit = !(matches!(d.dt.kind, TypeKind::Implicit) && d.dt.packed.is_empty() && d.dt.signed.is_none());
-        let p = ast::Param { name: d.name.clone(), dt: explicit.then(|| d.dt.clone()), udims: d.udims.clone(), val: d.init.clone(), local: true, is_type: false, type_val: None, type_restrict: None, loc: d.loc };
+        let p = ast::Param { name: d.name.clone(), dt: explicit.then(|| d.dt.clone()), udims: d.udims.clone(), val: d.init.clone(), local: true, is_type: false, type_val: None, type_restrict: None, spec: false, loc: d.loc };
         let s = self.param_value(sc, &p, None)?;
         self.declare(sc, &d.name, s, d.loc)
     }
@@ -3860,6 +3903,11 @@ impl Elab {
         if t.cont.is_some() {
             return self.cont_rhs(sc, t, rhs);
         }
+        // IEEE 1800-2017 8.4, 6.14: null is assigned only to a class handle,
+        // chandle, event or virtual interface
+        if matches!(rhs.k, AK::Null) && t.vif.is_none() && t.kind != VKind::Event && t.tn != Some("chandle") {
+            return err(rhs.loc, "null cannot be assigned to a value of this type (only to a class handle, chandle, event or virtual interface)");
+        }
         if let AK::Stream(..) = &rhs.k {
             let r = self.expr(sc, rhs)?;
             if elab_cont::is_cpack(&r) {
@@ -3976,6 +4024,30 @@ impl Elab {
         }
     }
 
+    /// an output port drives its actual as an assignment does: an enum
+    /// actual needs a port of the same enum type (IEEE 1800-2017 6.19.3,
+    /// 23.3.3)
+    fn output_enum_check(&mut self, sc: &ScopeRef, csc: &ScopeRef, m: &Module, pname: &str, e: &ast::Expr, i: &ast::Inst) -> R<()> {
+        let Ok((_, t)) = self.select(sc, e) else { return Ok(()) };
+        let Some(info) = t.enm.clone() else { return Ok(()) };
+        let dt = m.ports.iter().find(|p| p.name == pname).and_then(|p| p.dt.clone()).or_else(|| {
+            m.items.iter().find_map(|it| match it {
+                Item::Port(p) if p.name == pname => p.dt.clone(),
+                _ => None,
+            })
+        });
+        let Some(dt) = dt else { return Ok(()) };
+        if matches!(dt.kind, TypeKind::Implicit) && dt.packed.is_empty() {
+            // a port without a type: a net of the actual's width
+            return Ok(());
+        }
+        let Ok(pt) = self.resolve_type(csc, &dt) else { return Ok(()) };
+        if pt.enm.as_ref().is_none_or(|x| x.items != info.items) {
+            return err(i.loc, format!("output port {} of {} drives the enum {} with a value of another type: a cast is needed", pname, i.iname, show_name(e)));
+        }
+        Ok(())
+    }
+
     /// a value assigned to an enum variable is of the same enum type
     /// (IEEE 1800-2017 6.19.3)
     fn enum_rhs_check(&mut self, sc: &ScopeRef, info: &Rc<EnumInfo>, rhs: &ast::Expr) -> R<()> {
@@ -4021,6 +4093,9 @@ impl Elab {
             for it in items {
                 match it {
                     PatItem::Keyed(ast::Expr { k: AK::Type(dt), .. }, e) => typed.push((self.resolve_type(sc, dt)?, e)),
+                    // IEEE 1800-2017 10.9.2: the keys of a structure pattern
+                    // are member names, types and default
+                    PatItem::Keyed(k, _) => return err(k.loc, "a structure assignment pattern key must be a member name, a type or default"),
                     PatItem::Named(n, e) if !si.fields.iter().any(|f| f.0 == *n) => match lookup(sc, n) {
                         Some(Sym::Type(tt)) => typed.push((tt, e)),
                         _ => return err(l, format!("no field {}", n)),
@@ -4087,6 +4162,9 @@ impl Elab {
                 let mut keyed = Vec::new();
                 for i in items {
                     if let PatItem::Keyed(k, e) = i {
+                        if let Some(n) = Self::var_in(sc, k) {
+                            return err(k.loc, format!("an assignment pattern index must be a constant expression ({} is a variable)", n));
+                        }
                         keyed.push((self.const_int(sc, k)?, e));
                     }
                 }
@@ -4231,10 +4309,17 @@ impl Elab {
             match it {
                 PatItem::Keyed(k, x) => match &k.k {
                     AK::Type(dt) => typed.push((self.resolve_type(sc, dt)?, x.clone())),
-                    _ => keyed.push((self.const_int(sc, k)?, x.clone())),
+                    _ => {
+                        // IEEE 1800-2017 10.9.1: an index key is a constant expression
+                        if let Some(n) = Self::var_in(sc, k) {
+                            return err(k.loc, format!("an assignment pattern index must be a constant expression ({} is a variable)", n));
+                        }
+                        keyed.push((self.const_int(sc, k)?, x.clone()))
+                    }
                 },
                 PatItem::Named(nm, x) => match lookup(sc, nm) {
                     Some(Sym::Type(t)) => typed.push((t, x.clone())),
+                    Some(Sym::Var(_)) => return err(e.loc, format!("an assignment pattern index must be a constant expression ({} is a variable)", nm)),
                     _ => keyed.push((self.const_int(sc, &ast::mk(AK::Id(nm.clone()), e.loc))?, x.clone())),
                 },
                 PatItem::Default(x) => default = Some(x.clone()),
@@ -5193,6 +5278,21 @@ impl Elab {
                     if let Some(Sym::Var(_) | Sym::Const(..) | Sym::Type(_) | Sym::Prop(..) | Sym::Class(_) | Sym::ClassGen(_) | Sym::Cons(_)) = lookup(sc, n) {
                         if !n.contains('.') {
                             return err(l, format!("disable {}: not a task or a named block", n));
+                        }
+                    }
+                    // `scope.name` naming an item of an enclosing scope that
+                    // is not a block or task (IEEE 1800-2017 9.6.2)
+                    if let Some((pre, last)) = n.rsplit_once('.') {
+                        let mut s = Some(sc.clone());
+                        while let Some(x) = s {
+                            let xb = x.borrow();
+                            let lp = xb.path.rsplit('.').next().unwrap_or("");
+                            if !xb.path.is_empty() && (pre == xb.path || pre == lp) {
+                                if let Some(Sym::Var(_) | Sym::Const(..) | Sym::Type(_) | Sym::Class(_) | Sym::ClassGen(_)) = xb.tbl.get(last) {
+                                    return err(l, format!("disable {}: not a task or a named block", n));
+                                }
+                            }
+                            s = xb.parent.clone();
                         }
                     }
                     match lookup(sc, n) {
@@ -6613,6 +6713,9 @@ impl Elab {
                 let _ = name;
                 self.cont_assign(&csc, LV::Var(pv), r, i.loc);
             } else {
+                if d == "output" {
+                    self.output_enum_check(sc, &csc, &m, &pname, &e, i)?;
+                }
                 if self.whole_var(sc, &e) == Some(pv) {
                     continue; // aliased (inout, output net)
                 }
@@ -8094,6 +8197,11 @@ fn select_ok(t: &Ty, l: Loc) -> R<()> {
 fn index_geom(t: &Rc<Ty>, l: Loc) -> R<(i64, i64, u32, Rc<Ty>)> {
     select_ok(t, l)?;
     let (dims, elem): (Vec<(i64, i64)>, Option<Rc<Ty>>) = if t.dims.is_empty() {
+        // a single bit (a scalar or a bit-select) has no dimension to select
+        // (IEEE 1800-2017 7.4.6, 11.5.1)
+        if t.w == 1 && t.kind == VKind::Logic && t.strukt.is_none() && t.elem.is_none() && t.enm.is_none() && t.cls.is_none() && t.cont.is_none() && t.vif.is_none() {
+            return err(l, "too many indices: a single bit has no dimension left to select");
+        }
         if t.w >= 1 && t.strukt.is_none() || t.strukt.is_some() {
             (vec![((t.w as i64) - 1, 0)], None)
         } else {

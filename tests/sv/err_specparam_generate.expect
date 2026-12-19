@@ -1,0 +1,1 @@
+tests/sv/err_specparam_generate.sv:4: specparam d declared in a generate block

@@ -95,12 +95,102 @@ impl Elab {
         Ok(TcEv { edges, e: x, cond: c, port: term_name(e) })
     }
 
+    /// argument rules of a timing check (IEEE 1800-2017 31.2 - 31.4, A.7.5),
+    /// checked whether or not specify blocks are simulated
+    fn tc_rules(&mut self, sc: &ScopeRef, m: &Module, tc: &ast::TimingCheck) -> R<()> {
+        let Some(kind) = TcKind::from_name(&tc.name) else { return Ok(()) };
+        let l = tc.loc;
+        let one = matches!(kind, TcKind::Width | TcKind::Period);
+        let (r_at, d_at) = match kind {
+            TcKind::Setup => (1, Some(0)),
+            _ if one => (0, None),
+            _ => (0, Some(1)),
+        };
+        // the terminals are ports or signals of the module, possibly
+        // selected: interface_identifier.port_identifier is the only dotted
+        // form (A.7.3 specify_input_terminal_descriptor)
+        for (at, what) in [(Some(r_at), "reference"), (d_at, "data")] {
+            let Some(at) = at else { continue };
+            let e = match tc.args.get(at) {
+                Some(Some(ast::TcArg::Event(t))) => &t.e,
+                Some(Some(ast::TcArg::Expr(e))) => e,
+                _ => continue,
+            };
+            let mut b = e;
+            while let AK::Index(x, _) | AK::Range(x, _, _) | AK::IdxRange(x, _, _, _) = &b.k {
+                b = x;
+            }
+            let ok = match &b.k {
+                AK::Id(_) => true,
+                AK::Member(h, _) => matches!(&h.k, AK::Id(n) if m.ports.iter().any(|p| p.name == *n && p.iface.is_some())),
+                _ => false,
+            };
+            if !ok {
+                return err(l, format!("the {} event of {} must be a port or signal of module {}, not a hierarchical name or an expression", what, tc.name, m.name));
+            }
+        }
+        // $width and $period: a controlled reference event (an edge)
+        if one {
+            let edged = matches!(tc.args.first(), Some(Some(ast::TcArg::Event(t))) if t.edges != crate::ast::TC_ANY);
+            if !edged {
+                return err(l, format!("the reference event of {} must be an edge (posedge, negedge or edge [...])", tc.name));
+            }
+        }
+        let nlim = match kind {
+            TcKind::SetupHold | TcKind::RecRem | TcKind::NoChange | TcKind::FullSkew => 2,
+            _ => 1,
+        };
+        let first_lim = if one { 1 } else { 2 };
+        // limits are constant; those of $setuphold / $recrem (31.3.3,
+        // 31.3.6) and the $nochange offsets (31.5) may be negative
+        let signed = matches!(kind, TcKind::SetupHold | TcKind::RecRem | TcKind::NoChange);
+        let mut lims: Vec<(usize, &str)> = (0..nlim).map(|i| (first_lim + i, "limit")).collect();
+        let mut next = first_lim + nlim;
+        if kind == TcKind::Width {
+            lims.push((next, "threshold"));
+            next += 1;
+        }
+        for (i, what) in lims {
+            let Some(Some(ast::TcArg::Expr(e))) = tc.args.get(i) else { continue };
+            let mut var = false;
+            crate::check::visit_expr(e, &mut |x| var |= matches!(&x.k, AK::Id(n) if matches!(lookup(sc, n), Some(Sym::Var(_)))));
+            if var {
+                return err(l, format!("the {} of {} must be a constant expression", what, tc.name));
+            }
+            let x = self.expr(sc, e)?;
+            let v = match self.ceval(&x, e.loc) {
+                Ok(v) => v,
+                Err(_) => return err(l, format!("the {} of {} must be a constant expression", what, tc.name)),
+            };
+            let neg = if x.real { f64::from_bits(v.lo()) < 0.0 } else { x.s && eval::to_i64(&v, x.w, x.s).is_some_and(|n| n < 0) };
+            if neg && !signed {
+                return err(l, format!("the {} of {} must not be negative", what, tc.name));
+            }
+        }
+        // 31.6: notifier ::= variable_identifier
+        if let Some(Some(ast::TcArg::Expr(e))) = tc.args.get(next) {
+            if let AK::Id(n) = &e.k {
+                if let Some(Sym::Var(v)) = lookup(sc, n) {
+                    if self.d.vars[v as usize].is_net {
+                        return err(l, format!("the notifier {} of {} must be a variable, not a net", n, tc.name));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// elaborate the specify blocks of a module instance; `p0` is the first
     /// process created for the instance
     pub(super) fn specify_items(&mut self, sc: &ScopeRef, m: &Module, p0: usize) -> R<()> {
         let blocks: Vec<Rc<ast::Specify>> = m.items.iter().filter_map(|i| if let Item::Specify(s) = i { Some(s.clone()) } else { None }).collect();
         if blocks.is_empty() {
             return Ok(());
+        }
+        for sp in &blocks {
+            for tc in &sp.checks {
+                self.tc_rules(sc, m, tc)?;
+            }
         }
         let inst = sc.borrow().path.clone();
         self.delayed_nets(sc, &blocks, &inst)?;

@@ -1,0 +1,1 @@
+tests/sv/err_iface_method_conflict.sv:12: C::get implements interface method IB::get but its return type differs

@@ -1,0 +1,1 @@
+tests/sv/err_tc_period_noedge.sv:6: the reference event of $period must be an edge (posedge, negedge or edge [...])

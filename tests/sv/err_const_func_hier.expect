@@ -1,0 +1,1 @@
+tests/sv/err_const_func_hier.sv:12: f2 is not a constant function (it calls m1.f1 through a hierarchical name): it cannot be called in the value of parameter p

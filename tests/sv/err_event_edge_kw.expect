@@ -1,0 +1,1 @@
+tests/sv/err_event_edge_kw.sv:5: posedge / negedge of the named event e

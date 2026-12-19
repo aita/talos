@@ -1,0 +1,1 @@
+tests/sv/err_class_const_inst.sv:10: k is a constant property of class C and cannot be assigned here

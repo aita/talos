@@ -1,0 +1,1 @@
+tests/sv/err_tc_notifier_net.sv:5: the notifier n of $setup must be a variable, not a net

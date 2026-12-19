@@ -1,0 +1,1 @@
+tests/sv/err_class_scope_unspecialized.sv:7: C::B: parameterized class C must be specialized (`C #(...)::`) outside its own declaration

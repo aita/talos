@@ -1,0 +1,1 @@
+tests/sv/err_struct_pattern_index.sv:5: a structure assignment pattern key must be a member name, a type or default

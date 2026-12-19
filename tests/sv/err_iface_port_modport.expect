@@ -1,0 +1,1 @@
+tests/sv/err_iface_port_modport.sv:7: interface port bus: interface bus_if has no modport consumer

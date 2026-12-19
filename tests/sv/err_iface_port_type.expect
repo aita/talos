@@ -1,0 +1,1 @@
+tests/sv/err_iface_port_type.sv:13: interface port bus of u expects interface bus_if, but bus is a other_if

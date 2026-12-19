@@ -75,6 +75,8 @@ pub struct Opts {
     pub fst: bool,
     pub coverage_db: Option<String>,
     pub specify: bool,
+    /// nets, variables and parameters may be used before their declaration
+    pub relaxed_order: bool,
     /// the value of min:typ:max expressions used: 0 min, 1 typ, 2 max
     pub mtm: u8,
     /// DPI-C libraries: a path, or a name searched in the --sv-root directories
@@ -115,6 +117,7 @@ impl Opts {
             fst: false,
             coverage_db: None,
             specify: false,
+            relaxed_order: false,
             mtm: 1,
             sv_libs: vec![],
             sv_roots: vec![],
@@ -162,6 +165,7 @@ enum Act {
     JitReport,
     Fst,
     Specify,
+    RelaxedOrder,
     DelaySelect,
     Coverage,
     CoverageDb,
@@ -256,6 +260,8 @@ static SPECS: &[Spec] = &[
       "library file: only its modules that are instantiated are used"),
     s(&["--lib-ext", "-Y"], true, Act::LibExt, Grp::Input, DESIGN, "--lib-ext EXT",
       "file extension of --lib-dir modules (repeatable; default .v and .sv)"),
+    s(&["--relaxed-declaration-order", "-gno-strict-declaration", "-gno-strict-net-var-declaration", "-gno-strict-parameter-declaration"], false, Act::RelaxedOrder, Grp::Input, DESIGN, "--relaxed-declaration-order",
+      "allow a net, variable or parameter to be used before its declaration\n(an error by default; iverilog -gno-strict-declaration)"),
     s(&["--top", "-s"], true, Act::Top, Grp::Input, DESIGN, "-s, --top NAME",
       "top-level module (repeatable; default: every module that is not\ninstantiated)"),
     s(&["--param", "-P"], true, Act::Param, Grp::Input, DESIGN, "-P, --param [TOP.]NAME=VALUE",
@@ -356,6 +362,7 @@ static COMPAT: &[(&str, &str, u8)] = &[
     ("-l FILE", "--lib-file FILE", DESIGN),
     ("-sNAME", "--top NAME", DESIGN),
     ("-gspecify", "--specify", DESIGN),
+    ("-gno-strict-declaration", "--relaxed-declaration-order (iverilog; also -gno-strict-net-var-declaration and -gno-strict-parameter-declaration)", DESIGN),
     ("-E", "talos preprocess (iverilog)", RUN | CHECK),
     ("-o FILE", "ignored (iverilog output file); with -E: --output", RUN | CHECK),
     ("other -g*, -W*, -V, -i, -u, -Mall=*", "ignored (iverilog)", RUN | CHECK),
@@ -538,6 +545,7 @@ fn apply(o: &mut Opts, act: Act, opt: &str, v: String) -> Result<(), CliErr> {
         Act::JitReport => o.jit_report = true,
         Act::Fst => o.fst = true,
         Act::Specify => o.specify = true,
+        Act::RelaxedOrder => o.relaxed_order = true,
         Act::DelaySelect => {
             o.mtm = match v.as_str() {
                 "min" => 0,

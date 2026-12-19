@@ -1,0 +1,1 @@
+tests/sv/err_call_hidden.sv:7: value is not a task or function: it names a net, variable or parameter of this scope

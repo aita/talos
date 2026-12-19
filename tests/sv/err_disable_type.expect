@@ -1,0 +1,1 @@
+tests/sv/err_disable_type.sv:4: disable top.value: not a task or a named block

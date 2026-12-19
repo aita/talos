@@ -1,0 +1,1 @@
+tests/sv/err_null_dimension.sv:3: syntax error: `null` cannot be an array dimension

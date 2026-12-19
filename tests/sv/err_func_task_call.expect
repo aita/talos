@@ -1,0 +1,1 @@
+tests/sv/err_func_task_call.sv:8: function f cannot contain a task call (it executes in zero time)

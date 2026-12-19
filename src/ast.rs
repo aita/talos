@@ -442,6 +442,8 @@ pub struct Param {
     /// a type parameter restricted to a kind of type (IEEE 1800-2023
     /// 6.20.3): "enum", "struct", "union", "class" or "interface class"
     pub type_restrict: Option<&'static str>,
+    /// a specify parameter (`specparam`, IEEE 1800-2017 6.20.5)
+    pub spec: bool,
     pub loc: Loc,
 }
 
@@ -510,6 +512,8 @@ pub struct Inst {
     pub iname: String,
     pub range: Option<(Expr, Expr)>,
     pub conns: Vec<Conn>,
+    /// the ports connected by `.name` (IEEE 1800-2017 23.3.2.3)
+    pub implicit: Vec<String>,
     pub loc: Loc,
 }
 
@@ -521,6 +525,15 @@ pub struct GenFor {
     pub step: Expr,
     pub name: Option<String>,
     pub items: Vec<Item>,
+    pub loc: Loc,
+}
+
+/// a modport: its name and the members it lists with their direction
+/// (input, output, inout, ref, import, export or clocking)
+#[derive(Debug, Clone)]
+pub struct ModportDecl {
+    pub name: String,
+    pub ports: Vec<(String, &'static str)>,
     pub loc: Loc,
 }
 
@@ -556,7 +569,7 @@ pub enum Item {
     Genvar(Vec<String>),
     /// import pkg::name / pkg::*
     Import(String, Option<String>),
-    Modport(String),
+    Modport(Vec<ModportDecl>),
     /// unsupported construct: ignored with a note
     Ignored(&'static str, Loc),
     /// concurrent assertion (assert/assume/cover property)

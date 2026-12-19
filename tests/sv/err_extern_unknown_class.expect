@@ -1,0 +1,1 @@
+tests/sv/err_extern_unknown_class.sv:3: the out-of-block declaration Missing::f names Missing, which is not a class

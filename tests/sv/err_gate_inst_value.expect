@@ -1,0 +1,1 @@
+tests/sv/err_gate_inst_value.sv:8: i_g names a gate, switch or UDP instance of this scope, which has no value

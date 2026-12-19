@@ -1,0 +1,1 @@
+tests/sv/err_output_net_proc.sv:4: procedural assignment to the net top.b

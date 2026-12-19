@@ -1,0 +1,1 @@
+tests/sv/err_vif_union.sv:5: member v of a union cannot be a virtual interface

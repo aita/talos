@@ -120,6 +120,8 @@ pub fn parse_number(loc: Loc, text: &str) -> R<Num> {
 pub struct Parser {
     toks: Vec<Token>,
     i: usize,
+    /// ports connected by `.name` in the last port connection list
+    implicit_conns: Vec<String>,
     typedefs: HashSet<String>,
     /// forward type declarations (`typedef [class] name;`): each needs a definition
     fwd_types: Vec<(String, Loc)>,
@@ -207,6 +209,7 @@ impl Parser {
             class_tparams: Default::default(),
             ts_marks: Vec::new(),
             fwd_types: Vec::new(),
+            implicit_conns: Vec::new(),
             defined_types: HashSet::new(),
             uniq: 0,
             mtm: 1,
@@ -1398,7 +1401,13 @@ impl Parser {
                 }
                 self.i = save;
             }
-            match self.range_()? {
+            let d = self.range_()?;
+            // IEEE 1800-2017 7.4.2: a dimension is a constant integral
+            // expression (`null` is not one, nor a queue `$`)
+            if matches!(d.0.k, ExprKind::Null) || matches!(d.1.as_ref().map(|b| &b.k), Some(ExprKind::Null)) {
+                return self.err("`null` cannot be an array dimension");
+            }
+            match d {
                 (a, Some(b)) => ds.push(UDim::Range(a, b)),
                 (a, None) => ds.push(UDim::Size(a)),
             }
@@ -1815,7 +1824,15 @@ impl Parser {
                 }
                 Tok::Kw("edge") => {
                     self.adv();
-                    Edge::Any
+                    // IEEE 1800-2017 9.4.2: `edge` is posedge or negedge
+                    let e = self.expr()?;
+                    let iff = if self.accept("iff") { Some(self.expr()?) } else { None };
+                    evs.push((Edge::Pos, e.clone(), iff.clone()));
+                    evs.push((Edge::Neg, e, iff));
+                    if !(self.accept("or") || self.accept(",")) {
+                        break;
+                    }
+                    continue;
                 }
                 _ => Edge::Any,
             };
@@ -2497,10 +2514,10 @@ impl Parser {
         if is_type {
             self.type_params.insert(name.clone());
             let tv = if self.accept("=") { Some(self.data_type()?) } else { None };
-            return Ok(Param { name, dt: None, udims, val: None, local, is_type: true, type_val: tv, type_restrict: self.type_restrict, loc: l });
+            return Ok(Param { name, dt: None, udims, val: None, local, is_type: true, type_val: tv, type_restrict: self.type_restrict, spec: false, loc: l });
         }
         let val = if self.accept("=") { Some(self.mintypmax()?) } else { None };
-        Ok(Param { name, dt, udims, val, local, is_type: false, type_val: None, type_restrict: None, loc: l })
+        Ok(Param { name, dt, udims, val, local, is_type: false, type_val: None, type_restrict: None, spec: false, loc: l })
     }
 
     fn module_item(&mut self) -> R<Vec<Item>> {
@@ -2509,13 +2526,17 @@ impl Parser {
         match t {
             Tok::Kw(d @ ("input" | "output" | "inout")) => {
                 self.adv();
-                let mut kind = if d == "output" { DKind::Var } else { DKind::Net };
+                // IEEE 1800-2017 23.2.2.3: a port without a data type
+                // (implicit) is a net; an output with a data type is a variable
+                let mut kind = DKind::Net;
                 if self.kw_in(NET_KWS) {
                     self.adv();
                     kind = DKind::Net;
                 }
-                let _ = self.accept("var");
-                if self.kw_in(VAR_TYPE_KWS) {
+                if self.accept("var") {
+                    kind = DKind::Var;
+                }
+                if self.kw_in(VAR_TYPE_KWS) || d == "output" && (self.at("struct") || self.at("enum") || self.at("string") || self.is_id(0) && self.is_type_name(self.id_at(0).unwrap())) {
                     kind = DKind::Var;
                 }
                 let dt = self.opt_dtype(true)?;
@@ -2635,12 +2656,18 @@ impl Parser {
             Tok::Kw("case") => Ok(vec![self.gen_case()?]),
             Tok::Kw("begin") => Ok(vec![Item::GenBlock(self.gen_block()?)]),
             Tok::Kw("modport") => {
-                // modport name (input a, output b, ...): direction checks are not enforced
+                // modport name (input a, output b, .e(expr), import f, clocking cb, ...)
                 self.adv();
+                let mut mps = Vec::new();
                 loop {
+                    let ml = self.loc();
                     let n = self.ident()?;
                     self.expect("(")?;
+                    let mut ports: Vec<(String, &'static str)> = Vec::new();
+                    let mut dir: &'static str = "";
                     let mut depth = 1;
+                    // at the start of a port item (after `(` or `,` at depth 1)
+                    let mut start = true;
                     while depth > 0 {
                         if self.at("(") {
                             depth += 1;
@@ -2648,16 +2675,41 @@ impl Parser {
                             depth -= 1;
                         } else if matches!(self.tok(), Tok::Eof) {
                             return self.err("unterminated modport");
+                        } else if depth == 1 {
+                            match self.tok().clone() {
+                                Tok::Kw(k @ ("input" | "output" | "inout" | "ref" | "import" | "export" | "clocking")) => {
+                                    dir = k;
+                                    start = true;
+                                    self.adv();
+                                    continue;
+                                }
+                                Tok::Op(",") => {
+                                    start = true;
+                                    self.adv();
+                                    continue;
+                                }
+                                Tok::Op(".") if start => {
+                                    if let Tok::Id(x) = self.peek(1).clone() {
+                                        ports.push((x, dir));
+                                    }
+                                    start = false;
+                                }
+                                Tok::Id(x) if start => {
+                                    ports.push((x, dir));
+                                    start = false;
+                                }
+                                _ => start = false,
+                            }
                         }
                         self.adv();
                     }
-                    let _ = n;
+                    mps.push(ModportDecl { name: n, ports, loc: ml });
                     if !self.accept(",") {
                         break;
                     }
                 }
                 self.expect(";")?;
-                Ok(vec![Item::Modport(String::new())])
+                Ok(vec![Item::Modport(mps)])
             }
             Tok::Kw("assert" | "assume" | "cover") | Tok::Id(_) if self.sva_is_assertion() => Ok(self.sva_assertion()?.into_iter().collect()),
             // a deferred immediate assertion as a module item: behaves as if in an
@@ -2905,7 +2957,9 @@ impl Parser {
                 None
             };
             self.expect("(")?;
+            self.implicit_conns.clear();
             let conns = if self.at(")") { vec![] } else { self.conn_list(false)? };
+            let implicit = std::mem::take(&mut self.implicit_conns);
             self.expect(")")?;
             let iparams = params
                 .iter()
@@ -2915,7 +2969,7 @@ impl Parser {
                     _ => Err(ParseError { loc: l, msg: "bad parameter override".into() }),
                 })
                 .collect::<R<Vec<_>>>()?;
-            out.push(Inst { mname: mname.clone(), params: iparams, iname, range, conns, loc: il });
+            out.push(Inst { mname: mname.clone(), params: iparams, iname, range, conns, implicit, loc: il });
             if !self.accept(",") {
                 break;
             }
@@ -2948,6 +3002,9 @@ impl Parser {
                     self.expect(")")?;
                     out.push(Conn::Named(n, e));
                 } else {
+                    if !params {
+                        self.implicit_conns.push(n.clone());
+                    }
                     out.push(Conn::Named(n.clone(), Some(mk(ExprKind::Id(n), l))));
                 }
             } else if params && (self.at_virtual_if() || self.at_type_start() && !self.is_value_id()) {
@@ -3212,12 +3269,16 @@ impl Parser {
                     self.adv();
                     cur_dir = Some(d);
                     cur_iface = None;
-                    cur_kind = if d == "output" { DKind::Var } else { DKind::Net };
+                    // IEEE 1800-2017 23.2.2.3: a port without a data type
+                    // (implicit) is a net
+                    cur_kind = DKind::Net;
                     if self.kw_in(NET_KWS) {
                         self.adv();
                         cur_kind = DKind::Net;
                     }
-                    let _ = self.accept("var");
+                    if self.accept("var") {
+                        cur_kind = DKind::Var;
+                    }
                     if self.kw_in(VAR_TYPE_KWS) || self.at("struct") || self.at("enum") || self.at("string") {
                         cur_kind = DKind::Var;
                     }

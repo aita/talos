@@ -1,0 +1,1 @@
+tests/sv/err_null_assign.sv:5: null cannot be assigned to a value of this type (only to a class handle, chandle, event or virtual interface)

@@ -1,0 +1,1 @@
+tests/sv/err_vif_iface_item.sv:6: virtual interface v cannot be declared as an item of interface wrap_if

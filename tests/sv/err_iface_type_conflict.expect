@@ -1,0 +1,1 @@
+tests/sv/err_iface_type_conflict.sv:10: interface class IC inherits T from both IB and IA; it must declare T itself

@@ -1,0 +1,1 @@
+tests/sv/err_implicit_conn.sv:7: implicit port connection .o: there is no net or variable o in this scope (.name does not declare an implicit net)

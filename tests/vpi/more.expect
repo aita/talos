@@ -1,6 +1,6 @@
 port a index 0 input size 1 scalar low=top.u.a high=top.a
 port b index 1 input size 4 vector low=top.u.b high=top.b
-port y index 2 output size 1 scalar low=top.u.y high=-
+port y index 2 output size 1 scalar low=top.u.y high=top.y
 port w index 3 inout size 1 scalar low=top.u.w high=top.w
 event top.ev type vpiNamedEvent
 event top.ev2 type vpiNamedEvent

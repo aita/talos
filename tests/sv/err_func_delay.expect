@@ -1,0 +1,1 @@
+tests/sv/err_func_delay.sv:4: function f cannot contain a timing control (it executes in zero time)

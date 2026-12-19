@@ -1,0 +1,1 @@
+tests/sv/err_tc_limit_var.sv:7: the limit of $period must be a constant expression

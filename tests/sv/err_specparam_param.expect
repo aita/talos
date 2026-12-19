@@ -1,0 +1,1 @@
+tests/sv/err_specparam_param.sv:4: specparam delay cannot be used in the value of parameter p

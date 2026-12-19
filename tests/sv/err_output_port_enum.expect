@@ -1,0 +1,1 @@
+tests/sv/err_output_port_enum.sv:9: output port o of u drives the enum v with a value of another type: a cast is needed

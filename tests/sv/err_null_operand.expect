@@ -1,0 +1,1 @@
+tests/sv/err_null_operand.sv:5: null cannot be an operand of the | operator here

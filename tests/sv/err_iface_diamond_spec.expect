@@ -1,0 +1,1 @@
+tests/sv/err_iface_diamond_spec.sv:11: class IC inherits interface class IBase with two different specializations

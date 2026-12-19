@@ -1,0 +1,1 @@
+tests/sv/err_pattern_key_var.sv:6: an assignment pattern index must be a constant expression (i is a variable)

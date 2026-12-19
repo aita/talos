@@ -379,6 +379,13 @@ expect "preprocessor: string at end of file" 1 '^ppeof.sv:1: unterminated string
 printf 'module m; initial $display("a\\\nb"); endmodule\n' > ppnl.sv
 expect "escaped newline in a string" 0 '^ab$' $TALOS run ppnl.sv
 
+# use before declaration: an error unless the order is relaxed
+printf 'module m;\n  initial begin v = 1; $display("v=%%0d", v); end\n  integer v;\nendmodule\n' > order.sv
+expect "use before declaration" 1 'v is used before its declaration' $TALOS run order.sv
+expect "--relaxed-declaration-order" 0 '^v=1$' $TALOS run --relaxed-declaration-order order.sv
+expect "-gno-strict-declaration" 0 '^v=1$' $TALOS run -gno-strict-declaration order.sv
+expect "-gno-strict-net-var-declaration" 0 '^ok:' $TALOS check -gno-strict-net-var-declaration order.sv
+
 echo "CLI: $pass passed, $fail failed"
 for n in "${failed[@]}"; do echo "--- $n"; done
 [ $fail = 0 ]

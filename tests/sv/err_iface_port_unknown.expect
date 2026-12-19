@@ -1,0 +1,1 @@
+tests/sv/err_iface_port_unknown.sv:2: interface port bus: unknown interface type missing_if

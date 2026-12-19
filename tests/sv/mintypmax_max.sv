@@ -11,7 +11,8 @@ module top;
   M i_m();
   M #(.P((7:8:9))) j_m();
   defparam i_m.P = 1:2:3;
-  wire a, b, c, n;
+  wire a, b, c;
+  reg n;  // a notifier is a variable (IEEE 1800-2017 31.6)
   reg r = 0;
   integer x;
   assign #(1:2:3) a = r;

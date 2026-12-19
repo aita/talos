@@ -1,0 +1,1 @@
+tests/sv/err_inst_as_type.sv:7: i_m is not a type: it names an instance of this scope

@@ -1,0 +1,1 @@
+tests/sv/err_scalar_select.sv:4: too many indices: a single bit has no dimension left to select

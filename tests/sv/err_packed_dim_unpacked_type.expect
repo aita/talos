@@ -1,0 +1,1 @@
+tests/sv/err_packed_dim_unpacked_type.sv:4: packed dimensions on byte_array_t, which is not a packed type

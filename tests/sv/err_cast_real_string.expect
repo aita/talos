@@ -1,0 +1,1 @@
+tests/sv/err_cast_real_string.sv:5: a cast to a real type needs an integral or real operand (not a string, array or class handle)
