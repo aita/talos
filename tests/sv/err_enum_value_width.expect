@@ -1,0 +1,1 @@
+tests/sv/err_enum_value_width.sv:3: enum constant X: the 4-bit literal does not have the 3-bit width of the base type

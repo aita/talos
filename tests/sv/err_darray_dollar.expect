@@ -1,0 +1,1 @@
+tests/sv/err_darray_dollar.sv:6: `$` used as an index of an array that is not a queue

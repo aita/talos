@@ -1,0 +1,1 @@
+tests/sv/err_vif_type.sv:12: b (interface other_if) assigned to a virtual interface of type bus_if

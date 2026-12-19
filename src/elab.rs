@@ -448,6 +448,41 @@ pub struct Elab {
     /// the object of the method call whose arguments are being bound
     /// (default argument expressions may use its members)
     bind_this: Option<Expr>,
+    /// variables declared `const`: never assigned after their declaration
+    const_vars: std::collections::HashSet<VarId>,
+    /// the lvalue being elaborated is the target of a streaming
+    /// concatenation (its items need not be integral)
+    stream_lv: bool,
+    /// writes of variables (and uwire nets): continuous (true) or
+    /// procedural, the region written, where (IEEE 1800-2017 6.5)
+    drivers: HashMap<VarId, Vec<(bool, Region, Loc)>>,
+    /// a defparam that names a local parameter
+    local_defparam: Option<String>,
+    defparam_locs: HashMap<String, Loc>,
+    /// `uwire` nets
+    uwires: std::collections::HashSet<VarId>,
+}
+
+/// the part of a variable written by an assignment: the element (None:
+/// any element) and the bit range inside it (None: all bits)
+#[derive(Clone, Debug)]
+struct Region {
+    elem: Option<Vec<i64>>,
+    bits: Option<(i64, i64)>,
+}
+
+impl Region {
+    fn overlaps(&self, o: &Region) -> bool {
+        let e = match (&self.elem, &o.elem) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        let b = match (self.bits, o.bits) {
+            (Some((a0, a1)), Some((b0, b1))) => a0 <= b1 && b0 <= a1,
+            _ => true,
+        };
+        e && b
+    }
 }
 
 fn bop_of(op: &str) -> Option<BOp> {
@@ -646,6 +681,12 @@ impl Elab {
             switches: Vec::new(),
             dpi: Default::default(),
             bind_this: None,
+            const_vars: Default::default(),
+            stream_lv: false,
+            drivers: HashMap::new(),
+            local_defparam: None,
+            defparam_locs: HashMap::new(),
+            uwires: Default::default(),
         }
     }
 
@@ -659,6 +700,27 @@ impl Elab {
 
     fn ceval(&self, e: &Expr, loc: Loc) -> R<V> {
         self.eval_const(e).map_err(|m| ElabError { loc, msg: m })
+    }
+
+    /// a bit / element index: integral (IEEE 1800-2017 7.4.6, 11.5.1)
+    fn index_expr(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Expr> {
+        let e = self.expr(sc, x)?;
+        if e.real {
+            return err(x.loc, "a real value cannot be used as an index");
+        }
+        if e.st && !matches!(x.k, AK::Str(_)) {
+            return err(x.loc, "a string cannot be used as an index");
+        }
+        let t = self_det(e);
+        Ok(self.cidx(t))
+    }
+
+    /// `v` is not a constant (IEEE 1800-2017 6.20.6)
+    fn check_not_const(&self, v: VarId, l: Loc) -> R<()> {
+        if self.const_vars.contains(&v) {
+            return err(l, format!("{} is a constant and cannot be assigned", self.d.vars[v as usize].name));
+        }
+        Ok(())
     }
 
     fn cidx(&self, e: Expr) -> Expr {
@@ -749,15 +811,40 @@ impl Elab {
                     None => Rc::new(Ty::bits(32, true, true)),
                 };
                 let mut next = V::zero(bt.w);
-                let mut items = Vec::new();
+                let mut items: Vec<(String, V)> = Vec::new();
+                let mut after_xz = false;
                 for (n, init) in members {
                     let v = match init {
                         Some(e) => {
+                            // a sized literal has the width of the base type (IEEE 1800-2017 6.19)
+                            if let AK::Num(num) = &e.k {
+                                if let Some(sz) = num.size {
+                                    if sz != bt.w {
+                                        return err(e.loc, format!("enum constant {}: the {}-bit literal does not have the {}-bit width of the base type", n, sz, bt.w));
+                                    }
+                                }
+                            }
                             let ie = to_width(self.expr(sc, e)?, bt.w);
                             self.ceval(&ie, e.loc)?
                         }
-                        None => next.clone(),
+                        None => {
+                            if after_xz {
+                                return err(dt.loc, format!("enum constant {} has no value and follows a constant with x or z bits", n));
+                            }
+                            next.clone()
+                        }
                     };
+                    if v.has_xz() {
+                        if bt.two {
+                            return err(dt.loc, format!("enum constant {} has x or z bits but the base type is 2-state", n));
+                        }
+                        after_xz = true;
+                    } else {
+                        after_xz = false;
+                    }
+                    if let Some((o, _)) = items.iter().find(|(_, x)| *x == v) {
+                        return err(dt.loc, format!("enum constants {} and {} have the same value", o, n));
+                    }
                     next = val::add(bt.w, &v, &V::from_u64(bt.w, 1));
                     items.push((n.clone(), v));
                 }
@@ -1564,6 +1651,11 @@ impl Elab {
                     None => return err(l, format!("missing argument {} of {}", k + 1, func.name)),
                 }
             }
+            if def.args.get(k).is_some_and(|fa| fa.refk > 0) && !is_default {
+                if let Some((x, xs)) = &a {
+                    self.ref_actual(xs, x, *v, def.args[k].refk == 2)?;
+                }
+            }
             if *dir == "output" || *dir == "inout" {
                 if let Some((x, xs)) = &a {
                     let (lv, _) = self.lval(xs, x)?;
@@ -1572,6 +1664,36 @@ impl Elab {
             }
         }
         Ok((ins, outs))
+    }
+
+    /// the actual of an argument passed by reference is a variable (or an
+    /// element of an unpacked array) of an equivalent type (IEEE 1800-2017 13.5.2)
+    fn ref_actual(&mut self, sc: &ScopeRef, x: &ast::Expr, formal: VarId, is_const: bool) -> R<()> {
+        if matches!(&x.k, AK::Id(n) if n == "this") {
+            return err(x.loc, "`this` cannot be passed by reference");
+        }
+        let saved = if is_const { Some(std::mem::take(&mut self.const_vars)) } else { None };
+        let r = self.lval(sc, x);
+        if let Some(c) = saved {
+            self.const_vars = c;
+        }
+        let (lv, t) = r.map_err(|e| ElabError { loc: x.loc, msg: format!("{} cannot be passed by reference: {}", show_name(x), e.msg) })?;
+        let mut rs = Vec::new();
+        self.lv_regions(&lv, &mut rs);
+        for (v, _) in &rs {
+            if self.d.vars[*v as usize].is_net {
+                return err(x.loc, format!("the net {} cannot be passed by reference", self.d.vars[*v as usize].name));
+            }
+        }
+        if matches!(x.k, AK::Index(..) | AK::Range(..) | AK::IdxRange(..)) && matches!(lv, LV::Slice { .. }) {
+            return err(x.loc, format!("a bit or part select ({}) cannot be passed by reference", show_name(x)));
+        }
+        let ft = self.var_ty[formal as usize].clone();
+        let plain = |t: &Ty| t.cont.is_none() && t.cls.is_none() && t.vif.is_none() && t.un.is_empty();
+        if plain(&ft) && plain(&t) && !matches!(lv, LV::Concat(_)) && (ft.w != t.w || ft.two != t.two || ft.s != t.s || ft.kind != t.kind) {
+            return err(x.loc, format!("{} is not of the type of the reference argument {}", show_name(x), self.d.vars[formal as usize].name));
+        }
+        Ok(())
     }
 
     fn func_sym(&mut self, sc: &ScopeRef, f: &ast::Expr) -> R<Rc<RefCell<FEntry>>> {
@@ -1657,6 +1779,26 @@ impl Elab {
             });
         }
         if t.kind == VKind::Str {
+            // number of arguments of the string methods (IEEE 1800-2017 6.16)
+            let nargs = match m {
+                "len" | "atoreal" | "toupper" | "tolower" | "atoi" | "atohex" | "atobin" | "atooct" => Some(0),
+                "getc" | "compare" | "icompare" => Some(1),
+                "substr" => Some(2),
+                _ => None,
+            };
+            if let Some(n) = nargs {
+                if args.len() != n {
+                    return err(l, format!("string method {} takes {} argument{}, not {}", m, n, if n == 1 { "" } else { "s" }, args.len()));
+                }
+                if matches!(m, "getc" | "substr") {
+                    for a in args {
+                        let e = self.expr(sc, a)?;
+                        if e.st || e.real || e.ct.is_some() || e.cls.is_some() {
+                            return err(a.loc, format!("the arguments of string method {} are integral", m));
+                        }
+                    }
+                }
+            }
             return Ok(match m {
                 "len" => Expr::new(EK::Sys("$strlen".into(), vec![x]), 32, true),
                 "atoreal" => {
@@ -2336,11 +2478,11 @@ impl Elab {
                 }
                 if bt.kind == VKind::Str && bt.dims.is_empty() {
                     // `s[i]`: the i-th character of a string, counted from the left
-                    let ie = self_det(self.expr(sc, i)?);
+                    let ie = self.index_expr(sc, i)?;
                     let ex = Expr::new(EK::Sys("$__str_getc".into(), vec![be, ie]), 8, false);
                     return Ok((ex, Rc::new(Ty::bits(8, false, true))));
                 }
-                let ie = { let t = self_det(self.expr(sc, i)?); self.cidx(t) };
+                let ie = self.index_expr(sc, i)?;
                 let (mul, c, ew, rt) = index_geom(&bt, l)?;
                 Ok((mk_slice(be, ie, mul, c, ew, rt.s), rt))
             }
@@ -2359,7 +2501,7 @@ impl Elab {
             AK::IdxRange(b, st, wd, plus) => {
                 let (be, bt) = self.select(sc, b)?;
                 let w = self.const_int(sc, wd)?;
-                let ie = { let t = self_det(self.expr(sc, st)?); self.cidx(t) };
+                let ie = self.index_expr(sc, st)?;
                 let (mul, c, rt) = idxrange_geom(&bt, w, *plus, l)?;
                 let rw = rt.w;
                 Ok((mk_slice(be, ie, mul, c, rw, false), rt))
@@ -2467,7 +2609,7 @@ impl Elab {
         }
         let mut ie = Vec::new();
         for x in &idx {
-            ie.push({ let t = self_det(self.expr(sc, x)?); self.cidx(t) });
+            ie.push(self.index_expr(sc, x)?);
         }
         let (mut e, t) = self.var_expr(v);
         e.k = EK::Elem(v, ie);
@@ -2527,6 +2669,10 @@ impl Elab {
         for a in &def.args {
             let (t, ud) = self.decl_type(&fscope, &a.dt, &a.udims, def.loc)?;
             let v = self.make_var(&fsc, &a.name, &t, ud, false, def.loc);
+            if a.refk == 2 {
+                // a `const ref` argument is read only (IEEE 1800-2017 13.5.2)
+                self.const_vars.insert(v);
+            }
             self.declare(&fsc, &a.name, Sym::Var(v), def.loc)?;
             args.push((a.dir, v));
         }
@@ -2629,6 +2775,9 @@ impl Elab {
         if d.automatic {
             self.d.vars[v as usize].automatic = true;
         }
+        if d.is_const {
+            self.const_vars.insert(v);
+        }
         if d.is_static {
             // a static variable of an automatic function / block: one copy, kept between calls
             self.d.vars[v as usize].automatic = false;
@@ -2675,7 +2824,10 @@ impl Elab {
                     _ => unreachable!(),
                 };
                 match sym {
-                    Some(Sym::Var(v)) => Ok((LV::Var(v), self.var_ty[v as usize].clone())),
+                    Some(Sym::Var(v)) => {
+                        self.check_not_const(v, l)?;
+                        Ok((LV::Var(v), self.var_ty[v as usize].clone()))
+                    }
                     Some(Sym::Prop(idx, t)) => {
                         let n = show_name(e);
                         let this = self.this_for(sc, &n, l)?;
@@ -2722,12 +2874,15 @@ impl Elab {
                     }
                     unreachable!()
                 }
-                let ie = { let t = self_det(self.expr(sc, i)?); self.cidx(t) };
+                let ie = self.index_expr(sc, i)?;
                 let (mul, c, ew, rt) = index_geom(&bt, l)?;
                 Ok((lslice(bl, ie, mul, c, ew, bt.w), rt))
             }
             AK::Range(b, m, ls) => {
                 let (bl, bt) = self.lval(sc, b)?;
+                if bt.cont.is_some() || bt.cls.is_some() {
+                    return err(l, format!("a slice of {} cannot be assigned", show_name(b)));
+                }
                 let m = self.const_int(sc, m)?;
                 let ls = self.const_int(sc, ls)?;
                 let (off, _, rt) = range_geom(&bt, m, ls, l)?;
@@ -2736,7 +2891,7 @@ impl Elab {
             AK::IdxRange(b, st, wd, plus) => {
                 let (bl, bt) = self.lval(sc, b)?;
                 let w = self.const_int(sc, wd)?;
-                let ie = { let t = self_det(self.expr(sc, st)?); self.cidx(t) };
+                let ie = self.index_expr(sc, st)?;
                 let (mul, c, rt) = idxrange_geom(&bt, w, *plus, l)?;
                 Ok((lslice(bl, ie, mul, c, rt.w, bt.w), rt))
             }
@@ -2744,6 +2899,11 @@ impl Elab {
                 let mut ps = Vec::new();
                 for p in parts {
                     let (lv, t) = self.lval(sc, p)?;
+                    // the items of a concatenation are integral (IEEE 1800-2017 11.4.12)
+                    let unpacked = matches!(lv, LV::Var(v) if self.d.vars[v as usize].is_array());
+                    if !self.stream_lv && (unpacked || t.cls.is_some() || t.cont.is_some() || t.vif.is_some() || matches!(t.kind, VKind::Str | VKind::Real | VKind::Event)) {
+                        return err(p.loc, format!("{} cannot be an item of a concatenation target: it is not of an integral type", show_name(p)));
+                    }
                     ps.push((lv, t.w));
                 }
                 let w: u32 = ps.iter().map(|p| p.1).sum();
@@ -2780,9 +2940,27 @@ impl Elab {
                 // a stream assigned to a wider target is left-justified
                 return Ok(elab_cont::left_justify(r, t.w));
             }
+            if t.kind == VKind::Logic && r.w > t.w && t.un.is_empty() {
+                // IEEE 1800-2017 11.4.14: the target cannot be narrower than the stream
+                return err(rhs.loc, format!("a {}-bit stream assigned to a {}-bit target", r.w, t.w));
+            }
         }
         if let AK::Pattern(items) = &rhs.k {
             return self.pattern(sc, t, items, rhs.loc);
+        }
+        if let Some(info) = &t.enm {
+            self.enum_rhs_check(sc, info, rhs)?;
+        }
+        if let (Some(n), false) = (&t.vif, matches!(rhs.k, AK::Null)) {
+            if matches!(rhs.k, AK::Id(_) | AK::Member(..) | AK::Index(..) | AK::Scoped(..)) {
+                if let Ok((_, rt)) = self.select(sc, rhs) {
+                    if let Some(m) = &rt.vif {
+                        if m != n {
+                            return err(rhs.loc, format!("{} (interface {}) assigned to a virtual interface of type {}", show_name(rhs), m, n));
+                        }
+                    }
+                }
+            }
         }
         let r = self.expr(sc, rhs)?;
         if r.ct.is_some() {
@@ -2796,6 +2974,50 @@ impl Elab {
             r.st = true;
         }
         Ok(r)
+    }
+
+    /// the enum type of `e` as far as it is known without elaboration:
+    /// Some(None) for a value known not to be of an enum type
+    fn ast_enum(&mut self, sc: &ScopeRef, e: &ast::Expr) -> Option<Option<Rc<EnumInfo>>> {
+        match &e.k {
+            AK::Num(_) | AK::Real(_) | AK::Str(_) => Some(None),
+            AK::Binop(op, ..) if matches!(*op, "+" | "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "~^" | "^~" | "<<" | ">>" | "<<<" | ">>>") => Some(None),
+            AK::Unop(op, _) if matches!(*op, "-" | "~" | "+") => Some(None),
+            AK::Id(_) | AK::Scoped(..) => {
+                let sym = match &e.k {
+                    AK::Id(n) => lookup(sc, n),
+                    AK::Scoped(p, n) => self.scoped_lookup(sc, p, n, e.loc).ok().flatten(),
+                    _ => None,
+                };
+                match sym {
+                    Some(Sym::Var(v)) => {
+                        let t = &self.var_ty[v as usize];
+                        if t.cont.is_some() || t.cls.is_some() || t.vif.is_some() || t.kind != VKind::Logic {
+                            return None;
+                        }
+                        Some(t.enm.clone())
+                    }
+                    Some(Sym::Const(_, t)) if t.kind == VKind::Logic => Some(t.enm.clone()),
+                    _ => None,
+                }
+            }
+            AK::Cond(_, a, b) => match (self.ast_enum(sc, a), self.ast_enum(sc, b)) {
+                (Some(Some(x)), Some(Some(y))) if x.items == y.items => Some(Some(x)),
+                (Some(None), _) | (_, Some(None)) => Some(None),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// a value assigned to an enum variable is of the same enum type
+    /// (IEEE 1800-2017 6.19.3)
+    fn enum_rhs_check(&mut self, sc: &ScopeRef, info: &Rc<EnumInfo>, rhs: &ast::Expr) -> R<()> {
+        match self.ast_enum(sc, rhs) {
+            Some(None) => err(rhs.loc, format!("{} is not of the enum type of its target: a cast is needed", value_name(rhs))),
+            Some(Some(x)) if x.items != info.items => err(rhs.loc, format!("{} is of another enum type than its target: a cast is needed", value_name(rhs))),
+            _ => Ok(()),
+        }
     }
 
     fn assign_rhs(&mut self, sc: &ScopeRef, lv: &LV, t: &Rc<Ty>, rhs: &ast::Expr) -> R<Expr> {
@@ -2914,11 +3136,13 @@ impl Elab {
         }
         match &rhs.k {
             AK::Pattern(items) => {
+                // count before expanding: a huge replication must not be materialized
+                let len = flat_pattern_len(items);
+                if len != 0 && len != n as u64 {
+                    return err(rhs.loc, format!("array pattern has {} elements, array has {}", len, n));
+                }
                 let flat = flatten_pattern(items);
                 let default = items.iter().find_map(|i| if let PatItem::Default(e) = i { Some(e.clone()) } else { None });
-                if !flat.is_empty() && flat.len() != n {
-                    return err(rhs.loc, format!("array pattern has {} elements, array has {}", flat.len(), n));
-                }
                 for (k, ix) in idxs.iter().enumerate() {
                     let src = if !flat.is_empty() { flat[k].clone() } else { default.clone().ok_or_else(|| ElabError { loc: rhs.loc, msg: "bad array pattern".into() })? };
                     let r = self.assign_rhs_ty(sc, &t, &src)?;
@@ -3004,8 +3228,19 @@ impl Elab {
             }
             let e = match self.event_expr(sc, x) {
                 // an event: wait for a trigger of the event object it refers to
-                Some(h) => Expr::new(EK::Sys("$__ev_state".into(), vec![h]), 64, false),
-                None => self_det(self.expr(sc, x)?),
+                Some(h) => {
+                    if *edge != ast::Edge::Any {
+                        return err(x.loc, format!("posedge / negedge of the named event {}", show_name(x)));
+                    }
+                    Expr::new(EK::Sys("$__ev_state".into(), vec![h]), 64, false)
+                }
+                None => {
+                    let e = self.expr(sc, x)?;
+                    if *edge != ast::Edge::Any && (e.real || e.st) {
+                        return err(x.loc, format!("posedge / negedge of {}, which is not integral", show_name(x)));
+                    }
+                    self_det(e)
+                }
             };
             let iff = match iff {
                 Some(c) => Some(self_det(self.expr(sc, c)?)),
@@ -3125,6 +3360,7 @@ impl Elab {
                     }
                 }
                 let (lv, t) = self.lval(sc, lhs)?;
+                self.proc_write(&lv, l)?;
                 let r = self.assign_rhs(sc, &lv, &t, rhs)?;
                 if t.cont.is_some() && (*nb || delay.is_some()) {
                     return err(l, "nonblocking or delayed assignment of a whole dynamic array/queue/associative array is not supported");
@@ -3497,6 +3733,11 @@ impl Elab {
                         }
                         _ => None,
                     };
+                    if let Some(Sym::Var(_) | Sym::Const(..) | Sym::Type(_) | Sym::Prop(..) | Sym::Class(_) | Sym::ClassGen(_) | Sym::Cons(_)) = lookup(sc, n) {
+                        if !n.contains('.') {
+                            return err(l, format!("disable {}: not a task or a named block", n));
+                        }
+                    }
                     match lookup(sc, n) {
                         Some(Sym::Block(b)) => Stmt::Disable(b),
                         // `disable task`: the task body is a named block
@@ -4260,6 +4501,7 @@ impl Elab {
                         OverrideVal::Val(if x.real { x } else { self_det(x) })
                     }
                 };
+                self.defparam_locs.insert(key.clone(), *l);
                 self.defparams.insert(key, v);
             }
         }
@@ -4422,7 +4664,74 @@ impl Elab {
         self.lval(sc, lhs)
     }
 
+    /// the regions of variables written by `lv`
+    fn lv_regions(&self, lv: &LV, out: &mut Vec<(VarId, Region)>) {
+        fn konst(e: &Expr) -> Option<i64> {
+            match &e.k {
+                EK::Const(v) if !v.has_xz() => eval::to_i64(v, e.w, e.s),
+                _ => None,
+            }
+        }
+        fn go(lv: &LV) -> Option<(VarId, Region)> {
+            match lv {
+                LV::Var(v) => Some((*v, Region { elem: None, bits: None })),
+                LV::Elem(v, idx) => {
+                    let k: Option<Vec<i64>> = idx.iter().map(konst).collect();
+                    Some((*v, Region { elem: k, bits: None }))
+                }
+                LV::Slice { base, idx, c, w, .. } => {
+                    let (v, mut r) = go(base)?;
+                    if r.elem.is_none() && matches!(**base, LV::Var(_)) {
+                        // a slice of a plain variable: the variable's only element
+                        r.elem = None;
+                    }
+                    r.bits = match (idx, r.bits) {
+                        (None, None) => Some((*c, *c + *w as i64 - 1)),
+                        (None, Some((o, _))) => Some((o + *c, o + *c + *w as i64 - 1)),
+                        _ => None,
+                    };
+                    Some((v, r))
+                }
+                _ => None,
+            }
+        }
+        match lv {
+            LV::Concat(parts) => {
+                for (p, _) in parts {
+                    self.lv_regions(p, out);
+                }
+            }
+            _ => {
+                if let Some(x) = go(lv) {
+                    out.push(x);
+                }
+            }
+        }
+    }
+
+    /// a procedural write of `lv`: not a net; recorded for the check of
+    /// mixed continuous and procedural assignments
+    fn proc_write(&mut self, lv: &LV, l: Loc) -> R<()> {
+        let mut rs = Vec::new();
+        self.lv_regions(lv, &mut rs);
+        for (v, r) in rs {
+            let var = &self.d.vars[v as usize];
+            if var.is_net {
+                return err(l, format!("procedural assignment to the net {}", var.name));
+            }
+            self.drivers.entry(v).or_default().push((false, r, l));
+        }
+        Ok(())
+    }
+
     fn cont_assign(&mut self, sc: &ScopeRef, lv: LV, r: Expr, l: Loc) {
+        let mut rs = Vec::new();
+        self.lv_regions(&lv, &mut rs);
+        for (v, rg) in rs {
+            if !self.d.vars[v as usize].is_net || self.uwires.contains(&v) {
+                self.drivers.entry(v).or_default().push((true, rg, l));
+            }
+        }
         let mut reads = Vec::new();
         expr_reads(&r, &mut reads, &self.d);
         let body = Stmt::Assign(lv, r);
@@ -4653,7 +4962,11 @@ impl Elab {
         }
         let l = e.loc;
         let num = |x: i64| ast::mk(AK::Num(crate::parser::parse_number(l, &x.to_string()).unwrap()), l);
-        ast::mk(AK::Range(Box::new(e.clone()), Box::new(num((k + 1) * pw - 1)), Box::new(num(k * pw))), l)
+        // the bounds in the direction of the declared range
+        let asc = matches!(self.select(sc, e), Ok((_, t)) if t.dims.first().is_some_and(|d| d.0 < d.1));
+        let (hi, lo) = ((k + 1) * pw - 1, k * pw);
+        let (a, b) = if asc { (lo, hi) } else { (hi, lo) };
+        ast::mk(AK::Range(Box::new(e.clone()), Box::new(num(a)), Box::new(num(b))), l)
     }
 
     // ------------------------------------------------------------ top level
@@ -4790,6 +5103,11 @@ impl Elab {
                 self.d.notes.push(format!("defparam {} does not name a parameter", k));
             }
         }
+        if let Some(k) = self.local_defparam.take() {
+            let l = self.defparam_locs.get(&k).copied().unwrap_or_default();
+            return err(l, format!("defparam {}: a local parameter cannot be overridden", k));
+        }
+        self.check_drivers()?;
         self.resolve_nets();
         self.dpi_finalize()?;
         self.finalize_classes()?;
@@ -5028,7 +5346,41 @@ impl Elab {
         }
     }
 
+    /// a variable is written by at most one continuous assignment and not
+    /// also procedurally; a uwire net has one driver (IEEE 1800-2017 6.5, 6.6.2)
+    fn check_drivers(&mut self) -> R<()> {
+        let mut vs: Vec<VarId> = self.drivers.keys().copied().collect();
+        vs.sort();
+        for v in vs {
+            let ds = &self.drivers[&v];
+            for (i, (c1, r1, _)) in ds.iter().enumerate() {
+                if !c1 {
+                    continue;
+                }
+                for (j, (c2, r2, l2)) in ds.iter().enumerate() {
+                    if i == j || (*c2 && j < i) || !r1.overlaps(r2) {
+                        continue;
+                    }
+                    let var = &self.d.vars[v as usize];
+                    let what = if var.is_net { "the uwire net" } else { "the variable" };
+                    return err(*l2, if *c2 {
+                        format!("{} {} has more than one continuous driver", what, var.name)
+                    } else {
+                        format!("procedural assignment to {} {}, which is also continuously assigned", what, var.name)
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn defparam_for(&mut self, sc: &ScopeRef, p: &ast::Param) -> Option<OverrideVal> {
+        if p.local && !self.defparams.is_empty() {
+            let key = hname(sc, &p.name);
+            if self.defparams.contains_key(&key) {
+                self.local_defparam = Some(key);
+            }
+        }
         if p.local || self.defparams.is_empty() {
             return None;
         }
@@ -5041,6 +5393,9 @@ impl Elab {
     }
 
     fn note_net_kind(&mut self, v: VarId, dt: &ast::DataType) {
+        if let TypeKind::Base("uwire") = dt.kind {
+            self.uwires.insert(v);
+        }
         if let TypeKind::Base(k) = dt.kind {
             if net_code(k) != 0 {
                 self.net_kind.insert(v, k);
@@ -5817,6 +6172,14 @@ pub fn type_text(t: &ast::DataType) -> String {
     }
 }
 
+/// a name for a value in a message
+fn value_name(e: &ast::Expr) -> String {
+    match show_name(e).as_str() {
+        "<expr>" => "the value".into(),
+        n => n.to_string(),
+    }
+}
+
 fn show_name(e: &ast::Expr) -> String {
     match &e.k {
         AK::Id(n) => n.clone(),
@@ -5847,7 +6210,21 @@ fn packed_dims_all(t: &Ty) -> Vec<(i64, i64)> {
 }
 
 /// geometry of a single index into a packed type: (mul, c, elem width, elem type)
+/// bit and part selects apply to integral values only
+fn select_ok(t: &Ty, l: Loc) -> R<()> {
+    if !t.dims.is_empty() {
+        // an array of events or reals laid out in a struct
+        return Ok(());
+    }
+    match t.kind {
+        VKind::Real => err(l, "a bit or part select of a real value"),
+        VKind::Event => err(l, "a bit or part select of an event"),
+        _ => Ok(()),
+    }
+}
+
 fn index_geom(t: &Rc<Ty>, l: Loc) -> R<(i64, i64, u32, Rc<Ty>)> {
+    select_ok(t, l)?;
     let (dims, elem): (Vec<(i64, i64)>, Option<Rc<Ty>>) = if t.dims.is_empty() {
         if t.w >= 1 && t.strukt.is_none() || t.strukt.is_some() {
             (vec![((t.w as i64) - 1, 0)], None)
@@ -5893,9 +6270,14 @@ fn elem_w(t: &Ty) -> (i64, Vec<(i64, i64)>) {
     (ew, dims)
 }
 
-fn range_geom(t: &Rc<Ty>, m: i64, ls: i64, _l: Loc) -> R<(i64, u32, Rc<Ty>)> {
+fn range_geom(t: &Rc<Ty>, m: i64, ls: i64, l: Loc) -> R<(i64, u32, Rc<Ty>)> {
+    select_ok(t, l)?;
     let (ew, dims) = elem_w(t);
     let (dl, dr) = dims[0];
+    // the first index addresses the more significant end (IEEE 1364-2005 5.2.1)
+    if m != ls && (dl > dr) != (m > ls) {
+        return err(l, format!("part-select [{}:{}] is reversed with respect to the declared range [{}:{}]", m, ls, dl, dr));
+    }
     let n = (m - ls).abs() + 1;
     let off = if dl >= dr { (m.min(ls) - dr) * ew } else { (dr - m.max(ls)) * ew };
     let mut nd = vec![if dl >= dr { (n - 1, 0) } else { (0, n - 1) }];
@@ -5904,7 +6286,11 @@ fn range_geom(t: &Rc<Ty>, m: i64, ls: i64, _l: Loc) -> R<(i64, u32, Rc<Ty>)> {
     Ok((off, n as u32, rt))
 }
 
-fn idxrange_geom(t: &Rc<Ty>, w: i64, plus: bool, _l: Loc) -> R<(i64, i64, Rc<Ty>)> {
+fn idxrange_geom(t: &Rc<Ty>, w: i64, plus: bool, l: Loc) -> R<(i64, i64, Rc<Ty>)> {
+    select_ok(t, l)?;
+    if w <= 0 {
+        return err(l, format!("the width of an indexed part-select must be positive, not {}", w));
+    }
     let (ew, dims) = elem_w(t);
     let (dl, dr) = dims[0];
     let (mul, c) = match (dl >= dr, plus) {
@@ -5970,6 +6356,25 @@ fn all_indices(dims: &[(i64, i64)]) -> Vec<Vec<i64>> {
         out = next;
     }
     out
+}
+
+/// The number of elements `flatten_pattern` would return (saturating).
+fn flat_pattern_len(items: &[PatItem]) -> u64 {
+    let mut n: u64 = 0;
+    for it in items {
+        if let PatItem::Pos(e) = it {
+            let k = match &e.k {
+                AK::Pattern(inner) => flat_pattern_len(inner),
+                AK::Repl(c, inner) => match &c.k {
+                    AK::Num(num) => num.a.iter_u64_digits().next().unwrap_or(0).saturating_mul(inner.len() as u64),
+                    _ => 1,
+                },
+                _ => 1,
+            };
+            n = n.saturating_add(k);
+        }
+    }
+    n
 }
 
 fn flatten_pattern(items: &[PatItem]) -> Vec<ast::Expr> {

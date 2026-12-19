@@ -1,0 +1,1 @@
+tests/sv/err_const_assign.sv:4: top.x is a constant and cannot be assigned

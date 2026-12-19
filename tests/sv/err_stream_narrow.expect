@@ -1,0 +1,1 @@
+tests/sv/err_stream_narrow.sv:5: a 96-bit stream assigned to a 32-bit target

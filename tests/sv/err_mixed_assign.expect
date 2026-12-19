@@ -1,0 +1,1 @@
+tests/sv/err_mixed_assign.sv:5: procedural assignment to the variable top.v, which is also continuously assigned

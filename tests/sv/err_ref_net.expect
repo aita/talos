@@ -1,0 +1,1 @@
+tests/sv/err_ref_net.sv:7: the net top.w cannot be passed by reference

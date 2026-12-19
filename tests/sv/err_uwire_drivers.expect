@@ -1,0 +1,1 @@
+tests/sv/err_uwire_drivers.sv:5: the uwire net top.w has more than one continuous driver

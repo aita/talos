@@ -1,0 +1,1 @@
+tests/sv/err_defparam_local.sv:7: defparam top.u.P: a local parameter cannot be overridden

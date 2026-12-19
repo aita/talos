@@ -200,6 +200,18 @@ impl Elab {
 
     /// an index / key expression of a container
     pub(super) fn cont_key(&mut self, sc: &ScopeRef, base: &Expr, info: &CInfo, i: &ast::Expr) -> R<Expr> {
+        // `$` is the last index of a queue only (IEEE 1800-2017 7.10.1)
+        fn has_dollar(e: &ast::Expr) -> bool {
+            match &e.k {
+                AK::Dollar => true,
+                AK::Binop(_, a, b) => has_dollar(a) || has_dollar(b),
+                AK::Unop(_, a) => has_dollar(a),
+                _ => false,
+            }
+        }
+        if !matches!(info.ct.kind, CKind::Queue(_)) && has_dollar(i) {
+            return err(i.loc, "`$` used as an index of an array that is not a queue");
+        }
         self.dollar.push(base.clone());
         let r = self.expr(sc, i);
         self.dollar.pop();
@@ -847,7 +859,10 @@ impl Elab {
             return Ok(Stmt::Assign(lv, x));
         }
         let cat = ast::mk(AK::Concat(items.to_vec()), l);
-        let (lv, t) = self.lval(sc, &cat)?;
+        self.stream_lv = true;
+        let r = self.lval(sc, &cat);
+        self.stream_lv = false;
+        let (lv, t) = r?;
         let tw = t.w;
         let r = self.expr(sc, rhs)?;
         if r.ct.is_some() && !nb {

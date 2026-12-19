@@ -1,0 +1,1 @@
+tests/sv/err_disable_variable.sv:4: disable value: not a task or a named block

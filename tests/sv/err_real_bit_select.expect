@@ -1,0 +1,1 @@
+tests/sv/err_real_bit_select.sv:5: a bit or part select of a real value

@@ -938,7 +938,10 @@ impl Elab {
         let sym = self.classes[c as usize].scope.borrow().tbl.get(f).cloned();
         match sym {
             Some(Sym::Prop(idx, t)) => Ok(Some((LV::Prop(Box::new(be), idx), t))),
-            Some(Sym::Var(v)) => Ok(Some((LV::Var(v), self.var_ty[v as usize].clone()))),
+            Some(Sym::Var(v)) => {
+                self.check_not_const(v, l)?;
+                Ok(Some((LV::Var(v), self.var_ty[v as usize].clone())))
+            }
             Some(_) => err(l, format!("{} is not assignable", f)),
             None => err(l, format!("class {} has no member {}", self.classes[c as usize].name, f)),
         }

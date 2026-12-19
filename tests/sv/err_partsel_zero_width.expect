@@ -1,0 +1,1 @@
+tests/sv/err_partsel_zero_width.sv:5: the width of an indexed part-select must be positive, not 0

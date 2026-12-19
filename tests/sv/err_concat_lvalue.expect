@@ -1,0 +1,1 @@
+tests/sv/err_concat_lvalue.sv:5: s cannot be an item of a concatenation target: it is not of an integral type

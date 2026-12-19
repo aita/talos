@@ -1,0 +1,1 @@
+tests/sv/err_enum_assign.sv:5: the value is not of the enum type of its target: a cast is needed

@@ -1,0 +1,1 @@
+tests/sv/err_proc_assign_net.sv:4: procedural assignment to the net top.w

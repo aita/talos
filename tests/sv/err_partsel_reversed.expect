@@ -1,0 +1,1 @@
+tests/sv/err_partsel_reversed.sv:5: part-select [0:1] is reversed with respect to the declared range [7:0]
