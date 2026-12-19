@@ -5,7 +5,9 @@
 #     with vvp running the same module (or tests/vpi/basic.expect), and
 #     tests/vpi/more_vpi.c (strengths, ports, named events, tasks and
 #     functions, cbForce / cbRelease) on tests/vpi/more.v, compared with
-#     tests/vpi/more.expect, and tests/vpi/force_vpi.c (VPI force / release
+#     tests/vpi/more.expect, tests/vpi/misc_vpi.c (user data, info
+#     routines, vpi_mcd_*) on tests/vpi/misc.v, compared with
+#     tests/vpi/misc.expect, and tests/vpi/force_vpi.c (VPI force / release
 #     of what compiled code writes) on tests/vpi/force.sv, compared with
 #     tests/vpi/force.expect and, but for value-change callbacks (Icarus
 #     orders them differently and reports writes of forced variables), vvp;
@@ -52,6 +54,15 @@ else
     tag=more${mode// /}
     timeout ${TEST_TIMEOUT:-20} "$TALOS" run $mode -M "$OUT" -m more tests/vpi/more.v > "$OUT/$tag.out" 2>&1
     if diff -q tests/vpi/more.expect "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
+  done
+  # user data, systf / callback info, vpi_remove_cb, multi-index handles,
+  # vpi_compare_objects, vpi_chk_error, vpi_get64, vpi_mcd_* files
+  # (beyond Icarus: compared with tests/vpi/misc.expect)
+  cc -shared -fPIC -I"$inc" -o "$OUT/misc.vpi" tests/vpi/misc_vpi.c || bad "cc misc_vpi.c"
+  for mode in "" "--no-jit" "--two-state"; do
+    tag=misc${mode// /}
+    timeout ${TEST_TIMEOUT:-20} "$TALOS" run $mode -M "$OUT" -m misc tests/vpi/misc.v > "$OUT/$tag.out" 2>&1
+    if diff -q tests/vpi/misc.expect "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
   done
   # VPI force / release of variables and nets compiled code writes
   # (TALOS_JIT_LAZY=0: compiled at once, so that the force also comes while
@@ -112,6 +123,7 @@ for n in "${failed[@]}"; do
   case $n in
     basic*) diff "$OUT/basic.ref" "$OUT/$n.out" | head -${DIFFN:-10} ;;
     more*) diff tests/vpi/more.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
+    misc*) diff tests/vpi/misc.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
     force*) { diff tests/vpi/force.expect "$OUT/$n.out"; nochange "$OUT/$n.out" | diff "$OUT/force.ref" -; } | head -${DIFFN:-10} ;;
     cocotb*) { [ -n "$ref" ] && diff "$ref" "$OUT/$n.rows"; tail -5 "$OUT/$n.log"; } | head -${DIFFN:-20} ;;
   esac

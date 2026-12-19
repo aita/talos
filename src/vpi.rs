@@ -407,6 +407,8 @@ struct State {
     call_by_site: HashMap<(String, String, u16, u32), u32>,
     cur_call: Vec<u32>,
     strs: HashMap<String, CString>,
+    /// file names of the channels opened with vpi_mcd_open
+    mcd_names: HashMap<u32, String>,
     ring: Vec<Vec<u8>>,
     ring_pos: usize,
     err: Option<(i32, CString)>,
@@ -3033,23 +3035,55 @@ pub unsafe extern "C" fn vpi_flush() -> i32 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn vpi_mcd_flush(_mcd: u32) -> i32 {
+pub unsafe extern "C" fn vpi_mcd_flush(mcd: u32) -> i32 {
+    if let Some(k) = kernel() {
+        k.mcd_flush(mcd);
+    }
     vpi_flush()
 }
 
+/// open a file on a multichannel descriptor channel shared with $fopen
+/// (IEEE 1800-2017 38.20); 0 on failure
 #[no_mangle]
-pub unsafe extern "C" fn vpi_mcd_open(_name: *mut c_char) -> u32 {
-    0
+pub unsafe extern "C" fn vpi_mcd_open(name: *mut c_char) -> u32 {
+    if name.is_null() {
+        return 0;
+    }
+    let n = CStr::from_ptr(name).to_string_lossy().into_owned();
+    let Some(k) = kernel() else {
+        return 0;
+    };
+    let mcd = k.mcd_open(&n);
+    if mcd != 0 {
+        with(|s| s.mcd_names.insert(mcd, n));
+    }
+    mcd
 }
 
+/// close the channels of `mcd`; returns those that were not open (38.18)
 #[no_mangle]
-pub unsafe extern "C" fn vpi_mcd_close(_mcd: u32) -> u32 {
-    0
+pub unsafe extern "C" fn vpi_mcd_close(mcd: u32) -> u32 {
+    let unclosed = match kernel() {
+        Some(k) => k.mcd_close(mcd),
+        None => mcd,
+    };
+    with(|s| s.mcd_names.retain(|c, _| mcd & c == 0));
+    unclosed
 }
 
+/// the file name of a single channel (38.19); "stdout" for channel 1
 #[no_mangle]
-pub unsafe extern "C" fn vpi_mcd_name(_mcd: u32) -> *mut c_char {
-    std::ptr::null_mut()
+pub unsafe extern "C" fn vpi_mcd_name(mcd: u32) -> *mut c_char {
+    with(|s| {
+        let n = match mcd {
+            1 => "stdout".to_string(),
+            _ => match s.mcd_names.get(&mcd) {
+                Some(n) if kernel().is_some_and(|k| k.mcd_open_channels(mcd) == mcd) => n.clone(),
+                _ => return std::ptr::null_mut(),
+            },
+        };
+        cstr(s, &n)
+    })
 }
 
 /// output of vpi_printf / vpi_mcd_printf (called by the C shim)
@@ -3069,8 +3103,19 @@ pub unsafe extern "C" fn talos_vpi_write(mcd: u32, p: *const c_char, len: i32) -
             }
         }
     }
-    if mcd & 2 != 0 {
-        let _ = std::io::stderr().write_all(b);
+    // channels 2..30: files of vpi_mcd_open or $fopen; channel 2 without
+    // an open file writes to stderr
+    match kernel() {
+        Some(k) => {
+            k.mcd_write(mcd & !1, b);
+            if mcd & 2 != 0 && k.mcd_open_channels(2) == 0 {
+                let _ = std::io::stderr().write_all(b);
+            }
+        }
+        None if mcd & 2 != 0 => {
+            let _ = std::io::stderr().write_all(b);
+        }
+        None => {}
     }
     len
 }

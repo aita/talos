@@ -1,0 +1,24 @@
+call 0: userdata unset
+  put_userdata 1
+systf $vpi_misc type task
+systf of the call $vpi_misc calltf ok
+call 1: userdata tag_a
+mem2[2][3] = 35 size 8
+mem2[0][1] = 1
+compare same 1 other 0
+get64 size of sig 4
+release 1
+call 2: userdata tag_a
+no error: 0
+error after a bad vpi_get_value: vpiError
+cleared: 0
+sig changed to 1
+cb info: cbValueChange rtn ok user_data ok obj sig
+remove_cb 1
+mcd_open: one channel 1, not stdout 1
+mcd_name tests/vpi/misc_vpi.dat, stdout stdout
+to the file and stdout
+mcd_close 0, again: unclosed 1
+closed: name null
+file: first line 1
+file: to the file and stdout

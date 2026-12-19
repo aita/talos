@@ -3470,6 +3470,58 @@ impl Kernel {
         Ok((at(2)?, at(3)?))
     }
 
+    /// open (create) a file on a free multichannel descriptor channel, as
+    /// $fopen without a mode and vpi_mcd_open do; 0 if it cannot be opened
+    /// or all 30 channels are in use
+    pub fn mcd_open(&mut self, name: &str) -> u32 {
+        let Some(bit) = (1..31).find(|b| !self.files.contains_key(&(1u32 << b))) else {
+            return 0;
+        };
+        match std::fs::File::create(name) {
+            Ok(f) => {
+                self.files.insert(1 << bit, std::io::BufWriter::new(f));
+                1 << bit
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// the channels (bits 1 to 30) of `mcd` that are open
+    pub fn mcd_open_channels(&self, mcd: u32) -> u32 {
+        (1..31).map(|b| 1u32 << b).filter(|c| mcd & c != 0 && self.files.contains_key(c)).sum()
+    }
+
+    /// write to the files of the channels (bits 1 to 30) of `mcd`
+    pub fn mcd_write(&mut self, mcd: u32, b: &[u8]) {
+        for c in (1..31).map(|b| 1u32 << b).filter(|c| mcd & c != 0) {
+            if let Some(f) = self.files.get_mut(&c) {
+                let _ = f.write_all(b);
+            }
+        }
+    }
+
+    /// flush the files of the channels (bits 1 to 30) of `mcd`
+    pub fn mcd_flush(&mut self, mcd: u32) {
+        for c in (1..31).map(|b| 1u32 << b).filter(|c| mcd & c != 0) {
+            if let Some(f) = self.files.get_mut(&c) {
+                let _ = f.flush();
+            }
+        }
+    }
+
+    /// close the files of the channels (bits 1 to 30) of `mcd`; returns the
+    /// channels of `mcd` that were not open
+    pub fn mcd_close(&mut self, mcd: u32) -> u32 {
+        let mut unclosed = mcd;
+        for c in (1..31).map(|b| 1u32 << b).filter(|c| mcd & c != 0) {
+            if let Some(mut f) = self.files.remove(&c) {
+                let _ = f.flush();
+                unclosed &= !c;
+            }
+        }
+        unclosed
+    }
+
     fn writemem(&mut self, hex: bool, args: &[SysArg]) -> Result<(), String> {
         let (fname, v) = match (args.first(), args.get(1)) {
             (Some(SysArg::E(f)), Some(SysArg::Arr(v))) => {
@@ -4145,17 +4197,8 @@ impl Env for Kernel {
                             Err(_) => Ok(V::zero(w)),
                         }
                     }
-                    None => {
-                        // multichannel descriptor
-                        let bit = (1..31).find(|b| !self.files.contains_key(&(1u32 << b))).unwrap_or(30);
-                        match std::fs::File::create(&fname) {
-                            Ok(f) => {
-                                self.files.insert(1 << bit, std::io::BufWriter::new(f));
-                                Ok(V::from_u64(w, 1u64 << bit))
-                            }
-                            Err(_) => Ok(V::zero(w)),
-                        }
-                    }
+                    // multichannel descriptor
+                    None => Ok(V::from_u64(w, self.mcd_open(&fname) as u64)),
                 }
             }
             "$feof" => {
