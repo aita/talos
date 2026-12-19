@@ -1,0 +1,1 @@
+tests/sv/udp_empty_table_bad.sv:7: syntax error: a primitive table must have at least one entry

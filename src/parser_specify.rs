@@ -282,6 +282,7 @@ impl Parser {
             self.expect("&&")?;
             self.expect("&")?;
             let c = self.expr()?;
+            tc_cond_check(&c)?;
             return Ok(TcArg::Event(TcEvent { edges: edges.unwrap_or(TC_ANY), e, cond: Some(c) }));
         }
         Ok(match edges {
@@ -290,4 +291,32 @@ impl Parser {
             None => TcArg::Expr(self.mintypmax_tail(e)?),
         })
     }
+}
+
+/// IEEE 1800-2017 31.4 / 1364-2005 15.1: a comparison in a timing check
+/// condition (scalar_timing_check_condition) compares an expression with a
+/// scalar_constant: 1'b0, 1'b1, 'b0, 'b1, 0 or 1 (no x / z, no wider or
+/// signed sized constants, and the constant on the right).
+fn tc_cond_check(c: &Expr) -> R<()> {
+    if let ExprKind::Binop(op @ ("==" | "===" | "!=" | "!=="), _, r) = &c.k {
+        let ok = match &r.k {
+            ExprKind::Num(n) => {
+                n.fill.is_none()
+                    && n.b == BigUint::default()
+                    && n.a <= BigUint::from(1u32)
+                    && match n.size {
+                        None => true,
+                        Some(w) => w == 1 && !n.signed,
+                    }
+            }
+            _ => false,
+        };
+        if !ok {
+            return Err(ParseError {
+                loc: c.loc,
+                msg: format!("a timing check condition `{op}` must compare with a scalar constant (1'b0, 1'b1, 0 or 1)"),
+            });
+        }
+    }
+    Ok(())
 }

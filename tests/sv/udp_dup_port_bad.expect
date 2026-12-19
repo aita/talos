@@ -1,0 +1,1 @@
+tests/sv/udp_dup_port_bad.sv:4: syntax error: primitive port 'o' is declared more than once

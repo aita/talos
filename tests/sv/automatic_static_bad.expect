@@ -1,0 +1,1 @@
+tests/sv/automatic_static_bad.sv:4: syntax error: variable 'x' outside a procedural context cannot be automatic

@@ -1,0 +1,1 @@
+tests/sv/udp_init_comb_bad.sv:6: syntax error: an initial statement in a primitive needs the output declared reg (a sequential primitive)

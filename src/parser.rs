@@ -1391,7 +1391,7 @@ impl Parser {
     fn decl(&mut self) -> R<Vec<Decl>> {
         let kind = if self.kw_in(NET_KWS) { DKind::Net } else { DKind::Var };
         let is_const = self.accept("const");
-        let _ = self.accept("var");
+        let is_var = self.accept("var");
         let automatic = self.accept("automatic");
         let is_static = self.accept("static");
         let mut drive = Drive::default();
@@ -1418,6 +1418,8 @@ impl Parser {
         } else {
             match self.opt_dtype(kind == DKind::Net)? {
                 Some(d) => d,
+                // `var [lifetime] name`: the implicit data type is logic
+                None if is_var => DataType { kind: TypeKind::Base("logic"), signed: None, packed: vec![], loc: self.loc() },
                 None => return self.err(format!("unexpected '{}'", tok_text(self.tok()))),
             }
         };
@@ -2969,22 +2971,42 @@ impl Parser {
         let mut out_name: Option<String> = None;
         let mut sequential = false;
         let mut init = None;
+        // IEEE 1800-2017 29.3: only the output of a sequential UDP (declared
+        // `reg`) takes an initial value; each port is declared once
+        let mut out_reg = false;
+        let mut declared: Vec<String> = Vec::new();
+        let mut declare = |p: &mut Self, n: &str| -> R<()> {
+            if declared.iter().any(|d| d == n) {
+                return p.err(format!("primitive port '{n}' is declared more than once"));
+            }
+            declared.push(n.to_string());
+            Ok(())
+        };
         self.expect("(")?;
         loop {
             // ANSI style: output [reg] q [= v], input a, b
             if self.accept("output") {
                 if self.accept("reg") {
                     sequential = true;
+                    out_reg = true;
                 }
                 let n = self.ident()?;
+                declare(self, &n)?;
                 if self.accept("=") {
+                    if !out_reg {
+                        return self.err("only a sequential primitive's `output reg` can have an initial value");
+                    }
                     init = Some(self.expr()?);
                 }
                 out_name = Some(n.clone());
                 ports.push(n);
             } else {
-                let _ = self.accept("input");
-                ports.push(self.ident()?);
+                let ansi = self.accept("input");
+                let n = self.ident()?;
+                if ansi {
+                    declare(self, &n)?;
+                }
+                ports.push(n);
             }
             if !self.accept(",") {
                 break;
@@ -2998,28 +3020,46 @@ impl Parser {
                     self.adv();
                     if self.accept("reg") {
                         sequential = true;
+                        out_reg = true;
                     }
-                    out_name = Some(self.ident()?);
+                    let n = self.ident()?;
+                    declare(self, &n)?;
+                    out_name = Some(n);
                     if self.accept("=") {
+                        if !out_reg {
+                            return self.err("only a sequential primitive's `output reg` can have an initial value");
+                        }
                         init = Some(self.expr()?);
                     }
                     self.expect(";")?;
                 }
                 Tok::Kw("input") => {
                     self.adv();
-                    while !self.accept(";") {
-                        self.adv();
+                    loop {
+                        let n = self.ident()?;
+                        declare(self, &n)?;
+                        if !self.accept(",") {
+                            break;
+                        }
                     }
+                    self.expect(";")?;
                 }
                 Tok::Kw("reg") => {
                     self.adv();
-                    self.ident()?;
+                    let n = self.ident()?;
+                    if out_reg || ports.first() != Some(&n) {
+                        return self.err(format!("'{n}' must be the primitive's output to be declared reg"));
+                    }
                     self.expect(";")?;
                     sequential = true;
+                    out_reg = true;
                 }
                 Tok::Kw("initial") => {
                     self.adv();
-                    self.ident()?;
+                    let n = self.ident()?;
+                    if !out_reg || out_name.as_deref() != Some(n.as_str()) {
+                        return self.err("an initial statement in a primitive needs the output declared reg (a sequential primitive)");
+                    }
                     self.expect("=")?;
                     init = Some(self.expr()?);
                     self.expect(";")?;
@@ -3065,6 +3105,9 @@ impl Parser {
                 sequential = true;
             }
             rows.push(row);
+        }
+        if rows.is_empty() {
+            return self.err("a primitive table must have at least one entry");
         }
         self.expect("endprimitive")?;
         // the output is the first port
@@ -3181,6 +3224,7 @@ impl Parser {
                 }
             }
         }
+        static_lifetime_check(&items)?;
         let mut ts = self.ts_at(start);
         for it in &items {
             if let Item::TimeUnit(u, p) = it {
@@ -3198,7 +3242,14 @@ impl Parser {
         let mut mods = Vec::new();
         let mut unit_items = Vec::new();
         let l0 = self.loc();
+        // compilation-unit names declared so far, its subroutines, and
+        // `$unit::name` references made before `name` was declared
+        let mut unit_names: HashSet<String> = HashSet::new();
+        let mut unit_subs: HashSet<String> = HashSet::new();
+        let mut early_refs: Vec<(String, Loc)> = Vec::new();
         while !matches!(self.tok(), Tok::Eof) {
+            let i0 = self.i;
+            let design_unit = self.at("module") || self.word_k(0, "macromodule") || self.at("program") || (self.at("interface") && !self.word_k(1, "class"));
             if self.at("module") || self.word_k(0, "macromodule") {
                 mods.push(self.unit(UnitKind::Module)?);
             } else if self.at("interface") && !self.word_k(1, "class") {
@@ -3218,8 +3269,37 @@ impl Parser {
             } else if self.at("program") {
                 mods.push(self.unit(UnitKind::Program)?);
             } else {
-                unit_items.extend(self.module_item()?);
+                let its = self.module_item()?;
+                static_lifetime_check(&its)?;
+                for it in &its {
+                    match it {
+                        Item::Decl(d) => drop(unit_names.insert(d.name.clone())),
+                        Item::Param(p) => drop(unit_names.insert(p.name.clone())),
+                        Item::Typedef(n, ..) => drop(unit_names.insert(n.clone())),
+                        Item::Class(c) => drop(unit_names.insert(c.name.clone())),
+                        Item::Func(f) => drop(unit_subs.insert(f.name.clone())),
+                        _ => {}
+                    }
+                }
+                unit_items.extend(its);
             }
+            if design_unit {
+                for k in i0..self.i.saturating_sub(2) {
+                    if matches!(&self.toks[k].t, Tok::Id(u) if u == "$unit") && matches!(&self.toks[k + 1].t, Tok::Op("::")) {
+                        if let Tok::Id(n) = &self.toks[k + 2].t {
+                            if !unit_names.contains(n) {
+                                early_refs.push((n.clone(), Loc { line: self.toks[k].line, file: self.toks[k].file }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // IEEE 1800-2017 3.12.1 / 26.3: a compilation-unit item must be
+        // declared before `$unit::name` refers to it (subroutines excepted:
+        // calls may precede the declaration)
+        if let Some((n, l)) = early_refs.iter().find(|(n, _)| unit_names.contains(n) && !unit_subs.contains(n)) {
+            return Err(ParseError { loc: *l, msg: format!("$unit::{} is referenced before its declaration", n) });
         }
         if !unit_items.is_empty() {
             mods.push(Module { kind: UnitKind::Package, name: "$unit".into(), params: vec![], ports: vec![], items: unit_items, loc: l0, ts: self.ts_at(0), udp: None });
@@ -3232,6 +3312,20 @@ impl Parser {
         }
         Ok(mods)
     }
+}
+
+/// IEEE 1800-2017 6.21: variables declared in a design unit, package or
+/// the compilation unit outside any procedural context are static; an
+/// explicit `automatic` lifetime is not allowed there
+fn static_lifetime_check(items: &[Item]) -> R<()> {
+    for it in items {
+        if let Item::Decl(d) = it {
+            if d.automatic {
+                return Err(ParseError { loc: d.loc, msg: format!("variable '{}' outside a procedural context cannot be automatic", d.name) });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// a call of `randomize` (method, scope or std::)
