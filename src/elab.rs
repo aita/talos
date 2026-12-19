@@ -1282,8 +1282,8 @@ impl Elab {
                     if t.cont.is_some() {
                         return err(loc, "fixed-size arrays of dynamic arrays/queues/associative arrays are only supported as variables");
                     }
-                    if t.kind != VKind::Logic && t.kind != VKind::Event {
-                        return err(loc, "unpacked arrays of real/string/event are only supported as variables");
+                    if t.kind != VKind::Logic && t.kind != VKind::Event && t.kind != VKind::Real {
+                        return err(loc, "unpacked arrays of string/event are only supported as variables");
                     }
                     let n = dim_len((*a, *b)) as u32;
                     // a fixed-size array of events keeps the event kind (its
@@ -1929,7 +1929,30 @@ impl Elab {
                         }
                         tmp
                     }
-                    None => return err(x.loc, format!("argument {} of {} must be an unpacked array", k + 1, func.name)),
+                    None => {
+                        // a sub-array, slice or element of a container of
+                        // arrays as an output / inout (or ref) actual: passed
+                        // in a temporary array, copied back after the call
+                        let ft = self.var_ty[*v as usize].clone();
+                        let ud = self.d.vars[*v as usize].udims.clone();
+                        self.tmp_count += 1;
+                        let name = format!("$aout{}", self.tmp_count);
+                        let tmp = self.make_var(sc, &name, &ft, ud, false, l);
+                        if *dir != "output" {
+                            match self.array_assign(&xs, tmp, &x, false) {
+                                Ok(Some(st)) => pre = Some(st),
+                                _ => return err(x.loc, format!("argument {} of {} must be an unpacked array", k + 1, func.name)),
+                            }
+                        }
+                        let bsc = new_scope(Some(&xs), &xs.borrow().path.clone());
+                        bsc.borrow_mut().tbl.insert(name.clone(), Sym::Var(tmp));
+                        let back = ast::Stmt { s: SK::Assign(x.clone(), ast::mk(AK::Id(name), x.loc), false, None), loc: x.loc };
+                        match self.stmt(&bsc, &back) {
+                            Ok(st) => self.out_post.push(st),
+                            Err(_) => return err(x.loc, format!("argument {} of {} must be an unpacked array", k + 1, func.name)),
+                        }
+                        tmp
+                    }
                 };
                 if self.d.vars[av as usize].elems() != n {
                     return err(x.loc, format!("unpacked array argument {} of {} has {} elements, the formal has {}", k + 1, func.name, self.d.vars[av as usize].elems(), n));
@@ -3202,7 +3225,11 @@ impl Elab {
                 }
                 let ie = self.index_expr(sc, i)?;
                 let (mul, c, ew, rt) = index_geom(&bt, l)?;
-                Ok((two_state_sel(bt.two, mk_slice(be, ie, mul, c, ew, rt.s)), rt))
+                let mut x = two_state_sel(bt.two, mk_slice(be, ie, mul, c, ew, rt.s));
+                // an element of a fixed-size array of reals stored packed
+                // (the element of a container)
+                x.real = rt.kind == VKind::Real && rt.elem.is_none();
+                Ok((x, rt))
             }
             AK::Range(b, m, ls) => {
                 let (be, bt) = self.select(sc, b)?;
@@ -4340,7 +4367,15 @@ impl Elab {
                 return Ok(Some(Stmt::Block(None, stmts)));
             }
         }
+        let region = matches!(rhs.k, AK::Index(..) | AK::Range(..) | AK::IdxRange(..)) && self.array_region(sc, rhs)?.is_some();
         match &rhs.k {
+            // (a sub-array or slice of an unpacked array: element by element)
+            _ if region => {
+                let mut vals = Vec::new();
+                self.uarray_elems(sc, &var.udims, &t, rhs, &mut vals)?;
+                let lvs = idxs.iter().map(|ix| ix.iter().map(|i| Expr::int32(*i)).collect()).collect();
+                stmts = self.elem_writes(sc, v, lvs, vals, nb, rhs.loc)?;
+            }
             AK::Pattern(_) | AK::Concat(_) | AK::Repl(..) | AK::Str(_) => {
                 let mut vals = Vec::new();
                 self.uarray_elems(sc, &var.udims, &t, rhs, &mut vals)?;
@@ -4384,13 +4419,22 @@ impl Elab {
         let var = self.d.vars[v as usize].clone();
         let n = var.elems() as u32;
         let t = self.var_ty[v as usize].clone();
-        if t.cont.is_some() || var.ct.is_some() || t.kind != VKind::Logic || t.cls.is_some() {
+        let real = t.kind == VKind::Real;
+        if t.cont.is_some() || var.ct.is_some() || !(t.kind == VKind::Logic || real) || t.cls.is_some() {
             return err(rhs.loc, "unsupported whole-array assignment");
         }
+        // the leaf element type of a packed value of an array type
+        fn leaf(t: &Rc<Ty>) -> Rc<Ty> {
+            match &t.elem {
+                Some(e) if is_arr(t) => leaf(e),
+                _ => t.clone(),
+            }
+        }
         // only a value of an array type: not a scalar of the same width
+        // (of reals for an array of reals)
         let arr_val = match &rhs.k {
-            AK::Id(_) | AK::Member(..) | AK::Scoped(..) | AK::Index(..) => matches!(self.select(sc, rhs), Ok((_, rt)) if is_arr(&rt)),
-            AK::Call(..) | AK::MethodCall(..) => true,
+            AK::Id(_) | AK::Member(..) | AK::Scoped(..) | AK::Index(..) => matches!(self.select(sc, rhs), Ok((_, rt)) if is_arr(&rt) && (leaf(&rt).kind == VKind::Real) == real),
+            AK::Call(..) | AK::MethodCall(..) => !real,
             _ => false,
         };
         let r = if arr_val { self.expr(sc, rhs)? } else { return err(rhs.loc, "unsupported whole-array assignment") };
@@ -4402,7 +4446,8 @@ impl Elab {
         let mut stmts = vec![Stmt::Assign(LV::Var(tmp), r)];
         for (k, ix) in all_indices(&var.udims).into_iter().enumerate() {
             let (b, _) = self.var_expr(tmp);
-            let part = Expr::new(EK::Slice { base: Box::new(b), idx: None, mul: 0, c: ((n as usize - 1 - k) as i64) * var.w as i64 }, var.w, var.signed);
+            let mut part = Expr::new(EK::Slice { base: Box::new(b), idx: None, mul: 0, c: ((n as usize - 1 - k) as i64) * var.w as i64 }, var.w, var.signed);
+            part.real = real;
             let lv = LV::Elem(v, ix.iter().map(|i| Expr::int32(*i)).collect());
             self.proc_write(&lv, rhs.loc)?;
             stmts.push(if nb { Stmt::Nba(lv, part, None) } else { Stmt::Assign(lv, part) });

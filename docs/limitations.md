@@ -41,17 +41,19 @@ with a `note:`).
 - **Coverage control** (20.14): `$coverage_control` ignores its scope
   arguments and applies to covergroups; there is no toggle, statement or
   FSM state coverage (`SV_COV_NOCOV`).
-- **Sub-array arguments and `ref` arrays are copied.** Passing a slice of an
-  unpacked array, or an unpacked array by `ref`, copies it in and out
-  instead of aliasing it, so writes through an alias are not seen until the
-  call returns. Unpacked arrays of containers (dynamic arrays, queues,
+- **Sub-array arguments are copied.** A whole unpacked array passed by
+  `ref` is an alias of the actual, but a sub-array or slice of an unpacked
+  array (or an element of a container of fixed-size arrays) passed to an
+  `output`, `inout` or `ref` argument is copied in and out, so writes
+  through the formal are not seen by other processes until the call
+  returns. Unpacked arrays of containers (dynamic arrays, queues,
   associative arrays) as arguments, and some comparisons and array methods
   on multi-dimensional arrays of containers, are rejected.
 - **Containers of fixed-size arrays hold packed elements.** Queues, dynamic
   and associative arrays whose element is a fixed-size unpacked array of
-  integral values (`int q[$][2]`, `pair_t d[]`) are supported, but arrays of
-  `real`, `string` or `event` as the element type are rejected, and `%p`
-  prints enumeration elements as numbers.
+  integral or `real` values (`int q[$][2]`, `real rq[$][2]`, `pair_t d[]`)
+  are supported, but arrays of `string` or `event` as the element type are
+  rejected, and `%p` prints enumeration elements as numbers.
 - **Dynamic arrays, queues and associative arrays inside structs** are not
   supported; nonblocking assignment of a whole container is not supported.
 - **Built-in classes cannot be extended**, and containers cannot be put into
