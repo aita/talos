@@ -198,8 +198,8 @@ run.
 
 ## Tool requirements
 
-Rust (the version in `Cargo.toml`), bash, Icarus Verilog 12 (`iverilog`, `vvp`, and
-`vpi_user.h` for the C VPI test), a C compiler (`cc`), GTKWave's `fst2vcd`,
+Rust (the version in `Cargo.toml`), bash, Icarus Verilog 12 (`iverilog`,
+`vvp`, and `vpi_user.h` for the C VPI test), a C compiler (`cc`), GTKWave's `fst2vcd`,
 clang + ld.lld + llvm-objdump with the MIPS target (MIPS C programs);
 optional: python3 with cocotb (the VPI cocotb tests), Verilator 5.020, a
 uvm-core checkout (`UVM_HOME`), sv-tests and ivtest checkouts.

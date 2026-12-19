@@ -15,12 +15,12 @@ pub mod reference;
 mod ref_gen;
 mod rng;
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// options shared by both fuzzers
 #[derive(Clone, Debug)]
@@ -135,54 +135,21 @@ pub struct Output {
 
 /// run `cmd` with a timeout, capturing stdout and stderr
 pub fn run_cmd(cmd: &mut Command, timeout: Duration) -> Output {
-    let mut child = match cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return Output {
-                code: None,
-                timed_out: false,
-                text: format!("cannot run {:?}: {e}", cmd.get_program()),
+    match super::extlib::proc::run(cmd, timeout, false) {
+        Ok(o) => {
+            let mut b = o.stdout;
+            b.extend(o.stderr);
+            Output {
+                code: o.rc.filter(|c| *c >= 0),
+                timed_out: o.rc.is_none(),
+                text: String::from_utf8_lossy(&b).into_owned(),
             }
         }
-    };
-    let reader = |p: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut b = Vec::new();
-            if let Some(mut p) = p {
-                let _ = p.read_to_end(&mut b);
-            }
-            b
-        })
-    };
-    let out = reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let err = reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let start = Instant::now();
-    let mut nap = Duration::from_millis(1);
-    let (status, timed_out) = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break (Some(s), false),
-            Ok(None) if start.elapsed() >= timeout => {
-                let _ = child.kill();
-                break (child.wait().ok(), true);
-            }
-            Ok(None) => {
-                std::thread::sleep(nap);
-                nap = (nap * 2).min(Duration::from_millis(20));
-            }
-            Err(_) => break (None, false),
-        }
-    };
-    let mut b = out.join().unwrap_or_default();
-    b.extend(err.join().unwrap_or_default());
-    Output {
-        code: if timed_out { None } else { status.and_then(|s| s.code()) },
-        timed_out,
-        text: String::from_utf8_lossy(&b).into_owned(),
+        Err(e) => Output {
+            code: None,
+            timed_out: false,
+            text: format!("cannot run {:?}: {e}", cmd.get_program()),
+        },
     }
 }
 
@@ -216,20 +183,8 @@ pub fn work_dir(dir: Option<&Path>, prefix: &str) -> Result<PathBuf, String> {
         private_dir(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
         return Ok(d.to_path_buf());
     }
-    let tmp = std::env::temp_dir();
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    for k in 0..1000u32 {
-        let p = tmp.join(format!("{prefix}-{}-{:x}", std::process::id(), t.wrapping_add(k)));
-        match private_dir(&p) {
-            Ok(true) => return Ok(p),
-            Ok(false) => continue,
-            Err(e) => return Err(format!("cannot create {}: {e}", p.display())),
-        }
-    }
-    Err(format!("cannot create a work directory in {}", tmp.display()))
+    super::extlib::make_temp_dir(&format!("{prefix}-"))
+        .map_err(|e| format!("cannot create a work directory: {e}"))
 }
 
 /// run `f` on every job with `n` threads; `done` gets each result on the
