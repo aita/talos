@@ -252,6 +252,10 @@ impl<'a> Env for ConstEnv<'a> {
 
 pub struct Elab {
     pub d: Design,
+    /// variables declared with a built-in integer type (integer, int, ...), for VPI
+    base_types: HashMap<VarId, &'static str>,
+    /// parameter overrides from the command line (-P NAME=VALUE, -P top.NAME=VALUE)
+    pub cli_params: Vec<(String, String)>,
     modules: HashMap<String, Rc<Module>>,
     packages: HashMap<String, ScopeRef>,
     unit: Option<ScopeRef>,
@@ -443,6 +447,8 @@ impl Elab {
     pub fn new() -> Self {
         Elab {
             d: Design::default(),
+            base_types: HashMap::new(),
+            cli_params: Vec::new(),
             modules: HashMap::new(),
             packages: HashMap::new(),
             unit: None,
@@ -1456,7 +1462,15 @@ impl Elab {
                 }
                 Expr::new(EK::Sys(name.into(), out), 32, true)
             }
-            _ => return err(l, format!("unsupported system function {}", name)),
+            _ => match crate::vpi::user_sysfunc(name) {
+                // a system function registered by a VPI module
+                Some((w, sg, real)) => {
+                    let mut x = Expr::new(EK::Sys(name.into(), a(self)?), w, sg);
+                    x.real = real;
+                    x
+                }
+                None => return err(l, format!("unsupported system function {}", name)),
+            },
         })
     }
 
@@ -1853,6 +1867,11 @@ impl Elab {
     fn declare_local(&mut self, sc: &ScopeRef, d: &ast::Decl) -> R<VarId> {
         let (t, ud) = self.decl_type(sc, &d.dt, &d.udims, d.loc)?;
         let v = self.make_var(sc, &d.name, &t, ud, d.kind == DKind::Net, d.loc);
+        if let TypeKind::Base(b) = d.dt.kind {
+            if d.dt.packed.is_empty() {
+                self.base_types.insert(v, b);
+            }
+        }
         if d.automatic {
             self.d.vars[v as usize].automatic = true;
         }
@@ -2859,8 +2878,78 @@ impl Elab {
                 _ => return err(p.loc, format!("port {} is not declared", p.name)),
             }
         }
+        self.record_inst(m, sc, &all_params, &out);
         self.depth -= 1;
         Ok(out)
+    }
+
+    /// remember an elaborated instance for VPI: definition name, parameter values, ports
+    fn record_inst(&mut self, m: &Module, sc: &ScopeRef, params: &[&ast::Param], ports: &[(String, &'static str, Option<VarId>)]) {
+        let mut ps = Vec::new();
+        for p in params {
+            if p.is_type {
+                continue;
+            }
+            if let Some(Sym::Const(v, t)) = sc.borrow().tbl.get(&p.name) {
+                ps.push(ParamInfo { name: p.name.clone(), val: v.clone(), w: t.w, signed: t.s, real: t.kind == VKind::Real, string: t.kind == VKind::Str, local: p.local });
+            }
+        }
+        self.d.insts.push(InstInfo { path: sc.borrow().path.clone(), def: m.name.clone(), interface: m.kind == UnitKind::Interface, loc: m.loc, params: ps, ports: ports.to_vec() });
+    }
+
+    /// declared type class and packed range of every variable, for VPI
+    fn record_var_decls(&mut self) {
+        let mut out = Vec::with_capacity(self.d.vars.len());
+        for (i, v) in self.d.vars.iter().enumerate() {
+            let t = match self.var_ty.get(i) {
+                Some(t) => t,
+                None => {
+                    out.push(VarDecl::default());
+                    continue;
+                }
+            };
+            let kind = if t.cont.is_some() || t.cls.is_some() || v.kind == VKind::Event || v.kind == VKind::Handle {
+                DeclKind::Other
+            } else if v.kind == VKind::Real {
+                DeclKind::Real
+            } else if v.kind == VKind::Str {
+                DeclKind::Str
+            } else if t.strukt.is_some() {
+                DeclKind::Struct
+            } else if t.enm.is_some() {
+                DeclKind::Enum
+            } else if let Some(b) = self.base_types.get(&(i as VarId)).filter(|b| **b != "bit" && **b != "logic" && **b != "reg") {
+                match *b {
+                    "integer" => DeclKind::Integer,
+                    "time" => DeclKind::Time,
+                    "int" => DeclKind::Int,
+                    "byte" => DeclKind::Byte,
+                    "shortint" => DeclKind::ShortInt,
+                    "longint" => DeclKind::LongInt,
+                    _ => DeclKind::Logic,
+                }
+            } else if t.dims.is_empty() && t.elem.is_none() {
+                match (t.w, t.two, t.s) {
+                    (1, true, _) => DeclKind::Bit,
+                    (1, false, _) => DeclKind::Logic,
+                    (32, false, true) => DeclKind::Integer,
+                    (64, false, false) => DeclKind::Time,
+                    (8, true, _) => DeclKind::Byte,
+                    (16, true, _) => DeclKind::ShortInt,
+                    (32, true, _) => DeclKind::Int,
+                    (64, true, _) => DeclKind::LongInt,
+                    (_, true, _) => DeclKind::Bit,
+                    _ => DeclKind::Logic,
+                }
+            } else if t.two {
+                DeclKind::Bit
+            } else {
+                DeclKind::Logic
+            };
+            let range = if matches!(kind, DeclKind::Logic | DeclKind::Bit | DeclKind::Struct | DeclKind::Enum) { t.dims.first().copied() } else { None };
+            out.push(VarDecl { kind, range });
+        }
+        self.d.var_decls = out;
     }
 
     fn declare_port(&mut self, sc: &ScopeRef, p: &ast::Port) -> R<()> {
@@ -2884,6 +2973,11 @@ impl Elab {
         }
         let is_net = p.kind == DKind::Net;
         let v = self.make_var(sc, &p.name, &t, ud, is_net, p.loc);
+        if let TypeKind::Base(b) = dt.kind {
+            if dt.packed.is_empty() {
+                self.base_types.insert(v, b);
+            }
+        }
         self.note_net_kind(v, &dt);
         self.declare(sc, &p.name, Sym::Var(v), p.loc)
     }
@@ -3183,6 +3277,8 @@ impl Elab {
             let bsc = new_scope(Some(sc), &format!("{}[{}]", hname(sc, &name), cur));
             bsc.borrow_mut().tbl.insert(g.var.clone(), Sym::Const(V::from_i64(32, cur), Rc::new(Ty::bits(32, true, false))));
             sc.borrow_mut().tbl.insert(key, Sym::Scope(bsc.clone()));
+            let gp = ParamInfo { name: g.var.clone(), val: V::from_i64(32, cur), w: 32, signed: true, real: false, string: false, local: true };
+            self.d.scope_params.push((bsc.borrow().path.clone(), gp));
             self.elab_items(&bsc, &g.items, &HashMap::new(), &mut HashMap::new())?;
             cur = self.const_int(&vsc, &g.step)?;
         }
@@ -3542,6 +3638,20 @@ impl Elab {
             self.tops.insert(m.name.clone(), sc.clone());
             scs.push(sc);
         }
+        // command-line parameter overrides act like defparams of the tops
+        for (n, v) in std::mem::take(&mut self.cli_params) {
+            let x = match cli_param_value(&v) {
+                Some(x) => x,
+                None => return err(Loc::default(), format!("bad parameter value {}={}", n, v)),
+            };
+            if n.contains('.') {
+                self.defparams.insert(n, OverrideVal::Val(x));
+            } else {
+                for m in &tops {
+                    self.defparams.insert(format!("{}.{}", m.name, n), OverrideVal::Val(x.clone()));
+                }
+            }
+        }
         for (m, sc) in tops.iter().zip(scs.iter()) {
             let ports = self.elab_module(m, sc, &[], HashMap::new(), m.loc)?;
             let _ = ports;
@@ -3553,6 +3663,7 @@ impl Elab {
         }
         self.resolve_nets();
         self.finalize_classes()?;
+        self.record_var_decls();
         self.d.top = tops.iter().map(|m| m.name.clone()).collect::<Vec<_>>().join(",");
         Ok(())
     }
@@ -4240,6 +4351,46 @@ impl Elab {
         }
         handled
     }
+}
+
+/// value of a command-line parameter: integer (decimal, 0x.., or a sized
+/// literal like 8'hff), real, or "string"
+fn cli_param_value(v: &str) -> Option<Expr> {
+    let v = v.trim();
+    if let Some(st) = v.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+        let (w, x) = val::from_str(st);
+        let mut e = Expr::new(EK::Const(x), w, false);
+        e.st = true;
+        return Some(e);
+    }
+    if let Ok(i) = v.parse::<i64>() {
+        let w = if i32::try_from(i).is_ok() { 32 } else { 64 };
+        return Some(Expr::new(EK::Const(V::from_i64(w, i)), w, true));
+    }
+    if let Some(h) = v.strip_prefix("0x") {
+        let u = u64::from_str_radix(h, 16).ok()?;
+        return Some(Expr::new(EK::Const(V::from_u64(64, u)), 64, false));
+    }
+    if let Some((w, rest)) = v.split_once('\'') {
+        let w: u32 = w.trim().parse().ok()?;
+        let rest = rest.trim_start_matches(['s', 'S']);
+        let (radix, digits) = rest.split_at(1);
+        let r = match radix {
+            "h" | "H" => 16,
+            "d" | "D" => 10,
+            "o" | "O" => 8,
+            "b" | "B" => 2,
+            _ => return None,
+        };
+        let u = u64::from_str_radix(&digits.replace('_', ""), r).ok()?;
+        return Some(Expr::new(EK::Const(V::from_u64(w, u & val::mask(w))), w, false));
+    }
+    if let Ok(f) = v.parse::<f64>() {
+        let mut e = Expr::new(EK::Const(V::N(f.to_bits(), 0)), 64, true);
+        e.real = true;
+        return Some(e);
+    }
+    None
 }
 
 #[derive(Clone)]

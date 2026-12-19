@@ -1,0 +1,80 @@
+# cocotb simulator makefile for Talos (from contrib/cocotb of the Talos sources).
+#
+# Talos runs cocotb through its VPI, with cocotb's Icarus VPI library.
+# Either copy this file into cocotb's makefile directory
+#   cp Makefile.talos $(cocotb-config --makefiles)/simulators/
+# (contrib/cocotb/install.sh does that) and use SIM=talos with the usual
+#   include $(shell cocotb-config --makefiles)/Makefile.sim
+# or include contrib/cocotb/Makefile.talos instead of Makefile.sim.
+#
+# Variables: TALOS (talos binary, default: talos in PATH), TALOS_FLAGS
+# (e.g. --jit), plus the usual cocotb ones (VERILOG_SOURCES, COCOTB_TOPLEVEL,
+# COCOTB_TEST_MODULES, COMPILE_ARGS, SIM_ARGS, EXTRA_ARGS, COCOTB_PLUSARGS,
+# WAVES=1 for a VCD of the toplevel).
+
+TOPLEVEL_LANG ?= verilog
+
+ifneq ($(or $(filter-out $(TOPLEVEL_LANG),verilog),$(VHDL_SOURCES)),)
+
+$(COCOTB_RESULTS_FILE):
+	@echo "Skipping simulation as only Verilog is supported on simulator=$(SIM)"
+debug: $(COCOTB_RESULTS_FILE)
+
+else
+
+TALOS ?= $(call find_command,talos)
+ifeq ($(TALOS),)
+    TALOS := talos
+endif
+
+TOPLEVELS := $(call deprecate,TOPLEVEL,COCOTB_TOPLEVEL)
+
+ifdef TOPLEVELS
+  TOPMODULE_ARG := $(foreach t,$(TOPLEVELS),-s $(t))
+else
+  TOPMODULE_ARG :=
+endif
+
+ifdef VERILOG_INCLUDE_DIRS
+    COMPILE_ARGS += $(addprefix -I, $(VERILOG_INCLUDE_DIRS))
+endif
+
+ifeq ($(WAVES),1)
+    VERILOG_SOURCES += $(SIM_BUILD)/cocotb_talos_dump.v
+    TOPMODULE_ARG += -s cocotb_talos_dump
+endif
+
+$(SIM_BUILD)/cocotb_talos_dump.v: | $(SIM_BUILD)
+	@echo 'module cocotb_talos_dump();' > $@
+	@echo 'initial begin' >> $@
+	@echo '    $$dumpfile("$(SIM_BUILD)/$(firstword $(TOPLEVELS)).vcd");' >> $@
+	@echo '    $$dumpvars(0, $(firstword $(TOPLEVELS)));' >> $@
+	@echo 'end' >> $@
+	@echo 'endmodule' >> $@
+
+TALOS_VPI_LIB = $(shell $(PYTHON_BIN) -m cocotb_tools.config --lib-name-path vpi icarus)
+
+# Talos compiles and simulates in one step
+$(COCOTB_RESULTS_FILE): $(VERILOG_SOURCES) $(CUSTOM_COMPILE_DEPS) $(CUSTOM_SIM_DEPS) | $(SIM_BUILD)
+	$(RM) $(COCOTB_RESULTS_FILE)
+
+	$(COCOTB_ENV) \
+		$(SIM_CMD_PREFIX) $(TALOS) run $(TALOS_FLAGS) $(TOPMODULE_ARG) \
+		--timescale $(COCOTB_HDL_TIMEUNIT)/$(COCOTB_HDL_TIMEPRECISION) \
+		--vpi $(TALOS_VPI_LIB) $(COMPILE_ARGS) $(SIM_ARGS) $(EXTRA_ARGS) \
+		$(VERILOG_SOURCES) $(call deprecate,PLUSARGS,COCOTB_PLUSARGS) $(SIM_CMD_SUFFIX)
+
+	$(call check_results)
+
+debug: $(VERILOG_SOURCES) $(CUSTOM_COMPILE_DEPS) $(CUSTOM_SIM_DEPS) | $(SIM_BUILD)
+	$(RM) -r $(COCOTB_RESULTS_FILE)
+
+	$(COCOTB_ENV) \
+		$(SIM_CMD_PREFIX) gdb --args $(TALOS) run $(TALOS_FLAGS) $(TOPMODULE_ARG) \
+		--timescale $(COCOTB_HDL_TIMEUNIT)/$(COCOTB_HDL_TIMEPRECISION) \
+		--vpi $(TALOS_VPI_LIB) $(COMPILE_ARGS) $(SIM_ARGS) $(EXTRA_ARGS) \
+		$(VERILOG_SOURCES) $(call deprecate,PLUSARGS,COCOTB_PLUSARGS) $(SIM_CMD_SUFFIX)
+
+	$(call check_results)
+
+endif

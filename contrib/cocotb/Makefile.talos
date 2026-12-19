@@ -1,0 +1,20 @@
+# Drop-in replacement of cocotb's Makefile.sim that runs Talos without
+# installing anything into cocotb:
+#
+#   VERILOG_SOURCES = dut.sv
+#   COCOTB_TOPLEVEL = dut
+#   COCOTB_TEST_MODULES = test_dut
+#   include /path/to/talos/contrib/cocotb/Makefile.talos
+#
+# (instead of `include $(shell cocotb-config --makefiles)/Makefile.sim`).
+
+TALOS_COCOTB_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
+SIM := talos
+
+.PHONY: all
+all: sim
+
+PYTHON_BIN ?= $(shell cocotb-config --python-bin 2>/dev/null || echo python3)
+
+include $(shell $(PYTHON_BIN) -m cocotb_tools.config --makefiles)/Makefile.inc
+include $(TALOS_COCOTB_DIR)makefiles/simulators/Makefile.talos

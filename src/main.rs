@@ -19,6 +19,7 @@ mod scan;
 mod sim;
 mod sva;
 mod value;
+mod vpi;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -53,6 +54,15 @@ options:
   -g*, -W*, -o FILE   accepted for iverilog compatibility and ignored
   --coverage          print a functional coverage report at the end
   --coverage-report F write the functional coverage report to file F
+  -M DIR              directory searched for VPI modules (like vvp)
+  -m MODULE           load VPI module MODULE (MODULE, MODULE.vpi, .so or .vpl
+                      in the -M directories or the current directory)
+  --vpi PATH[:ENTRY]  load the VPI module at PATH; call ENTRY instead of
+                      vlog_startup_routines if given
+  -P NAME=VALUE       override a parameter of the top-level module(s)
+                      (also -P top.NAME=VALUE)
+  --timescale U/P     default time unit / precision of modules without
+                      `timescale (also +timescale+U/P)
 ";
 
 struct Opts {
@@ -71,6 +81,23 @@ struct Opts {
     coverage: bool,
     coverage_file: Option<String>,
     two_state: bool,
+    vpi_dirs: Vec<PathBuf>,
+    /// VPI modules: name or path, optional entry point
+    vpi_mods: Vec<(String, Option<String>)>,
+    timescale: Option<(i32, i32)>,
+    /// parameter overrides of the top-level modules (-P)
+    params: Vec<(String, String)>,
+}
+
+/// parse "1ns/1ps"
+fn parse_timescale(s: &str) -> Result<(i32, i32), String> {
+    let mut it = s.splitn(2, '/');
+    let u = it.next().and_then(lexer::time_exp);
+    let p = it.next().and_then(lexer::time_exp);
+    match (u, p) {
+        (Some(u), Some(p)) if p <= u => Ok((u, p)),
+        _ => Err(format!("bad timescale {}", s)),
+    }
 }
 
 /// expand $(VAR) / ${VAR} from the environment
@@ -128,6 +155,10 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         coverage: false,
         coverage_file: None,
         two_state: false,
+        vpi_dirs: vec![],
+        vpi_mods: vec![],
+        timescale: None,
+        params: vec![],
     };
     let mut args: Vec<String> = args.to_vec();
     let mut i = 0;
@@ -192,7 +223,30 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         } else if let Some(d) = a.strip_prefix("-v").or_else(|| a.strip_prefix("-l")) {
             let d = if d.is_empty() { next()? } else { d.to_string() };
             o.libfiles.push(PathBuf::from(d));
-        } else if a == "-o" || a == "-T" || a == "-M" || a == "-m" || a == "-p" || a == "-N" {
+        } else if a == "-M" || (a.starts_with("-M") && a.len() > 2 && !a.starts_with("-Mall")) {
+            let d = if a == "-M" { next()? } else { a[2..].to_string() };
+            o.vpi_dirs.push(PathBuf::from(d));
+        } else if a == "-m" || (a.starts_with("-m") && a.len() > 2) {
+            let m = if a == "-m" { next()? } else { a[2..].to_string() };
+            o.vpi_mods.push((m, None));
+        } else if a == "--vpi" {
+            let m = next()?;
+            // PATH:ENTRY (the entry point is a C identifier)
+            match m.rsplit_once(':') {
+                Some((p, e)) if !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !e.chars().next().unwrap().is_ascii_digit() => o.vpi_mods.push((p.to_string(), Some(e.to_string()))),
+                _ => o.vpi_mods.push((m, None)),
+            }
+        } else if let Some(p) = a.strip_prefix("-P") {
+            let p = if p.is_empty() { next()? } else { p.to_string() };
+            match p.split_once('=') {
+                Some((n, v)) => o.params.push((n.to_string(), v.to_string())),
+                None => return Err(format!("-P needs NAME=VALUE, got {}", p)),
+            }
+        } else if a == "--timescale" {
+            o.timescale = Some(parse_timescale(&next()?)?);
+        } else if let Some(t) = a.strip_prefix("+timescale+") {
+            o.timescale = Some(parse_timescale(t)?);
+        } else if a == "-o" || a == "-T" || a == "-p" || a == "-N" {
             next()?;
         } else if a.starts_with("-g") || a.starts_with("-W") || a == "-E" || a == "-V" || a == "-i" || a == "-u" {
             // iverilog code generation / warning options: ignored
@@ -268,6 +322,10 @@ fn parse_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<ast::Module>, Vec<Strin
     let (toks, names) = lx.finish();
     let mut p = parser::Parser::new(toks);
     p.ts_marks = ts_marks;
+    if let Some(ts) = o.timescale {
+        // the default `timescale: in effect from the first token
+        p.ts_marks.insert(0, (0, Some(ts)));
+    }
     let mods = p.parse().map_err(|e| format!("{}:{}: syntax error: {}", names.get(e.loc.file as usize).cloned().unwrap_or_default(), e.loc.line, e.msg))?;
     Ok((mods, names))
 }
@@ -307,6 +365,7 @@ fn load(o: &Opts) -> Result<ir::Design, String> {
     files.clear();
     let lib_names: Vec<String> = libs.iter().map(|p| p.display().to_string()).collect();
     let mut el = elab::Elab::new();
+    el.cli_params = o.params.clone();
     for (k, n) in names.iter().enumerate() {
         if lib_names.contains(n) {
             el.lib_files.insert(k);
@@ -321,7 +380,16 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
     let code = match cmd {
-        "run" | "check" => match parse_opts(&args[1..]) {
+        "run" | "check" => match parse_opts(&args[1..]).and_then(|o| {
+            vpi::set_args(&std::env::args().collect::<Vec<_>>());
+            if cmd == "run" {
+                for (m, entry) in &o.vpi_mods {
+                    let path = vpi::find_module(m, &o.vpi_dirs).ok_or_else(|| format!("cannot find VPI module {}", m))?;
+                    vpi::load_module(&path, entry.as_deref())?;
+                }
+            }
+            Ok(o)
+        }) {
             Ok(o) => match load(&o) {
                 Ok(d) => {
                     for n in &d.notes {
@@ -348,6 +416,7 @@ fn main() {
                                 Err(e) => eprintln!("warning: JIT unavailable ({}); interpreting", e),
                             }
                         }
+                        vpi::attach(&mut k);
                         let t0 = std::time::Instant::now();
                         let r = k.simulate();
                         use std::io::Write;

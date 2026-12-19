@@ -590,6 +590,66 @@ pub struct Design {
     /// a pseudo variable touched whenever an object in the heap changes
     /// (wakes up waits on class properties, mailboxes, semaphores)
     pub heap_var: Option<VarId>,
+    /// module / interface instances (for VPI): filled by elaboration
+    pub insts: Vec<InstInfo>,
+    /// declared type of each variable (index = variable id), for VPI
+    pub var_decls: Vec<VarDecl>,
+    /// parameters of non-instance scopes (genvars of generate loops), for VPI
+    pub scope_params: Vec<(String, ParamInfo)>,
+}
+
+/// declared type class of a variable (selects its VPI object type)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeclKind {
+    #[default]
+    Logic,
+    Bit,
+    Integer,
+    Time,
+    Byte,
+    ShortInt,
+    Int,
+    LongInt,
+    Real,
+    Str,
+    Struct,
+    Enum,
+    /// events, containers, class handles: not visible through VPI
+    Other,
+}
+
+/// declared type of a variable, for VPI
+#[derive(Debug, Clone, Default)]
+pub struct VarDecl {
+    pub kind: DeclKind,
+    /// outermost packed range [left:right] of a vector (None: scalar or a
+    /// built-in integer type, whose range is [w-1:0])
+    pub range: Option<(i64, i64)>,
+}
+
+/// a parameter or localparam of an instance, for VPI
+#[derive(Debug, Clone)]
+pub struct ParamInfo {
+    pub name: String,
+    pub val: V,
+    pub w: u32,
+    pub signed: bool,
+    pub real: bool,
+    pub string: bool,
+    pub local: bool,
+}
+
+/// a module or interface instance, for VPI
+#[derive(Debug, Clone)]
+pub struct InstInfo {
+    pub path: String,
+    /// module (definition) name
+    pub def: String,
+    pub interface: bool,
+    pub loc: Loc,
+    pub params: Vec<ParamInfo>,
+    /// ports: name, direction ("input", "output", "inout", "ref", "interface"), variable
+    pub ports: Vec<(String, &'static str, Option<VarId>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

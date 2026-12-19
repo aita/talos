@@ -1,0 +1,47 @@
+start of simulation
+top top def=top
+  net top.sum size=8
+  net top.q size=4
+  reg top.clk size=1
+  reg top.count size=8
+  reg top.poke size=8
+  integer top.i size=32
+  param top.DEPTH
+  param top.NAME
+  array top.mem size=4 [2]=mem[2]:0
+  genscope top.blk[0]
+    reg top.blk[0].r size=4
+  genscope top.blk[1]
+    reg top.blk[1].r size=4
+  module top.u0 def=sub
+    net top.u0.clk size=1
+    net top.u0.d size=4
+    reg top.u0.q size=4
+    param top.u0.W
+u0.q range [3:0] param W=4 bit2=top.count[2]
+hello at 1: "start" count=0 sum=1 const=42
+t=12 myadd=101
+t=12 poke=5a
+delay cb at 23: count=02
+  net top.sum size=8 val=00000011
+  net top.q size=4 val=0001
+  reg top.clk size=1 val=0
+  reg top.count size=8 val=00000010
+  reg top.poke size=8 val=01011010
+  integer top.i size=32 val=00000000000000000000000000000100
+  param top.DEPTH val=00000000000000000000000000000100
+  param top.NAME val=01000001
+  array top.mem size=4 [2]=mem[2]:6
+  genscope top.blk[0]
+    reg top.blk[0].r size=4 val=0001
+  genscope top.blk[1]
+    reg top.blk[1].r size=4 val=0010
+  module top.u0 def=sub
+    net top.u0.clk size=1 val=0
+    net top.u0.d size=4 val=0010
+    reg top.u0.q size=4 val=0001
+    param top.u0.W val=00000000000000000000000000000100
+rw at 23 count=2
+t=42 count=4 poke=c3 mem2=77
+hello at 42: "end" q=3 r=4
+end of simulation: posedges=4 rw=1 ro=1

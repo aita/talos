@@ -588,6 +588,16 @@ pub struct Kernel {
     jit_err: Option<String>,
     /// 2-state mode (--two-state): x/z initial values became 0
     pub two_state: bool,
+    /// VPI is attached (see vpi.rs): its callbacks run at the region hooks
+    pub vpi_on: bool,
+    /// VPI: per variable, the number of value-change callbacks on it
+    /// (empty while no callback was ever registered)
+    pub vpi_watch: Vec<u32>,
+    /// VPI: changed elements of watched variables, reported at the next
+    /// safe point (never while a process is half-way through a step)
+    pub vpi_changes: Vec<(VarId, usize)>,
+    /// VPI: forced values of variables forced through vpi_put_value
+    vpi_forced: HashMap<VarId, V>,
 }
 
 /// Interface for natively compiled static processes.
@@ -715,6 +725,10 @@ impl Kernel {
             cover: None,
             jit_err: None,
             two_state: opts.two_state,
+            vpi_on: false,
+            vpi_watch: Vec::new(),
+            vpi_changes: Vec::new(),
+            vpi_forced: HashMap::new(),
             d,
         };
         for (pi, p) in k.d.procs.iter().enumerate() {
@@ -832,6 +846,15 @@ impl Kernel {
         first
     }
 
+    /// VPI: schedule a write of `x` into target `t` in the NBA region of time `at`
+    pub fn vpi_schedule(&mut self, at: u64, t: Target, x: V) {
+        if at <= self.time {
+            self.nba.push(Nba::W(t, x));
+        } else {
+            self.future.entry(at).or_default().push(Future::Nba(vec![(t, x)]));
+        }
+    }
+
     pub fn design(&self) -> &Design {
         &self.d
     }
@@ -931,6 +954,9 @@ impl Kernel {
     pub fn notify(&mut self, v: VarId, off: usize, old_lsb: (bool, bool), new_lsb: (bool, bool)) {
         self.stats.writes += 1;
         let vi = v as usize;
+        if !self.vpi_watch.is_empty() && self.vpi_watch[vi] != 0 {
+            self.vpi_changes.push((v, off));
+        }
         if !self.static_waiters[vi].is_empty() {
             let pos = is_posedge(old_lsb, new_lsb);
             let neg = is_negedge(old_lsb, new_lsb);
@@ -1097,8 +1123,12 @@ impl Kernel {
                 break;
             }
             // advance time
-            let next = match self.future.keys().next() {
-                Some(t) => *t,
+            let mut next = self.future.keys().next().copied();
+            if self.vpi_on {
+                next = crate::vpi::next_time(next);
+            }
+            let next = match next {
+                Some(t) => t,
                 None => break,
             };
             if let Some(m) = self.max_time {
@@ -1106,9 +1136,16 @@ impl Kernel {
                     break;
                 }
             }
+            let advanced = next != self.time;
             self.time = next;
             self.stats.time_slots += 1;
-            let evs = self.future.remove(&next).unwrap();
+            let evs = self.future.remove(&next).unwrap_or_default();
+            if self.vpi_on {
+                crate::vpi::start_of_slot(self, advanced);
+                if self.finished {
+                    break;
+                }
+            }
             for e in evs {
                 match e {
                     Future::Wake(t) => {
@@ -1164,6 +1201,9 @@ impl Kernel {
                     Item::Thread(t) => self.run_thread(t)?,
                 }
                 self.safe_point();
+                if !self.vpi_changes.is_empty() {
+                    crate::vpi::value_changes(self);
+                }
                 if !self.to_check.is_empty() {
                     self.check_waits();
                 }
@@ -1184,6 +1224,9 @@ impl Kernel {
                 }
                 self.proc_scheduled[p as usize] = false;
                 self.run_proc(p)?;
+                if !self.vpi_changes.is_empty() {
+                    crate::vpi::value_changes(self);
+                }
                 if !self.to_check.is_empty() {
                     self.check_waits();
                 }
@@ -1222,8 +1265,24 @@ impl Kernel {
                         self.jit = Some(j);
                     }
                 }
+                if !self.vpi_changes.is_empty() {
+                    crate::vpi::value_changes(self);
+                }
                 if !self.to_check.is_empty() {
                     self.check_waits();
+                }
+                if self.finished {
+                    return self.postponed();
+                }
+                continue;
+            }
+            // VPI: zero-delay timed callbacks and cbReadWriteSynch
+            if self.vpi_on && crate::vpi::read_write(self) {
+                if !self.to_check.is_empty() {
+                    self.check_waits();
+                }
+                if self.finished {
+                    return self.postponed();
                 }
                 continue;
             }
@@ -1246,6 +1305,9 @@ impl Kernel {
     }
 
     fn postponed(&mut self) -> Result<(), String> {
+        if self.vpi_on {
+            crate::vpi::read_only(self);
+        }
         if self.monitor_on {
             if let Some(m) = self.monitor.take() {
                 let mut ev = Ev::new(self);
@@ -2125,7 +2187,14 @@ impl Kernel {
                     self.force_apply(k);
                 }
             }
-            _ => return Err(format!("line {}: unsupported system task {}", loc.line, name)),
+            _ => {
+                if self.vpi_on {
+                    if let Some(r) = crate::vpi::call_systf(self, name, args, None, scope, loc) {
+                        return r.map(|_| if self.finished { Flow::Finish } else { Flow::Normal });
+                    }
+                }
+                return Err(format!("line {}: unsupported system task {}", loc.line, name));
+            }
         }
         Ok(Flow::Normal)
     }
@@ -2502,7 +2571,11 @@ impl Kernel {
         let bits: Vec<(u32, Option<(u32, i64)>, Option<(u32, i64)>)> = (0..w).map(|b| (b, st.fbits[b as usize], st.abits[b as usize])).collect();
         for (b, f, a) in bits {
             if let Some((k, lo)) = f.or(a) {
-                if let Some(fv) = self.d.forces[k as usize].val {
+                if k == VPI_FORCE {
+                    let y = self.vpi_forced.get(&v).cloned().unwrap_or_else(|| V::zero(w));
+                    let bit = val::get_bits(&y, w, b as i64, 1);
+                    val::set_bits(&mut x, w, b as i64, 1, &bit);
+                } else if let Some(fv) = self.d.forces[k as usize].val {
                     let y = self.get(fv, 0);
                     let fw = self.d.vars[fv as usize].w;
                     let bit = val::get_bits(&y, fw, b as i64 - lo, 1);
@@ -2575,6 +2648,46 @@ impl Kernel {
                 self.force_update(v);
             }
         }
+    }
+}
+
+/// force "statement" index of a force made through VPI (vpi_put_value with vpiForceFlag)
+const VPI_FORCE: u32 = u32::MAX;
+
+impl Kernel {
+    /// VPI force (or release when `release`) of bits [lo, lo+n) of variable v
+    pub fn vpi_force(&mut self, v: VarId, lo: i64, n: u32, x: &V, release: bool) {
+        let w = self.d.vars[v as usize].w;
+        if !self.force_state.contains_key(&v) {
+            if release {
+                return;
+            }
+            let under = self.get(v, 0);
+            self.force_state.insert(v, ForceState { fbits: vec![None; w as usize], abits: vec![None; w as usize], under });
+            self.forced[v as usize] = true;
+        }
+        let is_net = self.d.vars[v as usize].is_net;
+        let cur = self.get(v, 0);
+        if !release {
+            let fv = self.vpi_forced.entry(v).or_insert_with(|| V::zero(w));
+            val::set_bits(fv, w, lo, n, x);
+        }
+        let st = self.force_state.get_mut(&v).unwrap();
+        let (a, b) = (lo.max(0) as usize, ((lo + n as i64).max(0) as usize).min(w as usize));
+        for i in a..b {
+            if release {
+                if matches!(st.fbits[i], Some((VPI_FORCE, _))) {
+                    st.fbits[i] = None;
+                    if !is_net && st.abits[i].is_none() {
+                        val::set_bits(&mut st.under, w, i as i64, 1, &val::get_bits(&cur, w, i as i64, 1));
+                    }
+                }
+            } else {
+                st.fbits[i] = Some((VPI_FORCE, 0));
+            }
+        }
+        self.force_poked.push(v);
+        self.force_update(v);
     }
 }
 
@@ -3008,7 +3121,15 @@ impl Env for Kernel {
                     }
                 })
             }
-            _ => Err(format!("unsupported system function {}", name)),
+            _ => {
+                if self.vpi_on {
+                    let a: Vec<SysArg> = args.iter().map(|e| SysArg::E(e.clone())).collect();
+                    if let Some(r) = crate::vpi::call_systf(self, name, &a, Some(w), "", Loc::default()) {
+                        return r;
+                    }
+                }
+                Err(format!("unsupported system function {}", name))
+            }
         }
     }
     fn nba(&mut self, targets: Vec<(Target, V)>, delay: Option<u64>) -> Result<(), String> {
@@ -3116,8 +3237,14 @@ impl Kernel {
 
     /// run the whole simulation
     pub fn simulate(&mut self) -> Result<(), String> {
+        if self.vpi_on {
+            crate::vpi::start_of_simulation(self);
+        }
         self.init();
-        let r = self.run();
+        let r = if self.finished { Ok(()) } else { self.run() };
+        if self.vpi_on {
+            crate::vpi::end_of_simulation(self);
+        }
         match self.jit_err.take() {
             Some(e) => Err(e),
             None => r,

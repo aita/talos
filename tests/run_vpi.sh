@@ -1,0 +1,82 @@
+#!/bin/bash
+# VPI tests:
+#  1. a C VPI module (tests/vpi/basic_vpi.c: system tasks/functions, handles,
+#     iteration, get/put value, callbacks) on tests/vpi/basic.v, compared
+#     with vvp running the same module (or tests/vpi/basic.expect);
+#  2. cocotb tests (tests/vpi/cocotb) on talos (interpreter, --jit, and with
+#     COCOTB_TRUST_INERTIAL_WRITES=1) and on Icarus: all must pass with the
+#     same simulated times.
+# Modes run: interpreter, --jit, --jit --two-state (C test).
+cd "$(dirname "$0")/.."
+ROOT=$(pwd)
+TALOS=${TALOS:-$ROOT/target/release/talos}
+case "$TALOS" in /*) ;; *) TALOS=$ROOT/$TALOS ;; esac
+OUT=${OUT:-/tmp/talos-vpi}; mkdir -p "$OUT"
+pass=0; fail=0; skip=0; failed=()
+ok() { pass=$((pass+1)); }
+bad() { fail=$((fail+1)); failed+=("$1"); }
+
+# ---------------------------------------------------------------- C module
+inc=${VPI_INCLUDE:-}
+for d in /usr/include/iverilog /usr/local/include/iverilog; do
+  [ -z "$inc" ] && [ -f "$d/vpi_user.h" ] && inc=$d
+done
+if [ -z "$inc" ]; then
+  echo "C VPI test skipped: no vpi_user.h (set VPI_INCLUDE)"; skip=$((skip+1))
+else
+  cc -shared -fPIC -I"$inc" -o "$OUT/basic.vpi" tests/vpi/basic_vpi.c || bad "cc basic_vpi.c"
+  if command -v vvp >/dev/null && iverilog -o "$OUT/basic.vvp" tests/vpi/basic.v 2>/dev/null; then
+    (cd "$OUT" && timeout 20 vvp -M"$OUT" -mbasic basic.vvp 2>&1) | grep -v -E '\$finish called' > "$OUT/basic.ref"
+  else
+    cp tests/vpi/basic.expect "$OUT/basic.ref"
+  fi
+  for mode in "" "--jit" "--jit --two-state"; do
+    tag=basic${mode// /}
+    timeout 20 "$TALOS" run $mode -M "$OUT" -m basic tests/vpi/basic.v > "$OUT/$tag.out" 2>&1
+    if diff -q "$OUT/basic.ref" "$OUT/$tag.out" >/dev/null; then ok; else bad "$tag"; fi
+  done
+fi
+
+# ---------------------------------------------------------------- cocotb
+PY=${PYTHON:-python3}
+if ! $PY -c "import cocotb, cocotb_tools" 2>/dev/null; then
+  echo "cocotb tests skipped: cocotb is not installed (pip install cocotb)"; skip=$((skip+1))
+else
+  LIB=$($PY -m cocotb_tools.config --lib-name-path vpi icarus)
+  LIBPY=$($PY -m cocotb_tools.config --libpython)
+  export GPI_USERS="$LIBPY;$($PY -m cocotb_tools.config --pygpi-entry-point)"
+  export PYGPI_PYTHON_BIN=$($PY -m cocotb_tools.config --python-bin)
+  export PYTHONPATH="$ROOT/tests/vpi/cocotb${PYTHONPATH:+:$PYTHONPATH}"
+  export COCOTB_TOPLEVEL=dut TOPLEVEL_LANG=verilog
+  export COCOTB_TEST_MODULES=test_dut,test_more
+  # summary rows: test name, status, simulated time
+  rows() { grep -E '^ +\*\* test_' "$1" | awk '{print $2, $3, $4}'; }
+  run_cocotb() { # tag, command...
+    local tag=$1; shift
+    (cd "$OUT" && COCOTB_RESULTS_FILE="$OUT/$tag.xml" timeout 120 "$@" > "$OUT/$tag.log" 2>&1)
+    rows "$OUT/$tag.log" > "$OUT/$tag.rows"
+  }
+  ref=
+  if command -v iverilog >/dev/null; then
+    iverilog -g2012 -s dut -o "$OUT/dut.vvp" tests/vpi/cocotb/dut.sv && run_cocotb icarus vvp -m "$LIB" "$OUT/dut.vvp" && ref="$OUT/icarus.rows"
+    [ -s "$ref" ] || ref=
+  fi
+  for mode in "" "--jit"; do
+    for trust in 0 1; do
+      tag=cocotb${mode// /}-trust$trust
+      COCOTB_TRUST_INERTIAL_WRITES=$trust run_cocotb $tag "$TALOS" run $mode -s dut --vpi "$LIB" "$ROOT/tests/vpi/cocotb/dut.sv"
+      n=$(wc -l < "$OUT/$tag.rows")
+      if [ "$n" -ge 7 ] && ! grep -qv ' PASS ' "$OUT/$tag.rows" && { [ -z "$ref" ] || diff -q "$ref" "$OUT/$tag.rows" >/dev/null; }; then ok; else bad "$tag"; fi
+    done
+  done
+fi
+
+echo "VPI: $pass passed, $fail failed, $skip skipped"
+for n in "${failed[@]}"; do
+  echo "--- $n"
+  case $n in
+    basic*) diff "$OUT/basic.ref" "$OUT/$n.out" | head -${DIFFN:-10} ;;
+    cocotb*) { [ -n "$ref" ] && diff "$ref" "$OUT/$n.rows"; tail -5 "$OUT/$n.log"; } | head -${DIFFN:-20} ;;
+  esac
+done
+[ $fail -eq 0 ]
