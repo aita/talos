@@ -1,0 +1,31 @@
+size=3 q=7 3 1 last=1
+q[0]=7
+q[1]=9
+q[2]=3
+q[3]=1
+pop_front=7 size=3
+pop_back=1 size=2
+concat size=5 first=0 last=6
+slice size=3 9..5
+del1 size=4 q1=3
+find size=2 5 6
+find_index 1 2
+find_first none size=0
+min=0
+max=6
+sum=14 product=0
+sum with=28
+sorted[0]=0
+sorted[1]=3
+sorted[2]=5
+sorted[3]=6
+rsorted 6 5 3 0
+reversed 0 3 5 6
+unique size=3 4 2 9
+find_last_index=4
+index-find size=2 9 2
+bounded size=3 last=3
+hello world 2
+empty size=0 read=0
+append by index size=2 11 12
+i=1 q0=20

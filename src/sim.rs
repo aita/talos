@@ -29,8 +29,9 @@ pub enum Op {
     Delay(Expr),
     Event(Rc<Vec<EvTerm>>),
     Wait(Expr),
-    /// fork: branch entry points, join kind
-    Fork(ForkKind, Vec<usize>),
+    /// fork: join kind, branch entry points, automatic variables the branches
+    /// refer to (shared with the parent or, for fork-block locals, per activation)
+    Fork(ForkKind, Vec<usize>, Rc<Vec<VarId>>),
     WaitFork,
     DisableFork,
     RepeatInit(Expr),
@@ -53,6 +54,7 @@ pub struct FlowTargets {
 }
 
 struct Lower<'a> {
+    d: &'a Design,
     code: Vec<Op>,
     funcs: &'a [Func],
     task_entry: HashMap<FuncId, usize>,
@@ -229,7 +231,7 @@ impl<'a> Lower<'a> {
                 self.emit(Op::WaitFork);
             }
             Stmt::Fork(kind, branches) => {
-                let at = self.emit(Op::Fork(*kind, vec![]));
+                let at = self.emit(Op::Fork(*kind, vec![], Rc::new(vec![])));
                 let skip = self.emit(Op::Jmp(0));
                 let mut entries = Vec::new();
                 for b in branches {
@@ -240,7 +242,8 @@ impl<'a> Lower<'a> {
                 }
                 let end = self.here();
                 self.patch(skip, end);
-                self.code[at] = Op::Fork(*kind, entries);
+                let autos = Rc::new(self.fork_autos(branches));
+                self.code[at] = Op::Fork(*kind, entries, autos);
             }
             Stmt::Task(f, ins, outs) => {
                 let entry = match self.task_entry.get(f) {
@@ -259,6 +262,19 @@ impl<'a> Lower<'a> {
                 fix.push((at, Label::ExecTargets));
             }
         }
+    }
+
+    /// automatic variables referenced by fork branches
+    fn fork_autos(&self, branches: &[Stmt]) -> Vec<VarId> {
+        let mut r = Vec::new();
+        for b in branches {
+            stmt_reads(b, &mut r, self.d);
+            stmt_writes(b, &mut r, self.d);
+        }
+        let mut out: Vec<VarId> = r.into_iter().map(|s| s.var).filter(|v| self.d.vars[*v as usize].automatic).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     fn patch(&mut self, at: usize, target: usize) {
@@ -322,7 +338,7 @@ fn case_cond(kind: CaseKind, sel: &Expr, labels: &[InsideItem]) -> Expr {
 
 pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>) {
     LABELS.with(|l| l.borrow_mut().clear());
-    let mut lw = Lower { code: Vec::new(), funcs: &d.funcs, task_entry: HashMap::new(), pending_tasks: Vec::new() };
+    let mut lw = Lower { d, code: Vec::new(), funcs: &d.funcs, task_entry: HashMap::new(), pending_tasks: Vec::new() };
     let mut fix = Vec::new();
     let mut entries = Vec::new();
     for p in &d.procs {
@@ -387,9 +403,25 @@ enum Item {
     Thread(ThreadId),
 }
 
+/// storage of an automatic variable owned by threads: shared by reference
+/// between a thread and the fork branches that refer to it
+type Cell = Rc<std::cell::RefCell<Vec<V>>>;
+
+struct Call {
+    ret: usize,
+    outs: Rc<Vec<(LV, VarId)>>,
+    /// frame variables of an automatic task: the caller's cells replaced by
+    /// this activation (recursion), or None when the thread did not own them
+    saved: Option<Vec<(VarId, Cell)>>,
+    frame: Vec<VarId>,
+}
+
 struct Thread {
     pc: usize,
-    calls: Vec<(usize, Rc<Vec<(LV, VarId)>>, FuncId)>,
+    calls: Vec<Call>,
+    /// automatic variables owned by this thread: their values live in the
+    /// slab while the thread runs and in the cells while it is suspended
+    autos: Vec<(VarId, Cell)>,
     counters: Vec<i64>,
     parent: Option<ThreadId>,
     /// children still running (for join / wait fork)
@@ -503,6 +535,9 @@ pub struct Kernel {
     pub max_time: Option<u64>,
     pub stats: Stats,
     cur_thread: Option<ThreadId>,
+    /// a thread is executing (its automatic variables are in the slab)
+    running: bool,
+    pub heap: crate::heap::Heap,
     pub errors: u32,
     pub jit: Option<Box<dyn JitHook>>,
     /// concurrent assertion runtime (None without assertions)
@@ -610,6 +645,8 @@ impl Kernel {
             max_time: opts.max_time,
             stats: Stats::default(),
             cur_thread: None,
+            running: false,
+            heap: crate::heap::Heap::default(),
             errors: 0,
             jit: None,
             sva: None,
@@ -643,7 +680,7 @@ impl Kernel {
         let lo = mask.trailing_zeros();
         let n = 64 - mask.leading_zeros() - lo;
         let w = self.d.vars[v as usize].w;
-        let t = Target { var: v, off, lo: lo as i64, n, full: lo == 0 && n == w, valid: true };
+        let t = Target { var: v, off, lo: lo as i64, n, full: lo == 0 && n == w, valid: true, cel: None };
         self.nba.push(Nba::W(t, V::from_u64(n, (x >> lo) & val::mask(n))));
     }
 
@@ -699,6 +736,7 @@ impl Kernel {
         let t = Thread {
             pc,
             calls: Vec::new(),
+            autos: Vec::new(),
             counters: Vec::new(),
             parent,
             children: Vec::new(),
@@ -844,7 +882,7 @@ impl Kernel {
                 let mut fire = false;
                 let mut now = Vec::with_capacity(terms.len());
                 for (i, term) in terms.iter().enumerate() {
-                    let x = self.eval_quiet(&term.e);
+                    let x = self.eval_in(tid, &term.e);
                     let p = prev.get(i).cloned().unwrap_or_else(|| x.clone());
                     let changed = !val::ceq(term.e.w.max(1), &p, &x);
                     let is_arr = matches!(term.e.k, EK::Var(v) if self.d.vars[v as usize].is_array());
@@ -854,7 +892,7 @@ impl Kernel {
                         Edge::Neg => is_negedge(p.bit(0), x.bit(0)),
                     };
                     let hit = hit && match &term.iff {
-                        Some(c) => self.eval_quiet(c).is_true(),
+                        Some(c) => self.eval_in(tid, c).is_true(),
                         None => true,
                     };
                     fire |= hit;
@@ -866,7 +904,7 @@ impl Kernel {
                     self.threads[tid as usize].ev_prev = now;
                 }
             } else if let Some(c) = t.wait_cond.clone() {
-                if self.eval_quiet(&c).is_true() {
+                if self.eval_in(tid, &c).is_true() {
                     self.wake(tid);
                 }
             }
@@ -1122,10 +1160,121 @@ impl Kernel {
         }
     }
 
+    // ------------------------------------------------------------ automatic variables of threads
+
+    /// all elements of a variable, read without side effects
+    fn raw_read(&self, v: VarId) -> Vec<V> {
+        let m = &self.meta[v as usize];
+        let w = self.d.vars[v as usize].w;
+        (0..m.elems)
+            .map(|e| {
+                let o = m.base + e * m.stride;
+                V::from_words(w.max(1), &self.slab[o..o + m.nw], &self.slab[o + m.nw..o + 2 * m.nw])
+            })
+            .collect()
+    }
+
+    /// overwrite all elements of a variable without change notification
+    fn raw_write(&mut self, v: VarId, vals: &[V]) {
+        let m = &self.meta[v as usize];
+        let (base, nw, stride) = (m.base, m.nw, m.stride);
+        for (e, x) in vals.iter().enumerate().take(m.elems) {
+            let o = base + e * stride;
+            for k in 0..nw {
+                self.slab[o + k] = x.a_word(k);
+                self.slab[o + nw + k] = x.b_word(k);
+            }
+        }
+    }
+
+    fn swap_in(&mut self, tid: ThreadId) {
+        let autos = std::mem::take(&mut self.threads[tid as usize].autos);
+        for (v, c) in &autos {
+            let vals = c.borrow();
+            self.raw_write(*v, &vals);
+        }
+        self.threads[tid as usize].autos = autos;
+    }
+
+    fn swap_out(&mut self, tid: ThreadId) {
+        let autos = std::mem::take(&mut self.threads[tid as usize].autos);
+        for (v, c) in &autos {
+            *c.borrow_mut() = self.raw_read(*v);
+        }
+        self.threads[tid as usize].autos = autos;
+    }
+
+    fn owned_cell(&self, tid: ThreadId, v: VarId) -> Option<usize> {
+        self.threads[tid as usize].autos.iter().position(|(x, _)| *x == v)
+    }
+
+    fn new_cell(&self, v: VarId) -> Cell {
+        Rc::new(std::cell::RefCell::new(self.raw_read(v)))
+    }
+
+    /// free the heap objects held by the values of a container variable
+    fn free_handles(&mut self, v: VarId, vals: &[V]) {
+        if let Some(ct) = self.d.vars[v as usize].ct.clone() {
+            for x in vals {
+                let h = x.lo();
+                if h != 0 {
+                    self.heap.free(h, &ct);
+                }
+            }
+        }
+    }
+
+    /// free the containers of cells no other thread refers to
+    fn drop_cells(&mut self, cells: Vec<(VarId, Cell)>) {
+        for (v, c) in cells {
+            if self.d.vars[v as usize].ct.is_some() && Rc::strong_count(&c) == 1 {
+                let vals = c.borrow().clone();
+                self.free_handles(v, &vals);
+            }
+        }
+    }
+
+    /// evaluate an expression in the context of suspended thread `tid`
+    fn eval_in(&mut self, tid: ThreadId, e: &Expr) -> V {
+        if self.threads[tid as usize].autos.is_empty() || self.cur_thread == Some(tid) && self.running {
+            return self.eval_quiet(e);
+        }
+        let autos: Vec<(VarId, Cell)> = self.threads[tid as usize].autos.clone();
+        let stash: Vec<Vec<V>> = autos.iter().map(|(v, _)| self.raw_read(*v)).collect();
+        for (v, c) in &autos {
+            let vals = c.borrow().clone();
+            self.raw_write(*v, &vals);
+        }
+        let r = self.eval_quiet(e);
+        for ((v, _), vals) in autos.iter().zip(stash) {
+            self.raw_write(*v, &vals);
+        }
+        r
+    }
+
     fn run_thread(&mut self, tid: ThreadId) -> Result<(), String> {
         if !self.threads[tid as usize].alive {
             return Ok(());
         }
+        let has_autos = !self.threads[tid as usize].autos.is_empty();
+        if has_autos {
+            self.swap_in(tid);
+        }
+        self.running = true;
+        let r = self.run_thread_inner(tid);
+        self.running = false;
+        // a finished thread still writes back: its cells may be shared with others
+        if !self.threads[tid as usize].autos.is_empty() {
+            self.swap_out(tid);
+            if !self.threads[tid as usize].alive {
+                let cells = std::mem::take(&mut self.threads[tid as usize].autos);
+                self.drop_cells(cells);
+            }
+        }
+        r
+    }
+
+    fn run_thread_inner(&mut self, tid: ThreadId) -> Result<(), String> {
         self.cur_thread = Some(tid);
         let code = self.code.clone();
         let mut pc = self.threads[tid as usize].pc;
@@ -1241,11 +1390,39 @@ impl Kernel {
                     self.stats.thread_steps += steps;
                     return Ok(());
                 }
-                Op::Fork(kind, entries) => {
+                Op::Fork(kind, entries, autos) => {
                     let name = self.threads[tid as usize].name.clone();
+                    // cells of the automatic variables the branches refer to
+                    let mut cells: Vec<(VarId, Cell)> = Vec::with_capacity(autos.len());
+                    for &v in autos.iter() {
+                        let c = if self.d.vars[v as usize].fork_local {
+                            let c = self.new_cell(v);
+                            // each activation gets its own copy of a container
+                            if let Some(ct) = self.d.vars[v as usize].ct.clone() {
+                                for x in c.borrow_mut().iter_mut() {
+                                    let h = x.lo();
+                                    if h != 0 {
+                                        let o = self.heap.copy_of(h, &ct);
+                                        *x = V::from_u64(64, self.heap.alloc(o));
+                                    }
+                                }
+                            }
+                            c
+                        } else if let Some(i) = self.owned_cell(tid, v) {
+                            let c = self.threads[tid as usize].autos[i].1.clone();
+                            *c.borrow_mut() = self.raw_read(v);
+                            c
+                        } else {
+                            let c = self.new_cell(v);
+                            self.threads[tid as usize].autos.push((v, c.clone()));
+                            c
+                        };
+                        cells.push((v, c));
+                    }
                     let mut kids = Vec::new();
                     for e in entries {
                         let c = self.spawn(*e, Some(tid), name.clone());
+                        self.threads[c as usize].autos = cells.clone();
                         kids.push(c);
                     }
                     // children run in the active region after the parent suspends (or immediately for join_none,
@@ -1316,32 +1493,86 @@ impl Kernel {
                 Op::Call(f, entry, ins, outs) => {
                     let func = &self.d.funcs[*f as usize];
                     let args: Vec<(&'static str, VarId)> = func.args.clone();
+                    let automatic = func.automatic;
                     let mut ev = Ev::new(self);
                     let mut vals = Vec::new();
                     for e in ins.iter() {
-                        vals.push(ev.eval(e)?);
+                        vals.push(ev.eval_arg(e)?);
                     }
-                    let mut k = 0;
-                    for (dir, v) in args {
-                        if dir != "output" {
-                            if k < vals.len() {
-                                self.put(v, 0, vals[k].clone());
+                    // automatic task: a fresh frame owned by this thread
+                    let mut frame = Vec::new();
+                    let mut saved = None;
+                    if automatic {
+                        let func = &self.d.funcs[*f as usize];
+                        frame = func.args.iter().map(|a| a.1).chain(func.locals.iter().copied()).chain(func.ret).collect();
+                        let mut old = Vec::new();
+                        for &v in &frame {
+                            let c = self.new_cell(v);
+                            match self.owned_cell(tid, v) {
+                                Some(i) => {
+                                    let prev = std::mem::replace(&mut self.threads[tid as usize].autos[i].1, c);
+                                    *prev.borrow_mut() = self.raw_read(v);
+                                    old.push((v, prev));
+                                }
+                                None => self.threads[tid as usize].autos.push((v, c)),
                             }
-                            k += 1;
+                            let var = &self.d.vars[v as usize];
+                            let init = vec![var.init.clone(); var.elems()];
+                            self.raw_write(v, &init);
+                        }
+                        if !old.is_empty() {
+                            saved = Some(old);
                         }
                     }
-                    self.threads[tid as usize].calls.push((pc + 1, outs.clone(), *f));
+                    let mut vals = vals.into_iter();
+                    for (dir, v) in args {
+                        if dir != "output" {
+                            if let Some(x) = vals.next() {
+                                Ev::new(self).put_arg(v, x)?;
+                            }
+                        }
+                    }
+                    self.threads[tid as usize].calls.push(Call { ret: pc + 1, outs: outs.clone(), saved, frame });
                     pc = *entry;
                 }
                 Op::Ret => {
-                    let (ret, outs, _f) = self.threads[tid as usize].calls.pop().ok_or("return outside a task")?;
-                    for (lv, fv) in outs.iter() {
-                        let x = self.get(*fv, 0);
-                        let w = self.d.vars[*fv as usize].w;
-                        let mut ev = Ev::new(self);
-                        ev.assign_val(lv, x, w)?;
+                    let call = self.threads[tid as usize].calls.pop().ok_or("return outside a task")?;
+                    let mut outv = Vec::with_capacity(call.outs.len());
+                    for (_, fv) in call.outs.iter() {
+                        outv.push(Ev::new(self).read_formal(*fv));
                     }
-                    pc = ret;
+                    // leave the frame: restore the caller's cells (recursion) or give the variables up
+                    let old = call.saved.unwrap_or_default();
+                    // containers of the frame that no forked thread still uses
+                    for &v in &call.frame {
+                        if self.d.vars[v as usize].ct.is_some() {
+                            if let Some(i) = self.owned_cell(tid, v) {
+                                if Rc::strong_count(&self.threads[tid as usize].autos[i].1) == 1 {
+                                    let vals = self.raw_read(v);
+                                    self.free_handles(v, &vals);
+                                    let zero = vec![V::zero(64); vals.len()];
+                                    self.raw_write(v, &zero);
+                                }
+                            }
+                        }
+                    }
+                    for &v in &call.frame {
+                        match (old.iter().find(|(x, _)| *x == v), self.owned_cell(tid, v)) {
+                            (Some((_, c)), Some(i)) => {
+                                let vals = c.borrow().clone();
+                                self.raw_write(v, &vals);
+                                self.threads[tid as usize].autos[i].1 = c.clone();
+                            }
+                            (None, Some(i)) => {
+                                self.threads[tid as usize].autos.remove(i);
+                            }
+                            _ => {}
+                        }
+                    }
+                    for ((lv, fv), x) in call.outs.iter().zip(outv) {
+                        Ev::new(self).assign_formal(lv, *fv, x)?;
+                    }
+                    pc = call.ret;
                 }
                 Op::End => {
                     self.stats.thread_steps += steps;
@@ -1642,7 +1873,7 @@ impl Kernel {
         }
         let all = args.len() <= 1;
         for (i, v) in self.d.vars.iter().enumerate() {
-            if v.name.contains('$') || v.is_array() {
+            if v.name.contains('$') || v.is_array() || v.kind == VKind::Handle {
                 continue;
             }
             let in_scope = all || scopes.iter().any(|s| v.name.starts_with(&format!("{}.", s)));
@@ -2045,6 +2276,12 @@ impl Env for Kernel {
     fn call_depth(&mut self) -> &mut u32 {
         &mut self.call_depth
     }
+    fn heap(&mut self) -> &mut crate::heap::Heap {
+        &mut self.heap
+    }
+    fn touch(&mut self, v: VarId) {
+        self.notify(v, 0, (false, false), (false, false));
+    }
 }
 
 impl Kernel {
@@ -2110,5 +2347,6 @@ fn lv_var(lv: &LV) -> VarId {
         LV::Var(v) | LV::Elem(v, _) => *v,
         LV::Slice { base, .. } => lv_var(base),
         LV::Concat(l) => lv_var(&l[0].0),
+        LV::CElem(b, _) => crate::ir::root_var(b).unwrap_or(0),
     }
 }

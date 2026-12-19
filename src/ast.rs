@@ -30,6 +30,8 @@ pub struct Expr {
 pub enum PatItem {
     Pos(Expr),
     Named(String, Expr),
+    /// `key: value` with a key expression (index or associative array key)
+    Keyed(Expr, Expr),
     Default(Expr),
 }
 
@@ -64,6 +66,16 @@ pub enum ExprKind {
     /// a type used where an expression is expected ($bits(type), type casts)
     Type(Box<DataType>),
     Null,
+    /// `$` in a queue index (the last index)
+    Dollar,
+    /// ++ / -- inside an expression: operand, operator, prefix form
+    IncDec(Box<Expr>, &'static str, bool),
+    /// streaming concatenation: true = `<<`, slice size (expression or type), items
+    Stream(bool, Option<Box<Expr>>, Vec<Expr>),
+    /// `new[size](init)` for dynamic arrays
+    New(Box<Expr>, Option<Box<Expr>>),
+    /// array method call with a `with (...)` clause
+    With(Box<Expr>, Box<Expr>),
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +97,7 @@ pub enum Edge {
 pub struct StructField {
     pub dt: DataType,
     pub name: String,
+    pub udims: Vec<UDim>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,8 +127,12 @@ pub struct DataType {
 pub enum UDim {
     Range(Expr, Expr),
     Size(Expr),
-    /// [] dynamic array / [$] queue / [type] associative (unsupported for now)
-    Unsized,
+    /// `[]` dynamic array
+    Dyn,
+    /// `[$]` / `[$:N]` queue
+    Queue(Option<Expr>),
+    /// `[type]` associative array; None = `[*]`
+    Assoc(Option<DataType>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +188,8 @@ pub enum StmtKind {
     /// task call or void function call; the callee may be hierarchical (a.b.t)
     Call(Expr, Vec<Option<Expr>>),
     MethodCall(Expr, String, Vec<Expr>),
+    /// an expression evaluated for its side effects (array method with `with`)
+    ExprStmt(Expr),
     Return(Option<Expr>),
     Break,
     Continue,
@@ -294,7 +313,8 @@ pub enum Item {
     GenIf(Expr, GBlock, Option<GBlock>),
     GenCase(Expr, Vec<(Option<Vec<Expr>>, GBlock)>),
     GenBlock(GBlock),
-    Typedef(String, DataType),
+    /// typedef name, type, unpacked dimensions
+    Typedef(String, DataType, Vec<UDim>),
     Genvar(Vec<String>),
     /// import pkg::name / pkg::*
     Import(String, Option<String>),

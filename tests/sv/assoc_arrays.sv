@@ -1,0 +1,42 @@
+module top;
+  int a[string];
+  int n[int];
+  logic [7:0] w[*];
+  string k;
+  int i, cnt;
+  initial begin
+    a["foo"] = 1;
+    a["bar"] = 2;
+    a["baz"] = 3;
+    $display("num=%0d size=%0d", a.num(), a.size());
+    $display("exists foo=%0d qux=%0d", a.exists("foo"), a.exists("qux"));
+    $display("read missing=%0d", a["qux"]);
+    $display("num after read=%0d", a.num());
+    foreach (a[s]) $display("a[%s]=%0d", s, a[s]);
+    if (a.first(k)) $display("first=%s", k);
+    if (a.last(k)) $display("last=%s", k);
+    k = "baz";
+    if (a.prev(k)) $display("prev=%s", k);
+    k = "baz";
+    if (a.next(k)) $display("next=%s", k);
+    k = "foo";
+    if (!a.next(k)) $display("no next after foo, k=%s", k);
+    a.delete("bar");
+    $display("after delete num=%0d", a.num());
+    n[10] = 100;
+    n[-5] = 50;
+    n[3] = 30;
+    n[3] += 1;
+    foreach (n[j]) $display("n[%0d]=%0d", j, n[j]);
+    cnt = 0;
+    if (n.first(i)) do cnt++; while (n.next(i));
+    $display("cnt=%0d", cnt);
+    n.delete();
+    $display("cleared num=%0d", n.num());
+    w[64'h1_0000_0000] = 8'h12;
+    w[2] = 8'h34;
+    $display("w num=%0d w2=%h missing=%h", w.num(), w[2], w[7]);
+    n = '{1: 10, 2: 20, default: 7};
+    $display("pattern num=%0d n1=%0d n9=%0d", n.num(), n[1], n[9]);
+  end
+endmodule

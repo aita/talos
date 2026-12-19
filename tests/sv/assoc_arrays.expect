@@ -1,0 +1,20 @@
+num=3 size=3
+exists foo=1 qux=0
+read missing=0
+num after read=3
+a[bar]=2
+a[baz]=3
+a[foo]=1
+first=bar
+last=foo
+prev=bar
+next=foo
+no next after foo, k=foo
+after delete num=2
+n[-5]=50
+n[3]=31
+n[10]=100
+cnt=3
+cleared num=0
+w num=2 w2=34 missing=xx
+pattern num=2 n1=10 n9=7

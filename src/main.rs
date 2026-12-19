@@ -1,9 +1,11 @@
 //! talos: command-line driver.
 
 mod ast;
+mod cont;
 mod elab;
 mod eval;
 mod fmt;
+mod heap;
 mod ir;
 mod jit;
 mod lexer;

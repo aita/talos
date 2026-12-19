@@ -1,0 +1,650 @@
+//! Elaboration of dynamic arrays, queues, associative arrays, array methods,
+//! increment/decrement expressions and streaming operators.
+
+use super::*;
+
+/// the int type used for queue / dynamic array indices
+fn int_ty() -> Rc<Ty> {
+    Rc::new(Ty::bits(32, true, true))
+}
+
+fn int_expr(k: EK) -> Expr {
+    Expr::new(k, 32, true)
+}
+
+impl Elab {
+    /// the size of a container as an int expression
+    pub(super) fn cont_size(&self, base: Expr) -> Expr {
+        int_expr(EK::CCall(Box::new(CCall { m: CM::Size, base, args: vec![], out: None, with: None })))
+    }
+
+    /// a whole fixed-size unpacked array variable named by `x`
+    pub(super) fn whole_array(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Option<VarId>> {
+        let sym = match &x.k {
+            AK::Id(n) => lookup(sc, n),
+            AK::Scoped(p, n) => self.pkg_lookup(p, n, x.loc)?,
+            AK::Member(b, n) => match self.scope_of(sc, b)? {
+                Some(s) => s.borrow().tbl.get(n).cloned(),
+                None => None,
+            },
+            _ => None,
+        };
+        Ok(match sym {
+            Some(Sym::Var(v)) if self.d.vars[v as usize].is_array() => Some(v),
+            _ => None,
+        })
+    }
+
+    /// a container type with the element type of a 1-D fixed array variable
+    /// (for array methods and for copying fixed arrays into containers)
+    pub(super) fn fixed_as_cont(&mut self, v: VarId, l: Loc) -> R<(Expr, Rc<Ty>)> {
+        if self.d.vars[v as usize].udims.len() != 1 {
+            return err(l, "array methods on multi-dimensional unpacked arrays are not supported");
+        }
+        let et = self.var_ty[v as usize].clone();
+        if et.cont.is_some() {
+            return err(l, "array methods on fixed-size arrays of containers are not supported");
+        }
+        let t = self.cont_ty(&UD::Dyn, et, l)?;
+        let mut e = Expr::new(EK::CLit(vec![CItem::Arr(v)]), 64, false);
+        e.ct = t.cont.as_ref().map(|c| c.ct.clone());
+        Ok((e, t))
+    }
+
+    /// if `x` is a container-valued expression, its elaboration
+    pub(super) fn cont_arg(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Option<(Expr, Rc<Ty>)>> {
+        match &x.k {
+            AK::Id(n) => match lookup(sc, n) {
+                Some(Sym::Var(v)) if self.d.vars[v as usize].ct.is_some() && !self.d.vars[v as usize].is_array() => Ok(Some(self.var_expr(v))),
+                _ => Ok(None),
+            },
+            AK::Index(..) | AK::Member(..) | AK::Range(..) | AK::MethodCall(..) | AK::With(..) | AK::Call(..) => match self.select_or_expr(sc, x) {
+                Ok((e, t)) if e.ct.is_some() => Ok(Some((e, t))),
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    /// an index / key expression of a container
+    pub(super) fn cont_key(&mut self, sc: &ScopeRef, base: &Expr, info: &CInfo, i: &ast::Expr) -> R<Expr> {
+        self.dollar.push(base.clone());
+        let r = self.expr(sc, i);
+        self.dollar.pop();
+        let ie = r?;
+        if ie.ct.is_some() {
+            return err(i.loc, "a container cannot be used as an index");
+        }
+        Ok(match &info.ct.kind {
+            CKind::Dyn | CKind::Queue(_) => {
+                if ie.real {
+                    to_width(ie, 32)
+                } else {
+                    self_det(ie)
+                }
+            }
+            CKind::Assoc(AKey::Int { w, s }) => {
+                let mut e = to_width(ie, *w);
+                e.s = *s;
+                e
+            }
+            CKind::Assoc(AKey::Str) => {
+                if !ie.st && !matches!(&i.k, AK::Str(_)) {
+                    // integral key for a string-indexed array: use its bytes
+                }
+                let mut e = to_width(ie, STR_W);
+                e.st = true;
+                e
+            }
+            CKind::Assoc(AKey::Wild) => {
+                if ie.real {
+                    return err(i.loc, "real key for an associative array");
+                }
+                self_det(ie)
+            }
+        })
+    }
+
+    /// `c[i]`: element read
+    pub(super) fn cont_index(&mut self, sc: &ScopeRef, be: Expr, bt: &Rc<Ty>, i: &ast::Expr) -> R<(Expr, Rc<Ty>)> {
+        let info = bt.cont.clone().unwrap();
+        let ie = self.cont_key(sc, &be, &info, i)?;
+        let e = info.ct.elem_expr(EK::CIdx(Box::new(be), Box::new(ie)));
+        Ok((e, info.elem.clone()))
+    }
+
+    /// `q[a:b]`: a queue slice
+    pub(super) fn cont_slice(&mut self, sc: &ScopeRef, be: Expr, bt: &Rc<Ty>, a: &ast::Expr, b: &ast::Expr, l: Loc) -> R<(Expr, Rc<Ty>)> {
+        let info = bt.cont.clone().unwrap();
+        if info.ct.is_assoc() {
+            return err(l, "slice of an associative array");
+        }
+        let lo = self.cont_key(sc, &be, &info, a)?;
+        let hi = self.cont_key(sc, &be, &info, b)?;
+        let t = self.cont_ty(&UD::Queue(None), info.elem.clone(), l)?;
+        let mut e = Expr::new(EK::CSlice(Box::new(be), Box::new(lo), Box::new(hi)), 64, false);
+        e.ct = t.cont.as_ref().map(|c| c.ct.clone());
+        Ok((e, t))
+    }
+
+    /// `$` inside a queue index
+    pub(super) fn dollar_expr(&mut self, l: Loc) -> R<Expr> {
+        match self.dollar.last().cloned() {
+            Some(b) => {
+                let n = self.cont_size(b);
+                Ok(int_expr(EK::Bin(BOp::Sub, Box::new(n), Box::new(Expr::int32(1)))))
+            }
+            None => err(l, "$ is only allowed in a queue index"),
+        }
+    }
+
+    /// convert an elaborated value to an element of type `et`
+    fn to_elem(&self, e: Expr, et: &Rc<Ty>, l: Loc) -> R<Expr> {
+        if et.cont.is_some() {
+            if e.ct.is_none() {
+                return err(l, "a container element needs a container value");
+            }
+            return Ok(e);
+        }
+        if e.ct.is_some() {
+            return err(l, "a container used where a value is expected");
+        }
+        if et.kind == VKind::Real {
+            return Ok(to_real(e));
+        }
+        let mut r = to_width(e, et.w);
+        if et.kind == VKind::Str {
+            r.st = true;
+        } else if et.two {
+            let (w, s) = (r.w, r.s);
+            r = Expr::new(EK::Sys("$__2state".into(), vec![r]), w, s);
+        }
+        Ok(r)
+    }
+
+    /// a value of element type `et` from source
+    fn elem_rhs(&mut self, sc: &ScopeRef, et: &Rc<Ty>, x: &ast::Expr) -> R<Expr> {
+        if et.cont.is_some() {
+            return self.cont_rhs(sc, et, x);
+        }
+        let e = self.assign_rhs_ty(sc, et, x)?;
+        self.to_elem(e, et, x.loc)
+    }
+
+    /// right-hand side of an assignment to a container of type `t`
+    pub(super) fn cont_rhs(&mut self, sc: &ScopeRef, t: &Rc<Ty>, rhs: &ast::Expr) -> R<Expr> {
+        let info = t.cont.clone().unwrap();
+        let ctp = info.ct.clone();
+        let mk = |k: EK| {
+            let mut e = Expr::new(k, 64, false);
+            e.ct = Some(ctp.clone());
+            e
+        };
+        let l = rhs.loc;
+        match &rhs.k {
+            AK::Pattern(items) => {
+                let mut out = Vec::new();
+                for it in items {
+                    match it {
+                        PatItem::Pos(x) => {
+                            if info.ct.is_assoc() {
+                                return err(l, "associative array pattern needs key:value items");
+                            }
+                            if let AK::Repl(n, inner) = &x.k {
+                                let k = self.const_int(sc, n)?;
+                                for _ in 0..k.max(0) {
+                                    for y in inner {
+                                        out.push(CItem::Elem(self.elem_rhs(sc, &info.elem, y)?));
+                                    }
+                                }
+                                continue;
+                            }
+                            out.push(CItem::Elem(self.elem_rhs(sc, &info.elem, x)?));
+                        }
+                        PatItem::Default(x) => {
+                            if !info.ct.is_assoc() {
+                                return err(l, "default: in a dynamic array / queue pattern is not supported");
+                            }
+                            out.push(CItem::Default(self.elem_rhs(sc, &info.elem, x)?));
+                        }
+                        PatItem::Keyed(_, x) | PatItem::Named(_, x) if info.ct.is_assoc() => {
+                            let ke = match it {
+                                PatItem::Keyed(k, _) => self.cont_key(sc, &Expr::int32(0), &info, k)?,
+                                PatItem::Named(n, _) => {
+                                    let k = ast::mk(AK::Id(n.clone()), l);
+                                    self.cont_key(sc, &Expr::int32(0), &info, &k)?
+                                }
+                                _ => unreachable!(),
+                            };
+                            out.push(CItem::Pair(ke, self.elem_rhs(sc, &info.elem, x)?));
+                        }
+                        _ => return err(l, "unsupported item in a container pattern"),
+                    }
+                }
+                Ok(mk(EK::CLit(out)))
+            }
+            AK::Concat(parts) => {
+                let mut out = Vec::new();
+                for p in parts {
+                    if let Some(v) = self.whole_array(sc, p)? {
+                        if self.d.vars[v as usize].udims.len() != 1 {
+                            return err(p.loc, "multi-dimensional array in a queue concatenation");
+                        }
+                        out.push(CItem::Arr(v));
+                        continue;
+                    }
+                    let e = if let Some((e, _)) = self.cont_arg(sc, p)? { e } else { self.expr(sc, p)? };
+                    if e.ct.is_some() && info.elem.cont.is_none() {
+                        out.push(CItem::Splice(e));
+                    } else {
+                        if info.ct.is_assoc() {
+                            return err(p.loc, "concatenation assigned to an associative array");
+                        }
+                        out.push(CItem::Elem(self.to_elem(e, &info.elem, p.loc)?));
+                    }
+                }
+                Ok(mk(EK::CLit(out)))
+            }
+            AK::New(n, src) => {
+                if info.ct.is_assoc() || matches!(info.ct.kind, CKind::Queue(_)) {
+                    return err(l, "new[] is only allowed for dynamic arrays");
+                }
+                let ne = self.expr(sc, n)?;
+                let ne = if ne.real { to_width(ne, 32) } else { self_det(ne) };
+                let se = match src {
+                    Some(s) => {
+                        let st = self.cont_rhs(sc, t, s)?;
+                        Some(Box::new(st))
+                    }
+                    None => None,
+                };
+                Ok(mk(EK::CNew(Box::new(ne), se)))
+            }
+            AK::Id(_) | AK::Scoped(..) | AK::Member(..) if self.whole_array(sc, rhs)?.is_some() => {
+                let v = self.whole_array(sc, rhs)?.unwrap();
+                if info.ct.is_assoc() {
+                    return err(l, "fixed-size array assigned to an associative array");
+                }
+                if self.d.vars[v as usize].udims.len() != 1 {
+                    return err(l, "multi-dimensional array assigned to a dynamic array / queue");
+                }
+                Ok(mk(EK::CLit(vec![CItem::Arr(v)])))
+            }
+            _ => {
+                let e = self.expr(sc, rhs)?;
+                let ect = match &e.ct {
+                    Some(c) => c.clone(),
+                    None => return err(l, "a non-container value assigned to a dynamic array, queue or associative array"),
+                };
+                if ect.is_assoc() != info.ct.is_assoc() {
+                    return err(l, "incompatible container assignment");
+                }
+                if Rc::ptr_eq(&ect, &info.ct) {
+                    return Ok(e);
+                }
+                if ect.econt.is_some() || info.ct.econt.is_some() {
+                    // nested containers: keep the handles' structure
+                    let mut e = e;
+                    e.ct = Some(info.ct.clone());
+                    return Ok(e);
+                }
+                Ok(mk(EK::CLit(vec![CItem::Splice(e)])))
+            }
+        }
+    }
+
+    /// elaborate `obj.m(args) [with (w)]` on a container (or a fixed array)
+    pub(super) fn cont_method(&mut self, sc: &ScopeRef, base: Expr, bt: &Rc<Ty>, m: &str, args: &[ast::Expr], with: Option<&ast::Expr>, l: Loc) -> R<Expr> {
+        let info = bt.cont.clone().unwrap();
+        let ct = info.ct.clone();
+        let et = info.elem.clone();
+        let is_assoc = ct.is_assoc();
+        let is_queue = matches!(ct.kind, CKind::Queue(_));
+        let cm = match m {
+            "size" => CM::Size,
+            "num" if is_assoc => CM::Size,
+            "delete" => CM::Delete,
+            "insert" if is_queue => CM::Insert,
+            "push_back" if is_queue => CM::PushBack,
+            "push_front" if is_queue => CM::PushFront,
+            "pop_back" if is_queue => CM::PopBack,
+            "pop_front" if is_queue => CM::PopFront,
+            "exists" if is_assoc => CM::Exists,
+            "first" if is_assoc => CM::First,
+            "last" if is_assoc => CM::Last,
+            "next" if is_assoc => CM::Next,
+            "prev" if is_assoc => CM::Prev,
+            "find" => CM::Find,
+            "find_index" => CM::FindIndex,
+            "find_first" => CM::FindFirst,
+            "find_first_index" => CM::FindFirstIndex,
+            "find_last" => CM::FindLast,
+            "find_last_index" => CM::FindLastIndex,
+            "min" => CM::Min,
+            "max" => CM::Max,
+            "unique" => CM::Unique,
+            "unique_index" => CM::UniqueIndex,
+            "reverse" if !is_assoc => CM::Reverse,
+            "sort" if !is_assoc => CM::Sort,
+            "rsort" if !is_assoc => CM::Rsort,
+            "shuffle" if !is_assoc => CM::Shuffle,
+            "sum" => CM::Sum,
+            "product" => CM::Product,
+            "and" => CM::And,
+            "or" => CM::Or,
+            "xor" => CM::Xor,
+            _ => return err(l, format!("unsupported method {} for this array type", m)),
+        };
+        let fixed = matches!(&base.k, EK::CLit(_));
+        if let (true, CM::Size, EK::CLit(items)) = (fixed, cm, &base.k) {
+            if let [CItem::Arr(v)] = items.as_slice() {
+                return Ok(Expr::int32(self.d.vars[*v as usize].elems() as i64));
+            }
+        }
+        if fixed && matches!(cm, CM::Delete | CM::Size) {
+            return err(l, format!("method {} on a fixed-size array", m));
+        }
+        if et.cont.is_some() && !matches!(cm, CM::Size | CM::Delete | CM::Insert | CM::PushBack | CM::PushFront | CM::PopBack | CM::PopFront | CM::Exists | CM::First | CM::Last | CM::Next | CM::Prev | CM::Reverse | CM::Shuffle) {
+            return err(l, format!("method {} on an array of containers is not supported", m));
+        }
+        let locator = matches!(cm, CM::Find | CM::FindIndex | CM::FindFirst | CM::FindFirstIndex | CM::FindLast | CM::FindLastIndex);
+        let with_ok = locator || matches!(cm, CM::Min | CM::Max | CM::Unique | CM::UniqueIndex | CM::Sort | CM::Rsort | CM::Sum | CM::Product | CM::And | CM::Or | CM::Xor);
+        if with.is_some() && !with_ok {
+            return err(l, format!("method {} does not take a with clause", m));
+        }
+        if locator && with.is_none() {
+            return err(l, format!("{} needs a with clause", m));
+        }
+        let key_ty: Rc<Ty> = match (&ct.kind, &info.key) {
+            (CKind::Assoc(_), Some(k)) => k.clone(),
+            (CKind::Assoc(_), None) => Rc::new(Ty::bits(64, true, true)),
+            _ => int_ty(),
+        };
+        // arguments
+        let mut a = Vec::new();
+        let mut out = None;
+        let nargs = |n: usize| -> R<()> {
+            if args.len() != n {
+                return err(l, format!("{} takes {} argument(s)", m, n));
+            }
+            Ok(())
+        };
+        let mut iter_name = "item".to_string();
+        match cm {
+            CM::Delete => {
+                if args.len() > 1 {
+                    return err(l, "delete takes at most one argument");
+                }
+                if let Some(k) = args.first() {
+                    a.push(self.cont_key(sc, &base, &info, k)?);
+                }
+            }
+            CM::Insert => {
+                nargs(2)?;
+                a.push(self.cont_key(sc, &base, &info, &args[0])?);
+                a.push(self.elem_rhs(sc, &et, &args[1])?);
+            }
+            CM::PushBack | CM::PushFront => {
+                nargs(1)?;
+                a.push(self.elem_rhs(sc, &et, &args[0])?);
+            }
+            CM::Exists => {
+                nargs(1)?;
+                a.push(self.cont_key(sc, &base, &info, &args[0])?);
+            }
+            CM::First | CM::Last | CM::Next | CM::Prev => {
+                nargs(1)?;
+                let (lv, _) = self.lval(sc, &args[0])?;
+                if matches!(cm, CM::Next | CM::Prev) {
+                    a.push(self.cont_key(sc, &base, &info, &args[0])?);
+                }
+                out = Some(lv);
+            }
+            CM::Size | CM::PopBack | CM::PopFront | CM::Reverse | CM::Shuffle => nargs(0)?,
+            _ => {
+                // optional iterator name
+                match args {
+                    [] => {}
+                    [x] => match &x.k {
+                        AK::Id(n) => iter_name = n.clone(),
+                        _ => return err(l, "iterator argument must be a name"),
+                    },
+                    _ => return err(l, format!("too many arguments to {}", m)),
+                }
+            }
+        }
+        let wc = match with {
+            Some(w) => {
+                let wsc = new_scope(Some(sc), &sc.borrow().path.clone());
+                let iv = self.make_var(&wsc, &format!("{}$it{}", iter_name, self.tmp_count), &et, vec![], false, l);
+                self.tmp_count += 1;
+                wsc.borrow_mut().tbl.insert(iter_name.clone(), Sym::Var(iv));
+                let xv = self.make_var(&wsc, &format!("{}$ix{}", iter_name, self.tmp_count), &key_ty, vec![], false, l);
+                wsc.borrow_mut().tbl.insert(format!("{}.index", iter_name), Sym::Var(xv));
+                let we = self.expr(&wsc, w)?;
+                if we.ct.is_some() {
+                    return err(w.loc, "with expression cannot be a container");
+                }
+                let we = if we.real { we } else { self_det(we) };
+                Some((iv, xv, we))
+            }
+            None => None,
+        };
+        // result type
+        let elem_val = |k: EK| -> Expr { ct.elem_expr(k) };
+        let k_mk = |c: CCall| EK::CCall(Box::new(c));
+        let call = CCall { m: cm, base, args: a, out, with: wc };
+        Ok(match cm {
+            CM::Size | CM::Exists | CM::First | CM::Last | CM::Next | CM::Prev => int_expr(k_mk(call)),
+            CM::Delete | CM::Insert | CM::PushBack | CM::PushFront | CM::Reverse | CM::Sort | CM::Rsort | CM::Shuffle => Expr::new(k_mk(call), 1, false),
+            CM::PopBack | CM::PopFront => elem_val(k_mk(call)),
+            CM::Find | CM::FindFirst | CM::FindLast | CM::Min | CM::Max | CM::Unique => {
+                let t = self.cont_ty(&UD::Queue(None), et.clone(), l)?;
+                let mut e = Expr::new(k_mk(call), 64, false);
+                e.ct = t.cont.as_ref().map(|c| c.ct.clone());
+                e
+            }
+            CM::FindIndex | CM::FindFirstIndex | CM::FindLastIndex | CM::UniqueIndex => {
+                let t = self.cont_ty(&UD::Queue(None), key_ty.clone(), l)?;
+                let mut e = Expr::new(k_mk(call), 64, false);
+                e.ct = t.cont.as_ref().map(|c| c.ct.clone());
+                e
+            }
+            CM::Sum | CM::Product | CM::And | CM::Or | CM::Xor => {
+                let (w, s, real) = match &call.with {
+                    Some((_, _, we)) => (we.w, we.s, we.real),
+                    None => (ct.ew, ct.es, ct.ereal),
+                };
+                if et.kind == VKind::Str && call.with.is_none() {
+                    return err(l, format!("{} of a string array", m));
+                }
+                let mut e = Expr::new(k_mk(call), w, s);
+                e.real = real;
+                e
+            }
+        })
+    }
+
+    /// `x++`, `--x`, ... as an expression
+    pub(super) fn incdec_expr(&mut self, sc: &ScopeRef, a: &ast::Expr, op: &str, prefix: bool, l: Loc) -> R<Expr> {
+        let (lv, t) = self.lval(sc, a)?;
+        if t.cont.is_some() {
+            return err(l, format!("{} on a container", op));
+        }
+        let cur = self.expr(sc, a)?;
+        let bop = if op == "++" { BOp::Add } else { BOp::Sub };
+        let (new, old) = if t.kind == VKind::Real {
+            let one = {
+                let mut x = Expr::konst(64, true, V::N(1f64.to_bits(), 0));
+                x.real = true;
+                x
+            };
+            let mut n = Expr::new(EK::Bin(bop, Box::new(cur.clone()), Box::new(one)), 64, true);
+            n.real = true;
+            (n, cur)
+        } else {
+            let cur = self_det(cur);
+            let w = cur.w;
+            let s = cur.s;
+            let n = Expr::new(EK::Bin(bop, Box::new(cur.clone()), Box::new(Expr::konst(w, s, V::from_u64(w, 1)))), w, s);
+            let n = to_width(n, t.w);
+            let n = if self.lv_two_state(&lv) {
+                let (w, s) = (n.w, n.s);
+                Expr::new(EK::Sys("$__2state".into(), vec![n]), w, s)
+            } else {
+                n
+            };
+            (n, cur)
+        };
+        let (w, s, real) = (t.w, t.s, t.kind == VKind::Real);
+        let mut e = Expr::new(EK::AssignE(Box::new(lv), Box::new(new), if prefix { None } else { Some(Box::new(old)) }), w, s);
+        e.real = real;
+        Ok(e)
+    }
+
+    /// slice size of a streaming operator
+    fn stream_slice(&mut self, sc: &ScopeRef, s: &Option<Box<ast::Expr>>) -> R<u32> {
+        Ok(match s {
+            None => 1,
+            Some(x) => {
+                let tw = match &x.k {
+                    AK::Type(dt) => Some(self.resolve_type(sc, dt)?.w),
+                    AK::Id(n) => match lookup(sc, n) {
+                        Some(Sym::Type(t)) => Some(t.w),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match tw {
+                    Some(w) => w,
+                    None => {
+                        let n = self.const_int(sc, x)?;
+                        if n <= 0 {
+                            return err(x.loc, "streaming slice size must be positive");
+                        }
+                        n as u32
+                    }
+                }
+            }
+        })
+    }
+
+    /// `{<< N {a, b}}` / `{>> {a, b}}` as a value
+    pub(super) fn stream_expr(&mut self, sc: &ScopeRef, left: bool, slice: &Option<Box<ast::Expr>>, items: &[ast::Expr], l: Loc) -> R<Expr> {
+        let n = self.stream_slice(sc, slice)?;
+        let mut ps = Vec::new();
+        for x in items {
+            if self.cont_arg(sc, x)?.is_some() || self.whole_array(sc, x)?.is_some() {
+                return err(x.loc, "streaming of unpacked arrays, queues and dynamic arrays is not supported");
+            }
+            let e = self.expr(sc, x)?;
+            if e.real {
+                return err(x.loc, "streaming of a real value");
+            }
+            ps.push(self_det(e));
+        }
+        let w: u32 = ps.iter().map(|p| p.w).sum();
+        if w == 0 {
+            return err(l, "empty streaming concatenation");
+        }
+        let cat = Expr::new(EK::Concat(ps), w, false);
+        if !left || n >= w {
+            return Ok(cat);
+        }
+        Ok(Expr::new(EK::Sys("$__stream".into(), vec![cat, Expr::int32(n as i64)]), w, false))
+    }
+
+    /// `{<< N {a, b}} = rhs` / `{>> {a, b}} = rhs`
+    pub(super) fn stream_assign(&mut self, sc: &ScopeRef, left: bool, slice: &Option<Box<ast::Expr>>, items: &[ast::Expr], rhs: &ast::Expr, nb: bool, l: Loc) -> R<Stmt> {
+        let n = self.stream_slice(sc, slice)?;
+        let cat = ast::mk(AK::Concat(items.to_vec()), l);
+        let (lv, t) = self.lval(sc, &cat)?;
+        let tw = t.w;
+        let r = self.expr(sc, rhs)?;
+        if r.ct.is_some() || r.real {
+            return err(rhs.loc, "streaming from a container or real value is not supported");
+        }
+        let r = self_det(r);
+        let r = left_justify(r, tw);
+        let r = if left && n < tw { Expr::new(EK::Sys("$__unstream".into(), vec![r, Expr::int32(n as i64)]), tw, false) } else { r };
+        Ok(if nb { Stmt::Nba(lv, r, None) } else { Stmt::Assign(lv, r) })
+    }
+
+    /// foreach over a container (one loop variable)
+    pub(super) fn cont_foreach(&mut self, sc: &ScopeRef, be: Expr, bt: &Rc<Ty>, vars: &[Option<String>], body: &ast::Stmt, l: Loc) -> R<Stmt> {
+        let info = bt.cont.clone().unwrap();
+        if vars.len() > 1 && vars[1..].iter().any(|v| v.is_some()) {
+            return err(l, "foreach with more than one loop variable over a dynamic array/queue/associative array is not supported");
+        }
+        let bsc = new_scope(Some(sc), &sc.borrow().path.clone());
+        let key_ty: Rc<Ty> = match (&info.ct.kind, &info.key) {
+            (CKind::Assoc(_), Some(k)) => k.clone(),
+            (CKind::Assoc(_), None) => Rc::new(Ty::bits(64, true, true)),
+            _ => int_ty(),
+        };
+        self.tmp_count += 1;
+        let name = match vars.first().cloned().flatten() {
+            Some(n) => n,
+            None => format!("$fe{}", self.tmp_count),
+        };
+        let kv = self.make_var(&bsc, &name, &key_ty, vec![], false, l);
+        self.declare(&bsc, &name, Sym::Var(kv), l)?;
+        let s = self.stmt(&bsc, body)?;
+        let (ke, _) = self.var_expr(kv);
+        let st = if info.ct.is_assoc() {
+            let first = int_expr(EK::CCall(Box::new(CCall { m: CM::First, base: be.clone(), args: vec![], out: Some(LV::Var(kv)), with: None })));
+            let next = int_expr(EK::CCall(Box::new(CCall { m: CM::Next, base: be, args: vec![ke], out: Some(LV::Var(kv)), with: None })));
+            Stmt::If(first, Box::new(Stmt::DoWhile(Box::new(s), next)), Box::new(Stmt::Null))
+        } else {
+            let n = self.cont_size(be);
+            let cond = Expr::new(EK::Bin(BOp::Lt, Box::new(ke.clone()), Box::new(n)), 1, false);
+            let inc = int_expr(EK::Bin(BOp::Add, Box::new(ke), Box::new(Expr::int32(1))));
+            Stmt::For(Box::new(Stmt::Assign(LV::Var(kv), Expr::int32(0))), Some(cond), Box::new(Stmt::Assign(LV::Var(kv), inc)), Box::new(s))
+        };
+        Ok(Stmt::Line(l, Box::new(st)))
+    }
+
+    /// $size / $high / ... of a container
+    pub(super) fn cont_query(&mut self, name: &str, e: Expr, l: Loc) -> R<Expr> {
+        let n = self.cont_size(e);
+        Ok(match name {
+            "$size" => n,
+            "$high" | "$right" => int_expr(EK::Bin(BOp::Sub, Box::new(n), Box::new(Expr::int32(1)))),
+            "$low" | "$left" => Expr::int32(0),
+            "$increment" => Expr::int32(-1),
+            "$dimensions" | "$unpacked_dimensions" => Expr::int32(1),
+            _ => return err(l, format!("{} of a dynamic array/queue", name)),
+        })
+    }
+}
+
+/// an elaboration type for a container expression known only by its runtime type
+pub(super) fn ty_from_ct(ct: &Rc<CTy>) -> Rc<Ty> {
+    let str_ty = || Ty { w: STR_W, s: false, two: true, kind: VKind::Str, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![] };
+    let elem = match &ct.econt {
+        Some(c) => ty_from_ct(c),
+        None if ct.est => Rc::new(str_ty()),
+        None if ct.ereal => Rc::new(Ty { w: 64, s: true, two: true, kind: VKind::Real, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![] }),
+        None => Rc::new(Ty::bits(ct.ew, ct.es, !ct.einit.has_xz())),
+    };
+    let key = match &ct.kind {
+        CKind::Assoc(AKey::Int { w, s }) => Some(Rc::new(Ty::bits(*w, *s, true))),
+        CKind::Assoc(AKey::Str) => Some(Rc::new(str_ty())),
+        _ => None,
+    };
+    let info = CInfo { ct: ct.clone(), elem, key };
+    Rc::new(Ty { w: 64, s: false, two: true, kind: VKind::Handle, dims: vec![], elem: None, strukt: None, enm: None, cont: Some(Rc::new(info)), un: vec![] })
+}
+
+/// the leftmost `w` bits of `e` (padded with zeros on the right if narrower)
+pub(super) fn left_justify(e: Expr, w: u32) -> Expr {
+    if e.w == w {
+        e
+    } else if e.w > w {
+        let off = (e.w - w) as i64;
+        Expr::new(EK::Slice { base: Box::new(e), idx: None, mul: 0, c: off }, w, false)
+    } else {
+        let pad = w - e.w;
+        Expr::new(EK::Concat(vec![e, Expr::konst(pad, false, V::zero(pad))]), w, false)
+    }
+}

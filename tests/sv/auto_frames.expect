@@ -1,0 +1,19 @@
+1 worker 3 local=30 d=1
+2 worker 3 local=31
+3 worker 1 local=10 d=3
+5 worker 2 local=20 d=5
+6 worker 1 local=11
+10 worker 2 local=21
+cnt=3
+11 fork k=0
+12 fork k=1
+13 fork k=2
+23 rec n=0 m=0
+23 rec n=1 m=2
+23 rec n=2 m=4
+23 rec n=3 m=6
+r=107
+26 spawn base=100 jj=0
+26 spawn base=200 jj=0
+27 spawn base=100 jj=1
+27 spawn base=200 jj=1

@@ -1,0 +1,154 @@
+//! The kernel heap: storage of dynamic objects.
+//!
+//! A variable of a dynamic type holds a 64-bit handle (0 = empty / null) of an
+//! object in the heap. Containers (dynamic arrays, queues, associative arrays)
+//! have value semantics: every handle stored in a variable or a container
+//! element is owned by that place, assignment copies the object and nested
+//! containers are deep-copied. Class objects (reference semantics) can share
+//! the same store with shared handles.
+
+use crate::ir::{CKind, CTy};
+use crate::value::V;
+use std::collections::{BTreeMap, VecDeque};
+
+/// key of an associative array (integral keys are kept sign- or zero-extended)
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Key {
+    Int(i128),
+    Str(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum Obj {
+    /// dynamic array or queue
+    Seq(VecDeque<V>),
+    /// associative array with an optional default value for missing keys
+    Map(BTreeMap<Key, V>, Option<V>),
+}
+
+impl Obj {
+    pub fn empty(ct: &CTy) -> Obj {
+        match ct.kind {
+            CKind::Assoc(_) => Obj::Map(BTreeMap::new(), None),
+            _ => Obj::Seq(VecDeque::new()),
+        }
+    }
+    pub fn len(&self) -> usize {
+        match self {
+            Obj::Seq(q) => q.len(),
+            Obj::Map(m, _) => m.len(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Heap {
+    objs: Vec<Option<Obj>>,
+    free: Vec<usize>,
+}
+
+impl Heap {
+    pub fn alloc(&mut self, o: Obj) -> u64 {
+        match self.free.pop() {
+            Some(i) => {
+                self.objs[i] = Some(o);
+                i as u64 + 1
+            }
+            None => {
+                self.objs.push(Some(o));
+                self.objs.len() as u64
+            }
+        }
+    }
+
+    pub fn get(&self, h: u64) -> Option<&Obj> {
+        if h == 0 {
+            return None;
+        }
+        self.objs.get(h as usize - 1).and_then(|o| o.as_ref())
+    }
+
+    pub fn get_mut(&mut self, h: u64) -> Option<&mut Obj> {
+        if h == 0 {
+            return None;
+        }
+        self.objs.get_mut(h as usize - 1).and_then(|o| o.as_mut())
+    }
+
+    /// remove an object from the heap and return it (its nested objects stay owned by it)
+    pub fn take(&mut self, h: u64) -> Option<Obj> {
+        if h == 0 {
+            return None;
+        }
+        let o = self.objs.get_mut(h as usize - 1).and_then(|o| o.take());
+        if o.is_some() {
+            self.free.push(h as usize - 1);
+        }
+        o
+    }
+
+    /// free an object and everything it owns
+    pub fn free(&mut self, h: u64, ct: &CTy) {
+        if let Some(o) = self.take(h) {
+            self.release(o, ct);
+        }
+    }
+
+    /// free the objects owned by an object value
+    pub fn release(&mut self, o: Obj, ct: &CTy) {
+        if let Some(et) = &ct.econt {
+            for x in handles(&o) {
+                self.free(x, et);
+            }
+        }
+    }
+
+    /// a copy of an object value with its nested objects copied too
+    pub fn deep(&mut self, o: &Obj, ct: &CTy) -> Obj {
+        let et = match &ct.econt {
+            Some(et) => et.clone(),
+            None => return o.clone(),
+        };
+        let mut c = o.clone();
+        let mut copy = |heap: &mut Heap, x: &mut V| {
+            let h = x.lo();
+            if h != 0 {
+                let inner = heap.get(h).cloned();
+                if let Some(inner) = inner {
+                    let d = heap.deep(&inner, &et);
+                    *x = V::N(heap.alloc(d), 0);
+                }
+            }
+        };
+        match &mut c {
+            Obj::Seq(q) => q.iter_mut().for_each(|x| copy(self, x)),
+            Obj::Map(m, _) => m.values_mut().for_each(|x| copy(self, x)),
+        }
+        c
+    }
+
+    /// a deep copy of the object behind a handle (an empty object for handle 0)
+    pub fn copy_of(&mut self, h: u64, ct: &CTy) -> Obj {
+        match self.get(h).cloned() {
+            Some(o) => self.deep(&o, ct),
+            None => Obj::empty(ct),
+        }
+    }
+
+    /// replace the contents of an object, freeing what the old contents owned
+    pub fn replace(&mut self, h: u64, o: Obj, ct: &CTy) {
+        if let Some(slot) = self.objs.get_mut(h as usize - 1) {
+            let old = std::mem::replace(slot, Some(o));
+            if let Some(old) = old {
+                self.release(old, ct);
+            }
+        }
+    }
+}
+
+fn handles(o: &Obj) -> Vec<u64> {
+    match o {
+        Obj::Seq(q) => q.iter().map(|x| x.lo()).filter(|h| *h != 0).collect(),
+        Obj::Map(m, _) => m.values().map(|x| x.lo()).filter(|h| *h != 0).collect(),
+    }
+}

@@ -27,6 +27,9 @@ pub struct Target {
     pub full: bool,
     /// false when an index was x/z or out of range: the write is dropped
     pub valid: bool,
+    /// an element of a container in the heap (handle, key); `var` is the
+    /// variable at the root of the container
+    pub cel: Option<(u64, crate::heap::Key, std::rc::Rc<CTy>)>,
 }
 
 pub trait Env {
@@ -59,6 +62,10 @@ pub trait Env {
     }
     fn trigger(&mut self, _v: VarId) {}
     fn call_depth(&mut self) -> &mut u32;
+    /// the store of dynamic objects
+    fn heap(&mut self) -> &mut crate::heap::Heap;
+    /// the contents of the container held by `v` changed
+    fn touch(&mut self, _v: VarId) {}
 }
 
 pub type R<T> = Result<T, String>;
@@ -304,6 +311,27 @@ impl<'a, E: Env> Ev<'a, E> {
                 val::from_f64(w, real_of(&x))
             }
             EK::Call(f, args) => self.call(*f, args)?,
+            EK::CIdx(b, i) => self.eval_cidx(e, b, i)?,
+            EK::CCall(c) => match self.ccall(e, c)? {
+                crate::cont::AV::V(x) => x,
+                crate::cont::AV::O(o) => {
+                    // a container result used as a value: keep it as a new object
+                    V::N(self.env.heap().alloc(o), 0)
+                }
+            },
+            EK::CSlice(..) | EK::CLit(_) | EK::CNew(..) => return Err("container expression used as a value".into()),
+            EK::AssignE(lv, rhs, old) => {
+                let o = match old {
+                    Some(o) => Some(self.eval(o)?),
+                    None => None,
+                };
+                let v = self.eval(rhs)?;
+                self.assign_val(lv, v.clone(), rhs.w)?;
+                match o {
+                    Some(o) => o,
+                    None => v,
+                }
+            }
             EK::Sys(name, args) => self.sysfunc(e, name, args)?,
             EK::Inside(a, items) => {
                 let x = self.eval(a)?;
@@ -384,9 +412,17 @@ impl<'a, E: Env> Ev<'a, E> {
     }
 
     pub fn call(&mut self, f: FuncId, args: &[Expr]) -> R<V> {
+        match self.call_av(f, args, false)? {
+            crate::cont::AV::V(x) => Ok(x),
+            crate::cont::AV::O(_) => Err("container result used as a value".into()),
+        }
+    }
+
+    /// call a function; with `cont` the container result is returned
+    pub fn call_av(&mut self, f: FuncId, args: &[Expr], cont: bool) -> R<crate::cont::AV> {
         let mut vals = Vec::with_capacity(args.len());
         for a in args {
-            vals.push(self.eval(a)?);
+            vals.push(self.eval_arg(a)?);
         }
         let func = self.env.func(f).clone();
         {
@@ -398,15 +434,6 @@ impl<'a, E: Env> Ev<'a, E> {
         }
         // automatic functions: save locals for re-entrancy
         let saved = if func.automatic { Some(self.save_frame(&func)) } else { None };
-        let mut k = 0;
-        for (dir, v) in &func.args {
-            if *dir != "output" {
-                if k < vals.len() {
-                    self.env.put(*v, 0, vals[k].clone());
-                }
-                k += 1;
-            }
-        }
         for l in &func.locals {
             if func.automatic {
                 let init = self.env.var(*l).init.clone();
@@ -416,10 +443,25 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
             }
         }
+        let mut vals = vals.into_iter();
+        for (dir, v) in &func.args {
+            if *dir != "output" {
+                if let Some(x) = vals.next() {
+                    self.put_arg(*v, x)?;
+                }
+            }
+        }
         let fl = self.exec(&func.body)?;
         let r = match func.ret {
-            Some(rv) => self.env.get(rv, 0),
-            None => V::zero(1),
+            Some(rv) if cont => {
+                let h = self.env.get(rv, 0).lo();
+                let ct = self.env.var(rv).ct.clone().ok_or("function does not return a container")?;
+                let o = self.env.heap().take(h).unwrap_or_else(|| crate::heap::Obj::empty(&ct));
+                self.env.put(rv, 0, V::zero(64));
+                crate::cont::AV::O(o)
+            }
+            Some(rv) => crate::cont::AV::V(self.env.get(rv, 0)),
+            None => crate::cont::AV::V(V::zero(1)),
         };
         if let Some(saved) = saved {
             self.restore_frame(saved);
@@ -437,11 +479,18 @@ impl<'a, E: Env> Ev<'a, E> {
         for v in ids {
             let n = self.env.var(v).elems();
             out.push((v, (0..n).map(|o| self.env.get(v, o)).collect()));
+            // containers: the saved handles stay with the caller's frame
+            if self.env.var(v).ct.is_some() {
+                for o in 0..n {
+                    self.env.put(v, o, V::zero(64));
+                }
+            }
         }
         out
     }
     fn restore_frame(&mut self, saved: Vec<(VarId, Vec<V>)>) {
         for (v, vals) in saved {
+            self.clear_handles(v);
             for (o, x) in vals.into_iter().enumerate() {
                 self.env.put(v, o, x);
             }
@@ -468,6 +517,28 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
             }
             "$__2state" => self.eval(arg(0)?)?.two_state(),
+            "$__stream" | "$__unstream" => {
+                // streaming with slice size n: reverse the order of n-bit slices
+                // taken from the right ($__stream) or from the left ($__unstream)
+                let x = self.eval(arg(0)?)?;
+                let n = self.eval(arg(1)?)?.lo().max(1) as u32;
+                let mut out = V::zero(w);
+                let mut k = 0u32;
+                while k * n < w {
+                    let len = n.min(w - k * n);
+                    let top = (w - k * n - len) as i64;
+                    let low = (k * n) as i64;
+                    if name == "$__stream" {
+                        let c = val::get_bits(&x, w, low, len);
+                        val::set_bits(&mut out, w, top, len, &c);
+                    } else {
+                        let c = val::get_bits(&x, w, top, len);
+                        val::set_bits(&mut out, w, low, len, &c);
+                    }
+                    k += 1;
+                }
+                out
+            }
             "$countones" => {
                 let a = arg(0)?;
                 let x = self.eval(a)?;
@@ -579,7 +650,15 @@ impl<'a, E: Env> Ev<'a, E> {
                                 if i < args.len() {
                                     let x = &args[i];
                                     i += 1;
+                                    if x.ct.is_some() {
+                                        out.push_str(&self.fmt_cont(x)?);
+                                        continue;
+                                    }
                                     let v = self.eval(x)?;
+                                    if conv == 'p' || conv == 'P' {
+                                        out.push_str(&crate::cont::fmt_p(&v, x.w, x.s, x.st, x.real));
+                                        continue;
+                                    }
                                     let mut piece = if x.real && !matches!(conv, 'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 't' | 'T') {
                                         let f = real_of(&v);
                                         match conv {
@@ -609,6 +688,8 @@ impl<'a, E: Env> Ev<'a, E> {
                         j += 1;
                     }
                 }
+            } else if a.ct.is_some() {
+                out.push_str(&self.fmt_cont(a)?);
             } else {
                 let v = self.eval(a)?;
                 if a.real {
@@ -627,7 +708,7 @@ impl<'a, E: Env> Ev<'a, E> {
 
     pub fn resolve(&mut self, lv: &LV, out: &mut Vec<Target>) -> R<()> {
         match lv {
-            LV::Var(v) => out.push(Target { var: *v, off: 0, lo: 0, n: self.env.var(*v).w, full: true, valid: true }),
+            LV::Var(v) => out.push(Target { var: *v, off: 0, lo: 0, n: self.env.var(*v).w, full: true, valid: true, cel: None }),
             LV::Elem(v, idx) => {
                 let mut iv = Vec::with_capacity(idx.len());
                 for i in idx {
@@ -636,8 +717,8 @@ impl<'a, E: Env> Ev<'a, E> {
                 let var = self.env.var(*v);
                 let w = var.w;
                 match elem_offset(var, &iv, idx) {
-                    Some(o) => out.push(Target { var: *v, off: o, lo: 0, n: w, full: true, valid: true }),
-                    None => out.push(Target { var: *v, off: 0, lo: 0, n: w, full: true, valid: false }),
+                    Some(o) => out.push(Target { var: *v, off: o, lo: 0, n: w, full: true, valid: true, cel: None }),
+                    None => out.push(Target { var: *v, off: 0, lo: 0, n: w, full: true, valid: false, cel: None }),
                 }
             }
             LV::Slice { base, idx, mul, c, w, .. } => {
@@ -670,6 +751,10 @@ impl<'a, E: Env> Ev<'a, E> {
                     self.resolve(p, out)?;
                 }
             }
+            LV::CElem(b, i) => {
+                let t = self.cont_target(b, i)?;
+                out.push(t);
+            }
         }
         Ok(())
     }
@@ -695,6 +780,10 @@ impl<'a, E: Env> Ev<'a, E> {
         if !t.valid {
             return;
         }
+        if let Some((h, k, ct)) = &t.cel {
+            self.store_elem(*h, k, t.var, t.lo, t.n, t.full, x, ct.ew, Some(ct.einit.clone()));
+            return;
+        }
         if t.full {
             self.env.put(t.var, t.off, x);
         } else {
@@ -703,6 +792,10 @@ impl<'a, E: Env> Ev<'a, E> {
     }
 
     pub fn assign(&mut self, lv: &LV, e: &Expr) -> R<()> {
+        if let Some(ct) = &e.ct {
+            let o = self.eval_cont(e)?;
+            return self.store_cont(lv, o, ct);
+        }
         let v = self.eval(e)?;
         self.assign_val(lv, v, e.w)
     }
@@ -861,30 +954,37 @@ impl<'a, E: Env> Ev<'a, E> {
     pub fn task(&mut self, f: FuncId, ins: &[Expr], outs: &[(LV, VarId)]) -> R<Flow> {
         let mut vals = Vec::with_capacity(ins.len());
         for a in ins {
-            vals.push(self.eval(a)?);
+            vals.push(self.eval_arg(a)?);
         }
         let func = self.env.func(f).clone();
         let saved = if func.automatic { Some(self.save_frame(&func)) } else { None };
-        let mut k = 0;
+        if func.automatic {
+            for l in func.locals.iter().chain(func.args.iter().filter(|a| a.0 == "output").map(|a| &a.1)) {
+                let init = self.env.var(*l).init.clone();
+                let n = self.env.var(*l).elems();
+                for o in 0..n {
+                    self.env.put(*l, o, init.clone());
+                }
+            }
+        }
+        let mut vals = vals.into_iter();
         for (dir, v) in &func.args {
             if *dir != "output" {
-                if k < vals.len() {
-                    self.env.put(*v, 0, vals[k].clone());
+                if let Some(x) = vals.next() {
+                    self.put_arg(*v, x)?;
                 }
-                k += 1;
             }
         }
         let fl = self.exec(&func.body)?;
         let mut outv = Vec::new();
         for (_, fv) in outs {
-            outv.push(self.env.get(*fv, 0));
+            outv.push(self.read_formal(*fv));
         }
         if let Some(saved) = saved {
             self.restore_frame(saved);
         }
         for ((lv, fv), v) in outs.iter().zip(outv) {
-            let w = self.env.var(*fv).w;
-            self.assign_val(lv, v, w)?;
+            self.assign_formal(lv, *fv, v)?;
         }
         Ok(if fl == Flow::Finish { Flow::Finish } else { Flow::Normal })
     }

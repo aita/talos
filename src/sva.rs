@@ -876,6 +876,10 @@ impl<'a> Env for SEnv<'a> {
     fn put(&mut self, v: VarId, off: usize, x: V) {
         self.k.put(v, off, x)
     }
+    // containers are not snapshotted: assertions see their current contents
+    fn heap(&mut self) -> &mut crate::heap::Heap {
+        self.k.heap()
+    }
     fn time(&self) -> u64 {
         self.k.time
     }

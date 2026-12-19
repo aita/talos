@@ -4,6 +4,7 @@
 
 use crate::ast::Loc;
 use crate::value::V;
+use std::rc::Rc;
 
 pub type VarId = u32;
 pub type FuncId = u32;
@@ -14,6 +15,119 @@ pub enum VKind {
     Real,
     Str,
     Event,
+    /// a 64-bit handle of a kernel heap object (container; 0 = empty)
+    Handle,
+}
+
+/// key type of an associative array
+#[derive(Debug, Clone, PartialEq)]
+pub enum AKey {
+    /// integral key of this width and signedness
+    Int { w: u32, s: bool },
+    Str,
+    /// `[*]`: any integral key
+    Wild,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CKind {
+    /// dynamic array `T a[]`
+    Dyn,
+    /// queue `T q[$]`, optionally bounded `T q[$:N]` (N = highest index)
+    Queue(Option<u32>),
+    /// associative array `T a[K]`
+    Assoc(AKey),
+}
+
+/// Type of a container (dynamic array, queue, associative array). Elements
+/// have a statically known width; an element that is itself a container is
+/// stored as a handle.
+#[derive(Debug)]
+pub struct CTy {
+    pub kind: CKind,
+    pub ew: u32,
+    pub es: bool,
+    pub ereal: bool,
+    pub est: bool,
+    /// value of a new element / of a read out of range
+    pub einit: V,
+    pub econt: Option<Rc<CTy>>,
+}
+
+impl CTy {
+    pub fn is_assoc(&self) -> bool {
+        matches!(self.kind, CKind::Assoc(_))
+    }
+    /// an expression of the element type
+    pub fn elem_expr(&self, k: EK) -> Expr {
+        let mut e = Expr::new(k, self.ew, self.es);
+        e.real = self.ereal;
+        e.st = self.est;
+        e.ct = self.econt.clone();
+        e
+    }
+}
+
+/// array manipulation and container methods
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CM {
+    Size,
+    Delete,
+    Insert,
+    PopFront,
+    PopBack,
+    PushFront,
+    PushBack,
+    Exists,
+    First,
+    Last,
+    Next,
+    Prev,
+    Find,
+    FindIndex,
+    FindFirst,
+    FindFirstIndex,
+    FindLast,
+    FindLastIndex,
+    Min,
+    Max,
+    Unique,
+    UniqueIndex,
+    Reverse,
+    Sort,
+    Rsort,
+    Shuffle,
+    Sum,
+    Product,
+    And,
+    Or,
+    Xor,
+}
+
+#[derive(Debug, Clone)]
+pub struct CCall {
+    pub m: CM,
+    /// the container (a variable, element or any container expression)
+    pub base: Expr,
+    pub args: Vec<Expr>,
+    /// `ref` key argument of first/last/next/prev
+    pub out: Option<LV>,
+    /// `with (...)` clause: item variable, index variable, expression
+    pub with: Option<(VarId, VarId, Expr)>,
+}
+
+/// item of a container literal (pattern, concatenation)
+#[derive(Debug, Clone)]
+pub enum CItem {
+    Elem(Expr),
+    /// all elements of a container expression
+    Splice(Expr),
+    /// all elements of a fixed-size unpacked array
+    Arr(VarId),
+    /// associative array entry
+    Pair(Expr, Expr),
+    /// associative array default value
+    Default(Expr),
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +155,11 @@ pub struct Var {
     pub loc: Loc,
     /// automatic function/task local: saved and restored around recursive calls
     pub automatic: bool,
+    /// declared in the declaration part of a fork block: every activation of
+    /// the fork gets its own instance
+    pub fork_local: bool,
+    /// container type: the variable (each element) holds a heap handle
+    pub ct: Option<Rc<CTy>>,
 }
 
 impl Var {
@@ -106,6 +225,8 @@ pub struct Expr {
     pub real: bool,
     /// string-typed (string literal or `string` variable): printed with %s by default
     pub st: bool,
+    /// container-typed: evaluated with `Ev::eval_cont`, never as a plain value
+    pub ct: Option<Rc<CTy>>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,11 +259,24 @@ pub enum EK {
     FromReal(Box<Expr>),
     /// enum method on a value: name/next/prev
     EnumMethod(std::rc::Rc<EnumInfo>, String, Box<Expr>, Option<Box<Expr>>),
+    /// element of a container: base, index or key
+    CIdx(Box<Expr>, Box<Expr>),
+    /// queue slice q[lo:hi]
+    CSlice(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// container literal
+    CLit(Vec<CItem>),
+    /// new[size](init)
+    CNew(Box<Expr>, Option<Box<Expr>>),
+    /// container method call
+    CCall(Box<CCall>),
+    /// assignment inside an expression (++/--): target, new value, and the
+    /// old value read before the assignment (post-increment) if it is the result
+    AssignE(Box<LV>, Box<Expr>, Option<Box<Expr>>),
 }
 
 impl Expr {
     pub fn new(k: EK, w: u32, s: bool) -> Expr {
-        Expr { k, w, s, real: false, st: false }
+        Expr { k, w, s, real: false, st: false, ct: None }
     }
     pub fn konst(w: u32, s: bool, v: V) -> Expr {
         Expr::new(EK::Const(v), w, s)
@@ -163,6 +297,8 @@ pub enum LV {
     Slice { base: Box<LV>, idx: Option<Expr>, mul: i64, c: i64, w: u32, bw: u32 },
     /// parts with widths, most significant first
     Concat(Vec<(LV, u32)>),
+    /// element of a container: the container (a storage expression), index or key
+    CElem(Box<Expr>, Box<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -416,6 +552,54 @@ pub fn expr_reads(e: &Expr, out: &mut Vec<Sens>, des: &Design) {
                 expr_reads(b, out, des);
             }
         }
+        EK::CIdx(a, b) => {
+            expr_reads(a, out, des);
+            expr_reads(b, out, des);
+        }
+        EK::CSlice(a, b, c) => {
+            expr_reads(a, out, des);
+            expr_reads(b, out, des);
+            expr_reads(c, out, des);
+        }
+        EK::CLit(items) => {
+            for it in items {
+                match it {
+                    CItem::Elem(x) | CItem::Splice(x) | CItem::Default(x) => expr_reads(x, out, des),
+                    CItem::Pair(x, y) => {
+                        expr_reads(x, out, des);
+                        expr_reads(y, out, des);
+                    }
+                    CItem::Arr(v) => out.push(Sens { var: *v, edge: Edge::Any, elem: None }),
+                }
+            }
+        }
+        EK::CNew(a, b) => {
+            expr_reads(a, out, des);
+            if let Some(b) = b {
+                expr_reads(b, out, des);
+            }
+        }
+        EK::CCall(c) => {
+            expr_reads(&c.base, out, des);
+            for a in &c.args {
+                expr_reads(a, out, des);
+            }
+            if let Some(l) = &c.out {
+                lv_reads(l, out, des);
+            }
+            if let Some((iv, xv, w)) = &c.with {
+                let mut inner = Vec::new();
+                expr_reads(w, &mut inner, des);
+                out.extend(inner.into_iter().filter(|s| s.var != *iv && s.var != *xv));
+            }
+        }
+        EK::AssignE(l, a, b) => {
+            lv_reads(l, out, des);
+            expr_reads(a, out, des);
+            if let Some(b) = b {
+                expr_reads(b, out, des);
+            }
+        }
     }
 }
 
@@ -437,6 +621,10 @@ fn lv_reads(lv: &LV, out: &mut Vec<Sens>, des: &Design) {
             for (x, _) in l {
                 lv_reads(x, out, des)
             }
+        }
+        LV::CElem(b, i) => {
+            expr_reads(b, out, des);
+            expr_reads(i, out, des);
         }
     }
 }
@@ -537,6 +725,11 @@ pub fn stmt_writes(s: &Stmt, out: &mut Vec<Sens>, des: &Design) {
                     lv_w(x, out, des)
                 }
             }
+            LV::CElem(b, _) => {
+                if let Some(v) = root_var(b) {
+                    out.push(Sens { var: v, edge: Edge::Any, elem: None })
+                }
+            }
         }
     }
     fn go(s: &Stmt, out: &mut Vec<Sens>, des: &Design, depth: u32) {
@@ -580,6 +773,15 @@ pub fn stmt_writes(s: &Stmt, out: &mut Vec<Sens>, des: &Design) {
         }
     }
     go(s, out, des, 0)
+}
+
+/// the variable holding the container a storage expression designates
+pub fn root_var(e: &Expr) -> Option<VarId> {
+    match &e.k {
+        EK::Var(v) | EK::Elem(v, _) => Some(*v),
+        EK::CIdx(b, _) => root_var(b),
+        _ => None,
+    }
 }
 
 pub fn normalize_sens(mut l: Vec<Sens>) -> Vec<Sens> {

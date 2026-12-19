@@ -1,0 +1,973 @@
+//! Evaluation of container expressions: dynamic arrays, queues and
+//! associative arrays stored in the kernel heap (see `heap`).
+
+use crate::elab::STR_W;
+use crate::eval::{elem_offset, to_i64, Env, Ev, R};
+use crate::heap::{Key, Obj};
+use crate::ir::*;
+use crate::value::{self as val, V};
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+/// a place holding a container handle
+#[derive(Debug, Clone)]
+pub enum Slot {
+    /// element `off` of a variable
+    Var(VarId, usize),
+    /// element `key` of the container `h`; the first field is the variable at the root
+    El(VarId, u64, Key),
+    /// a temporary object outside any variable
+    Tmp(u64),
+}
+
+/// a container operand: an object in the heap or a temporary value
+pub enum CRef {
+    H(u64),
+    O(Obj),
+}
+
+/// an argument value passed to or from a subroutine
+pub enum AV {
+    V(V),
+    O(Obj),
+}
+
+fn ctx(e: &Expr) -> R<Rc<CTy>> {
+    e.ct.clone().ok_or_else(|| "not a container expression".to_string())
+}
+
+/// key of a container element from an index / key value
+pub fn key_of(ct: &CTy, v: &V, ie: &Expr) -> Option<Key> {
+    match &ct.kind {
+        CKind::Dyn | CKind::Queue(_) => to_i64(v, ie.w, ie.s).filter(|x| *x >= 0).map(|x| Key::Int(x as i128)),
+        CKind::Assoc(AKey::Int { w, s }) => {
+            if v.has_xz() {
+                return None;
+            }
+            let x = v.lo() & val::mask(*w);
+            Some(Key::Int(if *s { val::sext(x, *w) as i128 } else { x as i128 }))
+        }
+        CKind::Assoc(AKey::Wild) => {
+            if v.has_xz() {
+                return None;
+            }
+            let x = if ie.s { val::sext(v.lo(), ie.w.min(64)) as i128 } else { v.lo() as i128 };
+            Some(Key::Int(x))
+        }
+        CKind::Assoc(AKey::Str) => Some(Key::Str(val::to_str(ie.w, v))),
+    }
+}
+
+/// value and width of a key (an index of a dynamic array / queue is an int)
+pub fn key_val(ct: &CTy, k: &Key) -> (V, u32) {
+    match (k, &ct.kind) {
+        (Key::Int(i), CKind::Assoc(AKey::Int { w, .. })) => (V::from_u64(*w, *i as u64), *w),
+        (Key::Int(i), CKind::Assoc(AKey::Wild)) => (V::from_u64(64, *i as u64), 64),
+        (Key::Int(i), _) => (V::from_i64(32, *i as i64), 32),
+        (Key::Str(s), _) => {
+            let (w, v) = val::from_str(s);
+            (val::ext(&v, w, STR_W, false), STR_W)
+        }
+    }
+}
+
+fn elem_at(o: &Obj, k: &Key) -> Option<V> {
+    match (o, k) {
+        (Obj::Seq(q), Key::Int(i)) => q.get(*i as usize).cloned(),
+        (Obj::Map(m, d), _) => m.get(k).cloned().or_else(|| d.clone()),
+        _ => None,
+    }
+}
+
+/// convert an element between container element types
+fn conv(x: V, from: &CTy, to: &CTy) -> V {
+    if from.ew == to.ew || from.ereal || to.ereal {
+        x
+    } else {
+        val::ext(&x, from.ew, to.ew, from.es)
+    }
+}
+
+fn cmp_vals(a: &V, b: &V, w: u32, s: bool, st: bool, real: bool) -> Ordering {
+    if real {
+        let (x, y) = (f64::from_bits(a.lo()), f64::from_bits(b.lo()));
+        return x.partial_cmp(&y).unwrap_or(Ordering::Equal);
+    }
+    if st {
+        return val::to_str(w, a).cmp(&val::to_str(w, b));
+    }
+    if val::lt(w, s, a, b) == Some(true) {
+        Ordering::Less
+    } else if val::lt(w, s, b, a) == Some(true) {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+impl<'a, E: Env> Ev<'a, E> {
+    // ------------------------------------------------------------ places
+
+    /// the handle held by a storage expression (0 if empty or absent), without creating anything
+    pub fn handle_of(&mut self, e: &Expr) -> R<u64> {
+        Ok(match &e.k {
+            EK::Var(v) => self.env.get(*v, 0).lo(),
+            EK::Elem(v, idx) => {
+                let mut iv = Vec::with_capacity(idx.len());
+                for i in idx {
+                    iv.push(self.eval(i)?);
+                }
+                match elem_offset(self.env.var(*v), &iv, idx) {
+                    Some(o) => self.env.get(*v, o).lo(),
+                    None => 0,
+                }
+            }
+            EK::CIdx(b, i) => {
+                let bct = ctx(b)?;
+                let h = self.handle_of(b)?;
+                let kv = self.eval(i)?;
+                match key_of(&bct, &kv, i) {
+                    Some(k) => self.env.heap().get(h).and_then(|o| elem_at(o, &k)).map(|x| x.lo()).unwrap_or(0),
+                    None => 0,
+                }
+            }
+            _ => return Err("not a container variable".into()),
+        })
+    }
+
+    /// the place a storage expression designates (None if an index is invalid)
+    pub fn slot(&mut self, e: &Expr) -> R<Option<Slot>> {
+        Ok(match &e.k {
+            EK::Var(v) => Some(Slot::Var(*v, 0)),
+            EK::Elem(v, idx) => {
+                let mut iv = Vec::with_capacity(idx.len());
+                for i in idx {
+                    iv.push(self.eval(i)?);
+                }
+                elem_offset(self.env.var(*v), &iv, idx).map(|o| Slot::Var(*v, o))
+            }
+            EK::CIdx(b, i) => {
+                let bct = ctx(b)?;
+                let bs = match self.slot(b)? {
+                    Some(s) => s,
+                    None => return Ok(None),
+                };
+                let h = self.slot_ensure(&bs, &bct);
+                let kv = self.eval(i)?;
+                match key_of(&bct, &kv, i) {
+                    Some(k) if h != 0 => Some(Slot::El(slot_root(&bs).unwrap_or(0), h, k)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    }
+
+    fn slot_get(&mut self, s: &Slot) -> u64 {
+        match s {
+            Slot::Var(v, o) => self.env.get(*v, *o).lo(),
+            Slot::El(_, h, k) => self.env.heap().get(*h).and_then(|o| elem_at(o, k)).map(|x| x.lo()).unwrap_or(0),
+            Slot::Tmp(h) => *h,
+        }
+    }
+
+    fn slot_set(&mut self, s: &Slot, x: V) {
+        match s {
+            Slot::Var(v, o) => self.env.put(*v, *o, x),
+            Slot::El(_, h, k) => {
+                if let Some(o) = self.env.heap().get_mut(*h) {
+                    match (o, k) {
+                        (Obj::Seq(q), Key::Int(i)) => {
+                            if let Some(y) = q.get_mut(*i as usize) {
+                                *y = x;
+                            }
+                        }
+                        (Obj::Map(m, _), _) => {
+                            m.insert(k.clone(), x);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Slot::Tmp(_) => {}
+        }
+    }
+
+    /// the handle of the container at a place, created empty if needed (0 if it cannot be)
+    fn slot_ensure(&mut self, s: &Slot, ct: &CTy) -> u64 {
+        let h = self.slot_get(s);
+        if h != 0 {
+            return h;
+        }
+        let nh = self.env.heap().alloc(Obj::empty(ct));
+        self.slot_set(s, V::N(nh, 0));
+        if self.slot_get(s) != nh {
+            self.env.heap().free(nh, ct);
+            return 0;
+        }
+        nh
+    }
+
+    /// store a container value at a place
+    fn slot_store(&mut self, s: &Slot, mut o: Obj, ct: &CTy) {
+        if let (CKind::Queue(Some(n)), Obj::Seq(q)) = (&ct.kind, &mut o) {
+            let extra: VecDeque<V> = if q.len() > *n as usize + 1 { q.split_off(*n as usize + 1) } else { VecDeque::new() };
+            if !extra.is_empty() {
+                self.env.heap().release(Obj::Seq(extra), ct);
+            }
+        }
+        let h = self.slot_get(s);
+        if h == 0 {
+            let nh = self.env.heap().alloc(o);
+            self.slot_set(s, V::N(nh, 0));
+            if self.slot_get(s) != nh {
+                self.env.heap().free(nh, ct);
+            }
+        } else {
+            self.env.heap().replace(h, o, ct);
+        }
+        if let Some(v) = slot_root(s) {
+            self.env.touch(v);
+        }
+    }
+
+    /// the place of a container lvalue
+    fn lv_slot(&mut self, lv: &LV) -> R<Option<Slot>> {
+        Ok(match lv {
+            LV::Var(v) => Some(Slot::Var(*v, 0)),
+            LV::Elem(v, idx) => {
+                let mut iv = Vec::with_capacity(idx.len());
+                for i in idx {
+                    iv.push(self.eval(i)?);
+                }
+                elem_offset(self.env.var(*v), &iv, idx).map(|o| Slot::Var(*v, o))
+            }
+            LV::CElem(b, i) => self.slot(&Expr { k: EK::CIdx(b.clone(), i.clone()), ..(**b).clone() })?,
+            _ => return Err("invalid container assignment target".into()),
+        })
+    }
+
+    /// assign a container value to an lvalue
+    pub fn store_cont(&mut self, lv: &LV, o: Obj, ct: &CTy) -> R<()> {
+        match self.lv_slot(lv)? {
+            Some(s) => self.slot_store(&s, o, ct),
+            None => self.env.heap().release(o, ct),
+        }
+        Ok(())
+    }
+
+    /// target of a write to a container element
+    pub fn cont_target(&mut self, b: &Expr, i: &Expr) -> R<crate::eval::Target> {
+        let bct = ctx(b)?;
+        let s = self.slot(b)?;
+        let mut t = crate::eval::Target { var: 0, off: 0, lo: 0, n: bct.ew, full: true, valid: false, cel: None };
+        if let Some(s) = s {
+            t.var = slot_root(&s).unwrap_or(0);
+            let h = self.slot_ensure(&s, &bct);
+            let kv = self.eval(i)?;
+            if let (Some(k), true) = (key_of(&bct, &kv, i), h != 0) {
+                let exists = match self.env.heap().get(h) {
+                    // writing q[$+1] appends to a queue (within its bound)
+                    Some(Obj::Seq(q)) => match (&k, &bct.kind) {
+                        (Key::Int(x), CKind::Queue(bound)) => (*x as usize) < q.len() || (*x as usize == q.len() && bound.map(|n| q.len() <= n as usize).unwrap_or(true)),
+                        (Key::Int(x), _) => (*x as usize) < q.len(),
+                        _ => false,
+                    },
+                    Some(Obj::Map(..)) => true,
+                    None => false,
+                };
+                if exists {
+                    t.valid = true;
+                    t.cel = Some((h, k, bct.clone()));
+                }
+            }
+        }
+        Ok(t)
+    }
+
+    /// write an element (or some of its bits) of a container
+    pub fn store_elem(&mut self, h: u64, k: &Key, root: VarId, lo: i64, n: u32, full: bool, x: V, ew: u32, einit: Option<V>) {
+        let mut done = false;
+        if let Some(o) = self.env.heap().get_mut(h) {
+            let cur: Option<&mut V> = match (o, k) {
+                (Obj::Seq(q), Key::Int(i)) => {
+                    if *i as usize == q.len() {
+                        q.push_back(einit.clone().unwrap_or_else(|| V::zero(ew)));
+                    }
+                    q.get_mut(*i as usize)
+                }
+                (Obj::Map(m, d), _) => {
+                    let init = d.clone().or(einit).unwrap_or_else(|| V::zero(ew));
+                    Some(m.entry(k.clone()).or_insert(init))
+                }
+                _ => None,
+            };
+            if let Some(c) = cur {
+                if full {
+                    *c = x;
+                } else {
+                    val::set_bits(c, ew, lo, n, &x);
+                }
+                done = true;
+            }
+        }
+        if done {
+            self.env.touch(root);
+        }
+    }
+
+    // ------------------------------------------------------------ values
+
+    pub fn cref(&mut self, e: &Expr) -> R<CRef> {
+        match &e.k {
+            EK::Var(_) | EK::Elem(..) | EK::CIdx(..) => Ok(CRef::H(self.handle_of(e)?)),
+            _ => Ok(CRef::O(self.eval_cont(e)?)),
+        }
+    }
+
+    fn with_obj<T>(&mut self, r: &CRef, f: impl FnOnce(Option<&Obj>) -> T) -> T {
+        match r {
+            CRef::H(h) => {
+                let h = *h;
+                f(self.env.heap().get(h))
+            }
+            CRef::O(o) => f(Some(o)),
+        }
+    }
+
+    /// the elements of a container operand: (key, value)
+    fn elems(&mut self, r: &CRef) -> Vec<(Key, V)> {
+        self.with_obj(r, |o| match o {
+            Some(Obj::Seq(q)) => q.iter().enumerate().map(|(i, x)| (Key::Int(i as i128), x.clone())).collect(),
+            Some(Obj::Map(m, _)) => m.iter().map(|(k, x)| (k.clone(), x.clone())).collect(),
+            None => Vec::new(),
+        })
+    }
+
+    /// value of a container expression (an owned copy)
+    pub fn eval_cont(&mut self, e: &Expr) -> R<Obj> {
+        let ct = ctx(e)?;
+        Ok(match &e.k {
+            EK::Var(_) | EK::Elem(..) | EK::CIdx(..) => {
+                let h = self.handle_of(e)?;
+                self.env.heap().copy_of(h, &ct)
+            }
+            EK::CLit(items) => self.clit(&ct, items)?,
+            EK::CNew(n, src) => {
+                let nv = self.eval(n)?;
+                let k = to_i64(&nv, n.w, n.s).ok_or("new[] size has x/z bits")?;
+                if k < 0 {
+                    return Err(format!("new[] size {} is negative", k));
+                }
+                let mut q: VecDeque<V> = VecDeque::with_capacity(k as usize);
+                if let Some(src) = src {
+                    let sct = ctx(src)?;
+                    if let Obj::Seq(sq) = self.eval_cont(src)? {
+                        for x in sq.into_iter().take(k as usize) {
+                            q.push_back(conv(x, &sct, &ct));
+                        }
+                    }
+                }
+                while q.len() < k as usize {
+                    q.push_back(ct.einit.clone());
+                }
+                Obj::Seq(q)
+            }
+            EK::CSlice(b, lo, hi) => {
+                let r = self.cref(b)?;
+                let lv = self.eval(lo)?;
+                let hv = self.eval(hi)?;
+                let (l, h) = match (to_i64(&lv, lo.w, lo.s), to_i64(&hv, hi.w, hi.s)) {
+                    (Some(l), Some(h)) => (l, h),
+                    _ => return Ok(Obj::empty(&ct)),
+                };
+                let part: VecDeque<V> = self.with_obj(&r, |o| match o {
+                    Some(Obj::Seq(q)) if !q.is_empty() => {
+                        let l = l.max(0);
+                        let h = h.min(q.len() as i64 - 1);
+                        if l > h {
+                            VecDeque::new()
+                        } else {
+                            q.range(l as usize..=h as usize).cloned().collect()
+                        }
+                    }
+                    _ => VecDeque::new(),
+                });
+                let o = Obj::Seq(part);
+                match r {
+                    CRef::H(_) => self.env.heap().deep(&o, &ct),
+                    CRef::O(_) => o,
+                }
+            }
+            EK::CCall(c) => match self.ccall(e, c)? {
+                AV::O(o) => o,
+                AV::V(_) => return Err("method does not return a container".into()),
+            },
+            EK::Call(f, args) => match self.call_av(*f, args, true)? {
+                AV::O(o) => o,
+                AV::V(_) => Obj::empty(&ct),
+            },
+            EK::Cond(c, a, b) => {
+                if self.truth(c)? == Some(true) {
+                    self.eval_cont(a)?
+                } else {
+                    self.eval_cont(b)?
+                }
+            }
+            _ => return Err("unsupported container expression".into()),
+        })
+    }
+
+    fn clit(&mut self, ct: &Rc<CTy>, items: &[CItem]) -> R<Obj> {
+        let mut o = Obj::empty(ct);
+        for it in items {
+            match (it, &mut o) {
+                (CItem::Elem(x), Obj::Seq(q)) => {
+                    let v = if x.ct.is_some() { V::N(self.alloc_from(x)?, 0) } else { self.eval(x)? };
+                    q.push_back(v)
+                }
+                (CItem::Splice(x), _) => {
+                    let sct = ctx(x)?;
+                    let so = self.eval_cont(x)?;
+                    match (so, &mut o) {
+                        (Obj::Seq(sq), Obj::Seq(q)) => q.extend(sq.into_iter().map(|v| conv(v, &sct, ct))),
+                        (Obj::Map(sm, sd), Obj::Map(m, d)) => {
+                            m.extend(sm.into_iter().map(|(k, v)| (k, conv(v, &sct, ct))));
+                            if sd.is_some() {
+                                *d = sd;
+                            }
+                        }
+                        _ => return Err("incompatible container assignment".into()),
+                    }
+                }
+                (CItem::Arr(v), Obj::Seq(q)) => {
+                    let var = self.env.var(*v).clone();
+                    for k in 0..var.elems() {
+                        let x = self.env.get(*v, k);
+                        q.push_back(if var.w == ct.ew || ct.ereal { x } else { val::ext(&x, var.w, ct.ew, var.signed) });
+                    }
+                }
+                (CItem::Pair(k, x), Obj::Map(m, _)) => {
+                    let kv = self.eval(k)?;
+                    let v = if x.ct.is_some() { V::N(self.alloc_from(x)?, 0) } else { self.eval(x)? };
+                    if let Some(key) = key_of(ct, &kv, k) {
+                        m.insert(key, v);
+                    }
+                }
+                (CItem::Default(x), Obj::Map(_, d)) => *d = Some(self.eval(x)?),
+                _ => return Err("invalid item in a container literal".into()),
+            }
+        }
+        if let (CKind::Queue(Some(n)), Obj::Seq(q)) = (&ct.kind, &mut o) {
+            q.truncate(*n as usize + 1);
+        }
+        Ok(o)
+    }
+
+    /// a new heap object holding the value of a container expression
+    fn alloc_from(&mut self, x: &Expr) -> R<u64> {
+        let o = self.eval_cont(x)?;
+        Ok(self.env.heap().alloc(o))
+    }
+
+    /// read an element of a container
+    pub fn eval_cidx(&mut self, e: &Expr, b: &Expr, i: &Expr) -> R<V> {
+        let bct = ctx(b)?;
+        let r = self.cref(b)?;
+        let kv = self.eval(i)?;
+        let k = key_of(&bct, &kv, i);
+        let x = match k {
+            Some(k) => self.with_obj(&r, |o| o.and_then(|o| elem_at(o, &k))),
+            None => None,
+        };
+        if let CRef::O(o) = r {
+            self.env.heap().release(o, &bct);
+        }
+        Ok(match x {
+            Some(x) => x,
+            None if e.ct.is_some() => V::zero(64),
+            None => bct.einit.clone(),
+        })
+    }
+
+    // ------------------------------------------------------------ subroutine arguments
+
+    pub fn eval_arg(&mut self, e: &Expr) -> R<AV> {
+        Ok(if e.ct.is_some() { AV::O(self.eval_cont(e)?) } else { AV::V(self.eval(e)?) })
+    }
+
+    pub fn put_arg(&mut self, v: VarId, a: AV) -> R<()> {
+        match a {
+            AV::V(x) => self.env.put(v, 0, x),
+            AV::O(o) => {
+                let ct = self.env.var(v).ct.clone().ok_or("container passed to a non-container argument")?;
+                self.slot_store(&Slot::Var(v, 0), o, &ct);
+            }
+        }
+        Ok(())
+    }
+
+    /// the value of an output formal (a copy for containers)
+    pub fn read_formal(&mut self, v: VarId) -> AV {
+        let x = self.env.get(v, 0);
+        match self.env.var(v).ct.clone() {
+            Some(ct) => AV::O(self.env.heap().copy_of(x.lo(), &ct)),
+            None => AV::V(x),
+        }
+    }
+
+    pub fn assign_formal(&mut self, lv: &LV, fv: VarId, a: AV) -> R<()> {
+        match a {
+            AV::V(x) => {
+                let w = self.env.var(fv).w;
+                self.assign_val(lv, x, w)
+            }
+            AV::O(o) => {
+                let ct = self.env.var(fv).ct.clone().unwrap();
+                self.store_cont(lv, o, &ct)
+            }
+        }
+    }
+
+    /// free the containers held by a variable and empty it
+    pub fn clear_handles(&mut self, v: VarId) {
+        if let Some(ct) = self.env.var(v).ct.clone() {
+            for o in 0..self.env.var(v).elems() {
+                let h = self.env.get(v, o).lo();
+                if h != 0 {
+                    self.env.heap().free(h, &ct);
+                    self.env.put(v, o, V::zero(64));
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ methods
+
+    /// evaluate a container method; returns a value or a container
+    pub fn ccall(&mut self, e: &Expr, c: &CCall) -> R<AV> {
+        let bct = ctx(&c.base)?;
+        let fixed = match &c.base.k {
+            EK::CLit(items) => match items.as_slice() {
+                [CItem::Arr(v)] => Some(*v),
+                _ => None,
+            },
+            _ => None,
+        };
+        match c.m {
+            CM::Size => {
+                let r = self.cref(&c.base)?;
+                let n = self.with_obj(&r, |o| o.map(|o| o.len()).unwrap_or(0));
+                Ok(AV::V(V::from_u64(e.w, n as u64)))
+            }
+            CM::Exists => {
+                let r = self.cref(&c.base)?;
+                let kv = self.eval(&c.args[0])?;
+                let k = key_of(&bct, &kv, &c.args[0]);
+                let found = match k {
+                    Some(k) => self.with_obj(&r, |o| match o {
+                        Some(Obj::Map(m, _)) => m.contains_key(&k),
+                        Some(Obj::Seq(q)) => matches!(k, Key::Int(i) if (i as usize) < q.len()),
+                        None => false,
+                    }),
+                    None => false,
+                };
+                Ok(AV::V(V::from_u64(e.w, found as u64)))
+            }
+            CM::First | CM::Last | CM::Next | CM::Prev => {
+                let r = self.cref(&c.base)?;
+                let cur = match c.m {
+                    CM::Next | CM::Prev => {
+                        let kv = self.eval(&c.args[0])?;
+                        key_of(&bct, &kv, &c.args[0])
+                    }
+                    _ => None,
+                };
+                let m = c.m;
+                let found: Option<Key> = self.with_obj(&r, |o| match o {
+                    Some(Obj::Map(mp, _)) => match m {
+                        CM::First => mp.keys().next().cloned(),
+                        CM::Last => mp.keys().next_back().cloned(),
+                        CM::Next => cur.and_then(|k| mp.range((std::ops::Bound::Excluded(k), std::ops::Bound::Unbounded)).next().map(|x| x.0.clone())),
+                        _ => cur.and_then(|k| mp.range(..k).next_back().map(|x| x.0.clone())),
+                    },
+                    _ => None,
+                });
+                match found {
+                    Some(k) => {
+                        if let Some(lv) = &c.out {
+                            let (kv, kw) = key_val(&bct, &k);
+                            self.assign_val(lv, kv, kw)?;
+                        }
+                        Ok(AV::V(V::from_u64(e.w, 1)))
+                    }
+                    None => Ok(AV::V(V::zero(e.w))),
+                }
+            }
+            CM::Delete | CM::Insert | CM::PopFront | CM::PopBack | CM::PushFront | CM::PushBack | CM::Reverse | CM::Sort | CM::Rsort | CM::Shuffle => {
+                if let Some(v) = fixed {
+                    return self.fixed_method(e, c, v, &bct);
+                }
+                self.mutate(e, c, &bct, None)
+            }
+            _ => self.query(e, c, &bct),
+        }
+    }
+
+    /// methods that modify the container in place
+    fn mutate(&mut self, e: &Expr, c: &CCall, bct: &Rc<CTy>, place: Option<Slot>) -> R<AV> {
+        // arguments first: they may read the container itself
+        let mut args = Vec::with_capacity(c.args.len());
+        for a in &c.args {
+            args.push(self.eval_arg(a)?);
+        }
+        let s = match place {
+            Some(p) => p,
+            None => match self.slot(&c.base)? {
+                Some(s) => s,
+                None => return Ok(AV::V(bct.einit.clone())),
+            },
+        };
+        // the key of delete(k) / the index of insert(i, x)
+        let key = match (c.m, c.args.first(), args.first()) {
+            (CM::Delete | CM::Insert, Some(ie), Some(AV::V(kv))) => key_of(bct, kv, ie),
+            _ => None,
+        };
+        let h = self.slot_ensure(&s, bct);
+        let mut sort_keys: Option<Vec<V>> = None;
+        if matches!(c.m, CM::Sort | CM::Rsort) {
+            if let Some((iv, xv, we)) = &c.with {
+                let r = CRef::H(h);
+                let items = self.elems(&r);
+                let mut keys = Vec::with_capacity(items.len());
+                for (k, x) in items {
+                    keys.push(self.with_item(*iv, *xv, bct, &k, x, we)?);
+                }
+                sort_keys = Some(keys);
+            }
+        }
+        let rnd: Vec<u32> = if c.m == CM::Shuffle {
+            let n = self.env.heap().get(h).map(|o| o.len()).unwrap_or(0);
+            (0..n).map(|_| self.env.random()).collect()
+        } else {
+            Vec::new()
+        };
+        let bound = match bct.kind {
+            CKind::Queue(Some(n)) => Some(n as usize + 1),
+            _ => None,
+        };
+        let mut result = V::zero(e.w.max(1));
+        let mut freed: Vec<V> = Vec::new();
+        let arg_v = |a: Option<&AV>, heap: &mut crate::heap::Heap| -> V {
+            match a {
+                Some(AV::V(x)) => x.clone(),
+                Some(AV::O(o)) => V::N(heap.alloc(o.clone()), 0),
+                None => V::zero(1),
+            }
+        };
+        let mut new_items: Vec<V> = Vec::new();
+        for a in args.iter().skip(if c.m == CM::Insert { 1 } else { 0 }) {
+            let x = arg_v(Some(a), self.env.heap());
+            new_items.push(x);
+        }
+        let (ew, es, st, real) = (bct.ew, bct.es, bct.est, bct.ereal);
+        if let Some(o) = self.env.heap().get_mut(h) {
+            match (o, c.m) {
+                (Obj::Seq(q), CM::Delete) => match (&c.args.is_empty(), &key) {
+                    (true, _) => freed.extend(q.drain(..)),
+                    (false, Some(Key::Int(i))) => {
+                        if (*i as usize) < q.len() {
+                            freed.extend(q.remove(*i as usize));
+                        }
+                    }
+                    _ => {}
+                },
+                (Obj::Map(m, _), CM::Delete) => match (&c.args.is_empty(), &key) {
+                    (true, _) => freed.extend(std::mem::take(m).into_values()),
+                    (false, Some(k)) => freed.extend(m.remove(k)),
+                    _ => {}
+                },
+                (Obj::Seq(q), CM::Insert) => {
+                    if let (Some(Key::Int(i)), Some(x)) = (&key, new_items.pop()) {
+                        if (*i as usize) <= q.len() {
+                            q.insert(*i as usize, x);
+                        } else {
+                            freed.push(x);
+                        }
+                    }
+                }
+                (Obj::Seq(q), CM::PushBack) => {
+                    for x in new_items.drain(..) {
+                        if bound.map_or(true, |b| q.len() < b) {
+                            q.push_back(x);
+                        } else {
+                            freed.push(x);
+                        }
+                    }
+                }
+                (Obj::Seq(q), CM::PushFront) => {
+                    for x in new_items.drain(..) {
+                        q.push_front(x);
+                        if let Some(b) = bound {
+                            if q.len() > b {
+                                freed.extend(q.pop_back());
+                            }
+                        }
+                    }
+                }
+                (Obj::Seq(q), CM::PopFront) => result = q.pop_front().unwrap_or_else(|| bct.einit.clone()),
+                (Obj::Seq(q), CM::PopBack) => result = q.pop_back().unwrap_or_else(|| bct.einit.clone()),
+                (Obj::Seq(q), CM::Reverse) => q.make_contiguous().reverse(),
+                (Obj::Seq(q), CM::Sort | CM::Rsort) => {
+                    let mut idx: Vec<usize> = (0..q.len()).collect();
+                    let desc = c.m == CM::Rsort;
+                    match &sort_keys {
+                        Some(keys) => {
+                            let (w, s, kst, kreal) = c.with.as_ref().map(|(_, _, we)| (we.w, we.s, we.st, we.real)).unwrap();
+                            idx.sort_by(|a, b| {
+                                let o = cmp_vals(&keys[*a], &keys[*b], w, s, kst, kreal);
+                                if desc {
+                                    o.reverse()
+                                } else {
+                                    o
+                                }
+                            });
+                        }
+                        None => {
+                            idx.sort_by(|a, b| {
+                                let o = cmp_vals(&q[*a], &q[*b], ew, es, st, real);
+                                if desc {
+                                    o.reverse()
+                                } else {
+                                    o
+                                }
+                            });
+                        }
+                    }
+                    let old: Vec<V> = q.drain(..).collect();
+                    q.extend(idx.into_iter().map(|i| old[i].clone()));
+                }
+                (Obj::Seq(q), CM::Shuffle) => {
+                    let n = q.len();
+                    for i in (1..n).rev() {
+                        let j = rnd[i] as usize % (i + 1);
+                        q.swap(i, j);
+                    }
+                }
+                _ => return Err("method not supported on this container".into()),
+            }
+        }
+        if let Some(et) = &bct.econt {
+            for x in freed {
+                // popped containers are returned by value; deleted ones are freed
+                if x.lo() != 0 {
+                    self.env.heap().free(x.lo(), et);
+                }
+            }
+        }
+        if let Some(v) = slot_root(&s) {
+            self.env.touch(v);
+        }
+        if e.ct.is_some() {
+            // pop of a nested container: the popped object becomes the value
+            let o = self.env.heap().take(result.lo()).unwrap_or_else(|| Obj::empty(e.ct.as_ref().unwrap()));
+            return Ok(AV::O(o));
+        }
+        Ok(AV::V(result))
+    }
+
+    /// ordering methods on a fixed-size unpacked array: work on a copy, write it back
+    fn fixed_method(&mut self, e: &Expr, c: &CCall, v: VarId, bct: &Rc<CTy>) -> R<AV> {
+        let o = self.eval_cont(&c.base)?;
+        let tmp = self.env.heap().alloc(o);
+        // a temporary storage expression for the copy: evaluate the method on its handle
+        let n = self.env.var(v).elems();
+        let r = self.mutate(e, c, bct, Some(Slot::Tmp(tmp)));
+        if let Some(Obj::Seq(q)) = self.env.heap().take(tmp) {
+            let var = self.env.var(v).clone();
+            for (k, x) in q.into_iter().take(n).enumerate() {
+                let y = if var.w == bct.ew { x } else { val::ext(&x, bct.ew, var.w, bct.es) };
+                self.env.put(v, k, y);
+            }
+        }
+        r
+    }
+
+    /// evaluate a `with` expression for one element
+    fn with_item(&mut self, iv: VarId, xv: VarId, bct: &CTy, k: &Key, x: V, we: &Expr) -> R<V> {
+        self.env.put(iv, 0, x);
+        let (kv, _) = key_val(bct, k);
+        let xw = self.env.var(xv).w;
+        let kv = val::ext(&kv, kv_width(bct), xw, false);
+        self.env.put(xv, 0, kv);
+        self.eval(we)
+    }
+
+    /// locator, reduction and other non-modifying methods
+    fn query(&mut self, e: &Expr, c: &CCall, bct: &Rc<CTy>) -> R<AV> {
+        let r = self.cref(&c.base)?;
+        let items = self.elems(&r);
+        if let CRef::O(o) = r {
+            if !matches!(c.m, CM::Find | CM::FindFirst | CM::FindLast | CM::Min | CM::Max | CM::Unique) {
+                self.env.heap().release(o, bct);
+            }
+        }
+        // the with-expression value of every element
+        let mut wv: Vec<V> = Vec::new();
+        if let Some((iv, xv, we)) = &c.with {
+            for (k, x) in &items {
+                wv.push(self.with_item(*iv, *xv, bct, k, x.clone(), we)?);
+            }
+        }
+        let has_with = c.with.is_some();
+        let pick = |i: usize| -> bool { wv.get(i).map(|x| x.is_true()).unwrap_or(false) };
+        let key_v = |k: &Key| key_val(bct, k).0;
+        let rct = e.ct.clone();
+        let seq = |v: Vec<V>| AV::O(Obj::Seq(v.into_iter().collect()));
+        let (ew, es, st, real) = (bct.ew, bct.es, bct.est, bct.ereal);
+        Ok(match c.m {
+            CM::Find => seq(items.iter().enumerate().filter(|(i, _)| pick(*i)).map(|(_, (_, x))| x.clone()).collect()),
+            CM::FindIndex => seq(items.iter().enumerate().filter(|(i, _)| pick(*i)).map(|(_, (k, _))| key_v(k)).collect()),
+            CM::FindFirst => seq(items.iter().enumerate().find(|(i, _)| pick(*i)).map(|(_, (_, x))| x.clone()).into_iter().collect()),
+            CM::FindFirstIndex => seq(items.iter().enumerate().find(|(i, _)| pick(*i)).map(|(_, (k, _))| key_v(k)).into_iter().collect()),
+            CM::FindLast => seq(items.iter().enumerate().rev().find(|(i, _)| pick(*i)).map(|(_, (_, x))| x.clone()).into_iter().collect()),
+            CM::FindLastIndex => seq(items.iter().enumerate().rev().find(|(i, _)| pick(*i)).map(|(_, (k, _))| key_v(k)).into_iter().collect()),
+            CM::Min | CM::Max => {
+                let (w, s, kst, kreal) = match &c.with {
+                    Some((_, _, we)) => (we.w, we.s, we.st, we.real),
+                    None => (ew, es, st, real),
+                };
+                let val_of = |i: usize| if has_with { &wv[i] } else { &items[i].1 };
+                let mut best: Option<usize> = None;
+                for i in 0..items.len() {
+                    best = match best {
+                        None => Some(i),
+                        Some(b) => {
+                            let o = cmp_vals(val_of(i), val_of(b), w, s, kst, kreal);
+                            if (c.m == CM::Min && o == Ordering::Less) || (c.m == CM::Max && o == Ordering::Greater) {
+                                Some(i)
+                            } else {
+                                Some(b)
+                            }
+                        }
+                    };
+                }
+                seq(best.map(|b| items[b].1.clone()).into_iter().collect())
+            }
+            CM::Unique | CM::UniqueIndex => {
+                let (w, s, kst, kreal) = match &c.with {
+                    Some((_, _, we)) => (we.w, we.s, we.st, we.real),
+                    None => (ew, es, st, real),
+                };
+                let val_of = |i: usize| if has_with { &wv[i] } else { &items[i].1 };
+                let mut seen: Vec<usize> = Vec::new();
+                for i in 0..items.len() {
+                    if !seen.iter().any(|j| cmp_vals(val_of(i), val_of(*j), w, s, kst, kreal) == Ordering::Equal) {
+                        seen.push(i);
+                    }
+                }
+                if c.m == CM::Unique {
+                    seq(seen.into_iter().map(|i| items[i].1.clone()).collect())
+                } else {
+                    seq(seen.into_iter().map(|i| key_v(&items[i].0)).collect())
+                }
+            }
+            CM::Sum | CM::Product | CM::And | CM::Or | CM::Xor => {
+                let w = e.w;
+                let vals: Vec<V> = if has_with {
+                    let (ww, ws) = c.with.as_ref().map(|(_, _, we)| (we.w, we.s)).unwrap();
+                    wv.iter().map(|x| val::ext(x, ww, w, ws)).collect()
+                } else {
+                    items.iter().map(|(_, x)| val::ext(x, ew, w, es)).collect()
+                };
+                if e.real {
+                    let f = vals.iter().map(|x| f64::from_bits(x.lo()));
+                    let r = if c.m == CM::Product { f.product::<f64>() } else { f.sum::<f64>() };
+                    return Ok(AV::V(V::N(r.to_bits(), 0)));
+                }
+                let mut acc = match c.m {
+                    CM::Product => V::from_u64(w, 1),
+                    CM::And => V::ones(w),
+                    _ => V::zero(w),
+                };
+                for x in &vals {
+                    acc = match c.m {
+                        CM::Sum => val::add(w, &acc, x),
+                        CM::Product => val::mul(w, &acc, x),
+                        CM::And => val::and(w, &acc, x),
+                        CM::Or => val::or(w, &acc, x),
+                        _ => val::xor(w, &acc, x),
+                    };
+                }
+                AV::V(acc)
+            }
+            _ => {
+                let _ = rct;
+                return Err("unsupported container method".into());
+            }
+        })
+    }
+
+    // ------------------------------------------------------------ display
+
+    /// `%p`-style text of a container expression
+    pub fn fmt_cont(&mut self, e: &Expr) -> R<String> {
+        let ct = ctx(e)?;
+        let r = self.cref(e)?;
+        let s = self.fmt_obj(&r, &ct);
+        if let CRef::O(o) = r {
+            self.env.heap().release(o, &ct);
+        }
+        Ok(s)
+    }
+
+    fn fmt_obj(&mut self, r: &CRef, ct: &CTy) -> String {
+        let items = self.elems(r);
+        let is_map = matches!(self.with_obj(r, |o| o.map(|o| matches!(o, Obj::Map(..)))), Some(true)) || ct.is_assoc();
+        let mut parts = Vec::with_capacity(items.len());
+        for (k, x) in items {
+            let v = match &ct.econt {
+                Some(et) => self.fmt_obj(&CRef::H(x.lo()), et),
+                None => fmt_p(&x, ct.ew, ct.es, ct.est, ct.ereal),
+            };
+            if is_map {
+                let ks = match &k {
+                    Key::Int(i) => format!("{}", i),
+                    Key::Str(s) => format!("{:?}", s),
+                };
+                parts.push(format!("{}:{}", ks, v));
+            } else {
+                parts.push(v);
+            }
+        }
+        format!("'{{{}}}", parts.join(", "))
+    }
+}
+
+/// `%p` text of a plain value
+pub fn fmt_p(x: &V, w: u32, s: bool, st: bool, real: bool) -> String {
+    if real {
+        return crate::fmt::format_real('g', None, None, f64::from_bits(x.lo()));
+    }
+    if st {
+        return format!("\"{}\"", val::to_str(w, x));
+    }
+    crate::fmt::fmt_dec(x, w.max(1), s)
+}
+
+fn kv_width(ct: &CTy) -> u32 {
+    match &ct.kind {
+        CKind::Assoc(AKey::Int { w, .. }) => *w,
+        CKind::Assoc(AKey::Wild) => 64,
+        CKind::Assoc(AKey::Str) => STR_W,
+        _ => 32,
+    }
+}
+
+pub fn slot_root(s: &Slot) -> Option<VarId> {
+    match s {
+        Slot::Var(v, _) | Slot::El(v, _, _) => Some(*v),
+        Slot::Tmp(_) => None,
+    }
+}

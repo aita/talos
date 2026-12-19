@@ -234,6 +234,19 @@ impl Parser {
     fn is_id(&self, k: usize) -> bool {
         matches!(self.peek(k), Tok::Id(_))
     }
+    /// a member / method name after '.': identifiers and keywords used as
+    /// array method names
+    fn is_member(&self, k: usize) -> bool {
+        matches!(self.peek(k), Tok::Id(_) | Tok::Kw("unique" | "and" | "or" | "xor"))
+    }
+    fn member_name(&mut self) -> R<String> {
+        if let Tok::Kw(k @ ("unique" | "and" | "or" | "xor")) = self.tok() {
+            let k = k.to_string();
+            self.adv();
+            return Ok(k);
+        }
+        self.ident()
+    }
     fn id_at(&self, k: usize) -> Option<&str> {
         match self.peek(k) {
             Tok::Id(s) => Some(s.as_str()),
@@ -336,7 +349,11 @@ impl Parser {
                 return Ok(mk(ExprKind::Unop(o, Box::new(a)), l));
             }
             if *o == "++" || *o == "--" {
-                return self.err("increment/decrement in expressions is not supported");
+                let o = *o;
+                let l = self.loc();
+                self.adv();
+                let a = self.unary()?;
+                return Ok(mk(ExprKind::IncDec(Box::new(a), o, true), l));
             }
         }
         self.primary()
@@ -445,10 +462,47 @@ impl Parser {
                 let items = self.pattern_items()?;
                 mk(ExprKind::Pattern(items), l)
             }
+            Tok::Op("$") => {
+                self.adv();
+                mk(ExprKind::Dollar, l)
+            }
+            Tok::Id(ref n) if n == "new" && self.at_k(1, "[") => {
+                self.i += 2;
+                let size = self.expr()?;
+                self.expect("]")?;
+                let src = if self.accept("(") {
+                    let e = self.expr()?;
+                    self.expect(")")?;
+                    Some(Box::new(e))
+                } else {
+                    None
+                };
+                return Ok(mk(ExprKind::New(Box::new(size), src), l));
+            }
+            Tok::Op("{") if self.at_k(1, "<<") || self.at_k(1, ">>") => {
+                let left = self.at_k(1, "<<");
+                self.i += 2;
+                let slice = if self.at("{") {
+                    None
+                } else if self.at_type_start() && !self.is_value_id() {
+                    let dt = self.data_type()?;
+                    Some(Box::new(mk(ExprKind::Type(Box::new(dt)), l)))
+                } else {
+                    Some(Box::new(self.unary()?))
+                };
+                self.expect("{")?;
+                let mut items = vec![self.expr()?];
+                while self.accept(",") {
+                    items.push(self.expr()?);
+                }
+                self.expect("}")?;
+                self.expect("}")?;
+                mk(ExprKind::Stream(left, slice, items), l)
+            }
             Tok::Op("{") => {
                 self.adv();
                 if self.accept("}") {
-                    return self.err("empty concatenation");
+                    return Ok(mk(ExprKind::Concat(vec![]), l));
                 }
                 let first = self.expr()?;
                 if self.at("{") {
@@ -569,11 +623,10 @@ impl Parser {
                     // index key: treat numeric keys positionally by value later
                     self.adv();
                     let v = self.expr()?;
-                    let key = match &e.k {
-                        ExprKind::Id(n) => n.clone(),
-                        _ => format!("#{}", items.len()),
-                    };
-                    items.push(PatItem::Named(key, v));
+                    match &e.k {
+                        ExprKind::Id(n) => items.push(PatItem::Named(n.clone(), v)),
+                        _ => items.push(PatItem::Keyed(e, v)),
+                    }
                 } else {
                     items.push(PatItem::Pos(e));
                 }
@@ -586,9 +639,35 @@ impl Parser {
         Ok(items)
     }
 
+    /// `with (expr)` after an array method call
+    fn with_clause(&mut self, e: Expr) -> R<Expr> {
+        if matches!(self.tok(), Tok::Id(w) if w == "with") && self.at_k(1, "(") {
+            let l = self.loc();
+            self.i += 2;
+            let w = self.expr()?;
+            self.expect(")")?;
+            let call = match e.k {
+                ExprKind::Member(b, m) => mk(ExprKind::MethodCall(b, m, vec![]), e.loc),
+                _ => e,
+            };
+            return Ok(mk(ExprKind::With(Box::new(call), Box::new(w)), l));
+        }
+        Ok(e)
+    }
+
     fn postfix(&mut self, mut e: Expr) -> R<Expr> {
         loop {
             let l = self.loc();
+            if let Tok::Op(o @ ("++" | "--")) = self.tok() {
+                let o = *o;
+                self.adv();
+                e = mk(ExprKind::IncDec(Box::new(e), o, false), l);
+                continue;
+            }
+            if matches!(self.tok(), Tok::Id(w) if w == "with") && self.at_k(1, "(") && matches!(e.k, ExprKind::MethodCall(..) | ExprKind::Member(..)) {
+                e = self.with_clause(e)?;
+                continue;
+            }
             if self.at("[") {
                 self.adv();
                 let a = self.expr()?;
@@ -606,9 +685,9 @@ impl Parser {
                     self.expect("]")?;
                     mk(ExprKind::Index(Box::new(e), Box::new(a)), l)
                 };
-            } else if self.at(".") && self.is_id(1) {
+            } else if self.at(".") && self.is_member(1) {
                 self.adv();
-                let n = self.ident()?;
+                let n = self.member_name()?;
                 if self.at("(") {
                     self.adv();
                     let args = self.call_args()?;
@@ -696,10 +775,8 @@ impl Parser {
                     let dt = self.data_type()?;
                     loop {
                         let n = self.ident()?;
-                        if self.at("[") {
-                            return self.err("unpacked arrays inside structs are not supported");
-                        }
-                        fields.push(StructField { dt: dt.clone(), name: n });
+                        let ud = self.udims()?;
+                        fields.push(StructField { dt: dt.clone(), name: n, udims: ud });
                         if !self.accept(",") {
                             break;
                         }
@@ -774,13 +851,38 @@ impl Parser {
     fn udims(&mut self) -> R<Vec<UDim>> {
         let mut ds = Vec::new();
         while self.at("[") {
-            if self.at_k(1, "]") || self.at_k(1, "$") || self.at_k(1, "*") {
-                self.adv();
-                while !self.accept("]") {
-                    self.adv();
-                }
-                ds.push(UDim::Unsized);
+            if self.at_k(1, "]") {
+                self.i += 2;
+                ds.push(UDim::Dyn);
                 continue;
+            }
+            if self.at_k(1, "$") {
+                self.i += 2;
+                let bound = if self.accept(":") { Some(self.expr()?) } else { None };
+                self.expect("]")?;
+                ds.push(UDim::Queue(bound));
+                continue;
+            }
+            if self.at_k(1, "*") && self.at_k(2, "]") {
+                self.i += 3;
+                ds.push(UDim::Assoc(None));
+                continue;
+            }
+            {
+                let save = self.i;
+                self.adv();
+                let is_type = match self.tok() {
+                    Tok::Kw(k) => TYPE_KWS.contains(k) || matches!(*k, "string" | "struct" | "union" | "enum"),
+                    Tok::Id(s) => (self.is_type_name(s) || self.at_scoped_type(0)) && !self.at_k(1, ":") || self.at_scoped_type(0),
+                    _ => false,
+                };
+                if is_type {
+                    let dt = self.data_type()?;
+                    self.expect("]")?;
+                    ds.push(UDim::Assoc(Some(dt)));
+                    continue;
+                }
+                self.i = save;
             }
             match self.range_()? {
                 (a, Some(b)) => ds.push(UDim::Range(a, b)),
@@ -804,12 +906,10 @@ impl Parser {
         }
         let dt = self.data_type()?;
         let name = self.ident()?;
-        if self.at("[") {
-            return self.err("unpacked typedefs are not supported");
-        }
+        let ud = self.udims()?;
         self.expect(";")?;
         self.typedefs.insert(name.clone());
-        Ok(Item::Typedef(name, dt))
+        Ok(Item::Typedef(name, dt, ud))
     }
 
     fn is_decl_start(&self) -> bool {
@@ -857,6 +957,9 @@ impl Parser {
 
     // ---------------------------------------------------------------- statements
     fn lvalue(&mut self) -> R<Expr> {
+        if self.at("{") && (self.at_k(1, "<<") || self.at_k(1, ">>")) {
+            return self.primary();
+        }
         if self.at("{") {
             let l = self.loc();
             self.adv();
@@ -906,9 +1009,9 @@ impl Parser {
                     self.expect("]")?;
                     mk(ExprKind::Index(Box::new(e), Box::new(a)), l)
                 };
-            } else if self.at(".") && self.is_id(1) {
+            } else if self.at(".") && self.is_member(1) {
                 self.adv();
-                let n = self.ident()?;
+                let n = self.member_name()?;
                 e = mk(ExprKind::Member(Box::new(e), n), l);
             } else {
                 return Ok(e);
@@ -1394,6 +1497,7 @@ impl Parser {
                         return Ok(match e.k {
                             ExprKind::Call(f, a) => mks(StmtKind::Call(*f, a)),
                             ExprKind::MethodCall(o, m, a) => mks(StmtKind::MethodCall(*o, m, a)),
+                            ExprKind::With(c, w) => mks(StmtKind::ExprStmt(mk(ExprKind::With(c, w), l))),
                             other => mks(StmtKind::Call(mk(other, l), vec![])),
                         });
                     }
@@ -1402,6 +1506,18 @@ impl Parser {
             }
         }
         let lhs = self.lvalue()?;
+        // method call on a selected element: q[i].push_back(x);
+        if let ExprKind::Member(ob, m) = &lhs.k {
+            if self.at("(") || self.at(";") {
+                let (ob, m) = (ob.clone(), m.clone());
+                let args = if self.accept("(") { self.call_args()?.into_iter().flatten().collect() } else { vec![] };
+                let e = self.with_clause(mk(ExprKind::MethodCall(ob, m, args), l))?;
+                return Ok(match e.k {
+                    ExprKind::MethodCall(o, m, a) => mks(StmtKind::MethodCall(*o, m, a)),
+                    other => mks(StmtKind::ExprStmt(mk(other, l))),
+                });
+            }
+        }
         match self.tok().clone() {
             Tok::Op(o @ ("++" | "--")) => {
                 self.adv();
@@ -1441,18 +1557,21 @@ impl Parser {
             mk(ExprKind::Id(n), l)
         };
         loop {
-            if self.at(".") && self.is_id(1) {
+            if self.at(".") && self.is_member(1) {
                 self.adv();
-                let m = self.ident()?;
+                let m = self.member_name()?;
                 if self.at("(") {
                     self.adv();
                     let args = self.call_args()?;
                     let args: Vec<Expr> = args.into_iter().flatten().collect();
                     // method call or hierarchical task call: decide in elab
                     e = mk(ExprKind::MethodCall(Box::new(e), m, args), l);
-                    return Ok(e);
+                    return self.with_clause(e);
                 }
                 e = mk(ExprKind::Member(Box::new(e), m), l);
+                if matches!(self.tok(), Tok::Id(w) if w == "with") {
+                    return self.with_clause(e);
+                }
             } else {
                 break;
             }

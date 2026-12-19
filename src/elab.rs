@@ -14,6 +14,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+#[path = "elab_cont.rs"]
+mod elab_cont;
+
 pub const STR_W: u32 = 1024;
 
 #[path = "elab_sva.rs"]
@@ -50,11 +53,34 @@ pub struct Ty {
     pub elem: Option<Rc<Ty>>,
     pub strukt: Option<Rc<StructInfo>>,
     pub enm: Option<Rc<EnumInfo>>,
+    /// container type (dynamic array, queue, associative array)
+    pub cont: Option<Rc<CInfo>>,
+    /// unpacked dimensions of a typedef (applied to variables declared with it)
+    pub un: Vec<UD>,
+}
+
+/// a container type at elaboration: runtime type, element type and key type
+#[derive(Debug)]
+pub struct CInfo {
+    pub ct: Rc<CTy>,
+    pub elem: Rc<Ty>,
+    /// key type of an associative array (None for `[*]`)
+    pub key: Option<Rc<Ty>>,
+}
+
+/// an unpacked dimension
+#[derive(Debug, Clone)]
+pub enum UD {
+    Fixed(i64, i64),
+    Dyn,
+    Queue(Option<u32>),
+    /// associative array with a key type (None = `[*]`)
+    Assoc(Option<Rc<Ty>>),
 }
 
 impl Ty {
     fn bits(w: u32, s: bool, two: bool) -> Ty {
-        Ty { w, s, two, kind: VKind::Logic, dims: if w > 1 { vec![((w - 1) as i64, 0)] } else { vec![] }, elem: None, strukt: None, enm: None }
+        Ty { w, s, two, kind: VKind::Logic, dims: if w > 1 { vec![((w - 1) as i64, 0)] } else { vec![] }, elem: None, strukt: None, enm: None, cont: None, un: vec![] }
     }
     fn plain(&self) -> bool {
         self.strukt.is_none() && self.enm.is_none()
@@ -155,6 +181,7 @@ struct ConstEnv<'a> {
     funcs: &'a [Func],
     mem: HashMap<(VarId, usize), V>,
     depth: u32,
+    heap: crate::heap::Heap,
 }
 
 impl<'a> Env for ConstEnv<'a> {
@@ -184,6 +211,9 @@ impl<'a> Env for ConstEnv<'a> {
     fn call_depth(&mut self) -> &mut u32 {
         &mut self.depth
     }
+    fn heap(&mut self) -> &mut crate::heap::Heap {
+        &mut self.heap
+    }
     fn systask(&mut self, name: &str, _args: &[SysArg], _scope: &str, _loc: Loc) -> Result<Flow, String> {
         match name {
             "$display" | "$write" | "$info" | "$warning" => Ok(Flow::Normal),
@@ -210,6 +240,11 @@ pub struct Elab {
     port_alias: HashMap<String, VarId>,
     /// concurrent assertion state (declarations, clocks, sampled functions)
     sva: elab_sva::SvaCtx,
+    /// while elaborating the body of an automatic function or task: the
+    /// variables created there (block locals, loop variables, temporaries)
+    auto_locals: Option<Vec<VarId>>,
+    /// container bases of the queue indices being elaborated (for `$`)
+    dollar: Vec<Expr>,
 }
 
 fn bop_of(op: &str) -> Option<BOp> {
@@ -324,6 +359,7 @@ fn pure(e: &Expr) -> bool {
     match &e.k {
         EK::Sys(n, a) => n.starts_with("$__fill") || (n == "$__2state" && a.iter().all(pure)),
         EK::Call(..) | EK::Var(_) | EK::Elem(..) | EK::EnumMethod(..) => false,
+        EK::CIdx(..) | EK::CSlice(..) | EK::CLit(_) | EK::CNew(..) | EK::CCall(_) | EK::AssignE(..) => false,
         EK::Const(_) => true,
         EK::Slice { base, idx, .. } => pure(base) && idx.as_ref().map(|i| pure(i)).unwrap_or(true),
         EK::Un(_, a) | EK::Ext(a) | EK::Repl(_, a) | EK::ToReal(a) | EK::FromReal(a) => pure(a),
@@ -367,13 +403,15 @@ impl Elab {
             depth: 0,
             port_alias: HashMap::new(),
             sva: elab_sva::SvaCtx::default(),
+            auto_locals: None,
+            dollar: Vec::new(),
         }
     }
 
     // ------------------------------------------------------------ constant evaluation
 
     fn eval_const(&self, e: &Expr) -> Result<V, String> {
-        let mut env = ConstEnv { vars: &self.d.vars, funcs: &self.d.funcs, mem: HashMap::new(), depth: 0 };
+        let mut env = ConstEnv { vars: &self.d.vars, funcs: &self.d.funcs, mem: HashMap::new(), depth: 0, heap: Default::default() };
         let mut ev = Ev::new(&mut env);
         ev.eval(e)
     }
@@ -407,7 +445,9 @@ impl Elab {
 
     fn make_var(&mut self, sc: &ScopeRef, name: &str, t: &Rc<Ty>, udims: Vec<(i64, i64)>, is_net: bool, loc: Loc) -> VarId {
         let id = self.d.vars.len() as VarId;
-        let init = if t.kind == VKind::Real {
+        let init = if t.cont.is_some() {
+            V::zero(64)
+        } else if t.kind == VKind::Real {
             V::N(0f64.to_bits(), 0)
         } else if t.two || t.kind == VKind::Str {
             V::zero(t.w)
@@ -428,8 +468,13 @@ impl Elab {
             arr_init: None,
             enm: t.enm.clone(),
             loc,
-            automatic: false,
+            automatic: self.auto_locals.is_some(),
+            fork_local: false,
+            ct: t.cont.as_ref().map(|c| c.ct.clone()),
         });
+        if let Some(l) = &mut self.auto_locals {
+            l.push(id);
+        }
         self.var_ty.push(t.clone());
         sc.borrow_mut().vars.push(id);
         id
@@ -488,7 +533,14 @@ impl Elab {
                 }
                 let mut ftys = Vec::new();
                 for f in fields {
-                    ftys.push((f.name.clone(), self.resolve_type(sc, &f.dt)?));
+                    let (b, tun) = self.resolve_type_un(sc, &f.dt)?;
+                    let mut all = self.uds(sc, &f.udims)?;
+                    all.extend(tun);
+                    let ft = self.fold(b, &all, dt.loc)?;
+                    if ft.cont.is_some() {
+                        return err(dt.loc, format!("struct field {}: dynamic arrays, queues and associative arrays inside structs are not supported", f.name));
+                    }
+                    ftys.push((f.name.clone(), ft));
                 }
                 let total: u32 = if *union { ftys.iter().map(|f| f.1.w).max().unwrap_or(1) } else { ftys.iter().map(|f| f.1.w).sum() };
                 let mut out = Vec::new();
@@ -503,7 +555,7 @@ impl Elab {
                 }
                 let two = out.iter().all(|f| f.2.two);
                 let s = dt.signed.unwrap_or(false);
-                Rc::new(Ty { w: total, s, two, kind: VKind::Logic, dims: vec![], elem: None, strukt: Some(Rc::new(StructInfo { fields: out })), enm: None })
+                Rc::new(Ty { w: total, s, two, kind: VKind::Logic, dims: vec![], elem: None, strukt: Some(Rc::new(StructInfo { fields: out })), enm: None, cont: None, un: vec![] })
             }
             TypeKind::Named(pkg, n) => {
                 let sym = match pkg {
@@ -511,13 +563,18 @@ impl Elab {
                     None => lookup(sc, n),
                 };
                 match sym {
+                    Some(Sym::Type(t)) if !t.un.is_empty() => {
+                        let un = t.un.clone();
+                        let b = Rc::new(Ty { un: vec![], ..(*t).clone() });
+                        self.fold(b, &un, dt.loc)?
+                    }
                     Some(Sym::Type(t)) => t,
                     _ => return err(dt.loc, format!("unknown type {}", n)),
                 }
             }
-            TypeKind::String => Rc::new(Ty { w: STR_W, s: false, two: true, kind: VKind::Str, dims: vec![], elem: None, strukt: None, enm: None }),
-            TypeKind::Real => Rc::new(Ty { w: 64, s: true, two: true, kind: VKind::Real, dims: vec![], elem: None, strukt: None, enm: None }),
-            TypeKind::Event => Rc::new(Ty { w: 1, s: false, two: true, kind: VKind::Event, dims: vec![], elem: None, strukt: None, enm: None }),
+            TypeKind::String => Rc::new(Ty { w: STR_W, s: false, two: true, kind: VKind::Str, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![] }),
+            TypeKind::Real => Rc::new(Ty { w: 64, s: true, two: true, kind: VKind::Real, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![] }),
+            TypeKind::Event => Rc::new(Ty { w: 1, s: false, two: true, kind: VKind::Event, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![] }),
             TypeKind::Base(b) => {
                 let (bw, bs, two) = base_type(b);
                 let s = dt.signed.unwrap_or(bs);
@@ -525,17 +582,17 @@ impl Elab {
                     return Ok(Rc::new(Ty::bits(bw, s, two)));
                 }
                 if bw == 1 {
-                    return Ok(Rc::new(Ty { w: dimw as u32, s, two, kind: VKind::Logic, dims, elem: None, strukt: None, enm: None }));
+                    return Ok(Rc::new(Ty { w: dimw as u32, s, two, kind: VKind::Logic, dims, elem: None, strukt: None, enm: None, cont: None, un: vec![] }));
                 }
                 let et = Rc::new(Ty::bits(bw, s, two));
-                return Ok(Rc::new(Ty { w: (dimw as u32) * bw, s, two, kind: VKind::Logic, dims, elem: Some(et), strukt: None, enm: None }));
+                return Ok(Rc::new(Ty { w: (dimw as u32) * bw, s, two, kind: VKind::Logic, dims, elem: Some(et), strukt: None, enm: None, cont: None, un: vec![] }));
             }
             TypeKind::Implicit => {
                 let s = dt.signed.unwrap_or(false);
                 if dims.is_empty() {
                     return Ok(Rc::new(Ty::bits(1, s, false)));
                 }
-                return Ok(Rc::new(Ty { w: dimw as u32, s, two: false, kind: VKind::Logic, dims, elem: None, strukt: None, enm: None }));
+                return Ok(Rc::new(Ty { w: dimw as u32, s, two: false, kind: VKind::Logic, dims, elem: None, strukt: None, enm: None, cont: None, un: vec![] }));
             }
         };
         if dims.is_empty() {
@@ -557,7 +614,136 @@ impl Elab {
         if elem.is_none() {
             all.truncate(dims.len());
         }
-        Ok(Rc::new(Ty { w, s, two: base.two, kind: VKind::Logic, dims: all, elem, strukt: None, enm: None }))
+        Ok(Rc::new(Ty { w, s, two: base.two, kind: VKind::Logic, dims: all, elem, strukt: None, enm: None, cont: None, un: vec![] }))
+    }
+
+    /// resolve a type, keeping the unpacked dimensions of a typedef separate
+    fn resolve_type_un(&mut self, sc: &ScopeRef, dt: &ast::DataType) -> R<(Rc<Ty>, Vec<UD>)> {
+        if let TypeKind::Named(pkg, n) = &dt.kind {
+            if dt.packed.is_empty() {
+                let sym = match pkg {
+                    Some(p) => self.pkg_lookup(p, n, dt.loc)?,
+                    None => lookup(sc, n),
+                };
+                if let Some(Sym::Type(t)) = sym {
+                    if !t.un.is_empty() {
+                        let un = t.un.clone();
+                        return Ok((Rc::new(Ty { un: vec![], ..(*t).clone() }), un));
+                    }
+                    return Ok((t, vec![]));
+                }
+            }
+        }
+        Ok((self.resolve_type(sc, dt)?, vec![]))
+    }
+
+    /// evaluate unpacked dimensions
+    fn uds(&mut self, sc: &ScopeRef, ud: &[UDim]) -> R<Vec<UD>> {
+        let mut out = Vec::new();
+        for d in ud {
+            out.push(match d {
+                UDim::Range(a, b) => UD::Fixed(self.const_int(sc, a)?, self.const_int(sc, b)?),
+                UDim::Size(a) => UD::Fixed(0, self.const_int(sc, a)? - 1),
+                UDim::Dyn => UD::Dyn,
+                UDim::Queue(None) => UD::Queue(None),
+                UDim::Queue(Some(e)) => {
+                    let n = self.const_int(sc, e)?;
+                    if n < 0 {
+                        return err(e.loc, "negative queue bound");
+                    }
+                    UD::Queue(Some(n as u32))
+                }
+                UDim::Assoc(None) => UD::Assoc(None),
+                UDim::Assoc(Some(kt)) => {
+                    let k = self.resolve_type(sc, kt)?;
+                    UD::Assoc(Some(k))
+                }
+            });
+        }
+        Ok(out)
+    }
+
+    /// the type of a container with element type `et`
+    fn cont_ty(&mut self, ud: &UD, et: Rc<Ty>, loc: Loc) -> R<Rc<Ty>> {
+        if et.kind == VKind::Event {
+            return err(loc, "containers of events are not supported");
+        }
+        let (kind, key) = match ud {
+            UD::Dyn => (CKind::Dyn, None),
+            UD::Queue(b) => (CKind::Queue(*b), None),
+            UD::Assoc(None) => (CKind::Assoc(AKey::Wild), None),
+            UD::Assoc(Some(k)) => {
+                let ak = if k.kind == VKind::Str {
+                    AKey::Str
+                } else if k.cont.is_some() || k.kind == VKind::Real || k.kind == VKind::Event {
+                    return err(loc, "unsupported associative array key type");
+                } else if k.w > 64 {
+                    return err(loc, "associative array keys wider than 64 bits are not supported");
+                } else {
+                    AKey::Int { w: k.w, s: k.s }
+                };
+                (CKind::Assoc(ak), Some(k.clone()))
+            }
+            UD::Fixed(..) => unreachable!(),
+        };
+        let ct = match &et.cont {
+            Some(c) => CTy { kind, ew: 64, es: false, ereal: false, est: false, einit: V::zero(64), econt: Some(c.ct.clone()) },
+            None => {
+                let einit = if et.kind == VKind::Real {
+                    V::N(0f64.to_bits(), 0)
+                } else if et.two || et.kind == VKind::Str {
+                    V::zero(et.w)
+                } else {
+                    V::xall(et.w)
+                };
+                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None }
+            }
+        };
+        let info = CInfo { ct: Rc::new(ct), elem: et, key };
+        Ok(Rc::new(Ty { w: 64, s: false, two: true, kind: VKind::Handle, dims: vec![], elem: None, strukt: None, enm: None, cont: Some(Rc::new(info)), un: vec![] }))
+    }
+
+    /// apply unpacked dimensions (outermost first) to a type: fixed dimensions
+    /// are laid out like packed ones, dynamic ones make a container
+    fn fold(&mut self, base: Rc<Ty>, ud: &[UD], loc: Loc) -> R<Rc<Ty>> {
+        let mut t = base;
+        for d in ud.iter().rev() {
+            t = match d {
+                UD::Fixed(a, b) => {
+                    if t.cont.is_some() {
+                        return err(loc, "fixed-size arrays of dynamic arrays/queues/associative arrays are only supported as variables");
+                    }
+                    if t.kind != VKind::Logic {
+                        return err(loc, "unpacked arrays of real/string/event are only supported as variables");
+                    }
+                    let n = dim_len((*a, *b)) as u32;
+                    Rc::new(Ty { w: n * t.w, s: false, two: t.two, kind: VKind::Logic, dims: vec![(*a, *b)], elem: Some(t.clone()), strukt: None, enm: None, cont: None, un: vec![] })
+                }
+                _ => self.cont_ty(d, t, loc)?,
+            };
+        }
+        Ok(t)
+    }
+
+    /// type of a declared variable: the element type and the outer fixed
+    /// unpacked dimensions (kept as a variable array)
+    fn decl_type(&mut self, sc: &ScopeRef, dt: &ast::DataType, ud: &[UDim], loc: Loc) -> R<(Rc<Ty>, Vec<(i64, i64)>)> {
+        let (b, tun) = self.resolve_type_un(sc, dt).map_err(|mut e| {
+            if e.loc == Loc::default() {
+                e.loc = loc;
+            }
+            e
+        })?;
+        let mut all = self.uds(sc, ud).map_err(|mut e| {
+            e.loc = loc;
+            e
+        })?;
+        all.extend(tun);
+        // leading fixed dimensions stay variable-array dimensions; the rest is folded
+        let nfix = all.iter().take_while(|d| matches!(d, UD::Fixed(..))).count();
+        let outer: Vec<(i64, i64)> = all[..nfix].iter().map(|d| if let UD::Fixed(a, b) = d { (*a, *b) } else { unreachable!() }).collect();
+        let t = self.fold(b, &all[nfix..], loc)?;
+        Ok((t, outer))
     }
 
     fn pkg_lookup(&self, p: &str, n: &str, loc: Loc) -> R<Option<Sym>> {
@@ -602,6 +788,9 @@ impl Elab {
             AK::Id(_) | AK::Scoped(..) | AK::Index(..) | AK::Range(..) | AK::IdxRange(..) | AK::Member(..) => self.select(sc, e)?.0,
             AK::Unop(op, a) => {
                 let ta = self.expr(sc, a)?;
+                if ta.ct.is_some() {
+                    return err(l, format!("operator {} on a dynamic array, queue or associative array", op));
+                }
                 if ta.real {
                     return Ok(match *op {
                         "-" => {
@@ -633,6 +822,9 @@ impl Elab {
                 let bop = bop_of(op).ok_or_else(|| ElabError { loc: l, msg: format!("unknown operator {}", op) })?;
                 let ta = self.expr(sc, a)?;
                 let tb = self.expr(sc, b)?;
+                if ta.ct.is_some() || tb.ct.is_some() {
+                    return err(l, format!("operator {} on a dynamic array, queue or associative array", op));
+                }
                 if ta.real || tb.real {
                     let ra = to_real(ta);
                     let rb = to_real(tb);
@@ -677,6 +869,15 @@ impl Elab {
                 let tf = self.expr(sc, f)?;
                 let c = self.expr(sc, c)?;
                 let c = if c.real { c } else { self_det(c) };
+                if tt.ct.is_some() || tf.ct.is_some() {
+                    if tt.ct.is_none() || tf.ct.is_none() {
+                        return err(l, "?: mixes a container and a value");
+                    }
+                    let ct = tt.ct.clone();
+                    let mut x = Expr::new(EK::Cond(Box::new(c), Box::new(tt), Box::new(tf)), 64, false);
+                    x.ct = ct;
+                    return Ok(x);
+                }
                 if tt.real || tf.real {
                     let mut x = Expr::new(EK::Cond(Box::new(c), Box::new(to_real(tt)), Box::new(to_real(tf))), 64, true);
                     x.real = true;
@@ -694,6 +895,9 @@ impl Elab {
                 let mut st = true;
                 for p in parts {
                     let x = self.expr(sc, p)?;
+                    if x.ct.is_some() {
+                        return err(p.loc, "a queue/dynamic array in a concatenation is only supported when assigned to a queue/dynamic array");
+                    }
                     st &= x.st;
                     // string concatenation: strip a string variable to its used bytes is not possible statically
                     ps.push(self_det(x));
@@ -811,6 +1015,14 @@ impl Elab {
                 }
                 Expr::new(EK::Inside(Box::new(fin(ta, w, s)), items), 1, false)
             }
+            AK::Dollar => self.dollar_expr(l)?,
+            AK::IncDec(a, op, prefix) => self.incdec_expr(sc, a, op, *prefix, l)?,
+            AK::Stream(left, slice, items) => self.stream_expr(sc, *left, slice, items, l)?,
+            AK::New(..) => return err(l, "new[] is only allowed as the right-hand side of a dynamic array assignment"),
+            AK::With(call, w) => match &call.k {
+                AK::MethodCall(o, m, a) => self.method_call_w(sc, o, m, a, Some(w), l)?,
+                _ => return err(l, "with clause after a non-method"),
+            },
             AK::Pattern(_) => return err(l, "assignment pattern needs a target type here"),
             AK::ValRange(..) => return err(l, "value range outside inside/case"),
             AK::Type(_) => return err(l, "type used as a value"),
@@ -828,7 +1040,9 @@ impl Elab {
         let a = self.bind_args(sc, &fe, &func, args, l)?;
         let rv = &self.d.vars[ret as usize];
         let (w, s, kind) = (rv.w, rv.signed, rv.kind);
+        let ct = rv.ct.clone();
         let mut x = Expr::new(EK::Call(fid, a.0), w, s);
+        x.ct = ct;
         x.real = kind == VKind::Real;
         x.st = kind == VKind::Str;
         Ok(x)
@@ -856,7 +1070,11 @@ impl Elab {
                     Some((x, xs)) => {
                         let t = self.var_ty[*v as usize].clone();
                         let e = self.assign_rhs_ty(xs, &t, x)?;
-                        let e = if vreal { to_real(e) } else { to_width(e, vw) };
+                        let e = if t.cont.is_some() || vreal {
+                            if vreal { to_real(e) } else { e }
+                        } else {
+                            to_width(e, vw)
+                        };
                         ins.push(e)
                     }
                     None => return err(l, format!("missing argument {} of {}", k + 1, func.name)),
@@ -892,6 +1110,21 @@ impl Elab {
     }
 
     fn method_call(&mut self, sc: &ScopeRef, obj: &ast::Expr, m: &str, args: &[ast::Expr], l: Loc) -> R<Expr> {
+        self.method_call_w(sc, obj, m, args, None, l)
+    }
+
+    fn method_call_w(&mut self, sc: &ScopeRef, obj: &ast::Expr, m: &str, args: &[ast::Expr], with: Option<&ast::Expr>, l: Loc) -> R<Expr> {
+        // `item.index` inside a with clause
+        if let (AK::Id(n), "index", true) = (&obj.k, m, args.is_empty()) {
+            if let Some(Sym::Var(v)) = lookup(sc, &format!("{}.index", n)) {
+                return Ok(self.var_expr(v).0);
+            }
+        }
+        // array methods of fixed-size unpacked arrays
+        if let Some(v) = self.whole_array(sc, obj)? {
+            let (be, bt) = self.fixed_as_cont(v, l)?;
+            return self.cont_method(sc, be, &bt, m, args, with, l);
+        }
         // hierarchical function call a.b.f(...)
         if let Ok(Some(s)) = self.scope_of(sc, obj) {
             if let Some(Sym::Func(_)) = s.borrow().tbl.get(m) {
@@ -901,6 +1134,12 @@ impl Elab {
             }
         }
         let (x, t) = self.select(sc, obj)?;
+        if t.cont.is_some() {
+            return self.cont_method(sc, x, &t, m, args, with, l);
+        }
+        if with.is_some() {
+            return err(l, format!("with clause on method {} of a non-array", m));
+        }
         if let Some(info) = &t.enm {
             return Ok(match m {
                 "name" => {
@@ -974,6 +1213,12 @@ impl Elab {
             }
             "$size" | "$high" | "$low" | "$left" | "$right" | "$increment" | "$dimensions" | "$unpacked_dimensions" => {
                 let x = args_e.first().ok_or_else(|| ElabError { loc: l, msg: format!("{} needs an argument", name) })?;
+                if let Some((ce, _)) = self.cont_arg(sc, x)? {
+                    if args_e.len() > 1 {
+                        return err(l, format!("{} with a dimension argument on a dynamic array/queue", name));
+                    }
+                    return self.cont_query(name, ce, l);
+                }
                 let dim = match args_e.get(1) {
                     Some(d) => self.const_int(sc, d)? as usize,
                     None => 1,
@@ -1095,7 +1340,10 @@ impl Elab {
             AK::Id(_) | AK::Index(..) | AK::Range(..) | AK::IdxRange(..) | AK::Member(..) | AK::Scoped(..) => self.select(sc, x),
             _ => {
                 let e = self.expr(sc, x)?;
-                let t = Rc::new(Ty::bits(e.w, e.s, false));
+                let t = match &e.ct {
+                    Some(ct) => elab_cont::ty_from_ct(ct),
+                    None => Rc::new(Ty::bits(e.w, e.s, false)),
+                };
                 Ok((e, t))
             }
         }
@@ -1143,6 +1391,7 @@ impl Elab {
         let mut e = Expr::new(EK::Var(v), var.w, var.signed);
         e.real = var.kind == VKind::Real;
         e.st = var.kind == VKind::Str;
+        e.ct = var.ct.clone();
         (e, self.var_ty[v as usize].clone())
     }
 
@@ -1196,7 +1445,22 @@ impl Elab {
                         None => err(l, format!("{} not found in {}", f, s.borrow().path)),
                     };
                 }
+                if let (AK::Id(n), "index") = (&b.k, f.as_str()) {
+                    if let Some(Sym::Var(v)) = lookup(sc, &format!("{}.index", n)) {
+                        return Ok(self.var_expr(v));
+                    }
+                }
+                if self.whole_array(sc, b)?.is_some() {
+                    let ex = self.method_call(sc, b, f, &[], l)?;
+                    let t = Rc::new(Ty::bits(ex.w, ex.s, false));
+                    return Ok((ex, t));
+                }
                 let (be, bt) = self.select(sc, b)?;
+                if bt.cont.is_some() {
+                    let ex = self.cont_method(sc, be, &bt, f, &[], None, l)?;
+                    let t = Rc::new(Ty::bits(ex.w, ex.s, false));
+                    return Ok((ex, t));
+                }
                 match &bt.strukt {
                     Some(si) => match si.fields.iter().find(|x| x.0 == *f) {
                         Some((_, off, ft)) => {
@@ -1215,12 +1479,18 @@ impl Elab {
                     return self.array_index(sc, v, b, i, l);
                 }
                 let (be, bt) = self.select(sc, b)?;
+                if bt.cont.is_some() {
+                    return self.cont_index(sc, be, &bt, i);
+                }
                 let ie = { let t = self_det(self.expr(sc, i)?); self.cidx(t) };
                 let (mul, c, ew, rt) = index_geom(&bt, l)?;
                 Ok((mk_slice(be, ie, mul, c, ew, rt.s), rt))
             }
             AK::Range(b, m, ls) => {
                 let (be, bt) = self.select(sc, b)?;
+                if bt.cont.is_some() {
+                    return self.cont_slice(sc, be, &bt, m, ls, l);
+                }
                 let m = self.const_int(sc, m)?;
                 let ls = self.const_int(sc, ls)?;
                 let (off, n, rt) = range_geom(&bt, m, ls, l)?;
@@ -1238,7 +1508,10 @@ impl Elab {
             }
             _ => {
                 let x = self.expr(sc, e)?;
-                let t = Rc::new(Ty::bits(x.w, x.s, false));
+                let t = match &x.ct {
+                    Some(ct) => elab_cont::ty_from_ct(ct),
+                    None => Rc::new(Ty::bits(x.w, x.s, false)),
+                };
                 Ok((x, t))
             }
         }
@@ -1317,8 +1590,7 @@ impl Elab {
         };
         let mut args = Vec::new();
         for a in &def.args {
-            let t = self.resolve_type(&fscope, &a.dt)?;
-            let ud = self.udims(&fscope, &a.udims)?;
+            let (t, ud) = self.decl_type(&fscope, &a.dt, &a.udims, def.loc)?;
             let v = self.make_var(&fsc, &a.name, &t, ud, false, def.loc);
             self.declare(&fsc, &a.name, Sym::Var(v), def.loc)?;
             args.push((a.dir, v));
@@ -1341,6 +1613,17 @@ impl Elab {
         for v in ret.iter().chain(args.iter().map(|a| &a.1)).chain(locals.iter()) {
             self.d.vars[*v as usize].automatic = def.automatic;
         }
+        let saved_auto = if def.automatic { self.auto_locals.replace(Vec::new()) } else { self.auto_locals.take() };
+        let r = self.func_body(&fsc, &def, inits);
+        let extra = std::mem::replace(&mut self.auto_locals, saved_auto).unwrap_or_default();
+        let body = r?;
+        self.d.funcs[id as usize].locals.extend(extra);
+        self.d.funcs[id as usize].body = Stmt::Block(None, body);
+        Ok(id)
+    }
+
+    fn func_body(&mut self, fsc: &ScopeRef, def: &ast::Func, inits: Vec<(VarId, ast::Expr, Loc)>) -> R<Vec<Stmt>> {
+        let fsc = fsc.clone();
         let mut body = Vec::new();
         for (v, e, l) in inits {
             let t = self.var_ty[v as usize].clone();
@@ -1350,29 +1633,15 @@ impl Elab {
         for s in &def.body {
             body.push(self.stmt(&fsc, s)?);
         }
-        self.d.funcs[id as usize].body = Stmt::Block(None, body);
-        Ok(id)
-    }
-
-    fn udims(&mut self, sc: &ScopeRef, ud: &[UDim]) -> R<Vec<(i64, i64)>> {
-        let mut out = Vec::new();
-        for d in ud {
-            match d {
-                UDim::Range(a, b) => out.push((self.const_int(sc, a)?, self.const_int(sc, b)?)),
-                UDim::Size(a) => out.push((0, self.const_int(sc, a)? - 1)),
-                UDim::Unsized => return Err(ElabError { loc: Loc::default(), msg: "dynamic arrays and queues are not supported".into() }),
-            }
-        }
-        Ok(out)
+        Ok(body)
     }
 
     fn declare_local(&mut self, sc: &ScopeRef, d: &ast::Decl) -> R<VarId> {
-        let t = self.resolve_type(sc, &d.dt)?;
-        let ud = self.udims(sc, &d.udims).map_err(|mut e| {
-            e.loc = d.loc;
-            e
-        })?;
+        let (t, ud) = self.decl_type(sc, &d.dt, &d.udims, d.loc)?;
         let v = self.make_var(sc, &d.name, &t, ud, d.kind == DKind::Net, d.loc);
+        if d.automatic {
+            self.d.vars[v as usize].automatic = true;
+        }
         self.declare(sc, &d.name, Sym::Var(v), d.loc)?;
         Ok(v)
     }
@@ -1420,6 +1689,14 @@ impl Elab {
                     unreachable!()
                 }
                 let (bl, bt) = self.lval(sc, b)?;
+                if bt.cont.is_some() {
+                    let (be, _) = self.select(sc, b)?;
+                    let (ce, et) = self.cont_index(sc, be, &bt, i)?;
+                    if let EK::CIdx(b, k) = ce.k {
+                        return Ok((LV::CElem(b, k), et));
+                    }
+                    unreachable!()
+                }
                 let ie = { let t = self_det(self.expr(sc, i)?); self.cidx(t) };
                 let (mul, c, ew, rt) = index_geom(&bt, l)?;
                 Ok((lslice(bl, ie, mul, c, ew, bt.w), rt))
@@ -1456,15 +1733,29 @@ impl Elab {
             LV::Var(v) | LV::Elem(v, _) => self.d.vars[*v as usize].two_state,
             LV::Slice { base, .. } => self.lv_two_state(base),
             LV::Concat(_) => false,
+            LV::CElem(b, _) => b.ct.as_ref().map(|c| c.einit == V::zero(c.ew) && !c.ereal).unwrap_or(false),
         }
     }
 
     /// rhs for an assignment to a target of type t
     fn assign_rhs_ty(&mut self, sc: &ScopeRef, t: &Rc<Ty>, rhs: &ast::Expr) -> R<Expr> {
+        if t.cont.is_some() {
+            return self.cont_rhs(sc, t, rhs);
+        }
+        if let AK::Stream(..) = &rhs.k {
+            let r = self.expr(sc, rhs)?;
+            if t.kind == VKind::Logic && r.w < t.w {
+                // a stream assigned to a wider target is left-justified
+                return Ok(elab_cont::left_justify(r, t.w));
+            }
+        }
         if let AK::Pattern(items) = &rhs.k {
             return self.pattern(sc, t, items, rhs.loc);
         }
         let r = self.expr(sc, rhs)?;
+        if r.ct.is_some() {
+            return err(rhs.loc, "a dynamic array, queue or associative array used as a value");
+        }
         if t.kind == VKind::Real {
             return Ok(to_real(r));
         }
@@ -1536,12 +1827,15 @@ impl Elab {
             } else {
                 // index keys: left index first
                 let step: i64 = if lft >= rgt { -1 } else { 1 };
+                let mut keyed = Vec::new();
+                for i in items {
+                    if let PatItem::Keyed(k, e) = i {
+                        keyed.push((self.const_int(sc, k)?, e));
+                    }
+                }
                 for k in 0..n as i64 {
                     let ix = lft + step * k;
-                    let src = items
-                        .iter()
-                        .find_map(|i| if let PatItem::Named(nm, e) = i { if nm.parse::<i64>().ok() == Some(ix) { Some(e) } else { None } } else { None })
-                        .or(default);
+                    let src = keyed.iter().find(|(x, _)| *x == ix).map(|(_, e)| *e).or(default);
                     match src {
                         Some(e) => parts.push(self.assign_rhs_ty(sc, &et, e)?),
                         None => return err(l, "incomplete assignment pattern"),
@@ -1570,6 +1864,22 @@ impl Elab {
         }
         let idxs = all_indices(&var.udims);
         let mut stmts = Vec::new();
+        if t.cont.is_none() && var.udims.len() == 1 {
+            if let Some((ce, ct)) = self.cont_arg(sc, rhs)? {
+                // fixed array = dynamic array / queue: element by element
+                let info = ct.cont.clone().unwrap();
+                if info.ct.is_assoc() || info.elem.cont.is_some() {
+                    return err(rhs.loc, "unsupported whole-array assignment");
+                }
+                for (k, ix) in idxs.iter().enumerate() {
+                    let el = info.ct.elem_expr(EK::CIdx(Box::new(ce.clone()), Box::new(Expr::int32(k as i64))));
+                    let r = if t.kind == VKind::Real { to_real(el) } else { to_width(el, var.w) };
+                    let lv = LV::Elem(v, ix.iter().map(|i| Expr::int32(*i)).collect());
+                    stmts.push(if nb { Stmt::Nba(lv, r, None) } else { Stmt::Assign(lv, r) });
+                }
+                return Ok(Some(Stmt::Block(None, stmts)));
+            }
+        }
         match &rhs.k {
             AK::Pattern(items) => {
                 let flat = flatten_pattern(items);
@@ -1682,6 +1992,13 @@ impl Elab {
                 Stmt::Block(bid, out)
             }
             SK::Assign(lhs, rhs, nb, delay) => {
+                if let AK::Stream(left, slice, items) = &lhs.k {
+                    if delay.is_some() {
+                        return err(l, "intra-assignment delay with a streaming target");
+                    }
+                    let s = self.stream_assign(sc, *left, slice, items, rhs, *nb, l)?;
+                    return Ok(Stmt::Line(l, Box::new(s)));
+                }
                 if let AK::Id(n) = &lhs.k {
                     if let Some(Sym::Var(v)) = lookup(sc, n) {
                         if let Some(s) = self.array_assign(sc, v, rhs, *nb)? {
@@ -1691,6 +2008,9 @@ impl Elab {
                 }
                 let (lv, t) = self.lval(sc, lhs)?;
                 let r = self.assign_rhs(sc, &lv, &t, rhs)?;
+                if t.cont.is_some() && (*nb || delay.is_some()) {
+                    return err(l, "nonblocking or delayed assignment of a whole dynamic array/queue/associative array is not supported");
+                }
                 if *nb {
                     let d = match delay {
                         Some(tm) => Some(self.timing(sc, tm)?),
@@ -1862,6 +2182,9 @@ impl Elab {
                 }
                 // value method with discarded result
                 let e = self.method_call(sc, obj, m, args, l)?;
+                if e.ct.is_some() {
+                    return err(l, "container-valued method used as a statement");
+                }
                 self.tmp_count += 1;
                 let tt = Rc::new(Ty::bits(e.w, false, false));
                 let tmp = self.make_var(sc, &format!("$void{}", self.tmp_count), &tt, vec![], false, l);
@@ -1878,6 +2201,16 @@ impl Elab {
                     _ => return err(l, "return with a value outside a function"),
                 },
             },
+            SK::ExprStmt(e) => {
+                let x = self.expr(sc, e)?;
+                if x.ct.is_some() {
+                    return err(l, "container-valued expression used as a statement");
+                }
+                self.tmp_count += 1;
+                let tt = Rc::new(Ty::bits(x.w, false, false));
+                let tmp = self.make_var(sc, &format!("$void{}", self.tmp_count), &tt, vec![], false, l);
+                Stmt::Assign(LV::Var(tmp), x)
+            }
             SK::Break => Stmt::Break,
             SK::Continue => Stmt::Continue,
             SK::Null => Stmt::Null,
@@ -1889,6 +2222,9 @@ impl Elab {
                 let mut pre = Vec::new();
                 for d in decls {
                     let v = self.declare_local(&bsc, d)?;
+                    if self.d.vars[v as usize].automatic {
+                        self.d.vars[v as usize].fork_local = true;
+                    }
                     if let Some(e) = &d.init {
                         let t = self.var_ty[v as usize].clone();
                         let r = self.assign_rhs(&bsc, &LV::Var(v), &t, e)?;
@@ -1968,6 +2304,9 @@ impl Elab {
     }
 
     fn foreach(&mut self, sc: &ScopeRef, arr: &ast::Expr, vars: &[Option<String>], body: &ast::Stmt, l: Loc) -> R<Stmt> {
+        if let Some((be, bt)) = self.cont_arg(sc, arr)? {
+            return self.cont_foreach(sc, be, &bt, vars, body, l);
+        }
         // dimensions: unpacked dims of an array var, then packed dims
         let dims: Vec<(i64, i64)> = match self.array_base(sc, arr)? {
             Some(v) => {
@@ -2022,7 +2361,14 @@ impl Elab {
                     if let AK::Id(n) = &x.k {
                         match lookup(sc, n) {
                             Some(Sym::Var(v)) if self.d.vars[v as usize].is_array() => {
-                                a.push(SysArg::Arr(v));
+                                let disp = matches!(name, "$display" | "$write" | "$displayb" | "$displayh" | "$displayo" | "$writeb" | "$writeh" | "$writeo" | "$fdisplay" | "$fwrite" | "$info" | "$warning" | "$error" | "$fatal");
+                                if disp && self.d.vars[v as usize].udims.len() == 1 && self.var_ty[v as usize].cont.is_none() {
+                                    // a whole unpacked array printed with %p
+                                    let (e, _) = self.fixed_as_cont(v, x.loc)?;
+                                    a.push(SysArg::E(e));
+                                } else {
+                                    a.push(SysArg::Arr(v));
+                                }
                                 continue;
                             }
                             Some(Sym::Scope(s)) => {
@@ -2104,7 +2450,7 @@ impl Elab {
             (Some(t), _) | (None, Some(t)) => t,
             (None, None) => {
                 if v.real {
-                    Rc::new(Ty { w: 64, s: true, two: true, kind: VKind::Real, dims: vec![], elem: None, strukt: None, enm: None })
+                    Rc::new(Ty { w: 64, s: true, two: true, kind: VKind::Real, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![] })
                 } else {
                     let s = match &p.dt {
                         Some(dt) => dt.signed.unwrap_or(v.s),
@@ -2227,8 +2573,7 @@ impl Elab {
 
     fn declare_port(&mut self, sc: &ScopeRef, p: &ast::Port) -> R<()> {
         let dt = p.dt.clone().unwrap_or(ast::DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: p.loc });
-        let t = self.resolve_type(sc, &dt)?;
-        let ud = self.udims(sc, &p.udims)?;
+        let (t, ud) = self.decl_type(sc, &dt, &p.udims, p.loc)?;
         if p.dir == Some("input") && ud.is_empty() {
             if let Some(&pv) = self.port_alias.get(&p.name) {
                 let pt = &self.var_ty[pv as usize];
@@ -2289,8 +2634,11 @@ impl Elab {
                     }
                 }
                 Item::Import(p, n) => self.import(sc, p, n.as_deref(), Loc::default())?,
-                Item::Typedef(n, dt) => {
-                    let t = self.resolve_type(sc, dt)?;
+                Item::Typedef(n, dt, ud) => {
+                    let (t, tun) = self.resolve_type_un(sc, dt)?;
+                    let mut all = self.uds(sc, ud)?;
+                    all.extend(tun);
+                    let t = if all.is_empty() { t } else { Rc::new(Ty { un: all, ..(*t).clone() }) };
                     let t = match &t.enm {
                         Some(e) => {
                             let mut info = (**e).clone();
@@ -2891,7 +3239,7 @@ fn index_geom(t: &Rc<Ty>, l: Loc) -> R<(i64, i64, u32, Rc<Ty>)> {
     };
     let (mul, c) = if dl >= dr { (ew as i64, -dr * ew as i64) } else { (-(ew as i64), dr * ew as i64) };
     let rt = if !rest.is_empty() {
-        Rc::new(Ty { w: ew, s: false, two: t.two, kind: VKind::Logic, dims: rest.to_vec(), elem, strukt: None, enm: None })
+        Rc::new(Ty { w: ew, s: false, two: t.two, kind: VKind::Logic, dims: rest.to_vec(), elem, strukt: None, enm: None, cont: None, un: vec![] })
     } else {
         match elem {
             Some(e) => e,
@@ -2922,7 +3270,7 @@ fn range_geom(t: &Rc<Ty>, m: i64, ls: i64, _l: Loc) -> R<(i64, u32, Rc<Ty>)> {
     let off = if dl >= dr { (m.min(ls) - dr) * ew } else { (dr - m.max(ls)) * ew };
     let mut nd = vec![if dl >= dr { (n - 1, 0) } else { (0, n - 1) }];
     nd.extend_from_slice(&dims[1..]);
-    let rt = Rc::new(Ty { w: (n * ew) as u32, s: false, two: t.two, kind: VKind::Logic, dims: nd, elem: if t.dims.is_empty() { None } else { t.elem.clone() }, strukt: None, enm: None });
+    let rt = Rc::new(Ty { w: (n * ew) as u32, s: false, two: t.two, kind: VKind::Logic, dims: nd, elem: if t.dims.is_empty() { None } else { t.elem.clone() }, strukt: None, enm: None, cont: None, un: vec![] });
     Ok((off, n as u32, rt))
 }
 
@@ -2937,7 +3285,7 @@ fn idxrange_geom(t: &Rc<Ty>, w: i64, plus: bool, _l: Loc) -> R<(i64, i64, Rc<Ty>
     };
     let mut nd = vec![if dl >= dr { (w - 1, 0) } else { (0, w - 1) }];
     nd.extend_from_slice(&dims[1..]);
-    let rt = Rc::new(Ty { w: (w * ew) as u32, s: false, two: t.two, kind: VKind::Logic, dims: nd, elem: if t.dims.is_empty() { None } else { t.elem.clone() }, strukt: None, enm: None });
+    let rt = Rc::new(Ty { w: (w * ew) as u32, s: false, two: t.two, kind: VKind::Logic, dims: nd, elem: if t.dims.is_empty() { None } else { t.elem.clone() }, strukt: None, enm: None, cont: None, un: vec![] });
     Ok((mul, c, rt))
 }
 
