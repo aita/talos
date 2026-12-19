@@ -2562,6 +2562,9 @@ impl Elab {
                 None => err(l, format!("{} not found", show_name(e))),
             },
             AK::Member(b, f) => {
+                if let Some(x) = self.sva_seq_member(sc, b, f, l)? {
+                    return Ok((x, Rc::new(Ty::bits(1, false, true))));
+                }
                 if let Some(r) = self.class_member_sel(sc, b, f, l)? {
                     return Ok(r);
                 }

@@ -557,34 +557,71 @@ impl Elab {
 
     /// An event control on a named sequence (`@seq`, `@(seq(args))`): a term
     /// on a counter that the sequence's tracker increments at each match.
-    pub(super) fn sva_seq_event(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Option<EvTerm>> {
+    /// `x` names an instance of a declared sequence (`s` or `s(args)`, not
+    /// shadowed by a local declaration)
+    fn seq_inst(&self, sc: &ScopeRef, x: &ast::Expr) -> Option<PExpr> {
         let path = sc.borrow().path.clone();
-        let inst = match &x.k {
+        match &x.k {
             AK::Id(n) if lookup(sc, n).is_none() => match self.find_decl(&path, n) {
-                Some(d) if d.is_seq => PExpr::Inst(n.clone(), vec![], x.loc),
-                _ => return Ok(None),
+                Some(d) if d.is_seq => Some(PExpr::Inst(n.clone(), vec![], x.loc)),
+                _ => None,
             },
             AK::Call(f, args) => match &f.k {
                 AK::Id(n) if lookup(sc, n).is_none() => match self.find_decl(&path, n) {
-                    Some(d) if d.is_seq => PExpr::Inst(n.clone(), args.iter().map(|a| (None, a.clone().map(PExpr::Bool))).collect(), x.loc),
-                    _ => return Ok(None),
+                    Some(d) if d.is_seq => Some(PExpr::Inst(n.clone(), args.iter().map(|a| (None, a.clone().map(PExpr::Bool))).collect(), x.loc)),
+                    _ => None,
                 },
-                _ => return Ok(None),
+                _ => None,
             },
-            _ => return Ok(None),
-        };
-        let id = self.sva_tracker(sc, inst, x.loc)? as usize;
+            _ => None,
+        }
+    }
+
+    /// the tracker of a sequence instance and its match counter (incremented
+    /// at each match, in the Observed region)
+    fn seq_counter(&mut self, sc: &ScopeRef, inst: PExpr, l: Loc) -> R<(usize, VarId)> {
+        let id = self.sva_tracker(sc, inst, l)? as usize;
         let v = match self.d.sva.asserts[id].done {
             Some(v) => v,
             None => {
                 let tt = Rc::new(Ty::bits(32, false, true));
-                let v = self.make_var(sc, &format!("$seq_ev{}", id), &tt, vec![], false, x.loc);
+                let v = self.make_var(sc, &format!("$seq_ev{}", id), &tt, vec![], false, l);
                 self.d.sva.asserts[id].done = Some(v);
                 v
             }
         };
+        Ok((id, v))
+    }
+
+    pub(super) fn sva_seq_event(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Option<EvTerm>> {
+        let inst = match self.seq_inst(sc, x) {
+            Some(i) => i,
+            None => return Ok(None),
+        };
+        let (_, v) = self.seq_counter(sc, inst, x.loc)?;
         let (e, _) = self.var_expr(v);
         Ok(Some(EvTerm { edge: Edge::Any, e, iff: None }))
+    }
+
+    /// `s.triggered` outside a sequence expression (procedural code, LRM
+    /// 16.13.6): true from the Observed region of the time step in which the
+    /// sequence matched to the end of that time step. The match counter is an
+    /// operand so that `wait (s.triggered)` and continuous evaluations are
+    /// sensitive to new matches. `.matched` is only legal in sequences.
+    pub(super) fn sva_seq_member(&mut self, sc: &ScopeRef, b: &ast::Expr, f: &str, l: Loc) -> R<Option<Expr>> {
+        if !matches!(f, "triggered" | "matched" | "ended") {
+            return Ok(None);
+        }
+        let inst = match self.seq_inst(sc, b) {
+            Some(i) => i,
+            None => return Ok(None),
+        };
+        if f != "triggered" {
+            return err(l, format!("sequence method {} can only be used in a sequence expression", f));
+        }
+        let (id, v) = self.seq_counter(sc, inst, l)?;
+        let (cnt, _) = self.var_expr(v);
+        Ok(Some(Expr::new(EK::Sys("$__sva_triggered".into(), vec![Expr::int32(id as i64), cnt]), 1, false)))
     }
 
     /// a sequence instance whose `.triggered` is read: tracked by its own runtime entry

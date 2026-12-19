@@ -1,0 +1,1 @@
+tests/sv/err_seq_matched_proc.sv:5: sequence method matched can only be used in a sequence expression

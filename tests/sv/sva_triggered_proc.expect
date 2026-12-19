@@ -1,0 +1,8 @@
+25 @(abc) 1, abc.triggered=1 de.triggered=0
+25 abc succeeded
+45 de succeeded
+45 sp(d, e).triggered
+65 @(abc) 2, abc.triggered=1 de.triggered=1
+65 abc succeeded
+65 de succeeded
+n=3 m=2
