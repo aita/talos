@@ -74,7 +74,7 @@ with a `note:`).
   with more than one loop variable are not supported. The solver is not
   guaranteed to produce the same sequences as other simulators; randomization
   is deterministic for a given `--seed`.
-- **Not implemented**: `process::suspend`/`resume`; clocking blocks and procedural `##n` cycle delays;
+- **Not implemented**: clocking blocks and procedural `##n` cycle delays;
   `type(expr)'(x)` casts; the `%+d` format flag; streaming into
   multi-dimensional unpacked arrays and `{>>{f}} = g` with a whole fixed array
   on the right-hand side.

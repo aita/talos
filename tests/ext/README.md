@@ -86,14 +86,14 @@ sv-tests (1028 tests, 1001 pass) and ivtest master (1539 run, 1108 pass,
 
 | category | sv-tests | ivtest |
 |---|---:|---:|
-| Not implemented in Talos | 20 | 115 |
+| Not implemented in Talos | 19 | 115 |
 | Known Talos bug | 0 | 26 |
 | Invalid code accepted: compile-time check missing in Talos | 6 | 126 |
 | Test expectation unsatisfiable or contradicts the LRM | 1 | 0 |
 | iverilog-specific behaviour or diagnostics (not required by IEEE 1800-2017) | 0 | 68 |
 | SDF annotation, INTERCONNECT and specify/timing checks | 0 | 69 |
 | Verilog-AMS and iverilog extensions | 0 | 27 |
-| **total** | 27 | 431 |
+| **total** | 26 | 431 |
 
 The categories are root-cause buckets: *not implemented* (a named feature),
 *known bug* (wrong result, see the reason), *compile-time check missing*

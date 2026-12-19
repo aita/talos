@@ -591,6 +591,11 @@ struct Thread {
     prog: Option<u32>,
     /// the thread's random number generator (IEEE 1800-2017 §18.14)
     rs: Rs,
+    /// suspended by process::suspend() (IEEE 1800-2017 9.7)
+    susp: bool,
+    /// it became ready while suspended (a delay expired, a join completed):
+    /// resume() schedules it
+    held: bool,
 }
 
 /// A process's random number generator (IEEE 1800-2017 §18.14): `ur` is the
@@ -1357,6 +1362,8 @@ impl Kernel {
             ev_prev: Vec::new(),
             ev_terms: None,
             wait_cond: None,
+            susp: false,
+            held: false,
             name,
             prog: parent.and_then(|p| self.threads[p as usize].prog),
             // a forked thread is seeded from its parent (static processes: see init)
@@ -1400,7 +1407,9 @@ impl Kernel {
             Some(crate::heap::Obj::Process(tid, serial)) => {
                 let (tid, serial) = (*tid as usize, *serial);
                 if self.thread_serial.get(tid) == Some(&serial) && self.threads[tid].alive {
-                    if self.cur_thread == Some(tid as ThreadId) && self.running {
+                    if self.threads[tid].susp {
+                        3
+                    } else if self.cur_thread == Some(tid as ThreadId) && self.running {
                         1
                     } else {
                         2
@@ -1520,6 +1529,16 @@ impl Kernel {
     }
 
     fn wake(&mut self, tid: ThreadId) {
+        if self.threads[tid as usize].susp {
+            // a suspended process misses the event: on resume() it waits for
+            // it again; a true wait condition is checked again on resume()
+            // (IEEE 1800-2017 9.7)
+            if let Some(terms) = self.threads[tid as usize].ev_terms.clone() {
+                let pc = self.threads[tid as usize].pc;
+                self.wait_event(tid, &terms, pc);
+            }
+            return;
+        }
         let t = &mut self.threads[tid as usize];
         t.gen = t.gen.wrapping_add(1);
         t.ev_terms = None;
@@ -2293,6 +2312,10 @@ impl Kernel {
 
     fn run_thread(&mut self, tid: ThreadId) -> Result<(), String> {
         if !self.threads[tid as usize].alive {
+            return Ok(());
+        }
+        if self.threads[tid as usize].susp {
+            self.threads[tid as usize].held = true;
             return Ok(());
         }
         let has_autos = !self.threads[tid as usize].autos.is_empty();
@@ -4595,6 +4618,41 @@ impl Env for Kernel {
                 let h = self.heap.alloc(crate::heap::Obj::Process(tid, serial));
                 self.proc_handles.insert(serial, h);
                 Ok(V::from_u64(64, h))
+            }
+            "$__h_proc_suspend" | "$__h_proc_resume" => {
+                let mut ev = Ev::new(self);
+                let h = ev.eval(&args[0])?.lo();
+                let Some(crate::heap::Obj::Process(tid, serial)) = self.heap.get(h) else {
+                    return Err("null process handle".into());
+                };
+                let (tid, serial) = (*tid, *serial);
+                if self.thread_serial.get(tid as usize) != Some(&serial) || !self.threads[tid as usize].alive {
+                    // a finished or killed process: no effect
+                    return Ok(V::zero(w));
+                }
+                let me = self.running && self.cur_thread == Some(tid);
+                if name == "$__h_proc_suspend" {
+                    self.threads[tid as usize].susp = true;
+                    self.proc_ended();
+                    return Ok(V::bool1(me));
+                }
+                if self.threads[tid as usize].susp {
+                    let t = &mut self.threads[tid as usize];
+                    t.susp = false;
+                    let held = std::mem::take(&mut t.held);
+                    if t.wait_cond.is_some() {
+                        // the wait condition may have become true meanwhile
+                        if !self.to_check.contains(&tid) {
+                            self.to_check.push(tid);
+                        }
+                    } else if held {
+                        // the delay expired (or the join completed) meanwhile
+                        self.ready(tid);
+                    }
+                    // status() changed: wake processes waiting on it
+                    self.proc_ended();
+                }
+                Ok(V::zero(w))
             }
             "$__h_proc_status" | "$__h_proc_done" | "$__h_proc_kill" => {
                 let mut ev = Ev::new(self);

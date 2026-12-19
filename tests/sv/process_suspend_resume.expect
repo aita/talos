@@ -1,0 +1,18 @@
+2: p=WAITING q=WAITING
+2: p=SUSPENDED
+22: p still suspended SUSPENDED
+22: p=WAITING
+22: p after delay
+25: p=WAITING (missed e)
+25: p got e
+27: p=SUSPENDED
+27: p saw go
+28: p=SUSPENDED
+28: p continues after its self-suspension
+29: p=FINISHED
+34: x=0 q=SUSPENDED
+34: q=KILLED
+34: q=KILLED
+35: r=SUSPENDED
+38: r ran
+38: r=FINISHED

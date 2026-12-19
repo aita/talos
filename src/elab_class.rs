@@ -1341,6 +1341,18 @@ impl Elab {
                 let e = sys("$__h_proc_kill", vec![h], 1, false);
                 return Ok(Inv::S(self.discard(sc, e, l)));
             }
+            (Builtin::Process, "suspend") => {
+                // `$__h_proc_suspend` is true when the process suspended
+                // itself: it then waits until another process resumes it
+                let susp = sys("$__h_proc_suspend", vec![h.clone()], 1, false);
+                let st = sys("$__h_proc_status", vec![h], 32, false);
+                let not_susp = Expr::new(EK::Bin(BOp::Ne, Box::new(st), Box::new(Expr::konst(32, false, V::from_u64(32, 3)))), 1, false);
+                return Ok(Inv::S(Stmt::If(susp, Box::new(wait_until(not_susp)), Box::new(Stmt::Null))));
+            }
+            (Builtin::Process, "resume") => {
+                let e = sys("$__h_proc_resume", vec![h], 1, false);
+                return Ok(Inv::S(self.discard(sc, e, l)));
+            }
             (Builtin::Process, "await") => {
                 let done = sys("$__h_proc_done", vec![h], 1, false);
                 return Ok(Inv::S(wait_until(done)));
