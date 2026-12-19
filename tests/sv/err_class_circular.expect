@@ -1,0 +1,1 @@
+tests/sv/err_class_circular.sv:5: circular inheritance of class B

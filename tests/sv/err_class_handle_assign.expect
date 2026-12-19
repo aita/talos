@@ -1,0 +1,1 @@
+tests/sv/err_class_handle_assign.sv:9: a handle of class A cannot be assigned to a handle of class B (use $cast)

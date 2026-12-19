@@ -1,0 +1,1 @@
+tests/sv/err_class_extends_iface.sv:5: class C extends the interface class I (use implements)

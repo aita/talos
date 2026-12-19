@@ -1,0 +1,1 @@
+tests/sv/err_class_iface_missing.sv:8: class C does not implement method g of interface class I

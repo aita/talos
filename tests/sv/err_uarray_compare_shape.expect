@@ -1,0 +1,1 @@
+tests/sv/err_uarray_compare_shape.sv:4: comparison of unpacked arrays of different shapes

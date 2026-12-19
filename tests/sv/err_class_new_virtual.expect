@@ -1,0 +1,1 @@
+tests/sv/err_class_new_virtual.sv:4: cannot create an object of the virtual class V

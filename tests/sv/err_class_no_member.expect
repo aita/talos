@@ -1,0 +1,1 @@
+tests/sv/err_class_no_member.sv:6: class A has no member y

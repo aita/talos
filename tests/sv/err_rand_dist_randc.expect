@@ -1,0 +1,1 @@
+tests/sv/err_rand_dist_randc.sv:5: class C: a distribution may not be applied to a randc variable
