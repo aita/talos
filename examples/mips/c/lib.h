@@ -1,4 +1,4 @@
-// tiny freestanding libc for the svsim MIPS core (also builds on the host with -DHOST for cross-checking)
+// tiny freestanding libc for the Talos MIPS example core (also builds on the host with -DHOST for cross-checking)
 #pragma once
 typedef __SIZE_TYPE__ size_t;
 typedef unsigned int uint32_t;

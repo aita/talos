@@ -1,4 +1,4 @@
-# crt0 for the svsim MIPS core: sp = top of dmem, clear .bss, call main(), then halt via MMIO.
+# crt0 for the Talos MIPS example core: sp = top of dmem, clear .bss, call main(), then halt via MMIO.
         .set    noreorder
         .section .text.start, "ax"
         .globl  _start
