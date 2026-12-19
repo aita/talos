@@ -63,18 +63,20 @@ with a `note:`).
   index that is out of range or unknown in a constant select is a no-op).
 - **Concurrent assertions**: unsupported SVA features are skipped with a note
   rather than checked.
-- **Local variables in sequences and properties** (16.10): local variables
-  of unpacked array, class, container or event type, sampled value functions
-  (`$past`, `$rose`, ...) of local variables, and a local variable passed to
-  a sequence whose `.triggered` / `.matched` is used are not supported.
-  A thread's local variables are a vector of scalar values that is copied
-  when a thread forks. Arrays and containers would need deep copies per
-  thread, class and event handles would need to be roots of the garbage
-  collector, and a sampled value function of a local needs the value of the
-  local one clock tick earlier in the same thread: none of this is
-  implemented, and these declarations are rejected at elaboration.
-  Match items cannot be attached to a sequence that can match empty.
-  Subroutine calls attached to a sequence run at every match of every
+- **Local variables in sequences and properties** (16.10): a local variable
+  passed to a sequence whose `.triggered` / `.matched` is used, and local
+  variables of virtual interface type, are not supported. A sampled value
+  function (`$past`, `$rose`, `$fell`, `$stable`, `$changed`) of an
+  expression reading local variables uses the clock of the assertion (one
+  with a clocking event of its own is not supported) and cannot take a whole
+  unpacked array, container or class handle. The previous value of such an
+  expression is the one it had at the end of the previous clock tick of the
+  same thread (with the thread's local variables as they were then); before
+  the thread's first tick it is the expression's value at time 0 with the
+  local variables at their initial values (the LRM does not define it).
+  A subroutine call in a match item only takes integral, real and string
+  arguments. Match items cannot be attached to a sequence that can match
+  empty. Subroutine calls attached to a sequence run at every match of every
   attempt, but two threads of one attempt that reach the same match with
   the same local variable values run them once.
 - **Assertion control tasks** (`$assertcontrol`, `$asserton`, ...): a

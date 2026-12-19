@@ -16,6 +16,17 @@ All notable changes to Talos are documented here. The format follows
   conflicts.
 - `--relaxed-declaration-order` (iverilog `-gno-strict-declaration`) accepts
   a net, variable or parameter used before its declaration.
+- Local variables of sequences and properties (IEEE 1800-2017 16.10) of
+  unpacked array, dynamic array, queue, associative array, class handle and
+  event types (and structs holding handles), also as local formal
+  arguments; every thread has its own copy, and objects referenced only by
+  pending assertion threads are kept by the garbage collector. A method of
+  a local container in a match item (`q.push_back(x)`) changes the thread's
+  copy.
+- Sampled value functions (`$past` with ticks and gating, `$rose`, `$fell`,
+  `$stable`, `$changed`, `$sampled`) of expressions reading local variables:
+  the previous value is the one of the same thread at the previous clock
+  tick.
 
 ### Fixed
 - An `output` port declared without a data type is a net (IEEE 1800-2017
