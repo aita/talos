@@ -585,7 +585,10 @@ impl Elab {
             Some(v) => v,
             None => {
                 let tt = Rc::new(Ty::bits(32, false, true));
+                // a static variable, also when first used in an automatic subroutine
+                let saved = self.auto_locals.take();
                 let v = self.make_var(sc, &format!("$seq_ev{}", id), &tt, vec![], false, l);
+                self.auto_locals = saved;
                 self.d.sva.asserts[id].done = Some(v);
                 v
             }
@@ -1024,18 +1027,41 @@ impl Elab {
         })
     }
 
-    /// $assertoff / $asserton / $assertkill / $assertcontrol: assertion and scope names
+    /// The assertion control tasks (IEEE 1800-2017 20.12), as
+    /// `$assertcontrol(control_type, assertion_type, directive_type, levels,
+    /// list)`; $asserton(levels, list) is $assertcontrol(3, 15, 7, levels,
+    /// list) and so on.
     pub(super) fn sva_control_task(&mut self, sc: &ScopeRef, name: &str, args: &[Option<ast::Expr>], l: Loc) -> R<Stmt> {
-        // $assertcontrol(control_type, assertion_type, directive_type, levels,
-        // list) (IEEE 1800-2017 20.11); the others: (levels, list)
-        let nlead = if name == "$assertcontrol" { 4 } else { 1 };
+        let fixed = match name {
+            "$asserton" => Some((3, 15)),
+            "$assertoff" => Some((4, 15)),
+            "$assertkill" => Some((5, 15)),
+            "$assertpasson" => Some((6, 31)),
+            "$assertpassoff" => Some((7, 31)),
+            "$assertfailon" => Some((8, 31)),
+            "$assertfailoff" => Some((9, 31)),
+            "$assertnonvacuouson" => Some((10, 31)),
+            "$assertvacuousoff" => Some((11, 31)),
+            _ => None,
+        };
         let mut a = Vec::new();
+        if let Some((op, at)) = fixed {
+            a = vec![SysArg::E(Expr::int32(op)), SysArg::E(Expr::int32(at)), SysArg::E(Expr::int32(7))];
+        } else if !matches!(args.first(), Some(Some(_))) {
+            return err(l, "$assertcontrol needs a control_type");
+        }
+        let nlead = 4 - a.len();
         for (k, x) in args.iter().enumerate() {
             match x {
                 None => a.push(SysArg::Empty),
                 Some(x) if k < nlead => {
-                    let v = self.const_int(sc, x)?;
-                    a.push(SysArg::E(Expr::int32(v)));
+                    // control_type, assertion_type, directive_type, levels:
+                    // integer expressions, evaluated when the task runs
+                    let e = self_det(self.expr(sc, x)?);
+                    if e.real {
+                        return err(x.loc, format!("{}: expected an integer argument", name));
+                    }
+                    a.push(SysArg::E(e));
                 }
                 Some(x) => {
                     fn dotted(e: &ast::Expr) -> Option<String> {
@@ -1053,7 +1079,7 @@ impl Elab {
             }
         }
         let path = sc.borrow().path.clone();
-        Ok(Stmt::Sys(name.to_string(), a, Rc::from(path.as_str()), l))
+        Ok(Stmt::Sys("$assertcontrol".into(), a, Rc::from(path.as_str()), l))
     }
 }
 

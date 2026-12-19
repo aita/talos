@@ -1,0 +1,45 @@
+5 s_imm fail
+-- 12: types and directives, levels 1 in m
+15 s_imm fail
+20 i_simple fail
+20 i_obs fail
+-- 22: x=1 y=0, lock
+25 c_imp fail
+30 i_simple pass
+30 i_cover hit
+-- 32: unlock; fail off, nonvacuous pass on
+35 c_imp pass
+35 c_cov hit
+40 i_simple pass
+40 i_cover hit
+-- 42: fail on; vacuous off; pass off for the cover
+45 s_imm fail
+45 m_imm fail
+45 c_asm fail
+50 i_simple fail
+50 i_obs fail
+50 i_fin fail
+-- 52: non-constant control type, kill
+55 s_imm fail
+55 m_imm fail
+55 c_imp pass
+55 c_asm fail
+60 i_simple fail
+60 i_fin fail
+-- 61: kill flushes a pending deferred report
+61 k_keep fail
+-- 62: expect off goes on; invalid control type
+65 s_imm fail
+65 m_imm fail
+65 c_imp pass
+65 c_asm fail
+65 after expect
+WARNING: tests/sv/sva_assertcontrol.sv:82: $assertcontrol: invalid control_type 12; ignored
+70 i_simple fail
+70 i_fin fail
+75 s_imm fail
+75 m_imm fail
+75 c_imp pass
+75 c_asm fail
+75 expect pass
+75 after expect

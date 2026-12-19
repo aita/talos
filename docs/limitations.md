@@ -36,6 +36,12 @@ with a `note:`).
   with IEEE 1364/1800 net resolution.
 - **Concurrent assertions**: unsupported SVA features are skipped with a note
   rather than checked.
+- **Assertion control tasks** (`$assertcontrol`, `$asserton`, ...): a
+  `levels` argument without a list of scopes is ignored (the task applies to
+  every assertion), and the `unique`/`unique0`/`priority` assertion types
+  (bits 32, 64, 128) select nothing because violations of `unique` and
+  `priority` are not checked. Kill also drops the pending reports of
+  deferred immediate assertions.
 - **Constraint solving**: real-valued constraints and `foreach` constraints
   with more than one loop variable are not supported. The solver is not
   guaranteed to produce the same sequences as other simulators; randomization

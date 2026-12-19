@@ -28,10 +28,10 @@ module top;
     #10 a = 0; b = 0; c = 1;   // t=120: a2 fails at 135
     #10 $assertkill(0, a1);    // t=130: the a1 attempt of 115 is aborted
     c = 0;
-    #10 $assertcontrol(4);     // t=140: everything on
+    #10 $assertcontrol(3);     // t=140: everything on
     #10 a = 1; b = 1;          // t=150
     #10 a = 0; b = 0; c = 1;   // t=160
-    #10 $assertcontrol(3, 15, 7, 0, a1, a2);  // t=170: off; running attempts go on
+    #10 $assertcontrol(4, 15, 7, 0, a1, a2);  // t=170: off; running attempts go on
     c = 0;
     #10 a = 1; b = 1;          // t=180: no new attempts
     #10 a = 0; b = 0; c = 1;

@@ -310,8 +310,8 @@ pub enum StmtKind {
     Force(&'static str, Expr, Option<Expr>),
     /// `-> e` / `->> [#d] e`: event, nonblocking, delay
     Trigger(Expr, bool, Option<Expr>),
-    /// immediate assertion: expr, pass action, fail action, kind
-    Assert(Expr, Option<Box<Stmt>>, Option<Box<Stmt>>, &'static str),
+    /// immediate assertion: expr, pass action, fail action, kind, label
+    Assert(Expr, Option<Box<Stmt>>, Option<Box<Stmt>>, &'static str, Option<String>),
     /// concurrent assertion in procedural code
     ConcAssert(Box<ConcAssert>),
 }

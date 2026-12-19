@@ -159,9 +159,32 @@ pub struct SamplerDef {
     pub gate: Option<Expr>,
 }
 
+/// an immediate assertion, for the assertion control tasks (IEEE 1800-2017
+/// 20.12)
+#[derive(Debug, Clone)]
+pub struct ImmDef {
+    /// full hierarchical name
+    pub name: String,
+    /// assertion_type bit: 2 simple, 4 observed deferred, 8 final deferred
+    pub atype: u64,
+    /// directive_type bit: 1 assert, 2 cover, 4 assume
+    pub dtype: u64,
+    /// control bits read by the assertion statement (IMM_ON, IMM_PASS,
+    /// IMM_FAIL) and the lock (IMM_LOCK)
+    pub ctl: VarId,
+}
+
+pub const IMM_ON: u32 = 0;
+pub const IMM_PASS: u32 = 1;
+pub const IMM_FAIL: u32 = 2;
+pub const IMM_LOCK: u32 = 3;
+/// width of the control variable of an immediate assertion
+pub const IMM_CTL_W: u32 = 4;
+
 #[derive(Debug, Default)]
 pub struct SvaDesign {
     pub asserts: Vec<AssertDef>,
+    pub imm: Vec<ImmDef>,
     /// clock descriptions (for messages)
     pub clocks: Vec<String>,
     pub samplers: Vec<SamplerDef>,
@@ -675,6 +698,12 @@ struct ARt {
     /// pending attempts: residual property and the start times merged into it
     attempts: Vec<(u32, Vec<u64>)>,
     enabled: bool,
+    /// assertion control: locked, pass actions on nonvacuous / vacuous
+    /// success, fail action on
+    locked: bool,
+    pass_nv: bool,
+    pass_v: bool,
+    fail_on: bool,
     counts: Counts,
     /// Track: residual of all running threads, and the time of the last match
     track: u32,
@@ -719,6 +748,8 @@ pub struct Sva {
 
 enum Outcome {
     Pass(bool),
+    /// no action (turned off or killed); a waiting `expect` resumes
+    Quiet,
     Fail,
     /// strong obligation pending at the end of simulation
     EndFail,
@@ -789,7 +820,7 @@ impl Sva {
                 PropE::Seq(s, _) if a.kind == AKind::Track => arena.build_s(s),
                 _ => DEAD,
             };
-            sva.rts.push(ARt { arena, root, attempts: Vec::new(), enabled: true, counts: Counts::default(), track: DEAD, track_root });
+            sva.rts.push(ARt { arena, root, attempts: Vec::new(), enabled: true, locked: false, pass_nv: true, pass_v: true, fail_on: true, counts: Counts::default(), track: DEAD, track_root });
             let _ = i;
         }
         for kind_first in [true, false] {
@@ -964,13 +995,13 @@ fn arg_const(args: &[SysArg], i: usize) -> Option<u64> {
 }
 
 /// system tasks: clock ticks and assertion control
-pub fn systask(k: &mut Kernel, name: &str, args: &[SysArg], scope: &str) -> Result<Flow, String> {
+pub fn systask(k: &mut Kernel, name: &str, args: &[SysArg], scope: &str, loc: Loc) -> Result<Flow, String> {
+    if name == "$assertcontrol" {
+        return assert_control(k, args, scope, loc);
+    }
     let mut sva = match k.sva.take() {
         Some(s) => s,
-        None => {
-            // assertion control without assertions: nothing to do
-            return Ok(Flow::Normal);
-        }
+        None => return Ok(Flow::Normal),
     };
     match name {
         "$__sva_tick" => {
@@ -986,55 +1017,177 @@ pub fn systask(k: &mut Kernel, name: &str, args: &[SysArg], scope: &str) -> Resu
                 *q = true;
             }
         }
-        "$assertoff" | "$asserton" | "$assertkill" | "$assertcontrol" => {
-            // $assertcontrol(control_type, ...): 3 = off, 4 = on, 5 = kill
-            let (op, rest) = if name == "$assertcontrol" {
-                let op = match arg_const(args, 0) {
-                    Some(3) => "$assertoff",
-                    Some(4) => "$asserton",
-                    Some(5) => "$assertkill",
-                    _ => "",
-                };
-                (op, if args.len() > 4 { &args[4..] } else { &[][..] })
-            } else {
-                (name, if args.len() > 1 { &args[1..] } else { &[][..] })
-            };
-            let names: Vec<String> = rest
-                .iter()
-                .filter_map(|a| match a {
-                    SysArg::Scope(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect();
-            let d = k.d.clone();
-            for (i, a) in d.sva.asserts.iter().enumerate() {
-                if a.kind == AKind::Track {
-                    continue;
-                }
-                let hit = names.is_empty()
-                    || names.iter().any(|n| {
-                        let full = if n.contains('.') || scope.is_empty() { n.clone() } else { format!("{}.{}", scope, n) };
-                        a.name == *n || a.name == full || a.name.starts_with(&format!("{}.", full)) || a.name.starts_with(&format!("{}.", n))
-                    });
-                if !hit {
-                    continue;
-                }
-                let rt = &mut sva.rts[i];
-                match op {
-                    "$assertoff" => rt.enabled = false,
-                    "$asserton" => rt.enabled = true,
-                    "$assertkill" => {
-                        rt.enabled = false;
-                        rt.attempts.clear();
-                    }
-                    _ => {}
-                }
-            }
-        }
         _ => {}
     }
     k.sva = Some(sva);
     Ok(Flow::Normal)
+}
+
+/// control flags of one assertion
+#[derive(Clone, Copy)]
+struct Ctl {
+    on: bool,
+    pass_nv: bool,
+    pass_v: bool,
+    fail_on: bool,
+    locked: bool,
+}
+
+impl Ctl {
+    /// applies control_type `op` (IEEE 1800-2017 Table 20-5); true for Kill.
+    /// A locked assertion only reacts to Lock and Unlock.
+    fn apply(&mut self, op: u64) -> bool {
+        match op {
+            1 => self.locked = true,
+            2 => self.locked = false,
+            _ if self.locked => {}
+            3 => self.on = true,
+            4 => self.on = false,
+            5 => {
+                self.on = false;
+                return true;
+            }
+            6 => (self.pass_nv, self.pass_v) = (true, true),
+            7 => (self.pass_nv, self.pass_v) = (false, false),
+            8 => self.fail_on = true,
+            9 => self.fail_on = false,
+            10 => self.pass_nv = true,
+            11 => self.pass_v = false,
+            _ => {}
+        }
+        false
+    }
+}
+
+/// is the assertion `aname` selected by the list of scopes and assertions
+/// given to an assertion control task called from `scope`? An assertion
+/// named in the list is selected whatever the levels; one inside a listed
+/// scope only if it is fewer than `levels` module instance levels below it
+/// (levels 0: all levels)
+fn ctl_selects(d: &Design, names: &[String], scope: &str, levels: u64, aname: &str) -> bool {
+    if names.is_empty() {
+        return true;
+    }
+    names.iter().any(|n| {
+        let full = if n.contains('.') || scope.is_empty() { n.clone() } else { format!("{}.{}", scope, n) };
+        if aname == n || aname == full {
+            return true;
+        }
+        [&full, n].iter().any(|base| {
+            let pre = format!("{}.", base);
+            if !aname.starts_with(&pre) {
+                return false;
+            }
+            if levels == 0 {
+                return true;
+            }
+            // module instances strictly between the scope and the assertion
+            let depth = d.insts.iter().filter(|i| i.path.starts_with(&pre) && aname.starts_with(&i.path) && aname.as_bytes().get(i.path.len()) == Some(&b'.')).count() as u64;
+            depth < levels
+        })
+    })
+}
+
+/// `$assertcontrol(control_type [, assertion_type [, directive_type [,
+/// levels [, list]]]])` (IEEE 1800-2017 20.12); $asserton, $assertoff, ...
+/// are elaborated into it. Omitted types select all (255, 7).
+fn assert_control(k: &mut Kernel, args: &[SysArg], scope: &str, loc: Loc) -> Result<Flow, String> {
+    let num = |k: &mut Kernel, i: usize, def: u64| -> Result<Option<u64>, String> {
+        match args.get(i) {
+            Some(SysArg::E(e)) => {
+                let v = Ev::new(k).eval(e)?;
+                Ok(if v.has_xz() { None } else { Some(v.lo()) })
+            }
+            _ => Ok(Some(def)),
+        }
+    };
+    let op = num(k, 0, 0)?;
+    let atype = num(k, 1, 255)?;
+    let dtype = num(k, 2, 7)?;
+    let levels = num(k, 3, 0)?;
+    let warn = |k: &mut Kernel, msg: String| {
+        let file = k.d.files.get(loc.file as usize).cloned().unwrap_or_default();
+        let _ = writeln!(k.out, "WARNING: {}:{}: $assertcontrol: {}", file, loc.line, msg);
+    };
+    let (op, atype, dtype, levels) = match (op, atype, dtype, levels) {
+        (Some(op), Some(a), Some(dt), Some(l)) => (op, a, dt, l),
+        _ => {
+            warn(k, "an argument is unknown (x or z); ignored".into());
+            return Ok(Flow::Normal);
+        }
+    };
+    if !(1..=11).contains(&op) {
+        warn(k, format!("invalid control_type {}; ignored", op));
+        return Ok(Flow::Normal);
+    }
+    let names: Vec<String> = args
+        .iter()
+        .skip(4)
+        .filter_map(|a| match a {
+            SysArg::Scope(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    let d = k.d.clone();
+    // concurrent assertions and expect statements
+    if let Some(mut sva) = k.sva.take() {
+        let mut quiet = Vec::new();
+        for (i, a) in d.sva.asserts.iter().enumerate() {
+            if a.kind == AKind::Track {
+                continue;
+            }
+            let at = if is_expect(a) { 16 } else { 1 };
+            let dt = match a.kind {
+                AKind::Cover => 2,
+                AKind::Assume => 4,
+                _ => 1,
+            };
+            if atype & at == 0 || dtype & dt == 0 || !ctl_selects(&d, &names, scope, levels, &a.name) {
+                continue;
+            }
+            let rt = &mut sva.rts[i];
+            let mut c = Ctl { on: rt.enabled, pass_nv: rt.pass_nv, pass_v: rt.pass_v, fail_on: rt.fail_on, locked: rt.locked };
+            if c.apply(op) {
+                // Kill: running attempts are aborted, pending procedural
+                // attempts flushed (a waiting expect resumes)
+                let running = !rt.attempts.is_empty();
+                rt.attempts.clear();
+                if (std::mem::take(&mut sva.queued[i]) || running) && is_expect(a) {
+                    quiet.push(Action { a: i, start: k.time, out: Outcome::Quiet });
+                }
+            }
+            (rt.enabled, rt.pass_nv, rt.pass_v, rt.fail_on, rt.locked) = (c.on, c.pass_nv, c.pass_v, c.fail_on, c.locked);
+        }
+        k.sva = Some(sva);
+        run_actions(k, &quiet)?;
+    }
+    // immediate assertions: their control bits
+    let mut killed = Vec::new();
+    for (i, a) in d.sva.imm.iter().enumerate() {
+        if atype & a.atype == 0 || dtype & a.dtype == 0 || !ctl_selects(&d, &names, scope, levels, &a.name) {
+            continue;
+        }
+        let bits = k.get(a.ctl, 0).lo();
+        let bit = |n: u32| bits >> n & 1 != 0;
+        let mut c = Ctl { on: bit(IMM_ON), pass_nv: bit(IMM_PASS), pass_v: false, fail_on: bit(IMM_FAIL), locked: bit(IMM_LOCK) };
+        if c.apply(op) {
+            killed.push(i as u32);
+        }
+        let nb = (c.on as u64) << IMM_ON | (c.pass_nv as u64) << IMM_PASS | (c.fail_on as u64) << IMM_FAIL | (c.locked as u64) << IMM_LOCK;
+        if nb != bits {
+            k.put(a.ctl, 0, V::from_u64(IMM_CTL_W, nb));
+        }
+    }
+    // Kill flushes the pending reports of deferred assertions
+    if !killed.is_empty() {
+        k.flush_deferred(&killed);
+    }
+    Ok(Flow::Normal)
+}
+
+/// an `expect` statement: a procedural assertion whose process waits for it
+fn is_expect(a: &AssertDef) -> bool {
+    a.kind != AKind::Track && a.done.is_some()
 }
 
 struct Action {
@@ -1105,13 +1258,23 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
                         rt.counts.vacuous += 1;
                     }
                     if has_pass && (nv || !is_cover) {
-                        actions.push(Action { a: ai, start, out: Outcome::Pass(nv) });
+                        // pass actions turned off ($assertpassoff, $assertvacuousoff)
+                        let on = if nv { rt.pass_nv } else { rt.pass_v };
+                        if on {
+                            actions.push(Action { a: ai, start, out: Outcome::Pass(nv) });
+                        } else if def.done.is_some() {
+                            actions.push(Action { a: ai, start, out: Outcome::Quiet });
+                        }
                     }
                 }
                 PR::F => {
                     rt.counts.fail += 1;
                     if !is_cover {
-                        actions.push(Action { a: ai, start, out: Outcome::Fail });
+                        // fail action (or the default error) turned off: $assertfailoff
+                        let out = if rt.fail_on { Outcome::Fail } else { Outcome::Quiet };
+                        if rt.fail_on || def.done.is_some() {
+                            actions.push(Action { a: ai, start, out });
+                        }
                     }
                 }
                 PR::Pend(_) => {}
@@ -1136,6 +1299,10 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
                 }
             }
             let go = !def.procedural || std::mem::take(&mut queued[ai]);
+            if go && !rt.enabled && is_expect(def) {
+                // an expect statement turned off: the process goes on
+                actions.push(Action { a: ai, start: now, out: Outcome::Quiet });
+            }
             if rt.enabled && go {
                 rt.counts.attempts += 1;
                 match rt.arena.step_p(rt.root, &mut evf) {
@@ -1219,6 +1386,7 @@ fn run_actions(k: &mut Kernel, actions: &[Action]) -> Result<(), String> {
             continue;
         }
         let st = match (&a.out, def.kind) {
+            (Outcome::Quiet, _) => continue,
             (Outcome::Pass(nv), AKind::Cover) => {
                 if !*nv {
                     continue;
@@ -1273,7 +1441,9 @@ pub fn finish(k: &mut Kernel) -> Result<(), String> {
             if !rt.arena.end_value(pid) {
                 for s in starts {
                     rt.counts.fail += 1;
-                    actions.push(Action { a: ai, start: s, out: Outcome::EndFail });
+                    if rt.fail_on {
+                        actions.push(Action { a: ai, start: s, out: Outcome::EndFail });
+                    }
                 }
             }
         }

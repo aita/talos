@@ -805,7 +805,7 @@ pub struct Kernel {
     fmonitors: Vec<(u32, Monitor)>,
     /// deferred assertion report queue: (owner process, final, action with
     /// its arguments captured); see `$__deferred`
-    deferred_q: Vec<(u64, bool, Stmt)>,
+    deferred_q: Vec<(u64, bool, Stmt, u32)>,
     /// the process running now, as an owner of deferred assertion reports
     defer_owner: u64,
     monitor: Option<Monitor>,
@@ -1940,7 +1940,7 @@ impl Kernel {
     fn run_deferred(&mut self, fin: bool) -> Result<(), String> {
         let (now, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred_q).into_iter().partition(|x| x.1 == fin);
         self.deferred_q = keep;
-        for (_, _, st) in now {
+        for (_, _, st, _) in now {
             let mut ev = Ev::new(self);
             match ev.exec(&st)? {
                 Flow::Finish => self.finished = true,
@@ -1948,6 +1948,12 @@ impl Kernel {
             }
         }
         Ok(())
+    }
+
+    /// $assertkill of immediate assertions: their pending deferred reports
+    /// are dropped
+    pub(crate) fn flush_deferred(&mut self, asserts: &[u32]) {
+        self.deferred_q.retain(|x| !asserts.contains(&x.3));
     }
 
     /// A process reached a deferred assertion flush point (it resumed):
@@ -3143,7 +3149,7 @@ impl Kernel {
             _ => 'd',
         };
         match name {
-            "$__sva_tick" | "$__sva_queue" | "$assertoff" | "$asserton" | "$assertkill" | "$assertcontrol" => return crate::sva::systask(self, name, args, scope),
+            "$__sva_tick" | "$__sva_queue" | "$assertcontrol" => return crate::sva::systask(self, name, args, scope, loc),
             "$__cg_tick" | "$__cg_tick_site" | "$__cg_tick_obj" | "$__cg_opt" => return crate::cover::systask(self, name, args),
             "$__sp_tchk" | "$sdf_annotate" => return crate::specify::systask(self, name, args, scope),
             "$__dpi" | "$__dpi_co_start" | "$__dpi_co_args" | "$__dpi_co_resume" => return crate::dpi::systask(self, name, args),
@@ -3232,11 +3238,16 @@ impl Kernel {
                     Some(SysArg::E(e)) => eval_const(e).to_u64().unwrap_or(0) as usize,
                     _ => 0,
                 };
+                // the immediate assertion (for $assertkill)
+                let a = match args.get(1) {
+                    Some(SysArg::E(e)) => eval_const(e).to_u64().unwrap_or(0) as u32,
+                    _ => u32::MAX,
+                };
                 let d = self.d.clone();
                 let (fin, st) = &d.deferred_actions[i];
                 let st = self.defer_capture(st)?;
                 let owner = self.defer_owner;
-                self.deferred_q.push((owner, *fin, st));
+                self.deferred_q.push((owner, *fin, st, a));
             }
             "$__assert_fail" => {
                 self.errors += 1;

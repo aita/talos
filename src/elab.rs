@@ -816,6 +816,12 @@ impl Elab {
 
     // ------------------------------------------------------------ variables
 
+    /// the control bits of an immediate assertion: not part of an implicit
+    /// sensitivity list (an assertion control task does not rerun the block)
+    fn is_assert_ctl(&self, v: VarId) -> bool {
+        self.d.vars[v as usize].name.contains(".$actl")
+    }
+
     fn make_var(&mut self, sc: &ScopeRef, name: &str, t: &Rc<Ty>, udims: Vec<(i64, i64)>, is_net: bool, loc: Loc) -> VarId {
         let id = self.d.vars.len() as VarId;
         let init = if t.cont.is_some() {
@@ -4096,7 +4102,7 @@ impl Elab {
                 // or two blocks sharing a loop index would wake each other forever
                 let mut early = Vec::new();
                 crate::ir::stmt_reads_before_write(&body, &mut early, &self.d);
-                let reads: Vec<Sens> = normalize_sens(reads).into_iter().filter(|s| early.iter().any(|r| r.var == s.var)).collect();
+                let reads: Vec<Sens> = normalize_sens(reads).into_iter().filter(|s| early.iter().any(|r| r.var == s.var) && !self.is_assert_ctl(s.var)).collect();
                 let terms = reads
                     .into_iter()
                     .map(|s| {
@@ -4395,7 +4401,7 @@ impl Elab {
                 }
                 r => r?,
             },
-            SK::Assert(c, pass, fail, kind) => {
+            SK::Assert(c, pass, fail, kind, label) => {
                 // a deferred assertion: "assert #0" / "assert final"
                 let mut kw = kind.split(' ');
                 let kind = &kw.next().unwrap_or("assert");
@@ -4413,12 +4419,36 @@ impl Elab {
                         } else {
                             // default action: $error
                             let path = sc.borrow().path.clone();
-                            let msg = Expr::konst(8, false, V::zero(8));
-                            let _ = msg;
                             Stmt::Sys("$__assert_fail".into(), vec![], Rc::from(path.as_str()), l)
                         }
                     }
                 };
+                // the assertion control tasks act on it through its control
+                // bits (IEEE 1800-2017 20.12)
+                let imm = self.d.sva.imm.len() as u32;
+                let ctl = {
+                    let saved = self.auto_locals.take();
+                    let v = self.make_var(sc, &format!("$actl{}", imm), &Rc::new(Ty::bits(crate::sva::IMM_CTL_W, false, true)), vec![], false, l);
+                    self.auto_locals = saved;
+                    v
+                };
+                let on = (1u64 << crate::sva::IMM_ON) | (1 << crate::sva::IMM_PASS) | (1 << crate::sva::IMM_FAIL);
+                self.d.vars[ctl as usize].init = V::from_u64(crate::sva::IMM_CTL_W, on);
+                let name = match label {
+                    Some(n) => hname(sc, n),
+                    None => hname(sc, &format!("{}@{}", kind, l.line)),
+                };
+                let atype = match deferred {
+                    None => 2,
+                    Some("final") => 8,
+                    Some(_) => 4,
+                };
+                let dtype = match *kind {
+                    "cover" => 2,
+                    "assume" => 4,
+                    _ => 1,
+                };
+                self.d.sva.imm.push(crate::sva::ImmDef { name, atype, dtype, ctl });
                 // deferred: the action is put in the deferred assertion report
                 // queue and runs when it matures (16.4.1): in the Reactive region
                 // (#0) or the Postponed region (final)
@@ -4431,15 +4461,21 @@ impl Elab {
                             }
                             let i = self.d.deferred_actions.len();
                             self.d.deferred_actions.push((dk == "final", st));
-                            Stmt::Sys("$__deferred".into(), vec![SysArg::E(Expr::int32(i as i64))], path.clone(), l)
+                            Stmt::Sys("$__deferred".into(), vec![SysArg::E(Expr::int32(i as i64)), SysArg::E(Expr::int32(imm as i64))], path.clone(), l)
                         };
                         (wrap(pass), wrap(fail))
                     }
                     None => (pass, fail),
                 };
-                // cover: pass action only; assert/assume: if (c) pass else fail
+                let (cv, _) = self.var_expr(ctl);
+                let bit = |b: u32| Expr::new(EK::Slice { base: Box::new(cv.clone()), idx: None, mul: 0, c: b as i64 }, 1, false);
+                let gate = |b: u32, st: Stmt| if matches!(st, Stmt::Null) { st } else { Stmt::If(bit(b), Box::new(st), Box::new(Stmt::Null)) };
+                let pass = gate(crate::sva::IMM_PASS, pass);
+                let fail = gate(crate::sva::IMM_FAIL, fail);
+                // cover: pass action only; assert/assume: if (c) pass else fail;
+                // not evaluated at all while turned off
                 let tc = Expr::new(EK::Bin(BOp::Eq, Box::new(c), Box::new(Expr::konst(1, false, V::N(1, 0)))), 1, false);
-                Stmt::If(tc, Box::new(pass), Box::new(fail))
+                Stmt::If(bit(crate::sva::IMM_ON), Box::new(Stmt::If(tc, Box::new(pass), Box::new(fail))), Box::new(Stmt::Null))
             }
         };
         Ok(Stmt::Line(l, Box::new(s)))
@@ -4523,7 +4559,10 @@ impl Elab {
     }
 
     fn systask(&mut self, sc: &ScopeRef, name: &str, args: &[Option<ast::Expr>], l: Loc) -> R<Stmt> {
-        if matches!(name, "$assertoff" | "$asserton" | "$assertkill" | "$assertcontrol") {
+        if matches!(
+            name,
+            "$assertoff" | "$asserton" | "$assertkill" | "$assertcontrol" | "$assertpasson" | "$assertpassoff" | "$assertfailon" | "$assertfailoff" | "$assertnonvacuouson" | "$assertvacuousoff"
+        ) {
             return self.sva_control_task(sc, name, args, l);
         }
         if let Some(s) = self.cover_systask(sc, name, args, l)? {
@@ -5487,7 +5526,7 @@ impl Elab {
             // variables written in the block (loop variables, intermediates)
             // are not part of the implicit sensitivity (IEEE 1800 9.2.2.2);
             // with no other reads the block runs once at time zero only
-            let sens: Vec<Sens> = all.into_iter().filter(|s| !writes.iter().any(|w| w.var == s.var)).collect();
+            let sens: Vec<Sens> = all.into_iter().filter(|s| !writes.iter().any(|w| w.var == s.var) && !self.is_assert_ctl(s.var)).collect();
             self.add_proc(Proc { kind: if kind == "always_comb" { PK::Comb } else { PK::Latch }, body: b, name, loc: body.loc, sens: Some(sens), run_at_start: true });
             return Ok(());
         }

@@ -1621,7 +1621,7 @@ impl Parser {
             let s = self.stmt()?;
             return Ok(match s.s {
                 StmtKind::Block(None, d, b) => Stmt { s: StmtKind::Block(Some(name), d, b), loc: s.loc },
-                StmtKind::Assert(..) => s,
+                StmtKind::Assert(c, p, f, k, _) => Stmt { s: StmtKind::Assert(c, p, f, k, Some(name)), loc: s.loc },
                 StmtKind::ConcAssert(mut a) => {
                     a.label = Some(name);
                     Stmt { s: StmtKind::ConcAssert(a), loc: s.loc }
@@ -1964,7 +1964,7 @@ impl Parser {
                     let _ = self.at(";") && { self.adv(); true };
                 }
                 let fail = if self.accept("else") { Some(Box::new(self.stmt_or_null()?)) } else { None };
-                Ok(mks(StmtKind::Assert(c, pass, fail, k)))
+                Ok(mks(StmtKind::Assert(c, pass, fail, k, None)))
             }
             Tok::Op("->") => {
                 self.adv();

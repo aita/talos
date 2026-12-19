@@ -653,7 +653,7 @@ impl<'a> Checker<'a> {
                 self.expr(e)?;
             }
             StmtKind::Forever(b) | StmtKind::Timed(_, b) => self.stmt(b, cx)?,
-            StmtKind::Assert(e, a, b, _) => {
+            StmtKind::Assert(e, a, b, ..) => {
                 self.expr(e)?;
                 for x in [a, b].into_iter().flatten() {
                     self.stmt(x, cx)?;
@@ -930,7 +930,7 @@ fn visit_stmts(s: &Stmt, f: &mut dyn FnMut(&Stmt)) {
             visit_stmts(b, f);
         }
         StmtKind::Foreach(_, _, b) | StmtKind::While(_, b) | StmtKind::Repeat(_, b) | StmtKind::Wait(_, b) | StmtKind::DoWhile(b, _) | StmtKind::Forever(b) | StmtKind::Timed(_, b) => visit_stmts(b, f),
-        StmtKind::Assert(_, a, b, _) => {
+        StmtKind::Assert(_, a, b, ..) => {
             for x in [a, b].into_iter().flatten() {
                 visit_stmts(x, f);
             }
