@@ -607,6 +607,10 @@ pub struct Stats {
     pub writes: u64,
     pub nba: u64,
     pub time_slots: u64,
+    /// garbage collections, objects freed by them, objects live after the last one
+    pub gc_runs: u64,
+    pub gc_freed: u64,
+    pub gc_live: u64,
 }
 
 pub struct SimOptions {
@@ -1159,6 +1163,7 @@ impl Kernel {
                     }
                     Item::Thread(t) => self.run_thread(t)?,
                 }
+                self.safe_point();
                 if !self.to_check.is_empty() {
                     self.check_waits();
                 }
@@ -1452,6 +1457,8 @@ impl Kernel {
         let mut steps = 0u64;
         loop {
             steps += 1;
+            // safe point: between statements no handle is held by a temporary
+            self.safe_point();
             if steps > 50_000_000 {
                 return Err(format!("{}: zero-delay loop (no time advance)", self.threads[tid as usize].name));
             }
@@ -1798,6 +1805,75 @@ impl Kernel {
                 }
             }
         }
+    }
+
+    /// collect unreachable class objects (call only at a safe point: no
+    /// handle may be held outside the places scanned here)
+    fn gc(&mut self) {
+        let d = self.d.clone();
+        let mut m = crate::gc::Marker::new(&self.heap, &d.classes);
+        // variables (automatic ones of the running thread included; stale
+        // values of suspended threads' automatics only keep garbage alive)
+        for (vi, v) in d.vars.iter().enumerate() {
+            if v.kind == VKind::Handle {
+                let meta = &self.meta[vi];
+                for e in 0..meta.elems {
+                    m.root(self.slab[meta.base + e * meta.stride], v.ct.as_ref());
+                }
+            }
+        }
+        // automatic variables of suspended threads and of their callers' frames
+        let handle_vals = |m: &mut crate::gc::Marker, v: VarId, vals: &[V]| {
+            let var = &d.vars[v as usize];
+            if var.kind == VKind::Handle {
+                for x in vals {
+                    m.root(x.lo(), var.ct.as_ref());
+                }
+            }
+        };
+        for t in self.threads.iter().filter(|t| t.alive) {
+            for (v, c) in &t.autos {
+                handle_vals(&mut m, *v, &c.borrow());
+            }
+            for call in &t.calls {
+                for (v, c) in call.saved.iter().flatten() {
+                    handle_vals(&mut m, *v, &c.borrow());
+                }
+            }
+        }
+        // pending non-blocking and delayed assignments
+        let target = |m: &mut crate::gc::Marker, t: &Target, x: &V| match &t.cel {
+            Some((h, _, desc)) => {
+                m.root(*h, None);
+                if desc.econt.is_some() {
+                    m.root(x.lo(), desc.econt.as_ref());
+                } else if desc.ecls.is_some() {
+                    m.root(x.lo(), None);
+                }
+            }
+            None => handle_vals(m, t.var, std::slice::from_ref(x)),
+        };
+        for n in &self.nba {
+            if let Nba::W(t, x) = n {
+                target(&mut m, t, x);
+            }
+        }
+        for f in self.future.values().flatten() {
+            if let Future::Nba(ws) | Future::Assign(_, _, ws) = f {
+                for (t, x) in ws {
+                    target(&mut m, t, x);
+                }
+            }
+        }
+        if let Some(c) = &self.cover {
+            c.gc_roots(&d, &mut |h, ct| m.root(h, ct));
+        }
+        let live = m.finish();
+        let freed = self.heap.sweep(&live, &d.classes);
+        self.heap.gc_done(freed);
+        self.stats.gc_runs = self.heap.gc.runs;
+        self.stats.gc_freed = self.heap.gc.freed;
+        self.stats.gc_live = self.heap.gc.live as u64;
     }
 
     fn kill_tree(&mut self, tid: ThreadId) {
@@ -2965,6 +3041,11 @@ impl Env for Kernel {
     }
     fn heap_var(&self) -> Option<VarId> {
         self.d.heap_var
+    }
+    fn safe_point(&mut self) {
+        if self.heap.since_gc >= self.heap.gc.next && self.call_depth == 0 {
+            self.gc();
+        }
     }
     fn warn(&mut self, msg: &str) {
         let _ = writeln!(self.out, "Warning: {}", msg);

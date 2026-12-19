@@ -56,6 +56,8 @@ pub struct CTy {
     pub ecls: Option<u32>,
     /// elements are of this enum type
     pub eenm: Option<Rc<EnumInfo>>,
+    /// keys of an associative array are handles of objects of this class
+    pub kcls: Option<u32>,
 }
 
 impl CTy {

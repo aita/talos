@@ -790,7 +790,7 @@ impl<'a, E: Env> Ev<'a, E> {
         for (i, v) in p.vars.iter().enumerate() {
             if v.randc {
                 let key = randc_key(&v.loc);
-                if let Some(d) = self.env.heap().randc.get_mut(&key) {
+                if let Some(d) = self.env.heap().randc_get_mut(&key) {
                     let x = a[i] as u64;
                     if let Some(pos) = d.iter().position(|y| *y == x) {
                         d.remove(pos);
@@ -1819,7 +1819,7 @@ impl<'a, E: Env> Ev<'a, E> {
         if rv.randc && rv.w <= 16 {
             let key = randc_key(&rv.loc);
             let (w, s) = (rv.w, rv.s);
-            let deck = self.env.heap().randc.get(&key).cloned().unwrap_or_default();
+            let deck = self.env.heap().randc_get(&key).cloned().unwrap_or_default();
             let mut c: Vec<i128> = deck.iter().map(|x| nat(*x as Val, w, s)).filter(|x| d.contains(*x)).collect();
             if c.is_empty() {
                 // a new cycle: all values in a random order
@@ -1830,7 +1830,7 @@ impl<'a, E: Env> Ev<'a, E> {
                     all.swap(i, j);
                 }
                 c = all.iter().map(|x| nat(*x as Val, w, s)).filter(|x| d.contains(*x)).collect();
-                self.env.heap().randc.insert(key, all);
+                self.env.heap().randc_insert(key, all);
             }
             return (c, true);
         }

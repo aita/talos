@@ -1369,6 +1369,7 @@ impl Elab {
                         econt: t.cont.as_ref().map(|c| c.ct.clone()),
                         ecls: t.cls,
                         eenm: t.enm.clone(),
+                        kcls: None,
                     });
                     let elem = match (&t.elem, t.dims.as_slice()) {
                         (Some(e), [d]) if t.cont.is_none() && t.strukt.is_none() && e.w * dim_len(*d) as u32 == t.w => Some((e.w, dim_len(*d) as u32, e.s, e.enm.clone())),

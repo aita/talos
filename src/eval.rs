@@ -87,6 +87,9 @@ pub trait Env {
     fn warn(&mut self, msg: &str) {
         eprintln!("Warning: {}", msg);
     }
+    /// a statement boundary of a loop: garbage may be collected if no function
+    /// call is active (the caller holds no handle in a temporary)
+    fn safe_point(&mut self) {}
 }
 
 pub type R<T> = Result<T, String>;
@@ -1122,6 +1125,7 @@ impl<'a, E: Env> Ev<'a, E> {
                             break;
                         }
                     }
+                    self.env.safe_point();
                     match self.exec(body)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
@@ -1133,6 +1137,7 @@ impl<'a, E: Env> Ev<'a, E> {
             }
             Stmt::While(c, body) => {
                 while self.truth(c)? == Some(true) {
+                    self.env.safe_point();
                     match self.exec(body)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
@@ -1143,6 +1148,7 @@ impl<'a, E: Env> Ev<'a, E> {
             }
             Stmt::DoWhile(body, c) => {
                 loop {
+                    self.env.safe_point();
                     match self.exec(body)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
@@ -1158,6 +1164,7 @@ impl<'a, E: Env> Ev<'a, E> {
                 let n = self.eval(c)?;
                 let n = to_i64(&n, c.w, c.s).unwrap_or(0);
                 for _ in 0..n.max(0) {
+                    self.env.safe_point();
                     match self.exec(body)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
@@ -1167,6 +1174,7 @@ impl<'a, E: Env> Ev<'a, E> {
                 Ok(Flow::Normal)
             }
             Stmt::Forever(body) => loop {
+                self.env.safe_point();
                 match self.exec(body)? {
                     Flow::Normal | Flow::Continue => {}
                     Flow::Break => return Ok(Flow::Normal),
@@ -1226,7 +1234,24 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
             }
         }
-        let fl = self.exec(&func.body)?;
+        // the caller's frame saved by a recursive call is a root while the body runs
+        let pins = self.env.heap().gc.pins.len();
+        if let Some(saved) = &saved {
+            for (v, vals) in saved {
+                let var = self.env.var(*v);
+                if var.kind == VKind::Handle {
+                    let ct = var.ct.clone();
+                    for x in vals {
+                        if x.lo() != 0 {
+                            self.env.heap().gc.pins.push((x.lo(), ct.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let fl = self.exec(&func.body);
+        self.env.heap().gc.pins.truncate(pins);
+        let fl = fl?;
         let mut outv = Vec::new();
         for (_, fv) in outs {
             outv.push(self.read_formal(*fv));

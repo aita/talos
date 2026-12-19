@@ -70,7 +70,6 @@ impl<'a, E: Env> Ev<'a, E> {
             None => return Err("unknown class".into()),
         };
         let h = self.env.heap().alloc(Obj::Class(c, f, None));
-        self.env.heap().since_gc += 1;
         if let Some(fid) = ctor {
             vals.insert(0, AV::V(V::from_u64(64, h)));
             self.call_vals(fid, vals, false)?;
@@ -96,7 +95,6 @@ impl<'a, E: Env> Ev<'a, E> {
             }
         }
         let n = self.env.heap().alloc(Obj::Class(c, f, None));
-        self.env.heap().since_gc += 1;
         Ok(n)
     }
 
@@ -276,7 +274,7 @@ impl<'a, E: Env> Ev<'a, E> {
                         let ok = match self.env.heap().get_mut(h) {
                             Some(Obj::Mailbox(q, b)) => {
                                 if name == "$__h_mb_push" || *b == 0 || q.len() < *b as usize {
-                                    q.push_back((x, a.w, a.s));
+                                    q.push_back((x, a.w, a.s, a.cls.is_some()));
                                     true
                                 } else {
                                     false
@@ -301,7 +299,7 @@ impl<'a, E: Env> Ev<'a, E> {
                             _ => None,
                         };
                         match m {
-                            Some((x, mw, ms)) => {
+                            Some((x, mw, ms, _)) => {
                                 if name == "$__h_mb_pop" {
                                     self.heap_touch();
                                 }

@@ -9,7 +9,7 @@
 
 use crate::ir::{CKind, CTy};
 use crate::value::V;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// key of an associative array (integral keys are kept sign- or zero-extended)
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -27,8 +27,8 @@ pub enum Obj {
     /// class object: class id, properties (containers in properties are owned
     /// by the object), rand_mode / constraint_mode state
     Class(u32, Vec<V>, Option<Box<Modes>>),
-    /// mailbox: messages (value, width, signed), bound (0 = unbounded)
-    Mailbox(VecDeque<(V, u32, bool)>, u32),
+    /// mailbox: messages (value, width, signed, is a class handle), bound (0 = unbounded)
+    Mailbox(VecDeque<(V, u32, bool, bool)>, u32),
     /// semaphore: available keys
     Sem(i64),
     /// process: thread id and its serial number
@@ -64,18 +64,29 @@ impl Obj {
     }
 }
 
+/// randc permutation state of one object (or of the variables, handle
+/// u64::MAX): (property, element) -> values not yet used in the cycle
+type Decks = HashMap<(u32, i64), Vec<u64>>;
+
 #[derive(Default)]
 pub struct Heap {
     objs: Vec<Option<Obj>>,
     free: Vec<usize>,
-    /// randc permutation state: (object handle, property, element) -> values not yet used
-    pub randc: std::collections::HashMap<(u64, u32, i64), Vec<u64>>,
-    /// class objects allocated since the last garbage collection
+    /// randc decks by object handle; dropped when the object is freed so that
+    /// a new object reusing the handle starts fresh cycles
+    randc: HashMap<u64, Decks>,
+    /// class, mailbox, semaphore and process objects allocated since the last
+    /// garbage collection
     pub since_gc: usize,
+    /// garbage collection state (see gc.rs)
+    pub gc: crate::gc::GcState,
 }
 
 impl Heap {
     pub fn alloc(&mut self, o: Obj) -> u64 {
+        if matches!(o, Obj::Class(..) | Obj::Mailbox(..) | Obj::Sem(_) | Obj::Process(..)) {
+            self.since_gc += 1;
+        }
         match self.free.pop() {
             Some(i) => {
                 self.objs[i] = Some(o);
@@ -110,8 +121,34 @@ impl Heap {
         let o = self.objs.get_mut(h as usize - 1).and_then(|o| o.take());
         if o.is_some() {
             self.free.push(h as usize - 1);
+            if !self.randc.is_empty() {
+                self.randc.remove(&h);
+            }
         }
         o
+    }
+
+    /// randc deck of (object handle, property, element)
+    pub fn randc_get(&self, key: &(u64, u32, i64)) -> Option<&Vec<u64>> {
+        self.randc.get(&key.0).and_then(|d| d.get(&(key.1, key.2)))
+    }
+
+    pub fn randc_get_mut(&mut self, key: &(u64, u32, i64)) -> Option<&mut Vec<u64>> {
+        self.randc.get_mut(&key.0).and_then(|d| d.get_mut(&(key.1, key.2)))
+    }
+
+    pub fn randc_insert(&mut self, key: (u64, u32, i64), deck: Vec<u64>) {
+        self.randc.entry(key.0).or_default().insert((key.1, key.2), deck);
+    }
+
+    /// number of slots (live or free); handles are 1..=slots()
+    pub fn slots(&self) -> usize {
+        self.objs.len()
+    }
+
+    /// number of live objects
+    pub fn live(&self) -> usize {
+        self.objs.len() - self.free.len()
     }
 
     /// free an object and everything it owns
@@ -174,7 +211,7 @@ impl Heap {
     }
 }
 
-fn handles(o: &Obj) -> Vec<u64> {
+pub(crate) fn handles(o: &Obj) -> Vec<u64> {
     match o {
         Obj::Seq(q) => q.iter().map(|x| x.lo()).filter(|h| *h != 0).collect(),
         Obj::Map(m, _) => m.values().map(|x| x.lo()).filter(|h| *h != 0).collect(),

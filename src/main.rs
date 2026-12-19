@@ -7,6 +7,7 @@ mod cover;
 mod elab;
 mod eval;
 mod fmt;
+mod gc;
 mod heap;
 mod ir;
 mod jit;

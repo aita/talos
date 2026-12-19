@@ -512,6 +512,20 @@ impl Cover {
     }
 }
 
+impl Cover {
+    /// handles held by the stored constructor arguments of the instances
+    pub fn gc_roots(&self, d: &Design, root: &mut dyn FnMut(u64, Option<&Rc<crate::ir::CTy>>)) {
+        for it in &self.insts {
+            for ((is_ref, v), x) in d.cover.types[it.ty].formals.iter().zip(it.args.iter()) {
+                let var = &d.vars[*v as usize];
+                if !*is_ref && var.kind == crate::ir::VKind::Handle {
+                    root(x.lo(), var.ct.as_ref());
+                }
+            }
+        }
+    }
+}
+
 type R<T> = Result<T, String>;
 
 fn ev(k: &mut Kernel, e: &Expr) -> R<V> {

@@ -1,0 +1,3 @@
+mailbox churn: got 100000, sums match 1
+cycles collected: 1, kept object intact: 1
+static process churn: ticks 100, collected: 1

@@ -752,8 +752,9 @@ impl Elab {
             }
             UD::Fixed(..) => unreachable!(),
         };
+        let kcls = key.as_ref().and_then(|k| k.cls);
         let ct = match &et.cont {
-            Some(c) => CTy { kind, ew: 64, es: false, ereal: false, est: false, einit: V::zero(64), econt: Some(c.ct.clone()), ecls: None, eenm: None },
+            Some(c) => CTy { kind, ew: 64, es: false, ereal: false, est: false, einit: V::zero(64), econt: Some(c.ct.clone()), ecls: None, eenm: None, kcls },
             None => {
                 let einit = if et.kind == VKind::Real {
                     V::N(0f64.to_bits(), 0)
@@ -762,7 +763,7 @@ impl Elab {
                 } else {
                     V::xall(et.w)
                 };
-                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eenm: et.enm.clone() }
+                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eenm: et.enm.clone(), kcls }
             }
         };
         let info = CInfo { ct: Rc::new(ct), elem: et, key };
