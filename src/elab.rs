@@ -5562,6 +5562,8 @@ impl Elab {
         let ports = self.elab_module(&m, &csc, &overrides, ifp, i.loc);
         self.port_alias = saved;
         let ports = ports?;
+        // ports named in the connections (an explicitly empty `.p()` too)
+        let named: std::collections::HashSet<String> = conns.iter().map(|(n, _)| n.clone()).collect();
         for (pname, e) in conns {
             let e = match e {
                 Some(e) => e,
@@ -5597,10 +5599,12 @@ impl Elab {
                 self.cont_assign(sc, lv, r, i.loc);
             }
         }
-        // default values of unconnected input ports
+        // default values of the input ports left out of the connections
+        // (omitted trailing ordered ports included; an explicitly empty
+        // `.p()` leaves the port unconnected, IEEE 1800-2017 23.2.2.4)
         for p in &m.ports {
             if let Some(def) = &p.default {
-                if !i.conns.iter().any(|c| matches!(c, Conn::Named(n, Some(_)) if *n == p.name)) && !matches!(i.conns.first(), Some(Conn::Positional(_))) {
+                if !named.contains(&p.name) {
                     if let Some(Sym::Var(v)) = lookup(&csc, &p.name) {
                         let t = self.var_ty[v as usize].clone();
                         let r = self.assign_rhs(&csc, &LV::Var(v), &t, def)?;

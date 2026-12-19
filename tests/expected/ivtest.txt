@@ -126,7 +126,6 @@ vpi_queue_pattern_prefix  # unpacked-array ports, whole-array assignment from st
 
 # ==== Known Talos bug (40) ====
 br_gh1549b  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
-br_gh1554b  # `.*` implicit connection after/before an explicit empty `.p()` connection must leave the port unconnected (z), Talos applies the port default (IEEE 1800 23.3.2.4)
 br_gh1574b  # whole unpacked array copy/argument passing with opposite dimension directions assigns elements in the wrong order (IEEE 1800 7.6)
 br_gh1591a  # %t with huge $timeformat precision (hundreds of digits) / values wider than 64 bits not formatted
 br_gh1591b  # %t with huge $timeformat precision (hundreds of digits) / values wider than 64 bits not formatted
@@ -136,7 +135,6 @@ br_gh1898g  # waiting on an event through a null class handle must be a diagnose
 br_gh1981b  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
 br_gh1993  # non-blocking assignment of a whole unpacked array: both RHS must be sampled before either array updates (IEEE 1800 10.4.2)
 inout_static_part  # bidirectional connection of a part-select inout port: neighbouring bits and release behaviour differ (z resolved as strong)
-module_ordered_list1  # omitted trailing ordered port connection must use the port default value (IEEE 1800 23.3.2.2)
 monitor4  # $monitor called again must cancel the previous $monitor at once (monitor output continues one time step late)
 param-width  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
 param_test3  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
