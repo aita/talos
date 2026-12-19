@@ -170,15 +170,21 @@ pub fn format_real(conv: char, width: Option<usize>, prec: Option<usize>, f: f64
             fix_exp(&s)
         }
         _ => {
-            // %g: shortest of %e / %f with precision p (default 6)
+            // %g (C99 7.19.6.1): with precision P (default 6, 0 means 1)
+            // and X the exponent of the %e form, i.e. after rounding to P
+            // significant digits (999.5 with P = 3 is 1.00e+03: X = 3),
+            // %f with precision P - 1 - X if P > X >= -4, else %e with
+            // precision P - 1; trailing zeros removed
             let p = prec.unwrap_or(6).max(1);
             if f == 0.0 {
-                "0".to_string()
+                if f.is_sign_negative() { "-0" } else { "0" }.to_string()
+            } else if !f.is_finite() {
+                format!("{:.*e}", p - 1, f)
             } else {
-                let exp = f.abs().log10().floor() as i32;
+                let es = format!("{:.*e}", p - 1, f);
+                let exp: i32 = es.rsplit('e').next().and_then(|e| e.parse().ok()).unwrap_or(0);
                 if exp < -4 || exp >= p as i32 {
-                    let s = format!("{:.*e}", p - 1, f);
-                    let s = fix_exp(&s);
+                    let s = fix_exp(&es);
                     // strip trailing zeros in mantissa
                     let (m, e) = s.split_at(s.find('e').unwrap());
                     let m = if m.contains('.') { m.trim_end_matches('0').trim_end_matches('.') } else { m };
