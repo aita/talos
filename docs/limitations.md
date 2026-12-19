@@ -95,10 +95,13 @@ with a `note:`).
 - **`seq.triggered` outside assertions**: a continuous assignment or
   `always_comb` reading it is re-evaluated at a new match and when the
   triggered state ends, at the start of the next time step.
-- **Constraint solving**: real-valued constraints and `foreach` constraints
-  with more than one loop variable are not supported. The solver is not
-  guaranteed to produce the same sequences as other simulators; randomization
-  is deterministic for a given `--seed`.
+- **Constraint solving**: real values in constraints and `rand real`
+  variables follow IEEE 1800-2023 (1800-2017 allows only integral types);
+  a `rand real` variable is drawn uniformly from the interval its
+  constraints give, and `dist` on real values, real elements of arrays and
+  `randc real` are not supported. The solver is not guaranteed to produce
+  the same sequences as other simulators; randomization is deterministic
+  for a given `--seed`.
 - **Streaming into several targets**: a `with [range]` item on a dynamic
   array or queue must start at index 0, and a multi-dimensional unpacked
   array can only be the sole target of a streaming assignment.
@@ -106,10 +109,6 @@ with a `note:`).
   warnings (`'unique if' statement violated ...`) when the process
   resumes or at the end of the time step, like deferred assertions, and the
   simulation continues.
-- **`let` declarations** (11.12): names in the body of a `let` declared in
-  a module or block that are not formal arguments are looked up where the
-  `let` is used, not where it is declared (package `let`s resolve them in
-  the package).
 - **Tagged unions** (7.3.2, 11.9) use the packed layout also when unpacked
   (tag in the most significant bits, the member right-justified, zero
   padding written by `tagged` expressions). Reading or writing a member that
@@ -118,9 +117,6 @@ with a `note:`).
   value`. Processes with tagged union member accesses or pattern-matching
   conditional expressions run in the interpreter (the JIT does not compile
   them).
-- **Language versions**: under a 1364 keyword set (`--std`, `` `begin_keywords ``)
-  SystemVerilog-only syntax is still accepted rather than reported, and
-  `chandle` is always treated as a type name.
 - **Timing**: specify blocks, timing checks and `$sdf_annotate` are only
   active with `--specify`.
 - **`` `__LINE__ `` in a multi-line macro call**: the standard does not say

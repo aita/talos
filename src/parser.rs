@@ -22,6 +22,8 @@ mod cover;
 mod specify;
 #[path = "parser_rand.rs"]
 mod rand;
+#[path = "parser_std.rs"]
+mod std_check;
 
 pub fn parse_number(loc: Loc, text: &str) -> R<Num> {
     let text: String = text.chars().filter(|c| *c != '_').collect();
@@ -143,6 +145,8 @@ pub struct Parser {
     uniq: u32,
     /// which value of a min:typ:max expression is used: 0 min, 1 typ, 2 max
     pub mtm: u8,
+    /// the first SystemVerilog-only construct read under a 1364 keyword set
+    std_error: Option<(usize, ParseError)>,
     /// the forward type after the last `type` keyword of a type parameter
     type_restrict: Option<&'static str>,
     /// lexical scopes being parsed, innermost last: the names declared so
@@ -218,7 +222,7 @@ impl Parser {
         Parser {
             toks,
             i: 0,
-            typedefs: ["mailbox", "semaphore", "process", "chandle"].iter().map(|s| s.to_string()).collect(),
+            typedefs: ["mailbox", "semaphore", "process"].iter().map(|s| s.to_string()).collect(),
             packages: ["std".to_string(), "$unit".to_string()].into_iter().collect(),
             interfaces: HashSet::new(),
             type_params: HashSet::new(),
@@ -230,6 +234,7 @@ impl Parser {
             defined_types: HashSet::new(),
             uniq: 0,
             mtm: 1,
+            std_error: None,
             type_restrict: None,
             scopes: Vec::new(),
             class_scopes: Default::default(),
@@ -458,6 +463,7 @@ impl Parser {
     }
     fn end_label(&mut self) {
         if self.at(":") && self.is_id(1) {
+            self.sv_only("a label after an end keyword");
             self.i += 2;
         }
     }
@@ -1558,7 +1564,12 @@ impl Parser {
             }
             match d {
                 (a, Some(b)) => ds.push(UDim::Range(a, b)),
-                (a, None) => ds.push(UDim::Size(a)),
+                (a, None) => {
+                    self.i -= 1;
+                    self.sv_only("an unpacked dimension given by its size");
+                    self.i += 1;
+                    ds.push(UDim::Size(a))
+                }
             }
         }
         Ok(ds)
@@ -2162,6 +2173,7 @@ impl Parser {
                     loop {
                         let is_decl = self.at("var") || self.is_decl_start();
                         if is_decl || (prev.is_some() && self.is_id(0) && self.at_k(1, "=")) {
+                            self.sv_only("a declaration in a for loop");
                             let dt = if is_decl {
                                 let _ = self.accept("var") || self.accept("automatic");
                                 self.data_type()?
@@ -2508,6 +2520,9 @@ impl Parser {
                 if !labels.insert(lab.clone()) {
                     return self.err(format!("{} is declared more than once in this block", lab));
                 }
+                if self.is_id(0) {
+                    self.sv_only("a statement label");
+                }
             }
             if self.at("typedef") && stmts.is_empty() {
                 if let Some(d) = self.local_typedef()? {
@@ -2528,6 +2543,9 @@ impl Parser {
                 continue;
             }
             if self.is_decl_start() && stmts.is_empty() {
+                if name.is_none() {
+                    self.sv_only("a declaration in an unnamed block");
+                }
                 decls.extend(self.decl()?);
             } else {
                 stmts.push(self.stmt()?);
@@ -3959,6 +3977,16 @@ impl Parser {
     /// Parse a whole compilation (all files). Items outside any module form the
     /// compilation-unit package "$unit", visible in every module.
     pub fn parse(&mut self) -> R<Vec<Module>> {
+        let r = self.parse_units();
+        // SystemVerilog syntax under a 1364 keyword set comes first
+        match self.std_error.take() {
+            Some((k, _)) if r.is_err() && k > self.i => r,
+            Some((_, e)) => Err(e),
+            None => r,
+        }
+    }
+
+    fn parse_units(&mut self) -> R<Vec<Module>> {
         let mut mods = Vec::new();
         let mut unit_items = Vec::new();
         let l0 = self.loc();
@@ -3972,6 +4000,7 @@ impl Parser {
         // the compilation-unit scope
         self.scopes = vec![Default::default()];
         self.type_uses.clear();
+        self.check_1364_tokens();
         // interface names, so that a port or instance can name an interface
         // declared later in the source (definitions are not ordered)
         for k in 0..self.toks.len().saturating_sub(2) {

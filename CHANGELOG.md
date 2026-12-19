@@ -40,6 +40,19 @@ All notable changes to Talos are documented here. The format follows
 - `--relaxed-declaration-order` resolves names declared later in the same
   scope: a parameter naming a later parameter, enum constant or type, and a
   later variable hiding an outer type of the same name in `$bits`.
+- Constraints: real values and `rand real` variables (IEEE 1800-2023
+  18.3, 18.4; also `std::randomize` of real variables), `foreach`
+  constraints with several loop variables (multi-dimensional fixed-size
+  arrays, packed arrays, arrays of containers), and constraints on the
+  elements of multi-dimensional `rand` arrays (one solver variable per
+  element).
+- Language versions (22.14): source read under a 1364 keyword set
+  (`` `begin_keywords "1364-2005" ``, `--std 1364-2005`, `-g2005`) reports
+  SystemVerilog-only syntax as an error (operators such as `++`, `+=`,
+  `::`, casts and `'{`, unbased unsized and time literals, labels after
+  `end`, statement labels, declarations in unnamed blocks and in `for`
+  loops, unpacked dimensions given by a size); `chandle` is an ordinary
+  identifier there.
 - Compile-time checks required by IEEE 1800-2017 that were missing: name
   resolution order (use before declaration, names hidden by later local
   declarations, gate and module instance names), zero-time rules for
@@ -121,6 +134,8 @@ All notable changes to Talos are documented here. The format follows
 - VPI: `cbValueChange` reports each change of a variable, also several in
   one process step (a glitch), each with the value it changed to, as vvp
   does; it used to report only the value at the end of the step.
+- Names in the body of a `let` that are not formal arguments are resolved
+  where the `let` is declared, not where it is used (IEEE 1800-2017 11.12).
 - An `output` port declared without a data type is a net (IEEE 1800-2017
   23.2.2.3), so procedural assignments to it are rejected.
 - `@(edge x)` waits for a posedge or a negedge (IEEE 1800-2017 9.4.2).

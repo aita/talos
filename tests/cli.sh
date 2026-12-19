@@ -385,6 +385,22 @@ expect "--relaxed-declaration-order" 0 '^v=1$' $TALOS run --relaxed-declaration-
 expect "-gno-strict-declaration" 0 '^v=1$' $TALOS run -gno-strict-declaration order.sv
 expect "-gno-strict-net-var-declaration" 0 '^ok:' $TALOS check -gno-strict-net-var-declaration order.sv
 
+# language versions (22.14): SystemVerilog syntax under a 1364 keyword set
+printf 'module m;\n  integer x;\n  initial begin\n    x = 1;\n    x++;\n    $display("x=%%0d", x);\n  end\nendmodule\n' > std.v
+expect "--std 1364-2005 rejects ++" 1 '^std.v:5: syntax error: `\+\+` is SystemVerilog syntax' $TALOS run --std 1364-2005 std.v
+expect "-g2005 rejects ++" 1 'is SystemVerilog syntax' $TALOS run -g2005 std.v
+expect "--std-v 1364-2001 rejects ++" 1 'is SystemVerilog syntax' $TALOS run --std-v 1364-2001 std.v
+expect "default accepts ++" 0 '^x=2$' $TALOS run std.v
+printf 'module m;\n  reg [7:0] chandle;\n  initial begin\n    chandle = 5;\n    $display("%%0d", chandle);\n  end\nendmodule\n' > stdch.v
+expect "--std 1364-2005: chandle is an identifier" 0 '^5$' $TALOS run --std 1364-2005 stdch.v
+expect "chandle is a keyword of 1800" 1 'syntax error' $TALOS run stdch.v
+printf 'module m;\n  initial begin\n    begin\n      integer y;\n    end\n  end\nendmodule\n' > stdblk.v
+expect "--std 1364-2005: declaration in an unnamed block" 1 '^stdblk.v:4: syntax error: a declaration in an unnamed block' $TALOS run --std 1364-2005 stdblk.v
+printf 'module m;\n  initial begin : b\n  end : b\nendmodule : m\n' > stdlab.v
+expect "--std 1364-2005: end label" 1 '^stdlab.v:3: syntax error: a label after an end keyword' $TALOS run --std 1364-2005 stdlab.v
+printf 'module m;\n  reg [7:0] mem [4];\nendmodule\n' > stddim.v
+expect "--std 1364-2005: unpacked dimension size" 1 '^stddim.v:2: syntax error: an unpacked dimension given by its size' $TALOS run --std 1364-2005 stddim.v
+
 echo "CLI: $pass passed, $fail failed"
 for n in "${failed[@]}"; do echo "--- $n"; done
 [ $fail = 0 ]

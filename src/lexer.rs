@@ -25,6 +25,9 @@ pub struct Token {
     /// keyword of a later standard that the active `begin_keywords set
     /// does not reserve (the parser must not take it as a contextual keyword)
     pub plain: bool,
+    /// read under a 1364 keyword set (`begin_keywords, --std): the
+    /// parser reports SystemVerilog-only syntax (IEEE 1800-2017 22.14)
+    pub v1364: bool,
 }
 
 #[derive(Debug)]
@@ -287,7 +290,7 @@ impl Lexer {
     pub fn finish(mut self) -> (Vec<Token>, Vec<String>) {
         let line = self.toks.last().map(|t| t.line).unwrap_or(1);
         let file = self.toks.last().map(|t| t.file).unwrap_or(0);
-        self.toks.push(Token { t: Tok::Eof, line, file, plain: false });
+        self.toks.push(Token { t: Tok::Eof, line, file, plain: false, v1364: false });
         (self.toks, self.files)
     }
 
@@ -327,14 +330,16 @@ impl Lexer {
                     }
                 }
             }
-            self.toks.push(Token { t, line: st.fixed_line.unwrap_or(st.line), file: st.fid, plain: false });
+            let v1364 = self.keywords() < Std::Sv2005;
+            self.toks.push(Token { t, line: st.fixed_line.unwrap_or(st.line), file: st.fid, plain: false, v1364 });
         }
     }
 
     /// push an identifier that cannot be a keyword
     fn push_plain(&mut self, st: &Scan, s: String) {
         if st.active() {
-            self.toks.push(Token { t: Tok::Id(s), line: st.fixed_line.unwrap_or(st.line), file: st.fid, plain: true });
+            let v1364 = self.keywords() < Std::Sv2005;
+            self.toks.push(Token { t: Tok::Id(s), line: st.fixed_line.unwrap_or(st.line), file: st.fid, plain: true, v1364 });
         }
     }
 
