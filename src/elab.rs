@@ -7314,21 +7314,6 @@ impl Elab {
     /// force / release / assign / deassign
     fn force_stmt(&mut self, sc: &ScopeRef, kind: &str, lhs: &ast::Expr, rhs: Option<&ast::Expr>, l: Loc) -> R<Stmt> {
         let (lv, t) = self.lval(sc, lhs)?;
-        let mut root = &lv;
-        while let LV::Slice { base, idx, .. } = root {
-            if idx.is_some() {
-                return err(l, format!("{} of a variable bit select is not supported", kind));
-            }
-            root = base;
-        }
-        let v = match root {
-            LV::Var(v) if !self.d.vars[*v as usize].is_array() => *v,
-            _ => return err(l, format!("{} target must be a variable, a net or a constant part select of one", kind)),
-        };
-        if let Err(p) = self.d.force_vars.binary_search(&v) {
-            self.d.force_vars.insert(p, v);
-        }
-        let k = self.d.forces.len() as i64;
         let fk = match kind {
             "force" => ForceKind::Force,
             "release" => ForceKind::Release,
@@ -7336,27 +7321,127 @@ impl Elab {
             _ => ForceKind::Deassign,
         };
         let path: Rc<str> = Rc::from(sc.borrow().path.as_str());
-        let sys = |n: &str| Stmt::Sys(n.into(), vec![SysArg::E(Expr::int32(k))], path.clone(), l);
-        match rhs {
-            None => {
-                self.d.forces.push(ForceStmt { kind: fk, target: lv, val: None });
-                Ok(sys("$__force"))
-            }
+        let sys = |n: &str, k: usize| Stmt::Sys(n.into(), vec![SysArg::E(Expr::int32(k as i64))], path.clone(), l);
+        // a concatenation: each operand is a target of its own, those with a
+        // constant select that is out of range or unknown are no-ops (their
+        // bits of the value are dropped)
+        let parts: Vec<(LV, u32)> = match &lv {
+            LV::Concat(ps) => ps.clone(),
+            x => vec![(x.clone(), t.w)],
+        };
+        let mut valid = Vec::new();
+        for (plv, _) in &parts {
+            valid.push(self.force_target(kind, plv, l)?);
+        }
+        if !matches!(lv, LV::Concat(_)) {
+            let v = match valid[0] {
+                Some(v) => v,
+                None => return Ok(Stmt::Null),
+            };
+            self.note_forced(v);
+            let k = self.d.forces.len();
+            return match rhs {
+                None => {
+                    self.d.forces.push(ForceStmt { kind: fk, target: lv, val: None });
+                    Ok(sys("$__force", k))
+                }
+                Some(rhs) => {
+                    // the value lives in a hidden variable kept up to date by a process
+                    // a real target keeps a real value (converted from integral ones)
+                    let ft = if t.kind == VKind::Real && t.un.is_empty() { t.clone() } else { Rc::new(Ty::bits(t.w, t.s, false)) };
+                    self.tmp_count += 1;
+                    let fv = self.make_var(sc, &format!("$force{}", self.tmp_count), &ft, vec![], false, l);
+                    let r = self.assign_rhs(sc, &LV::Var(fv), &ft, rhs)?;
+                    self.d.forces.push(ForceStmt { kind: fk, target: lv, val: Some(fv) });
+                    let mut reads = Vec::new();
+                    expr_reads(&r, &mut reads, &self.d);
+                    let body = Stmt::Block(None, vec![Stmt::Assign(LV::Var(fv), r.clone()), sys("$__force_apply", k)]);
+                    let name = format!("{}.{}", sc.borrow().path, kind);
+                    self.add_proc(Proc { kind: PK::Always, body, name, loc: l, sens: Some(normalize_sens(reads)), run_at_start: false });
+                    Ok(Stmt::Block(None, vec![Stmt::Assign(LV::Var(fv), r), sys("$__force", k)]))
+                }
+            };
+        }
+        // the whole value, then each target's slice of it
+        let all = match rhs {
             Some(rhs) => {
-                // the value lives in a hidden variable kept up to date by a process
-                // a real target keeps a real value (converted from integral ones)
-                let ft = if t.kind == VKind::Real && t.un.is_empty() { t.clone() } else { Rc::new(Ty::bits(t.w, t.s, false)) };
+                let ft = Rc::new(Ty::bits(t.w, false, false));
                 self.tmp_count += 1;
                 let fv = self.make_var(sc, &format!("$force{}", self.tmp_count), &ft, vec![], false, l);
                 let r = self.assign_rhs(sc, &LV::Var(fv), &ft, rhs)?;
-                self.d.forces.push(ForceStmt { kind: fk, target: lv, val: Some(fv) });
-                let mut reads = Vec::new();
-                expr_reads(&r, &mut reads, &self.d);
-                let body = Stmt::Block(None, vec![Stmt::Assign(LV::Var(fv), r.clone()), sys("$__force_apply")]);
-                let name = format!("{}.{}", sc.borrow().path, kind);
-                self.add_proc(Proc { kind: PK::Always, body, name, loc: l, sens: Some(normalize_sens(reads)), run_at_start: false });
-                Ok(Stmt::Block(None, vec![Stmt::Assign(LV::Var(fv), r), sys("$__force")]))
+                Some((fv, r))
             }
+            None => None,
+        };
+        let (mut run, mut upd) = (Vec::new(), Vec::new());
+        if let Some((fv, r)) = &all {
+            run.push(Stmt::Assign(LV::Var(*fv), r.clone()));
+            upd.push(Stmt::Assign(LV::Var(*fv), r.clone()));
+        }
+        let mut pos = t.w as i64;
+        let mut ks = Vec::new();
+        for ((plv, pw), v) in parts.into_iter().zip(valid) {
+            pos -= pw as i64;
+            let v = match v {
+                Some(v) => v,
+                None => continue,
+            };
+            self.note_forced(v);
+            let k = self.d.forces.len();
+            let val = match &all {
+                Some((fv, _)) => {
+                    self.tmp_count += 1;
+                    let pv = self.make_var(sc, &format!("$force{}", self.tmp_count), &Rc::new(Ty::bits(pw, false, false)), vec![], false, l);
+                    let x = mk_slice(Expr::new(EK::Var(*fv), t.w, false), Expr::int32(0), 0, pos, pw, false);
+                    run.push(Stmt::Assign(LV::Var(pv), x.clone()));
+                    upd.push(Stmt::Assign(LV::Var(pv), x));
+                    Some(pv)
+                }
+                None => None,
+            };
+            self.d.forces.push(ForceStmt { kind: fk, target: plv, val });
+            ks.push(k);
+        }
+        for &k in &ks {
+            run.push(sys("$__force", k));
+            upd.push(sys("$__force_apply", k));
+        }
+        if let Some((_, r)) = &all {
+            let mut reads = Vec::new();
+            expr_reads(r, &mut reads, &self.d);
+            let name = format!("{}.{}", sc.borrow().path, kind);
+            self.add_proc(Proc { kind: PK::Always, body: Stmt::Block(None, upd), name, loc: l, sens: Some(normalize_sens(reads)), run_at_start: false });
+        }
+        Ok(Stmt::Block(None, run))
+    }
+
+    fn note_forced(&mut self, v: VarId) {
+        if let Err(p) = self.d.force_vars.binary_search(&v) {
+            self.d.force_vars.insert(p, v);
+        }
+    }
+
+    /// the variable a force / release / assign / deassign target (not a
+    /// concatenation) acts on; None for a target that is a no-op: a
+    /// constant select that is unknown, or an element of a net array with
+    /// a constant index out of range or unknown
+    fn force_target(&mut self, kind: &str, lv: &LV, l: Loc) -> R<Option<VarId>> {
+        let unknown = |e: &Expr| matches!(&e.k, EK::Const(c) if c.has_xz());
+        let mut root = lv;
+        let mut noop = false;
+        while let LV::Slice { base, idx, .. } = root {
+            match idx {
+                Some(i) if unknown(i) => noop = true,
+                Some(_) => return err(l, format!("{} of a variable bit select is not supported", kind)),
+                None => {}
+            }
+            root = base;
+        }
+        match root {
+            LV::Var(v) if !self.d.vars[*v as usize].is_array() => Ok(if noop { None } else { Some(*v) }),
+            LV::Elem(v, idx) if matches!(kind, "force" | "release") && self.d.vars[*v as usize].is_net && idx.iter().all(|i| matches!(i.k, EK::Const(_))) && crate::ir::const_elem(&self.d, *v, idx).is_none() => Ok(None),
+            LV::Elem(v, _) if self.d.vars[*v as usize].is_net && matches!(kind, "force" | "release") => err(l, format!("{} of an element of a net array is not supported", kind)),
+            _ => err(l, format!("{} target must be a variable, a net or a constant part select of one", kind)),
         }
     }
 
