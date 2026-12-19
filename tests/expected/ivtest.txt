@@ -3,7 +3,7 @@
 # Grouped by category; see "Known failures" in tests/ext/README.md.
 # A listed test that passes is reported as xpass (remove its line).
 
-# ==== Not implemented in Talos (119) ====
+# ==== Not implemented in Talos (115) ====
 always_comb_part_read  # always_comb sensitivity to selected bits (LRM 9.2.2.2.1 allows whole-longest-static-prefix; iverilog is finer)
 always_comb_part_write  # always_comb sensitivity to selected bits (LRM 9.2.2.2.1 allows whole-longest-static-prefix; iverilog is finer)
 array_of_packed_struct  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
@@ -120,7 +120,7 @@ vpi_array_pattern_prefix  # unpacked-array ports, whole-array assignment from st
 vpi_array_word_select_signedness  # $countdrivers / $fputc not implemented
 vpi_queue_pattern_prefix  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
 
-# ==== Known Talos bug (40) ====
+# ==== Known Talos bug (26) ====
 br_gh1549b  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
 br_gh1591a  # %t with huge $timeformat precision (hundreds of digits) / values wider than 64 bits not formatted
 br_gh1591b  # %t with huge $timeformat precision (hundreds of digits) / values wider than 64 bits not formatted
@@ -163,7 +163,6 @@ decl_before_use4  # name-hiding / declaration-before-use rules (IEEE 1800 3.12, 
 decl_before_use5  # name-hiding / declaration-before-use rules (IEEE 1800 3.12, 23.9, 6.18): a later declaration or instance hides an outer name, use before declaration is an error; Talos resolves names without these order rules
 final_nested_block_task_fail  # error required by IEEE 1800-2017 (see test comment); Talos check does not diagnose it yet
 func_nested_block_nb_fail  # error required by IEEE 1800-2017 (see test comment); Talos check does not diagnose it yet
-func_return_uarray_rt_fail  # iverilog-specific rejection: returning a whole unpacked array from a function at run time is valid IEEE 1800-2017 (13.4.1) and Talos runs it
 gate_instance_array_shadow_fail  # name-hiding / declaration-before-use rules (IEEE 1800 3.12, 23.9, 6.18): a later declaration or instance hides an outer name, use before declaration is an error; Talos resolves names without these order rules
 gate_instance_function_shadow_fail  # name-hiding / declaration-before-use rules (IEEE 1800 3.12, 23.9, 6.18): a later declaration or instance hides an outer name, use before declaration is an error; Talos resolves names without these order rules
 gate_instance_hierarchy_shadow_fail  # name-hiding / declaration-before-use rules (IEEE 1800 3.12, 23.9, 6.18): a later declaration or instance hides an outer name, use before declaration is an error; Talos resolves names without these order rules
@@ -277,7 +276,7 @@ width_hdl_negative_threshold_fail  # unusual timing-check arguments (vector/sele
 width_hdl_notifier_fail  # unusual timing-check arguments (vector/selected/hierarchical terminals, negative limit, bad notifier/condition, delayed-bit terminals) must be a compile error in iverilog; Talos check accepts (some restrictions are iverilog policy beyond IEEE 1800 clause 31)
 width_hdl_vector_fail  # unusual timing-check arguments (vector/selected/hierarchical terminals, negative limit, bad notifier/condition, delayed-bit terminals) must be a compile error in iverilog; Talos check accepts (some restrictions are iverilog policy beyond IEEE 1800 clause 31)
 
-# ==== iverilog-specific behaviour or diagnostics (not required by IEEE 1800-2017) (67) ====
+# ==== iverilog-specific behaviour or diagnostics (not required by IEEE 1800-2017) (68) ====
 always4A  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
 always4B  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
 automatic_static_block_array  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
@@ -304,6 +303,7 @@ early_sig_elab2  # hierarchical name in a constant expression: not legal per IEE
 eofmt_percent  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
 fmonitor1  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
 fmonitor2  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
+func_return_uarray_rt_fail  # iverilog-specific rejection: returning a whole unpacked array from a function at run time is valid IEEE 1800-2017 (13.4.1) and Talos runs it
 initial_null_verilog_fail  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
 line_directive  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
 localparam_type  # iverilog prints a real argument without a format string as %f-style ("3.00000"); IEEE 1800 21.2.1 default is %g-like, Talos prints "3"
@@ -417,7 +417,7 @@ vlog95_hier_net_reads  # specify path / timing-check / delayed-signal semantics 
 vlog95_receiver_event  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
 vlog95_tied_input_event  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges, $countdrivers)
 
-# ==== Verilog-AMS and iverilog extensions (28) ====
+# ==== Verilog-AMS and iverilog extensions (27) ====
 begin_keywords_vams_2_3  # VAMS math functions ($abs/$min/$max/$sqrt as plain names), nature/discipline, wreal, from-ranges, va_math VPI module, VAMS keyword versions; not IEEE 1800
 binary_nand_nor1  # -gicarus-misc / iverilog-only syntax or flag (binary ~& ~| operators, -gstrict-ca-eval)
 binary_nand_nor2  # -gicarus-misc / iverilog-only syntax or flag (binary ~& ~| operators, -gstrict-ca-eval)

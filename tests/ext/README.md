@@ -81,7 +81,7 @@ Each test runs in a scratch directory with a 20 s timeout (`--timeout`).
 that fails today with a reason, grouped by category. `tests/regress.sh ext`
 exits non-zero on a failure that is not listed (a regression) and reports
 listed tests that now pass as `xpass` (remove their lines). Counts are for
-sv-tests (1028 tests, 1001 pass) and ivtest master (1539 run, 1107 pass,
+sv-tests (1028 tests, 1001 pass) and ivtest master (1539 run, 1108 pass,
 303 skipped):
 
 | category | sv-tests | ivtest |
