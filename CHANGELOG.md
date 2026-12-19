@@ -23,6 +23,23 @@ All notable changes to Talos are documented here. The format follows
 - VPI: processes and statements (`vpiProcess`, `vpiStmt`, statement
   types, lines), `cbStmt` callbacks on statements (the design runs in the
   interpreter once one is registered) and `cbError` (IEEE 1800-2017 38.36).
+- Port coercion (IEEE 1800-2017 23.3.3.7): a net port connected through a
+  part select or a concatenation port member collapses with the outer net
+  (a tran) when the port is driven from the other side; `` `unconnected_drive
+  pull0|pull1 `` / `` `nounconnected_drive `` (22.9) pull the unconnected
+  input ports of the modules in their region.
+- `force` / `release` of elements of unpacked arrays of nets and variables
+  (constant indices, whole or through a constant select, also in
+  concatenations), in both engines and together with VPI forces; a
+  variable index in a force target is reported as an error (10.6.2).
+- Generic `interconnect` nets (6.6.8) take the data type of the first port
+  they connect, so real, struct and vector values pass through them.
+- A `$unit` data object declared after a module in the source is not
+  visible in it (3.12.1); the name is an upward hierarchical reference
+  there (23.8), also as the receiver of a task or function call.
+- `--relaxed-declaration-order` resolves names declared later in the same
+  scope: a parameter naming a later parameter, enum constant or type, and a
+  later variable hiding an outer type of the same name in `$bits`.
 - Compile-time checks required by IEEE 1800-2017 that were missing: name
   resolution order (use before declaration, names hidden by later local
   declarations, gate and module instance names), zero-time rules for

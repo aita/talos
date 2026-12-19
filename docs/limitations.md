@@ -36,10 +36,10 @@ with a `note:`).
   that cycle after the output skew, as 14.16 describes; Verilator applies it
   one cycle later.
 - **User-defined nettypes** (6.6.7): the resolution function receives one
-  value per continuous driver, in elaboration order; a driver of part of the
-  net contributes the whole net value with its other bits at their initial
-  value. `interconnect` nets (6.6.8) are elaborated as wires of their
-  declared width.
+  value per continuous driver, in elaboration order. The standard passes it
+  values of the nettype's whole data type and does not define a driver of
+  part of the net; Talos passes such a driver's value with its other bits
+  at the data type's default initial value.
 - **Coverage control** (20.14): `$coverage_control` ignores its scope
   arguments and applies to covergroups; there is no toggle, statement or
   FSM state coverage (`SV_COV_NOCOV`).
@@ -60,9 +60,6 @@ with a `note:`).
   supported; nonblocking assignment of a whole container is not supported.
 - **Built-in classes cannot be extended**, and containers cannot be put into
   mailboxes.
-- **`force`/`release` of an element of an unpacked array of nets**, and of a
-  bit or part select with a variable index, are not supported (an element
-  index that is out of range or unknown in a constant select is a no-op).
 - **Concurrent assertions**: these SVA features are skipped with a note
   (`concurrent assertion ignored: ...`) rather than checked: multiply-clocked
   sequences and properties (16.13: a clocking event inside a sequence or
@@ -114,12 +111,6 @@ with a `note:`).
   a module or block that are not formal arguments are looked up where the
   `let` is used, not where it is declared (package `let`s resolve them in
   the package).
-- **Ports and connections**: the members of a concatenation port
-  (`.b({hi, lo})`) are connected through copies, without net collapsing or
-  port coercion; `` `unconnected_drive `` is ignored (unconnected inputs
-  float to `z`).
-- **`$unit` declarations** that follow a module in the source are visible
-  in it.
 - **Tagged unions** (7.3.2, 11.9) use the packed layout also when unpacked
   (tag in the most significant bits, the member right-justified, zero
   padding written by `tagged` expressions). Reading or writing a member that
@@ -204,6 +195,9 @@ which removes the regular-expression and backdoor helpers.
 - Forced elements of unpacked arrays keep the forced bits against writes
   until released; like other variables they keep their value after a
   release until the next write (nets of an array: the last driven value).
+  A procedural `force` / `release` of an element names it with constant
+  indices: IEEE 1800-2017 10.6.2 allows only constant bit and part selects
+  in force targets, and Talos (like iverilog) rejects variable indices.
 
 ## Platform
 

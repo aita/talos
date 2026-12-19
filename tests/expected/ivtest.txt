@@ -3,14 +3,7 @@
 # Grouped by category; see "Known failures" in tests/ext/README.md.
 # A listed test that passes is reported as xpass (remove its line).
 
-# ==== Not implemented in Talos (7) ====
-port_concat_coercion  # port coercion of concatenation port members (IEEE 1800-2017 23.3.3.1 collapsing of nets through a port expression) not implemented
-port_concat_output_coercion  # port coercion of concatenation port members (IEEE 1800-2017 23.3.3.1 collapsing of nets through a port expression) not implemented
-port_concat_unconnected  # `unconnected_drive compiler directive (IEEE 1800-2017 22.9) not implemented: unconnected input ports float to z
-sv_enum_reference_order_relaxed  # --relaxed-declaration-order (-gno-strict-parameter-declaration) lifts the declaration-order check but elaboration does not resolve a parameter value that names an enum constant declared later
-sv_function_call_receiver_unit_order  # $unit declarations after a module are visible in it (IEEE 1800-2017 3.12.1/23.9 order); the upward hierarchical name (23.8) should bind instead
-sv_task_call_receiver_unit_order  # $unit declarations after a module are visible in it (IEEE 1800-2017 3.12.1/23.9 order); the upward hierarchical name (23.8) should bind instead
-sv_type_identifier_reference_order_relaxed  # --relaxed-declaration-order (-gno-strict-net-var-declaration) lifts the declaration-order check but a name is still parsed as a type or a value by the declarations before it, not by a later declaration in the same scope
+# ==== Not implemented in Talos (0) ====
 
 # ==== Known Talos bug (0) ====
 
