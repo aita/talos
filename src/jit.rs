@@ -3897,12 +3897,15 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     // (and one with side effects, or whose result depends on more than its
     // inputs, runs only when woken, like the interpreter: see settle_idempotent)
     let settleable: Vec<bool> = (0..nprocs).map(|i| ok[i] && levels[i].is_some() && !cyclic[i] && has_input(&d.procs[i])).collect();
-    let settled: Vec<bool> = (0..nprocs).map(|i| settleable[i] && settle_idempotent(&d, &d.procs[i])).collect();
+    // (nor one whose outputs something else also writes: see shared_outputs)
+    let shared = crate::jit_shared::shared_outputs(&d);
+    let settled: Vec<bool> = (0..nprocs).map(|i| settleable[i] && !shared[i] && settle_idempotent(&d, &d.procs[i])).collect();
     // (2-state code under --two-state runs settled processes from the first
     // clock edge on, see below; one left out of the settle pass runs once
     // after the first one, as a 4-state input going from x to a value would
-    // wake it)
-    let first_run: Vec<ProcId> = (0..nprocs).filter(|&i| settleable[i] && !settled[i] && !(four || xproc[i])).map(|i| i as ProcId).collect();
+    // wake it; not one whose outputs have other writers, which such an
+    // unrequested run would overwrite: a flop model's `always @(notifier)`)
+    let first_run: Vec<ProcId> = (0..nprocs).filter(|&i| settleable[i] && !settled[i] && !shared[i] && !(four || xproc[i])).map(|i| i as ProcId).collect();
     // a settled always @* (which does not run at start) runs in the settle
     // pass only once it has been woken: until one of its inputs changes the
     // interpreter never runs it (see Kernel::jit_started). (Not 2-state code

@@ -200,6 +200,10 @@ All notable changes to Talos are documented here. The format follows
   without specify blocks are not affected.
 
 ### Fixed
+- JIT: a level-sensitive process that shares an output with another writer
+  (a flop model's `always @(notifier) q <= 1'bx;` next to the clocked
+  `q <= d`) no longer runs again after every clock edge, undoing the other
+  writer's assignments; it runs only when woken, as in the interpreter.
 - A static task first called from an automatic function no longer loses its
   arguments and variables when the function returns.
 - VPI: `vpi_put_value` with `vpiReleaseFlag` returns the value after the

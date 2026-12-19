@@ -16,6 +16,7 @@ mod gc;
 mod heap;
 mod ir;
 mod jit;
+mod jit_shared;
 mod lexer;
 mod obj;
 mod rand;
