@@ -46,6 +46,11 @@ All notable changes to Talos are documented here. The format follows
   nothing to connect.
 
 ### Fixed
+- `string` values have no length limit (IEEE 1800-2017 6.16): strings longer
+  than 2048 characters are no longer truncated in assignments, operators,
+  methods, formatting, containers, class properties, DPI (`const char*`) and
+  VPI (`vpiStringVal`). Strings no longer referenced are reclaimed by the
+  garbage collector, and string-heavy code runs much faster.
 - An `output` port declared without a data type is a net (IEEE 1800-2017
   23.2.2.3), so procedural assignments to it are rejected.
 - `@(edge x)` waits for a posedge or a negedge (IEEE 1800-2017 9.4.2).

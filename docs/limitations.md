@@ -23,10 +23,6 @@ with a `note:`).
 
 ## Language
 
-- **Strings have a fixed capacity of 2048 characters.** Longer values are
-  truncated (a string is stored as a fixed-width vector in the interpreter,
-  the JIT, DPI and VPI). `$sformat` / `$swrite` into a `reg` vector wider
-  than that keep the whole result.
 - **Clocking blocks** (14): edge-qualified skews (`input posedge #1`) and
   declarations other than clockvars (`property`/`sequence` items) inside a
   clocking block are rejected. A synchronous drive (`cb.out <= v`) issued in
