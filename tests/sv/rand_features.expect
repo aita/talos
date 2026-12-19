@@ -11,4 +11,4 @@ all off x=7
 Warning: Base.randomize(): the constraints cannot be satisfied; variables unchanged
 unsat r=0
 std bad=0 q_ok=1 r=1
-checksum 138 427 201 7 235
+checksum 136 434 202 4 247

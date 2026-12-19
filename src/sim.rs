@@ -456,6 +456,71 @@ struct Thread {
     /// a thread of a program block: scheduled in the reactive region set
     /// (Reactive / Re-Inactive / Re-NBA, IEEE 1800-2017 §4.4.3)
     prog: Option<u32>,
+    /// the thread's random number generator (IEEE 1800-2017 §18.14)
+    rs: Rs,
+}
+
+/// A process's random number generator (IEEE 1800-2017 §18.14): `ur` is the
+/// state of $urandom / $urandom_range (iverilog's generator), `x` the
+/// xorshift state that seeds randomize(), std::randomize(), shuffle() and
+/// the generators of new threads and objects.
+///
+/// Hierarchical seeding: the static processes of the design get generators
+/// derived from the root seed (+ntb_random_seed), their name and their rank
+/// among the processes of the same name; a thread created by fork, and an
+/// object of a class with random properties or constraints, is seeded with
+/// the next value of the creating thread's generator. A process's random
+/// sequence thus depends only on its own history (random stability): adding
+/// threads or objects elsewhere does not change it.
+#[derive(Clone, Copy, Debug)]
+pub struct Rs {
+    pub x: u32,
+    pub ur: i32,
+}
+
+impl Rs {
+    /// the generator of the first initial process of the top module with the
+    /// default seed (the generator of all processes before per-process
+    /// generators: $urandom then matches iverilog)
+    const LEGACY: Rs = Rs { x: 0x12345678, ur: 0 };
+    fn from_u64(s: u64) -> Rs {
+        Rs { x: ((s >> 32) as u32).max(1), ur: s as u32 as i32 }
+    }
+    pub fn to_u64(self) -> u64 {
+        ((self.x as u64) << 32) | self.ur as u32 as u64
+    }
+    pub fn next(&mut self) -> u32 {
+        // xorshift
+        let mut x = self.x;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.x = x;
+        x
+    }
+    /// the generator of a thread or object created by this process
+    pub fn child(&mut self) -> Rs {
+        let a = self.next() as u64;
+        let b = self.next() as u64;
+        Rs::from_u64(splitmix((a << 32) | b))
+    }
+}
+
+fn splitmix(s: u64) -> u64 {
+    let mut z = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// FNV-1a hash of a process name
+fn name_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 #[derive(Clone, Copy)]
@@ -558,7 +623,12 @@ pub struct Kernel {
     strobe_q: Vec<(Vec<Expr>, char, Rc<str>)>,
     monitor: Option<Monitor>,
     monitor_on: bool,
-    rng: u32,
+    /// root seed (+ntb_random_seed); None: the default seed
+    root_seed: Option<u64>,
+    /// generators of the static processes (by ProcId)
+    proc_rs: Vec<Rs>,
+    /// generator used outside processes (continuous assignments, VPI ...)
+    glob_rs: Rs,
     call_depth: u32,
     files: HashMap<u32, std::io::BufWriter<std::fs::File>>,
     read_files: HashMap<u32, (Vec<u8>, usize)>,
@@ -597,8 +667,8 @@ pub struct Kernel {
     /// forced variables written or (re)forced in this time slot: like
     /// iverilog, $monitor reports them even when the value is unchanged
     force_poked: Vec<VarId>,
-    /// implicit seeds of $random and $urandom
-    seeds: [i32; 2],
+    /// implicit seed of $random (shared by all processes, as in Verilog)
+    seed_random: i32,
     /// time of the last trigger of each named event (for `.triggered`)
     ev_times: HashMap<VarId, u64>,
     /// functional coverage runtime (None without covergroups)
@@ -734,7 +804,9 @@ impl Kernel {
             strobe_q: Vec::new(),
             monitor: None,
             monitor_on: true,
-            rng: 0x12345678,
+            root_seed: None,
+            proc_rs: Vec::new(),
+            glob_rs: Rs::LEGACY,
             call_depth: 0,
             files: HashMap::new(),
             read_files: HashMap::new(),
@@ -762,7 +834,7 @@ impl Kernel {
             forced: vec![false; nvars],
             force_state: HashMap::new(),
             force_poked: Vec::new(),
-            seeds: [0, 0],
+            seed_random: 0,
             cover: None,
             jit_err: None,
             two_state: opts.two_state,
@@ -788,12 +860,62 @@ impl Kernel {
         k.cover = crate::cover::Cover::new(&k);
         // +ntb_random_seed=N: seed of $urandom / $random / randomize()
         let seed = k.plusargs.iter().find_map(|p| p.strip_prefix("ntb_random_seed=").and_then(|x| x.trim().parse::<u64>().ok()));
-        if let Some(sd) = seed {
-            let mut x = sd.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5851_F42D_4C95_7F2D;
-            x ^= x >> 29;
-            k.rng = (x as u32) | 1;
-        }
+        k.root_seed = seed;
+        k.seed_procs();
         k
+    }
+
+    /// the generators of the static processes and the global one
+    fn seed_procs(&mut self) {
+        let root = match self.root_seed {
+            Some(sd) => splitmix(sd ^ 0x5851_F42D_4C95_7F2D),
+            None => 0,
+        };
+        let first = format!("{}.initial", self.d.top);
+        let mut rank: HashMap<&str, u64> = HashMap::new();
+        let mut out = Vec::with_capacity(self.d.procs.len());
+        for p in &self.d.procs {
+            let r = rank.entry(p.name.as_str()).or_insert(0);
+            let j = *r;
+            *r += 1;
+            out.push(if self.root_seed.is_none() && j == 0 && p.name == first {
+                Rs::LEGACY
+            } else {
+                Rs::from_u64(splitmix(root ^ name_hash(&p.name) ^ j.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+            });
+        }
+        self.proc_rs = out;
+        if self.root_seed.is_some() {
+            self.glob_rs = Rs::from_u64(splitmix(root ^ name_hash("$root")));
+        }
+    }
+
+    /// the generator of the running process (IEEE 1800-2017 §18.14)
+    fn cur_rs(&mut self) -> &mut Rs {
+        if let Some(p) = self.cur_proc {
+            if (p as usize) < self.proc_rs.len() {
+                return &mut self.proc_rs[p as usize];
+            }
+        } else if self.running {
+            if let Some(t) = self.cur_thread {
+                return &mut self.threads[t as usize].rs;
+            }
+        }
+        &mut self.glob_rs
+    }
+
+    /// the generator of process object `h` (the running process's when `h`
+    /// is not a live thread other than a static process being run)
+    fn proc_rs_of(&mut self, h: Option<u64>) -> &mut Rs {
+        if let Some(crate::heap::Obj::Process(tid, serial)) = h.and_then(|h| self.heap.get(h)) {
+            let (tid, serial) = (*tid, *serial);
+            let live = self.thread_serial.get(tid as usize) == Some(&serial) && self.threads[tid as usize].alive;
+            let static_self = self.cur_proc.is_some() && self.cur_thread == Some(tid);
+            if live && !static_self {
+                return &mut self.threads[tid as usize].rs;
+            }
+        }
+        self.cur_rs()
     }
 
     // ------------------------------------------------------------ JIT support
@@ -981,6 +1103,11 @@ impl Kernel {
             wait_cond: None,
             name,
             prog: parent.and_then(|p| self.threads[p as usize].prog),
+            // a forked thread is seeded from its parent (static processes: see init)
+            rs: match parent {
+                Some(p) => self.threads[p as usize].rs.child(),
+                None => self.glob_rs.child(),
+            },
         };
         let id = match self.free_threads.pop() {
             Some(id) => {
@@ -1244,6 +1371,7 @@ impl Kernel {
             } else if let Some(e) = self.entries[i] {
                 let name: Rc<str> = Rc::from(p.name.as_str());
                 let t = self.spawn(e, None, name);
+                self.threads[t as usize].rs = self.proc_rs[i];
                 if let Some(pg) = self.d.prog_procs.get(&(i as u32)).copied() {
                     self.threads[t as usize].prog = Some(pg);
                     self.prog_live[pg as usize] += 1;
@@ -2245,7 +2373,7 @@ impl Kernel {
         };
         match name {
             "$__sva_tick" | "$__sva_queue" | "$assertoff" | "$asserton" | "$assertkill" | "$assertcontrol" => return crate::sva::systask(self, name, args, scope),
-            "$__cg_tick" | "$__cg_tick_site" | "$__cg_opt" => return crate::cover::systask(self, name, args),
+            "$__cg_tick" | "$__cg_tick_site" | "$__cg_tick_obj" | "$__cg_opt" => return crate::cover::systask(self, name, args),
             "$__sp_tchk" | "$sdf_annotate" => return crate::specify::systask(self, name, args, scope),
             "$display" | "$displayb" | "$displayh" | "$displayo" | "$write" | "$writeb" | "$writeh" | "$writeo" => {
                 let a = self.display_args(args);
@@ -2561,14 +2689,14 @@ fn strip_comments(text: &str) -> String {
 }
 
 #[inline]
-fn is_posedge(o: (bool, bool), n: (bool, bool)) -> bool {
+pub(crate) fn is_posedge(o: (bool, bool), n: (bool, bool)) -> bool {
     // 0->1, 0->x/z, x/z->1
     let ov = if o.1 { 2 } else { o.0 as u8 };
     let nv = if n.1 { 2 } else { n.0 as u8 };
     (ov == 0 && nv != 0) || (ov == 2 && nv == 1)
 }
 #[inline]
-fn is_negedge(o: (bool, bool), n: (bool, bool)) -> bool {
+pub(crate) fn is_negedge(o: (bool, bool), n: (bool, bool)) -> bool {
     let ov = if o.1 { 2 } else { o.0 as u8 };
     let nv = if n.1 { 2 } else { n.0 as u8 };
     (ov == 1 && nv != 1) || (ov == 2 && nv == 0)
@@ -2805,16 +2933,14 @@ impl Env for Kernel {
     }
 
     fn seed(&mut self, k: usize) -> Option<&mut i32> {
-        Some(&mut self.seeds[k.min(1)])
+        if k == 0 {
+            Some(&mut self.seed_random)
+        } else {
+            Some(&mut self.cur_rs().ur)
+        }
     }
     fn random(&mut self) -> u32 {
-        // xorshift
-        let mut x = self.rng;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.rng = x;
-        x
+        self.cur_rs().next()
     }
     fn systask(&mut self, name: &str, args: &[SysArg], scope: &str, loc: Loc) -> Result<Flow, String> {
         self.sys(name, args, scope, loc)
@@ -3241,12 +3367,11 @@ impl Env for Kernel {
     fn class_event(&mut self, h: u64, idx: u32) -> Result<(), String> {
         crate::cover::class_event(self, h, idx)
     }
-    fn rng_get(&mut self) -> u64 {
-        ((self.rng as u64) << 32) | self.seeds[1] as u32 as u64
+    fn rng_get(&mut self, h: Option<u64>) -> u64 {
+        self.proc_rs_of(h).to_u64()
     }
-    fn rng_set(&mut self, s: u64) {
-        self.rng = ((s >> 32) as u32).max(1);
-        self.seeds[1] = s as u32 as i32;
+    fn rng_set(&mut self, h: Option<u64>, s: u64) {
+        *self.proc_rs_of(h) = Rs { x: ((s >> 32) as u32).max(1), ur: s as u32 as i32 };
     }
     fn call_depth(&mut self) -> &mut u32 {
         &mut self.call_depth

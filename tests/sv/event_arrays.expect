@@ -1,0 +1,10 @@
+1 ev[1] seen n=1
+2 c.ev[2] seen
+3 ev[3] seen n=4
+3 c.ev[3].triggered
+4 c.q[1] seen
+5 c.d[1] seen
+6 me[1][2] seen
+7 me[0][1].triggered
+8 mq[1] seen
+9 0 2 2

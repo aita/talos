@@ -383,6 +383,7 @@ impl Elab {
             }
             CgEvent::Clock(ast::EventSpec::Events(evs)) => {
                 let terms = self.ev_terms(&csc, evs)?;
+                let mut obj_wait = None;
                 if owner {
                     let this_v = self.d.cover.types[id].formals[0].1;
                     let mut reads = Vec::new();
@@ -393,23 +394,34 @@ impl Elab {
                         }
                     }
                     if reads.iter().any(|r| r.var == this_v || Some(r.var) == self.d.heap_var) {
-                        return err(l, format!("covergroup {}: a sampling event of an embedded covergroup must be an event property or not depend on the object", cg.name));
+                        // depends on the object: one process checks the event
+                        // of every instance whenever something it reads changes
+                        let mut vs: Vec<VarId> = reads.iter().map(|r| r.var).filter(|v| *v != this_v).collect();
+                        vs.sort_unstable();
+                        vs.dedup();
+                        obj_wait = Some(vs.into_iter().map(|v| EvTerm { edge: Edge::Any, e: self.var_expr(v).0, iff: None }).collect::<Vec<_>>());
                     }
                 }
-                let tick = Stmt::Sys("$__cg_tick".into(), vec![SysArg::E(int(id as i64))], Rc::from(path.as_str()), l);
                 let name = format!("{}.{}.__sample", path, cg.name);
-                if terms.iter().all(|t| matches!(t.e.k, EK::Var(v) if !self.d.vars[v as usize].is_array()) && t.iff.is_none()) {
-                    let sens: Vec<Sens> = terms
-                        .iter()
-                        .map(|t| match t.e.k {
-                            EK::Var(v) => Sens { var: v, edge: t.edge, elem: None },
-                            _ => unreachable!(),
-                        })
-                        .collect();
-                    self.add_proc(Proc { kind: PK::Always, body: tick, name, loc: l, sens: Some(normalize_sens_keep_edges(sens)), run_at_start: false });
+                if let Some(wait) = obj_wait {
+                    self.d.cover.types[id].obj_ev = terms;
+                    let tick = Stmt::Sys("$__cg_tick_obj".into(), vec![SysArg::E(int(id as i64))], Rc::from(path.as_str()), l);
+                    self.add_proc(Proc { kind: PK::Always, body: Stmt::Timed(Timing::Event(wait), Box::new(tick)), name, loc: l, sens: None, run_at_start: true });
                 } else {
-                    let body = Stmt::Timed(Timing::Event(terms), Box::new(tick));
-                    self.add_proc(Proc { kind: PK::Always, body, name, loc: l, sens: None, run_at_start: true });
+                    let tick = Stmt::Sys("$__cg_tick".into(), vec![SysArg::E(int(id as i64))], Rc::from(path.as_str()), l);
+                    if terms.iter().all(|t| matches!(t.e.k, EK::Var(v) if !self.d.vars[v as usize].is_array()) && t.iff.is_none()) {
+                        let sens: Vec<Sens> = terms
+                            .iter()
+                            .map(|t| match t.e.k {
+                                EK::Var(v) => Sens { var: v, edge: t.edge, elem: None },
+                                _ => unreachable!(),
+                            })
+                            .collect();
+                        self.add_proc(Proc { kind: PK::Always, body: tick, name, loc: l, sens: Some(normalize_sens_keep_edges(sens)), run_at_start: false });
+                    } else {
+                        let body = Stmt::Timed(Timing::Event(terms), Box::new(tick));
+                        self.add_proc(Proc { kind: PK::Always, body, name, loc: l, sens: None, run_at_start: true });
+                    }
                 }
             }
             CgEvent::Clock(ast::EventSpec::Star) => return err(l, "@* is not a valid covergroup sampling event"),
@@ -703,7 +715,9 @@ impl Elab {
         if self.d.cover.types[ty].formals.is_empty() {
             return Ok(false);
         }
-        let fs: Vec<VarId> = self.d.cover.types[ty].formals.iter().map(|f| f.1).collect();
+        // (the object of an embedded covergroup is not a constructor argument)
+        let skip = self.d.cover.types[ty].owner as usize;
+        let fs: Vec<VarId> = self.d.cover.types[ty].formals.iter().skip(skip).map(|f| f.1).collect();
         let terms = self.ev_terms(csc, evs)?;
         let mut r = Vec::new();
         for t in &terms {

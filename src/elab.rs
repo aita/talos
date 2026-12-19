@@ -149,6 +149,18 @@ struct Scope {
     ts: (i32, i32),
 }
 
+/// an event that is an element of an array or container (or a class
+/// property): a 128-bit value holding its trigger count (low 64 bits) and the
+/// time + 1 of its last trigger (high 64 bits); waiting on it waits for a
+/// change, `->` updates it ($__ev_bump)
+pub(super) fn ev_elem(t: Rc<Ty>) -> Rc<Ty> {
+    if t.kind == VKind::Event && t.w == 1 && t.cont.is_none() {
+        Rc::new(Ty { w: 128, ..(*t).clone() })
+    } else {
+        t
+    }
+}
+
 fn new_scope(parent: Option<&ScopeRef>, path: &str) -> ScopeRef {
     Rc::new(RefCell::new(Scope {
         tbl: HashMap::new(),
@@ -751,9 +763,7 @@ impl Elab {
 
     /// the type of a container with element type `et`
     fn cont_ty(&mut self, ud: &UD, et: Rc<Ty>, loc: Loc) -> R<Rc<Ty>> {
-        if et.kind == VKind::Event {
-            return err(loc, "containers of events are not supported");
-        }
+        let et = ev_elem(et);
         let (kind, key) = match ud {
             UD::Dyn => (CKind::Dyn, None),
             UD::Queue(b) => (CKind::Queue(*b), None),
@@ -797,10 +807,11 @@ impl Elab {
         for d in ud.iter().rev() {
             t = match d {
                 UD::Fixed(a, b) => {
+                    t = ev_elem(t);
                     if t.cont.is_some() {
                         return err(loc, "fixed-size arrays of dynamic arrays/queues/associative arrays are only supported as variables");
                     }
-                    if t.kind != VKind::Logic {
+                    if t.kind != VKind::Logic && t.kind != VKind::Event {
                         return err(loc, "unpacked arrays of real/string/event are only supported as variables");
                     }
                     let n = dim_len((*a, *b)) as u32;
@@ -827,6 +838,8 @@ impl Elab {
         })?;
         all.extend(tun);
         // leading fixed dimensions stay variable-array dimensions; the rest is folded
+        // the elements of event arrays are event elements (see ev_elem)
+        let b = if all.is_empty() { b } else { ev_elem(b) };
         let nfix = all.iter().take_while(|d| matches!(d, UD::Fixed(..))).count();
         let outer: Vec<(i64, i64)> = all[..nfix].iter().map(|d| if let UD::Fixed(a, b) = d { (*a, *b) } else { unreachable!() }).collect();
         let t = self.fold(b, &all[nfix..], loc)?;
@@ -2581,11 +2594,18 @@ impl Elab {
             SK::Trigger(e) => {
                 let (lv, t) = self.lval(sc, e)?;
                 match lv {
-                    LV::Var(v) => Stmt::Trigger(v),
+                    LV::Var(v) if t.w == 1 => Stmt::Trigger(v),
                     // an event property of a class object
                     LV::Prop(b, idx) if t.kind == VKind::Event => {
                         let x = Expr::new(EK::Sys("$__h_evtrig".into(), vec![to_width(*b, 64), Expr::int32(idx as i64)]), 1, false);
                         self.discard(sc, x, l)
+                    }
+                    // an element of an event array / container: count the
+                    // trigger and remember its time
+                    lv if t.kind == VKind::Event && t.w == 128 => {
+                        let cur = self.expr(sc, e)?;
+                        let x = Expr::new(EK::Sys("$__ev_bump".into(), vec![cur]), 128, false);
+                        Stmt::Assign(lv, x)
                     }
                     _ => return err(l, "bad event trigger"),
                 }

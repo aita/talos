@@ -69,7 +69,10 @@ impl<'a, E: Env> Ev<'a, E> {
             Some(cl) => cl.fields.iter().map(|f| f.init.clone()).collect(),
             None => return Err("unknown class".into()),
         };
-        let h = self.env.heap().alloc(Obj::Class(c, f, None));
+        // an object that can be randomized gets its own generator, seeded
+        // with the next value of the creating process's (IEEE 1800-2017 §18.14.1)
+        let modes = self.rand_modes(c);
+        let h = self.env.heap().alloc(Obj::Class(c, f, modes));
         if let Some(fid) = ctor {
             vals.insert(0, AV::V(V::from_u64(64, h)));
             self.call_vals(fid, vals, false)?;
@@ -94,8 +97,20 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
             }
         }
-        let n = self.env.heap().alloc(Obj::Class(c, f, None));
+        let modes = self.rand_modes(c);
+        let n = self.env.heap().alloc(Obj::Class(c, f, modes));
         Ok(n)
+    }
+
+    /// the initial randomization state of a new object of class `c`: its own
+    /// generator when the class has random properties or constraints
+    fn rand_modes(&mut self, c: u32) -> Option<Box<crate::heap::Modes>> {
+        let cl = &self.env.classes()[c as usize];
+        if !(cl.fields.iter().any(|f| f.rand != 0) || !cl.cons.is_empty()) {
+            return None;
+        }
+        let x = (((self.env.random() as u64) << 32) | self.env.random() as u64) | 1;
+        Some(Box::new(crate::heap::Modes { rng: Some(x), ..Default::default() }))
     }
 
     /// the implementation of virtual method `slot` for object `h`
@@ -390,19 +405,19 @@ impl<'a, E: Env> Ev<'a, E> {
                         V::from_u64(w, 0)
                     }
                     "$__h_pgetrs" => {
-                        let st = self.env.rng_get();
+                        let st = self.env.rng_get(Some(h));
                         rand_state_str(st, w)
                     }
                     "$__h_psetrs" => {
                         let x = av(self, 1)?;
                         let st = parse_rand_state(&val::to_str(args[1].w, &x))?;
-                        self.env.rng_set(st);
+                        self.env.rng_set(Some(h), st);
                         V::from_u64(w, 0)
                     }
                     "$__h_psrandom" => {
                         let s = av(self, 1)?.lo();
                         let z = splitmix(s);
-                        self.env.rng_set(z);
+                        self.env.rng_set(Some(h), z);
                         V::from_u64(w, 0)
                     }
                     "$__h_evtrig" => {

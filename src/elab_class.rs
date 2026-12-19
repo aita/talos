@@ -166,6 +166,20 @@ impl Elab {
         Ok(())
     }
 
+    /// name of class `c` qualified by its enclosing classes ("Outer::Inner"),
+    /// as out-of-class method definitions name it
+    fn class_qual_name(&self, c: u32) -> String {
+        let ce = &self.classes[c as usize];
+        let n = ce.decl.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| ce.name.clone());
+        let parent = ce.scope.borrow().parent.clone();
+        if let Some(p) = parent {
+            if let Some(oc) = self.classes.iter().position(|x| Rc::ptr_eq(&x.scope, &p)) {
+                return format!("{}::{}", self.class_qual_name(oc as u32), n);
+            }
+        }
+        n
+    }
+
     /// create a class shell (members are elaborated on first use)
     fn new_class(&mut self, decl: Rc<ast::ClassDecl>, dscope: &ScopeRef, ovs: &[Option<OverrideVal>], gen: Option<Rc<GenEntry>>, name: &str) -> R<u32> {
         let id = self.classes.len() as u32;
@@ -381,7 +395,12 @@ impl Elab {
             }
             return Ok(None);
         }
-        let cls = match lookup(sc, p) {
+        // a nested class scope "Outer::Inner"
+        let outer = match p.rsplit_once("::") {
+            Some((pp, last)) => Some(self.scoped_lookup(sc, pp, last, loc)?),
+            None => None,
+        };
+        let cls = match outer.unwrap_or_else(|| lookup(sc, p)) {
             Some(Sym::Class(c)) => Some(c),
             Some(Sym::ClassGen(g)) => Some(self.specialize(sc, &g, &[], loc)?),
             None if p == "process" && !self.packages.contains_key(p) => Some(self.builtin_class("process", None)),
@@ -566,10 +585,7 @@ impl Elab {
                     if t.kind == VKind::Event {
                         // an event property: trigger count (low 64 bits) and
                         // time + 1 of the last trigger (high 64 bits)
-                        if t.cont.is_some() || !t.dims.is_empty() {
-                            return err(d.loc, "arrays of events in classes are not supported");
-                        }
-                        t = Rc::new(Ty { w: 128, ..(*t).clone() });
+                        t = super::ev_elem(t);
                     }
                     let idx = fields.len() as u32;
                     fields.push((d.name.clone(), t.clone(), *rand));
@@ -592,7 +608,8 @@ impl Elab {
                         return err(f.loc, format!("method {} of interface class {} must be pure virtual", f.name, decl.name));
                     }
                     let mut def = if *ext {
-                        match self.extern_bodies.get(&(decl.name.clone(), f.name.clone())) {
+                        let qual = self.class_qual_name(c);
+                        match self.extern_bodies.get(&(qual.clone(), f.name.clone())) {
                             Some(b) => {
                                 let mut b = (**b).clone();
                                 for (k, a) in b.args.iter_mut().enumerate() {
@@ -602,7 +619,7 @@ impl Elab {
                                 }
                                 b
                             }
-                            None => return err(f.loc, format!("no body for extern method {}::{}", decl.name, f.name)),
+                            None => return err(f.loc, format!("no body for extern method {}::{}", qual, f.name)),
                         }
                     } else {
                         f.clone()

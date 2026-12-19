@@ -73,12 +73,13 @@ pub trait Env {
     fn class_event(&mut self, _h: u64, _idx: u32) -> Result<(), String> {
         Ok(())
     }
-    /// state of the random generator of the running process (randomize(),
-    /// std::randomize(), $urandom): get_randstate / set_randstate
-    fn rng_get(&mut self) -> u64 {
+    /// state of the random generator of process object `h` (None or not a
+    /// live process: the running process) for randomize(), std::randomize(),
+    /// $urandom: get_randstate / set_randstate / srandom
+    fn rng_get(&mut self, _h: Option<u64>) -> u64 {
         0
     }
-    fn rng_set(&mut self, _s: u64) {}
+    fn rng_set(&mut self, _h: Option<u64>, _s: u64) {}
     /// %t formatting for a call in `scope`: (scope time unit, $timeformat units,
     /// precision, suffix, minimum width); None = plain decimal
     fn time_format(&self, _scope: &str) -> Option<(i32, i32, usize, String, usize)> {
@@ -775,6 +776,12 @@ impl<'a, E: Env> Ev<'a, E> {
                 let s = self.format(args, 'd', "")?;
                 let (sw, sv) = val::from_str(&s);
                 val::ext(&sv, sw, w, false)
+            }
+            "$__ev_bump" => {
+                // `->` of an event element: count + 1, time + 1 of this trigger
+                let x = self.eval(&args[0])?;
+                let n = if x.has_xz() { 1 } else { x.a_word(0).wrapping_add(1) };
+                V::from_words(128, &[n, self.env.time().wrapping_add(1)], &[0, 0])
             }
             "$__ev_trig" => {
                 // an event variable (time of its last trigger kept by the kernel)

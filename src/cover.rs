@@ -124,6 +124,10 @@ pub struct CgType {
     pub owner: bool,
     /// embedded covergroup sampled when this event property of its object is triggered
     pub ev_prop: Option<u32>,
+    /// embedded covergroup whose sampling event depends on its object
+    /// (`@(posedge this.b)`, `@(obj.e[i])`): the event terms, evaluated per
+    /// instance with `this` bound to its object ($__cg_tick_obj)
+    pub obj_ev: Vec<crate::ir::EvTerm>,
 }
 
 /// a `new` call: the type, a default instance name and the `ref` actuals
@@ -570,6 +574,9 @@ struct Inst {
     topts: Opts,
     points: Vec<PInst>,
     crosses: Vec<XInst>,
+    /// values of the object-dependent sampling event terms (CgType::obj_ev)
+    /// at the last check
+    ev_prev: Vec<V>,
 }
 
 pub struct Cover {
@@ -1310,7 +1317,7 @@ fn create(k: &mut Kernel, c: &mut Cover, site: usize, args: Vec<V>, idx: Vec<i64
             x.topts = y.topts.clone();
         }
     }
-    c.insts.push(Inst { ty: st.ty, site, name, args, on: true, opts, topts, points, crosses });
+    c.insts.push(Inst { ty: st.ty, site, name, args, on: true, opts, topts, points, crosses, ev_prev: Vec::new() });
     db::on_create(&d, c);
     Ok(c.insts.len() as u64)
 }
@@ -1715,6 +1722,49 @@ pub fn systask(k: &mut Kernel, name: &str, args: &[SysArg]) -> Result<Flow, Stri
                 Ok(())
             })?;
         }
+        "$__cg_tick_obj" => {
+            // an object-dependent sampling event: check it for every instance
+            // whose object is alive, with `this` bound to the object
+            let ty = ev_i64(k, es[0])? as usize;
+            let d = k.d.clone();
+            let terms = &d.cover.types[ty].obj_ev;
+            with_cover(k, |k, c| {
+                for ii in 0..c.insts.len() {
+                    if c.insts[ii].ty != ty {
+                        continue;
+                    }
+                    let args = c.insts[ii].args.clone();
+                    match args.first() {
+                        Some(h) if k.heap.get(h.lo()).is_some() => {}
+                        _ => continue,
+                    }
+                    bind_args(k, &d, ty, &args, None)?;
+                    let mut fire = false;
+                    let mut now = Vec::with_capacity(terms.len());
+                    for (i, t) in terms.iter().enumerate() {
+                        let p = c.insts[ii].ev_prev.get(i).cloned();
+                        let x = match ev(k, &t.e) {
+                            Ok(x) => x,
+                            // e.g. a null handle in the event expression
+                            Err(_) => p.clone().unwrap_or_else(|| V::xall(t.e.w.max(1))),
+                        };
+                        let p = p.unwrap_or_else(|| x.clone());
+                        let hit = match t.edge {
+                            Edge::Any => !val::ceq(t.e.w.max(1), &p, &x),
+                            Edge::Pos => crate::sim::is_posedge(p.bit(0), x.bit(0)),
+                            Edge::Neg => crate::sim::is_negedge(p.bit(0), x.bit(0)),
+                        };
+                        fire |= hit && ev_true(k, &t.iff)?;
+                        now.push(x);
+                    }
+                    c.insts[ii].ev_prev = now;
+                    if fire {
+                        sample(k, c, ii, &[])?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
         "$__cg_tick_site" => {
             // the instances created by one `new` call, with an optional guard
             let site = ev_i64(k, es[0])? as usize;
@@ -1822,7 +1872,21 @@ pub fn sysfunc(k: &mut Kernel, name: &str, args: &[Expr], _w: u32) -> Result<V, 
             let ty = &d.cover.types[d.cover.sites[site].ty];
             let mut it = vals.into_iter();
             let full: Vec<V> = ty.formals.iter().map(|(r, v)| if *r { V::zero(d.vars[*v as usize].w) } else { it.next().unwrap_or(V::zero(1)) }).collect();
-            let h = with_cover(k, |k, c| create(k, c, site, full, idx))?;
+            let h = with_cover(k, |k, c| {
+                let h = create(k, c, site, full, idx)?;
+                // an object-dependent sampling event: its values at creation
+                let ii = c.insts.len() - 1;
+                if !ty.obj_ev.is_empty() {
+                    let args = c.insts[ii].args.clone();
+                    bind_args(k, &d, c.insts[ii].ty, &args, None)?;
+                    let mut now = Vec::with_capacity(ty.obj_ev.len());
+                    for t in &ty.obj_ev {
+                        now.push(ev(k, &t.e).unwrap_or_else(|_| V::xall(t.e.w.max(1))));
+                    }
+                    c.insts[ii].ev_prev = now;
+                }
+                Ok(h)
+            })?;
             Ok(V::from_u64(64, h))
         }
         "$__cg_sample" => {

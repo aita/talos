@@ -1,0 +1,10 @@
+second initial: 270 266 765
+fork: a same=1 b first same=1
+fork: a/b differ=1
+obj: same=1 proc same=1
+plain: same=1
+srandom obj: same=1 next differs=1
+srandom proc: same=1
+srandom other: same=1
+std::randomize same=1
+instances differ=1

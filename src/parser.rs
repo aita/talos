@@ -571,8 +571,15 @@ impl Parser {
                 self.adv();
                 let base = if self.at("::") && self.is_id(1) {
                     self.adv();
-                    let n = self.ident()?;
-                    mk(ExprKind::Scoped(name, n), l)
+                    let mut p = name;
+                    let mut n = self.ident()?;
+                    // nested class scopes: Outer::Inner::name (scope "Outer::Inner")
+                    while self.at("::") && self.is_id(1) {
+                        self.adv();
+                        p = format!("{}::{}", p, n);
+                        n = self.ident()?;
+                    }
+                    mk(ExprKind::Scoped(p, n), l)
                 } else {
                     mk(ExprKind::Id(name), l)
                 };
@@ -850,7 +857,14 @@ impl Parser {
             }
             Tok::Id(p) if self.at_scoped_type(0) => {
                 self.i += 2;
-                let n = self.ident()?;
+                let mut p = p;
+                let mut n = self.ident()?;
+                // nested class types: Outer::Inner::Deep (scope "Outer::Inner")
+                while self.at("::") && matches!(self.peek(1), Tok::Id(x) if self.typedefs.contains(x)) {
+                    self.adv();
+                    p = format!("{}::{}", p, n);
+                    n = self.ident()?;
+                }
                 if self.at("#") {
                     let args = self.class_param_args()?;
                     return Ok(Some(mkdt(TypeKind::ClassSpec(Some(p), n, args), None, vec![])));
@@ -1525,13 +1539,9 @@ impl Parser {
             Tok::Op("->") => {
                 self.adv();
                 let el = self.loc();
+                // an event, a hierarchical / member name or an element: e, a.b.e, e[i], o.q[i]
                 let n = self.ident()?;
-                let mut e = mk(ExprKind::Id(n), el);
-                while self.at(".") && self.is_id(1) {
-                    self.adv();
-                    let m = self.ident()?;
-                    e = mk(ExprKind::Member(Box::new(e), m), el);
-                }
+                let e = self.lv_postfix(mk(ExprKind::Id(n), el))?;
                 self.expect(";")?;
                 Ok(mks(StmtKind::Trigger(e)))
             }
@@ -1715,8 +1725,14 @@ impl Parser {
         let n = self.ident()?;
         let mut e = if self.at("::") {
             self.adv();
-            let m = self.ident()?;
-            mk(ExprKind::Scoped(n, m), l)
+            let mut p = n;
+            let mut m = self.ident()?;
+            while self.at("::") && self.is_id(1) {
+                self.adv();
+                p = format!("{}::{}", p, m);
+                m = self.ident()?;
+            }
+            mk(ExprKind::Scoped(p, m), l)
         } else {
             mk(ExprKind::Id(n), l)
         };
@@ -2140,8 +2156,18 @@ impl Parser {
         self.adv();
         let automatic = self.accept("automatic");
         let _ = self.accept("static");
+        // `C::m(` / `Outer::Inner::m(`: an out-of-class method without a return type
+        let scoped_name = {
+            let mut k = 0;
+            while self.is_id(k) && self.at_k(k + 1, "::") {
+                k += 2;
+            }
+            k > 0 && self.is_id(k) && (self.at_k(k + 1, "(") || self.at_k(k + 1, ";"))
+        };
         let rtype = if is_task || self.accept("void") {
             None
+        } else if scoped_name {
+            Some(DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: l })
         } else if (self.is_id(0) && (self.at_k(1, "(") || self.at_k(1, ";") || self.at_k(1, "::"))) && !self.is_type_name(self.id_at(0).unwrap()) {
             // implicit 1-bit return type
             Some(DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: l })
@@ -2151,8 +2177,12 @@ impl Parser {
         let mut name = self.ident()?;
         let mut cls = None;
         // out-of-class method body `function C::m`
-        if self.accept("::") {
-            cls = Some(name);
+        // (nested classes: `function Outer::Inner::m`, class "Outer::Inner")
+        while self.accept("::") {
+            cls = Some(match cls {
+                Some(c) => format!("{}::{}", c, name),
+                None => name,
+            });
             name = self.ident()?;
         }
         let rtype = if name == "new" { None } else { rtype };

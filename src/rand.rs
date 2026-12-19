@@ -17,12 +17,13 @@
 //! other, so that their choices are independent.  The search is not uniform
 //! over the solutions of a large group.
 //!
-//! Random state.  randomize() of an object uses the object's own generator
-//! once it has one (srandom(), or the first get_randstate(), which seeds it
-//! from the process generator); otherwise the simulation's generator, which
-//! is also the state of `process::get_randstate()` / `set_randstate()`
-//! together with the $urandom seed (processes do not have separate
-//! generators).
+//! Random state.  randomize() of an object uses the object's own generator:
+//! objects of classes with random properties or constraints get one at
+//! new(), seeded from the creating process's generator (others when
+//! srandom() or get_randstate() is first called); std::randomize() uses the
+//! generator of the running process (see sim::Rs, IEEE 1800-2017 §18.14),
+//! which is also the state of `process::get_randstate()` / `set_randstate()`
+//! together with its $urandom seed.
 //!
 //! The search assigns one variable at a time: `solve before` order first,
 //! randc variables next, then the smallest domain.  Values are sampled at
