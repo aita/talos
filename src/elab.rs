@@ -575,6 +575,9 @@ pub struct Elab {
     /// the object of the method call whose arguments are being bound
     /// (default argument expressions may use its members)
     bind_this: Option<Expr>,
+    /// statements that complete the copy-out of the output arguments bound
+    /// by the last `bind_args` (a character of a string as the actual)
+    out_post: Vec<Stmt>,
     /// variables declared `const`: never assigned after their declaration
     const_vars: std::collections::HashSet<VarId>,
     /// the lvalue being elaborated is the target of a streaming
@@ -830,6 +833,7 @@ impl Elab {
             switches: Vec::new(),
             dpi: Default::default(),
             bind_this: None,
+            out_post: Vec::new(),
             const_vars: Default::default(),
             stream_lv: false,
             tag_writes: Vec::new(),
@@ -1791,14 +1795,17 @@ impl Elab {
             Some(r) => r,
             None => return err(l, format!("void function {} used in an expression", func.name)),
         };
+        let mark = self.out_post.len();
         let (mut ins, outs) = self.bind_args(sc, &fe, &func, args, 0, l)?;
+        let post = self.out_post.split_off(mark);
         // output / inout arguments: descriptors after the inputs (see Ev::call_av)
         for (lv, fv) in outs {
             let fe = self.var_expr(fv).0;
             let (w, s) = (fe.w, fe.s);
             ins.push(Expr::new(EK::AssignE(Box::new(lv), Box::new(fe), None), w, s));
         }
-        Ok(self.ret_expr(EK::Call(fid, ins), ret))
+        let call = self.ret_expr(EK::Call(fid, ins), ret);
+        Ok(self.with_post(sc, call, ret, post, l))
     }
 
     /// a call expression typed by the function's return variable
@@ -1816,7 +1823,18 @@ impl Elab {
 
     /// input argument expressions (with defaults) and output lvalues
     /// `skip`: leading formals bound by the caller (the `this` handle of a method)
+    /// statements completing the copy-out (see `out_post`) are appended to
+    /// `out_post`; the caller takes those past the length before the call
     fn bind_args(&mut self, sc: &ScopeRef, fe: &Rc<RefCell<FEntry>>, func: &Func, args: &[Option<ast::Expr>], skip: usize, l: Loc) -> R<(Vec<Expr>, Vec<(LV, VarId)>)> {
+        let mark = self.out_post.len();
+        let r = self.bind_args_in(sc, fe, func, args, skip, l);
+        if r.is_err() {
+            self.out_post.truncate(mark);
+        }
+        r
+    }
+
+    fn bind_args_in(&mut self, sc: &ScopeRef, fe: &Rc<RefCell<FEntry>>, func: &Func, args: &[Option<ast::Expr>], skip: usize, l: Loc) -> R<(Vec<Expr>, Vec<(LV, VarId)>)> {
         if args.len() + skip > func.args.len() {
             return err(l, format!("too many arguments to {}", func.name));
         }
@@ -1967,12 +1985,53 @@ impl Elab {
             }
             if *dir == "output" || *dir == "inout" {
                 if let Some((x, xs)) = &a {
+                    if let Some((slv, sb, si)) = self.str_char_lval(xs, x)? {
+                        // `s[i]` of a string: copied out to a byte temporary,
+                        // then written with `s.putc(i, tmp)` after the call
+                        self.tmp_count += 1;
+                        let tmp = self.make_var(sc, &format!("$sout{}", self.tmp_count), &Rc::new(Ty::bits(8, false, false)), vec![], false, l);
+                        outs.push((LV::Var(tmp), *v));
+                        let mut e = Expr::new(EK::Sys("$__str_putc".into(), vec![sb, si, self.var_expr(tmp).0]), STR_W, false);
+                        e.st = true;
+                        self.out_post.push(Stmt::Assign(slv, e));
+                        continue;
+                    }
                     let (lv, _) = self.lval(xs, x)?;
                     outs.push((lv, *v));
                 }
             }
         }
         Ok((ins, outs))
+    }
+
+    /// a call expression followed by the statements `post` completing its
+    /// copy-out: the result is kept in a temporary read after them
+    fn with_post(&mut self, sc: &ScopeRef, call: Expr, ret: VarId, post: Vec<Stmt>, l: Loc) -> Expr {
+        if post.is_empty() {
+            return call;
+        }
+        let t = self.var_ty[ret as usize].clone();
+        self.tmp_count += 1;
+        let tmp = self.make_var(sc, &format!("$ret{}", self.tmp_count), &t, vec![], false, l);
+        let mut b = vec![Stmt::Assign(LV::Var(tmp), call)];
+        b.extend(post);
+        let mut x = self.ret_expr(EK::Var(tmp), ret);
+        x.k = EK::Seq(Box::new(Stmt::Block(None, b)), Box::new(self.var_expr(tmp).0));
+        x
+    }
+
+    /// `s[i]` of a string variable `s`: its lvalue, `s` and the index
+    fn str_char_lval(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Option<(LV, Expr, Expr)>> {
+        if let AK::Index(b, i) = &x.k {
+            if self.array_base(sc, b)?.is_none() {
+                let (_, bt) = self.select_or_expr(sc, b)?;
+                if bt.kind == VKind::Str && bt.dims.is_empty() {
+                    let (lv, _) = self.lval(sc, b)?;
+                    return Ok(Some((lv, self.expr(sc, b)?, self_det(self.expr(sc, i)?))));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// the actual of an argument passed by reference is a variable (or an
@@ -3641,18 +3700,10 @@ impl Elab {
 
     /// copy of target `x` in which every index expression with side effects
     /// is replaced by a temporary (declared in `bsc`) set by a statement in `pre`
-    fn hoist_indices(&mut self, sc: &ScopeRef, bsc: &ScopeRef, x: &ast::Expr, pre: &mut Vec<Stmt>) -> R<ast::Expr> {
-        fn impure(e: &ast::Expr) -> bool {
-            match &e.k {
-                AK::Call(..) | AK::MethodCall(..) | AK::SysCall(..) | AK::IncDec(..) | AK::AssignX(..) | AK::With(..) | AK::ClassNew(..) | AK::RandWith(..) => true,
-                AK::Index(a, b) | AK::Binop(_, a, b) | AK::ValRange(a, b) => impure(a) || impure(b),
-                AK::Range(a, b, c) | AK::IdxRange(a, b, c, _) | AK::Cond(a, b, c) => impure(a) || impure(b) || impure(c),
-                AK::Member(a, _) | AK::Unop(_, a) | AK::Cast(_, a) => impure(a),
-                AK::Concat(v) | AK::Inside(_, v) => v.iter().any(impure),
-                AK::Repl(a, v) => impure(a) || v.iter().any(impure),
-                _ => false,
-            }
-        }
+    /// `force`: the right-hand side has side effects, so every index and
+    /// class handle of the target is computed first
+    fn hoist_indices(&mut self, sc: &ScopeRef, bsc: &ScopeRef, x: &ast::Expr, pre: &mut Vec<Stmt>, force: bool) -> R<ast::Expr> {
+        let impure = ast_impure;
         fn dollar(e: &ast::Expr) -> bool {
             match &e.k {
                 AK::Dollar => true,
@@ -3663,7 +3714,7 @@ impl Elab {
             }
         }
         let hoist = |el: &mut Self, i: &ast::Expr, pre: &mut Vec<Stmt>| -> R<ast::Expr> {
-            if !impure(i) || dollar(i) {
+            if !(force || impure(i)) || dollar(i) || matches!(i.k, AK::Num(..)) {
                 return Ok(i.clone());
             }
             let e = el.expr(sc, i)?;
@@ -3684,19 +3735,42 @@ impl Elab {
         };
         let k = match &x.k {
             AK::Index(b, i) => {
-                let b = self.hoist_indices(sc, bsc, b, pre)?;
+                let b = self.hoist_indices(sc, bsc, b, pre, force)?;
                 AK::Index(Box::new(b), Box::new(hoist(self, i, pre)?))
             }
             AK::Range(b, i, j) => {
-                let b = self.hoist_indices(sc, bsc, b, pre)?;
+                let b = self.hoist_indices(sc, bsc, b, pre, force)?;
                 AK::Range(Box::new(b), Box::new(hoist(self, i, pre)?), Box::new(hoist(self, j, pre)?))
             }
             AK::IdxRange(b, i, w, up) => {
-                let b = self.hoist_indices(sc, bsc, b, pre)?;
+                let b = self.hoist_indices(sc, bsc, b, pre, force)?;
                 AK::IdxRange(Box::new(b), Box::new(hoist(self, i, pre)?), w.clone(), *up)
             }
-            AK::Member(b, n) => AK::Member(Box::new(self.hoist_indices(sc, bsc, b, pre)?), n.clone()),
-            AK::Concat(v) => AK::Concat(v.iter().map(|y| self.hoist_indices(sc, bsc, y, pre)).collect::<R<_>>()?),
+            AK::Member(b, n) => {
+                let b2 = self.hoist_indices(sc, bsc, b, pre, force)?;
+                // the handle of a class property: kept in a temporary
+                let h = if force || impure(b) {
+                    match self.expr(bsc, &b2) {
+                        Ok(e) if e.ct.is_none() && !e.st && !e.real && e.cls.is_some() && !matches!(b2.k, AK::Id(ref n) if n == "this" || n == "super") => Some(e),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                match h {
+                    Some(e) => {
+                        let c = e.cls.unwrap();
+                        self.tmp_count += 1;
+                        let name = format!("$obj{}", self.tmp_count);
+                        let v = self.make_var(sc, &name, &Rc::new(elab_class::handle_ty(c)), vec![], false, b.loc);
+                        bsc.borrow_mut().tbl.insert(name.clone(), Sym::Var(v));
+                        pre.push(Stmt::Assign(LV::Var(v), e));
+                        AK::Member(Box::new(ast::mk(AK::Id(name), b.loc)), n.clone())
+                    }
+                    None => AK::Member(Box::new(b2), n.clone()),
+                }
+            }
+            AK::Concat(v) => AK::Concat(v.iter().map(|y| self.hoist_indices(sc, bsc, y, pre, force)).collect::<R<_>>()?),
             _ => return Ok(x.clone()),
         };
         Ok(ast::mk(k, x.loc))
@@ -4648,7 +4722,8 @@ impl Elab {
                 // expressions with side effects are computed first
                 let bsc = new_scope(Some(sc), &sc.borrow().path.clone());
                 let mut pre = Vec::new();
-                let lhs = self.hoist_indices(sc, &bsc, lhs, &mut pre)?;
+                let force = ast_impure(rhs);
+                let lhs = self.hoist_indices(sc, &bsc, lhs, &mut pre, force)?;
                 let rhs = ast::mk(AK::Binop(op, Box::new(lhs.clone()), Box::new(rhs.clone())), l);
                 let s = self.stmt(&bsc, &ast::Stmt { s: SK::Assign(lhs, rhs, false, None), loc: l })?;
                 if pre.is_empty() {
@@ -4828,8 +4903,14 @@ impl Elab {
                 }
                 let fid = self.func_ir(&fe)?;
                 let func = self.d.funcs[fid as usize].clone();
+                let mark = self.out_post.len();
                 let (ins, outs) = self.bind_args(sc, &fe, &func, args, 0, l)?;
-                if func.is_task || func.ret.is_none() || !outs.is_empty() {
+                let post = self.out_post.split_off(mark);
+                if !post.is_empty() {
+                    let mut b = vec![Stmt::Task(fid, ins, outs)];
+                    b.extend(post);
+                    Stmt::Block(None, b)
+                } else if func.is_task || func.ret.is_none() || !outs.is_empty() {
                     Stmt::Task(fid, ins, outs)
                 } else {
                     // function result discarded
@@ -8103,3 +8184,15 @@ fn all_indices(dims: &[(i64, i64)]) -> Vec<Vec<i64>> {
     out
 }
 
+/// an expression with side effects (a call, an assignment, ...)
+fn ast_impure(e: &ast::Expr) -> bool {
+    match &e.k {
+        AK::Call(..) | AK::MethodCall(..) | AK::SysCall(..) | AK::IncDec(..) | AK::AssignX(..) | AK::With(..) | AK::ClassNew(..) | AK::RandWith(..) => true,
+        AK::Index(a, b) | AK::Binop(_, a, b) | AK::ValRange(a, b) => ast_impure(a) || ast_impure(b),
+        AK::Range(a, b, c) | AK::IdxRange(a, b, c, _) | AK::Cond(a, b, c) => ast_impure(a) || ast_impure(b) || ast_impure(c),
+        AK::Member(a, _) | AK::Unop(_, a) | AK::Cast(_, a) => ast_impure(a),
+        AK::Concat(v) | AK::Inside(_, v) => v.iter().any(ast_impure),
+        AK::Repl(a, v) => ast_impure(a) || v.iter().any(ast_impure),
+        _ => false,
+    }
+}

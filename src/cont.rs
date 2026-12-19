@@ -753,11 +753,47 @@ impl<'a, E: Env> Ev<'a, E> {
         }
         match a {
             AV::V(x) => {
-                let w = self.env.var(fv).w;
-                self.assign_val(lv, x, w)
+                let (w, signed, kind) = {
+                    let f = self.env.var(fv);
+                    (f.w, f.signed, f.kind)
+                };
+                // the copy-out is an assignment (IEEE 1800-2017 13.5): a
+                // signed formal is sign-extended to a wider actual, and a
+                // real value is converted to or from an integral actual
+                let mut ts = Vec::with_capacity(2);
+                self.resolve(lv, &mut ts)?;
+                let tw: u32 = ts.iter().map(|t| t.n).sum();
+                let treal = ts.len() == 1
+                    && match &ts[0].cel {
+                        Some((_, _, ct)) => ct.ereal,
+                        None => self.env.var(ts[0].var).kind == VKind::Real,
+                    };
+                let freal = kind == VKind::Real;
+                let (x, w) = if freal && !treal {
+                    (val::from_f64(tw, f64::from_bits(x.lo())), tw)
+                } else if !freal && treal && kind == VKind::Logic {
+                    (V::from_u64(64, val::to_f64(w, signed, &x).to_bits()), 64)
+                } else if signed && kind == VKind::Logic && tw > w {
+                    (val::ext(&x, w, tw, true), tw)
+                } else {
+                    (x, w)
+                };
+                for (t, x) in Self::split(ts, x, w) {
+                    self.store(&t, x);
+                }
+                Ok(())
             }
             AV::O(o) => {
-                let ct = self.env.var(fv).ct.clone().unwrap();
+                let mut ct = self.env.var(fv).ct.clone().unwrap();
+                // a bounded queue as the actual keeps its own bound (IEEE
+                // 1800-2017 7.10.5): the copy-out uses its type
+                if let LV::Var(v) | LV::Elem(v, _) = lv {
+                    if let Some(act) = self.env.var(*v).ct.clone() {
+                        if matches!(act.kind, CKind::Queue(Some(_))) && matches!(ct.kind, CKind::Queue(_)) {
+                            ct = act;
+                        }
+                    }
+                }
                 self.store_cont(lv, o, &ct)
             }
         }
@@ -829,11 +865,29 @@ impl<'a, E: Env> Ev<'a, E> {
                 });
                 match found {
                     Some(k) => {
+                        let mut ret = V::from_u64(e.w, 1);
                         if let Some(lv) = &c.out {
                             let (kv, kw) = key_val(&bct, &k);
-                            self.assign_val(lv, kv, kw)?;
+                            match (&k, &bct.kind) {
+                                (Key::Int(_), CKind::Assoc(AKey::Int { s, .. })) => {
+                                    // IEEE 1800-2017 7.9.8: a wider index variable gets
+                                    // the key extended (as an assignment), a narrower
+                                    // one its low bits, and the method returns -1
+                                    let mut ts = Vec::with_capacity(1);
+                                    self.resolve(lv, &mut ts)?;
+                                    let tw: u32 = ts.iter().map(|t| t.n).sum();
+                                    let (x, w) = if tw > kw { (val::ext(&kv, kw, tw, *s), tw) } else { (kv, kw) };
+                                    if tw < kw {
+                                        ret = V::from_i64(e.w, -1);
+                                    }
+                                    for (t, x) in Self::split(ts, x, w) {
+                                        self.store(&t, x);
+                                    }
+                                }
+                                _ => self.assign_val(lv, kv, kw)?,
+                            }
                         }
-                        Ok(AV::V(V::from_u64(e.w, 1)))
+                        Ok(AV::V(ret))
                     }
                     None => Ok(AV::V(V::zero(e.w))),
                 }

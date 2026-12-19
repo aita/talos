@@ -1058,9 +1058,11 @@ impl Elab {
         let func = self.d.funcs[fid as usize].clone();
         let skip = if is_static { 0 } else { 1 };
         self.bind_this = if is_static { None } else { this.clone() };
+        let mark = self.out_post.len();
         let r = self.bind_args(sc, fe, &func, args, skip, l);
         self.bind_this = None;
         let (mut ins, outs) = r?;
+        let post = self.out_post.split_off(mark);
         if !is_static {
             let t = match this {
                 Some(t) => t,
@@ -1089,10 +1091,15 @@ impl Elab {
                 let tmp = self.make_var(sc, &format!("$ret{}", self.tmp_count), &t, vec![], false, l);
                 let mut outs = outs;
                 outs.push((LV::Var(tmp), ret));
-                let st = match vs {
+                let mut st = match vs {
                     Some(s) => Stmt::VTask(fid, s, ins, outs),
                     None => Stmt::Task(fid, ins, outs),
                 };
+                if !post.is_empty() {
+                    let mut b = vec![st];
+                    b.extend(post);
+                    st = Stmt::Block(None, b);
+                }
                 let mut x = self.ret_expr(EK::Var(tmp), ret);
                 x.k = EK::Seq(Box::new(st), Box::new(self.var_expr(tmp).0));
                 return Ok(Inv::E(x));
@@ -1104,10 +1111,16 @@ impl Elab {
             return Ok(Inv::E(self.ret_expr(k, ret)));
         }
         if func.is_task || func.ret.is_none() || !outs.is_empty() || vs.is_some() {
-            return Ok(Inv::S(match vs {
+            let st = match vs {
                 Some(s) => Stmt::VTask(fid, s, ins, outs),
                 None => Stmt::Task(fid, ins, outs),
-            }));
+            };
+            if !post.is_empty() {
+                let mut b = vec![st];
+                b.extend(post);
+                return Ok(Inv::S(Stmt::Block(None, b)));
+            }
+            return Ok(Inv::S(st));
         }
         let e = self.ret_expr(EK::Call(fid, ins), func.ret.unwrap());
         Ok(Inv::S(self.discard(sc, e, l)))
@@ -1451,7 +1464,9 @@ impl Elab {
                     Some(fe) => {
                         let fid = self.func_ir(&fe)?;
                         let func = self.d.funcs[fid as usize].clone();
+                        let mark = self.out_post.len();
                         let (ins, _) = self.bind_args(sc, &fe, &func, args, 1, l)?;
+                        self.out_post.truncate(mark);
                         Expr::new(EK::New(c, Some(fid), ins), 64, false)
                     }
                     None => {
