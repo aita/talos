@@ -3745,8 +3745,10 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             }
         }
     }
-    // (each unit holds at least one process)
-    let mut table = vec![0u64; ents.len() + nprocs].into_boxed_slice();
+    // (each unit holds at least one process; a process sensitive to edges
+    // of several signals is a member of each of their clock domains)
+    let ndom_members: usize = dom_members.iter().map(|m| m.len()).sum();
+    let mut table = vec![0u64; ents.len() + nprocs + ndom_members].into_boxed_slice();
     let mut gen = Gen {
         d: d.clone(),
         base,
