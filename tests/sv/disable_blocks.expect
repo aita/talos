@@ -1,0 +1,10 @@
+1 after b1 2
+2 after b2 5
+3 after task disable 8
+4 early y=1
+4 early y=2
+4 timed y=10 9
+5 n=3
+5 ret n=3
+6 after b6 26
+7 after f7 37

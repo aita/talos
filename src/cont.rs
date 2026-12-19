@@ -322,9 +322,10 @@ impl<'a, E: Env> Ev<'a, E> {
                     return Err(format!("assignment of {} element{} to the fixed-size unpacked array {} of {} element{}", len, if len == 1 { "" } else { "s" }, name, n, if n == 1 { "" } else { "s" }));
                 }
                 if let Obj::Seq(q) = &o {
+                    let var = self.env.var(*v).clone();
                     for (k, x) in q.iter().enumerate() {
                         let x = if w == ew || ct.ereal { x.clone() } else { val::ext(x, ew, w, ct.es) };
-                        self.env.put(*v, k, x);
+                        self.env.put(*v, crate::eval::decl_off(&var, k), x);
                     }
                 }
                 self.env.heap().release(o, ct);
@@ -624,7 +625,7 @@ impl<'a, E: Env> Ev<'a, E> {
                 (CItem::Arr(v), Obj::Seq(q)) => {
                     let var = self.env.var(*v).clone();
                     for k in 0..var.elems() {
-                        let x = self.env.get(*v, k);
+                        let x = self.env.get(*v, crate::eval::decl_off(&var, k));
                         q.push_back(if var.w == ct.ew || ct.ereal { x } else { val::ext(&x, var.w, ct.ew, var.signed) });
                     }
                 }
@@ -703,10 +704,11 @@ impl<'a, E: Env> Ev<'a, E> {
             AV::O(Obj::Seq(q)) if self.env.var(v).is_array() => {
                 // a fixed-size array formal: copy the elements in
                 let (n, init) = (self.env.var(v).elems(), self.env.var(v).init.clone());
+                let var = self.env.var(v).clone();
                 let mut it = q.into_iter();
                 for k in 0..n {
                     let x = it.next().unwrap_or_else(|| init.clone());
-                    self.env.put(v, k, x);
+                    self.env.put(v, crate::eval::decl_off(&var, k), x);
                 }
             }
             AV::V(x) => self.env.put(v, 0, x),
@@ -721,8 +723,8 @@ impl<'a, E: Env> Ev<'a, E> {
     /// the value of an output formal (a copy for containers)
     pub fn read_formal(&mut self, v: VarId) -> AV {
         if self.env.var(v).is_array() {
-            let n = self.env.var(v).elems();
-            return AV::O(Obj::Seq((0..n).map(|k| self.env.get(v, k)).collect()));
+            let var = self.env.var(v).clone();
+            return AV::O(Obj::Seq((0..var.elems()).map(|k| self.env.get(v, crate::eval::decl_off(&var, k))).collect()));
         }
         let x = self.env.get(v, 0);
         match self.env.var(v).ct.clone() {
@@ -737,9 +739,10 @@ impl<'a, E: Env> Ev<'a, E> {
                 // a fixed-size array formal copied out to the actual array
                 let (fw, fs) = (self.env.var(fv).w, self.env.var(fv).signed);
                 let (aw, an) = (self.env.var(*av).w, self.env.var(*av).elems());
+                let avar = self.env.var(*av).clone();
                 for (k, x) in q.iter().enumerate().take(an) {
                     let x = if fw == aw { x.clone() } else { val::ext(x, fw, aw, fs) };
-                    self.env.put(*av, k, x);
+                    self.env.put(*av, crate::eval::decl_off(&avar, k), x);
                 }
                 return Ok(());
             }
@@ -1019,7 +1022,7 @@ impl<'a, E: Env> Ev<'a, E> {
             let var = self.env.var(v).clone();
             for (k, x) in q.into_iter().take(n).enumerate() {
                 let y = if var.w == bct.ew { x } else { val::ext(&x, bct.ew, var.w, bct.es) };
-                self.env.put(v, k, y);
+                self.env.put(v, crate::eval::decl_off(&var, k), y);
             }
         }
         r
@@ -1038,7 +1041,22 @@ impl<'a, E: Env> Ev<'a, E> {
     /// locator, reduction and other non-modifying methods
     fn query(&mut self, e: &Expr, c: &CCall, bct: &Rc<CTy>) -> R<AV> {
         let r = self.cref(&c.base)?;
-        let items = self.elems(&r);
+        let mut items = self.elems(&r);
+        // a fixed-size array: positions are indices from the left bound
+        if let EK::CLit(ci) = &c.base.k {
+            if let [CItem::Arr(v)] = ci.as_slice() {
+                if let [(l, r)] = self.env.var(*v).udims.as_slice() {
+                    let (l, step) = (*l as i128, if l <= r { 1i128 } else { -1 });
+                    if (l, step) != (0, 1) {
+                        for (k, _) in items.iter_mut() {
+                            if let Key::Int(i) = k {
+                                *i = l + step * *i;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let CRef::O(o) = r {
             if !matches!(c.m, CM::Find | CM::FindFirst | CM::FindLast | CM::Min | CM::Max | CM::Unique) {
                 self.env.heap().release(o, bct);
@@ -1161,6 +1179,7 @@ impl<'a, E: Env> Ev<'a, E> {
             let v = match &ct.econt {
                 Some(et) => self.fmt_obj(&CRef::H(x.lo()), et),
                 None if ct.ecls.is_some() => self.fmt_class(x.lo(), 1),
+                None if ct.epf.is_some() => self.fmt_desc(ct.epf.as_deref().unwrap(), &x, ct.ew),
                 None => fmt_p(&x, ct.ew, ct.es, ct.est, ct.ereal),
             };
             if is_map {
@@ -1174,6 +1193,92 @@ impl<'a, E: Env> Ev<'a, E> {
             }
         }
         format!("'{{{}}}", parts.join(", "))
+    }
+}
+
+impl<'a, E: Env> Ev<'a, E> {
+    /// `%p` text of a value `x` (of width `w`) laid out as described by
+    /// `desc` (see `elab::pfmt_desc`)
+    pub fn fmt_desc(&mut self, desc: &str, x: &V, w: u32) -> String {
+        let mut p = desc.as_bytes();
+        self.fmt_desc_at(&mut p, x, w, 0)
+    }
+
+    fn fmt_desc_at(&mut self, p: &mut &[u8], x: &V, w: u32, lo: u32) -> String {
+        fn num(p: &mut &[u8]) -> u32 {
+            let n = p.iter().take_while(|c| c.is_ascii_digit()).count();
+            let v = std::str::from_utf8(&p[..n]).unwrap_or("0").parse().unwrap_or(0);
+            *p = &p[n..];
+            v
+        }
+        fn eat(p: &mut &[u8]) {
+            *p = &p[1.min(p.len())..];
+        }
+        let tag = p.first().copied().unwrap_or(b'L');
+        eat(p);
+        match tag {
+            b'S' => {
+                let _sw = num(p);
+                eat(p); // (
+                let mut parts = Vec::new();
+                loop {
+                    let n = p.iter().take_while(|c| **c != b':').count();
+                    let name = String::from_utf8_lossy(&p[..n]).into_owned();
+                    *p = &p[n..];
+                    eat(p);
+                    let off = num(p);
+                    eat(p);
+                    let v = self.fmt_desc_at(p, x, w, lo + off);
+                    parts.push(format!("{}:{}", name, v));
+                    let c = p.first().copied();
+                    eat(p);
+                    if c != Some(b';') {
+                        break;
+                    }
+                }
+                format!("'{{{}}}", parts.join(", "))
+            }
+            b'A' => {
+                let n = num(p);
+                eat(p); // ,
+                let ew = num(p);
+                eat(p); // (
+                let start = *p;
+                let mut parts = Vec::new();
+                for k in (0..n).rev() {
+                    *p = start;
+                    parts.push(self.fmt_desc_at(p, x, w, lo + k * ew));
+                }
+                if n == 0 {
+                    // skip the element description
+                    let mut depth = 1;
+                    while depth > 0 && !p.is_empty() {
+                        match p[0] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        eat(p);
+                    }
+                    return "'{}".into();
+                }
+                eat(p); // )
+                format!("'{{{}}}", parts.join(", "))
+            }
+            _ => {
+                let lw = num(p);
+                eat(p); // ,
+                let n = p.iter().take_while(|c| c.is_ascii_lowercase()).count();
+                let f = String::from_utf8_lossy(&p[..n]).into_owned();
+                *p = &p[n..];
+                let v = val::get_bits(x, w, lo as i64, lw);
+                if f.contains('c') {
+                    self.fmt_class(v.lo(), 1)
+                } else {
+                    fmt_p(&v, lw, f.contains('s'), f.contains('t'), f.contains('r'))
+                }
+            }
+        }
     }
 }
 

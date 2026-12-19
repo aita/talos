@@ -836,8 +836,10 @@ impl<'a> SEnv<'a> {
             }
             "$__sva_rose" | "$__sva_fell" | "$__sva_stable" | "$__sva_changed" => {
                 let e = &d.sva.samplers[id].e;
-                let cur = Ev::new(self).eval(e)?;
-                let prev = &self.s.hist[id][0];
+                // in an action block: the last two samples of the history
+                let shifted = matches!(args.get(1).map(|a| &a.k), Some(EK::Const(c)) if c.lo() == 1);
+                let cur = if shifted { self.s.hist[id][0].clone() } else { Ev::new(self).eval(e)? };
+                let prev = &self.s.hist[id][if shifted { 1 } else { 0 }];
                 V::bool1(match name {
                     "$__sva_rose" => cur.bit(0) == (true, false) && prev.bit(0) != (true, false),
                     "$__sva_fell" => cur.bit(0) == (false, false) && prev.bit(0) != (false, false),

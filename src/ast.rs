@@ -76,6 +76,8 @@ pub enum ExprKind {
     Dollar,
     /// ++ / -- inside an expression: operand, operator, prefix form
     IncDec(Box<Expr>, &'static str, bool),
+    /// `(a = b)` / `(a += b)` as an expression: the target and the value
+    AssignX(Box<Expr>, Box<Expr>),
     /// streaming concatenation: true = `<<`, slice size (expression or type), items
     Stream(bool, Option<Box<Expr>>, Vec<Expr>),
     /// `new[size](init)` for dynamic arrays

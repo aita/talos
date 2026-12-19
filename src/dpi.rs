@@ -441,6 +441,13 @@ fn bytes(b: &[u64]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u8, b.len() * 8) }
 }
 
+/// an open array formal bound to an actual of `n` elements declared [hi:lo]
+fn open_desc(k: &mut Kernel, a: &DArg, n: usize) -> bool {
+    let rg = a.range.map_or(0, |r| k.get(r, 0).lo());
+    let (l, r) = ((rg >> 32) as u32 as i32 as i64, rg as u32 as i32 as i64);
+    rg != 0 && l > r && ((l - r).unsigned_abs() + 1) as usize == n
+}
+
 /// elements of the container held by formal `v`
 fn cont_elems(k: &mut Kernel, v: VarId) -> Vec<V> {
     let h = k.get(v, 0).lo();
@@ -519,7 +526,15 @@ fn marshal(k: &mut Kernel, args: &[DArg]) -> Frame {
                 e.resize(n, V::zero(w));
                 e
             }
-            DArr::Open => cont_elems(k, a.var),
+            DArr::Open => {
+                // the formal holds the elements left to right; C sees them
+                // in increasing index order
+                let mut e = cont_elems(k, a.var);
+                if open_desc(k, a, e.len()) {
+                    e.reverse();
+                }
+                e
+            }
             DArr::Ref => unreachable!(),
         };
         let n = vals.len();
@@ -604,7 +619,10 @@ fn unmarshal(k: &mut Kernel, args: &[DArg], ret: &Option<(DTy, bool, VarId)>, f:
                 k.put(a.var, 0, v);
             }
             _ => {
-                let elems: Vec<V> = (0..*n).map(|i| decode(a.ty, &b[i * es..(i + 1) * es], w)).collect();
+                let mut elems: Vec<V> = (0..*n).map(|i| decode(a.ty, &b[i * es..(i + 1) * es], w)).collect();
+                if a.arr == DArr::Open && open_desc(k, a, elems.len()) {
+                    elems.reverse();
+                }
                 set_cont_elems(k, a.var, elems);
             }
         }

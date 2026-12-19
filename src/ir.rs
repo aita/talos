@@ -66,6 +66,8 @@ pub struct CTy {
     pub eenm: Option<Rc<EnumInfo>>,
     /// keys of an associative array are handles of objects of this class
     pub kcls: Option<u32>,
+    /// `%p` layout of an element that is a struct (see `cont::fmt_desc`)
+    pub epf: Option<Rc<str>>,
 }
 
 impl CTy {
@@ -584,6 +586,8 @@ pub struct Proc {
 
 #[derive(Debug, Default)]
 pub struct Design {
+    /// `disable` of a block elaborated after the statement: the block's id
+    pub block_alias: std::collections::HashMap<BlockId, BlockId>,
     /// hierarchical scope paths of module tasks and functions (for VPI)
     pub func_scopes: Vec<(String, FuncId)>,
     pub vars: Vec<Var>,

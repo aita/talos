@@ -123,6 +123,29 @@ pub trait Env {
 pub type R<T> = Result<T, String>;
 
 /// flat element offset of an index list, None if x/z or out of bounds
+/// the storage offset of the `k`-th element of an unpacked array in
+/// declaration order (left bound to right bound of each dimension, the
+/// order in which arrays correspond in assignments, IEEE 1800-2017 7.6)
+pub fn decl_off(var: &Var, k: usize) -> usize {
+    if var.udims.iter().all(|(l, r)| l <= r) {
+        return k;
+    }
+    let mut rest = k;
+    let mut parts = Vec::with_capacity(var.udims.len());
+    for (l, r) in var.udims.iter().rev() {
+        let size = ((l - r).unsigned_abs() + 1) as usize;
+        let p = rest % size;
+        rest /= size;
+        parts.push(if l <= r { p } else { size - 1 - p });
+    }
+    let mut off = 0;
+    for ((l, r), p) in var.udims.iter().zip(parts.iter().rev()) {
+        let size = ((l - r).unsigned_abs() + 1) as usize;
+        off = off * size + p;
+    }
+    off
+}
+
 pub fn elem_offset(var: &Var, idx: &[V], idx_e: &[Expr]) -> Option<usize> {
     let mut off = 0usize;
     for (k, (l, r)) in var.udims.iter().enumerate() {
@@ -801,6 +824,8 @@ impl<'a, E: Env> Ev<'a, E> {
                 return self.random_fn(name, args, w);
             }
             "$__2state" => self.eval(arg(0)?)?.two_state(),
+            // a struct value to be printed with %p (the layout is used by `format`)
+            "$__pfmt" => self.eval(arg(0)?)?,
             "$__stream" | "$__unstream" => {
                 // streaming with slice size n: reverse the order of n-bit slices
                 // taken from the right ($__stream) or from the left ($__unstream)
@@ -1202,6 +1227,13 @@ impl<'a, E: Env> Ev<'a, E> {
                                         continue;
                                     }
                                     let v = self.eval(x)?;
+                                    if let (EK::Sys(n, pa), 'p' | 'P') = (&x.k, conv) {
+                                        if n == "$__pfmt" {
+                                            let d = val::to_str(pa[1].w, &self.eval(&pa[1])?);
+                                            out.push_str(&self.fmt_desc(&d, &v, x.w));
+                                            continue;
+                                        }
+                                    }
                                     if (conv == 'p' || conv == 'P') && x.cls.is_some() {
                                         out.push_str(&self.fmt_class(v.lo(), 0));
                                         continue;
@@ -1256,6 +1288,17 @@ impl<'a, E: Env> Ev<'a, E> {
                                     if left {
                                         let t = piece.trim_start().to_string();
                                         piece = format!("{:<width$}", t, width = width.unwrap_or(0));
+                                    } else if wpart.len() > 1 && wpart.starts_with('0') && matches!(conv, 'd' | 'D' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G') {
+                                        // %05d: padded with zeros after the sign
+                                        let t = piece.trim_start();
+                                        if !t.contains(['x', 'X', 'z', 'Z']) {
+                                            let (sign, digits) = match t.strip_prefix('-') {
+                                                Some(r) => ("-", r),
+                                                None => ("", t),
+                                            };
+                                            let n = width.unwrap_or(0).saturating_sub(sign.len());
+                                            piece = format!("{}{:0>n$}", sign, digits, n = n);
+                                        }
                                     }
                                     out.push_str(&piece);
                                 }

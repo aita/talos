@@ -1,0 +1,9 @@
+5 proc past=0 rose=0
+15 proc past=0 rose=0
+25 proc past=1 rose=0
+35 proc past=2 rose=1
+35 fail cnt=3 past=2 past2=1 rose=1 stable=0
+45 proc past=3 rose=0
+45 fail cnt=4 past=3 past2=2 rose=0 stable=1
+55 proc past=4 rose=0
+65 proc past=5 rose=0

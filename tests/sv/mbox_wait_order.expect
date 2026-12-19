@@ -1,0 +1,14 @@
+g1 10 2
+g2 20 2
+put1 2
+got 1 7
+put2 7
+got 2 12
+s1 14
+s2 16
+order ok 19
+order bad 21
+ERROR: tests/sv/mbox_wait_order.sv:37: wait_order: events triggered out of order
+peek 5 num 1
+try_get 1
+try_get empty 0

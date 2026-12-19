@@ -60,6 +60,11 @@ pub struct FlowTargets {
 struct Lower<'a> {
     d: &'a Design,
     code: Vec<Op>,
+    /// repeat counters of the current frame on the counter stack before each op
+    rdepth: Vec<u16>,
+    depth: u16,
+    /// named blocks: id, first op, end label
+    blocks: Vec<(BlockId, usize, usize)>,
     funcs: &'a [Func],
     task_entry: HashMap<FuncId, usize>,
     pending_tasks: Vec<FuncId>,
@@ -77,6 +82,7 @@ struct Ctx {
 impl<'a> Lower<'a> {
     fn emit(&mut self, op: Op) -> usize {
         self.code.push(op);
+        self.rdepth.push(self.depth);
         self.code.len() - 1
     }
     fn here(&self) -> usize {
@@ -109,10 +115,12 @@ impl<'a> Lower<'a> {
                         let mut c = ctx.clone();
                         let lbl = self.new_label();
                         c.blocks.push((*b, lbl));
+                        let start = self.here();
                         for x in l {
                             self.stmt(x, &c, fix);
                         }
                         self.bind(lbl);
+                        self.blocks.push((*b, start, lbl));
                     }
                     None => {
                         for x in l {
@@ -198,6 +206,7 @@ impl<'a> Lower<'a> {
             }
             Stmt::Repeat(c, body) => {
                 self.emit(Op::RepeatInit(c.clone()));
+                self.depth += 1;
                 let top = self.here();
                 let jt = self.emit(Op::RepeatTest(0));
                 let brk = self.new_label();
@@ -208,6 +217,7 @@ impl<'a> Lower<'a> {
                 self.emit(Op::Jmp(top));
                 self.bind(brk);
                 let pop = self.emit(Op::PopCounter);
+                self.depth -= 1;
                 self.patch(jt, pop);
             }
             Stmt::Forever(body) => {
@@ -238,12 +248,15 @@ impl<'a> Lower<'a> {
                 let at = self.emit(Op::Fork(*kind, vec![], Rc::new(vec![])));
                 let skip = self.emit(Op::Jmp(0));
                 let mut entries = Vec::new();
+                // a branch starts with its own counter stack
+                let depth = std::mem::replace(&mut self.depth, 0);
                 for b in branches {
                     entries.push(self.here());
                     // branches do not see the parent's break/continue targets
                     self.stmt(b, &Ctx::default(), fix);
                     self.emit(Op::End);
                 }
+                self.depth = depth;
                 let end = self.here();
                 self.patch(skip, end);
                 let autos = Rc::new(self.fork_autos(branches));
@@ -366,6 +379,16 @@ impl Thread {
     }
 }
 
+/// what a `disable` means for the thread executing it
+enum Disabled {
+    /// it is not in the block
+    No,
+    /// it was started inside the block: killed
+    Killed,
+    /// it leaves the frames above call level .0 and continues at pc .1
+    Unwind(usize, usize),
+}
+
 #[derive(Clone, Copy)]
 enum Label {
     ExecTargets,
@@ -403,9 +426,18 @@ fn case_cond(kind: CaseKind, sel: &Expr, labels: &[InsideItem]) -> Expr {
 /// automatic variables they refer to
 pub type FnFork = (Vec<usize>, Rc<Vec<VarId>>);
 
-pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>, HashMap<FuncId, usize>, Vec<FnFork>) {
+/// where named blocks are in the thread code (for `disable`)
+#[derive(Default)]
+pub struct BlockMap {
+    /// pc ranges [first op, end) of the lowered copies of each named block
+    pub ranges: HashMap<BlockId, Vec<(usize, usize)>>,
+    /// repeat counters of the frame on the counter stack before each op
+    pub rdepth: Vec<u16>,
+}
+
+pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>, HashMap<FuncId, usize>, Vec<FnFork>, BlockMap) {
     LABELS.with(|l| l.borrow_mut().clear());
-    let mut lw = Lower { d, code: Vec::new(), funcs: &d.funcs, task_entry: HashMap::new(), pending_tasks: Vec::new() };
+    let mut lw = Lower { d, code: Vec::new(), rdepth: Vec::new(), depth: 0, blocks: Vec::new(), funcs: &d.funcs, task_entry: HashMap::new(), pending_tasks: Vec::new() };
     let mut fix = Vec::new();
     let mut entries = Vec::new();
     for p in &d.procs {
@@ -456,6 +488,10 @@ pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>, HashMap<FuncId
         lw.emit(Op::Ret);
     }
     let entries_map = lw.task_entry.clone();
+    let mut bm = BlockMap { rdepth: std::mem::take(&mut lw.rdepth), ..Default::default() };
+    for (b, start, lbl) in std::mem::take(&mut lw.blocks) {
+        bm.ranges.entry(b).or_default().push((start, resolve_label(lbl)));
+    }
     let mut code = lw.code;
     for op in code.iter_mut() {
         match op {
@@ -478,7 +514,7 @@ pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>, HashMap<FuncId
         }
     }
     let _ = fix;
-    (code, entries, entries_map, fn_forks)
+    (code, entries, entries_map, fn_forks, bm)
 }
 
 // ------------------------------------------------------------------ kernel state
@@ -486,7 +522,9 @@ pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>, HashMap<FuncId
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Item {
     Proc(ProcId),
-    Thread(ThreadId),
+    /// a thread and its wait generation when it became ready (a stale entry,
+    /// of a thread killed, disabled or woken again since, is skipped)
+    Thread(ThreadId, u32),
 }
 
 /// storage of an automatic variable owned by threads: shared by reference
@@ -495,6 +533,8 @@ type Cell = Rc<std::cell::RefCell<Vec<V>>>;
 
 struct Call {
     ret: usize,
+    /// repeat counters on the thread's counter stack at the call
+    cdepth: usize,
     outs: Rc<Vec<(LV, VarId)>>,
     /// frame variables of an automatic task: the caller's cells replaced by
     /// this activation (recursion), or None when the thread did not own them
@@ -504,6 +544,11 @@ struct Call {
 
 struct Thread {
     pc: usize,
+    /// where the thread started (a fork branch's entry)
+    start: usize,
+    /// a pending `disable` of a block the thread is in: leave the frames
+    /// above this call level and continue at this pc (see disable_block)
+    unwind: Option<(usize, usize)>,
     calls: Vec<Call>,
     /// automatic variables owned by this thread: their values live in the
     /// slab while the thread runs and in the cells while it is suspended
@@ -666,6 +711,8 @@ pub struct Kernel {
     entries: Vec<Option<usize>>,
     /// entry points of tasks with timing
     task_entry: HashMap<FuncId, usize>,
+    /// see lower_program
+    blocks: BlockMap,
     /// threads that ended (or were killed) since the last process status check
     pub thread_serial: Vec<u64>,
     /// the handle returned by process::self() for a process (by serial)
@@ -860,7 +907,7 @@ impl Kernel {
                 }
             }
         }
-        let (code, entries, task_entry, fn_forks) = lower_program(&d);
+        let (code, entries, task_entry, fn_forks, blocks) = lower_program(&d);
         let comb_level = crate::ir::comb_levels(&d);
         let nvars = d.vars.len();
         let nprocs = d.procs.len();
@@ -871,6 +918,7 @@ impl Kernel {
             entries,
             task_entry,
             fn_forks,
+            blocks,
             fn_fork_pending: Vec::new(),
             thread_serial: Vec::new(),
             proc_handles: HashMap::new(),
@@ -1191,6 +1239,8 @@ impl Kernel {
     fn spawn(&mut self, pc: usize, parent: Option<ThreadId>, name: Rc<str>) -> ThreadId {
         let t = Thread {
             pc,
+            start: pc,
+            unwind: None,
             calls: Vec::new(),
             autos: Vec::new(),
             counters: Vec::new(),
@@ -1378,10 +1428,11 @@ impl Kernel {
     /// a thread becomes runnable: the Active region, or the Reactive region
     /// for threads of program blocks
     fn ready(&mut self, tid: ThreadId) {
+        let g = self.threads[tid as usize].gen;
         if self.threads[tid as usize].prog.is_some() {
-            self.reactive_q.push_back(Item::Thread(tid));
+            self.reactive_q.push_back(Item::Thread(tid, g));
         } else {
-            self.active.push_back(Item::Thread(tid));
+            self.active.push_back(Item::Thread(tid, g));
         }
     }
 
@@ -1599,7 +1650,11 @@ impl Kernel {
                         self.proc_scheduled[p as usize] = false;
                         self.run_proc(p)?;
                     }
-                    Item::Thread(t) => self.run_thread(t)?,
+                    Item::Thread(t, g) => {
+                        if self.threads[t as usize].gen == g {
+                            self.run_thread(t)?
+                        }
+                    }
                 }
                 self.safe_point();
                 if !self.vpi_changes.is_empty() {
@@ -1728,7 +1783,11 @@ impl Kernel {
                         self.proc_scheduled[p as usize] = false;
                         self.run_proc(p)?;
                     }
-                    Item::Thread(t) => self.run_thread(t)?,
+                    Item::Thread(t, g) => {
+                        if self.threads[t as usize].gen == g {
+                            self.run_thread(t)?
+                        }
+                    }
                 }
                 self.safe_point();
                 if !self.to_check.is_empty() {
@@ -1851,6 +1910,10 @@ impl Kernel {
         self.cur_proc = None;
         match r {
             Ok(Flow::Finish) => self.finished = true,
+            Ok(Flow::Disable(b)) => {
+                // a static process disables a block other processes are in
+                self.disable_block(b, None);
+            }
             Ok(_) => {}
             Err(e) => return Err(format!("{}: {}", d.procs[p as usize].name, e)),
         }
@@ -2036,6 +2099,11 @@ impl Kernel {
         self.cur_thread = Some(tid);
         let code = self.code.clone();
         let mut pc = self.threads[tid as usize].pc;
+        if let Some((m, e)) = self.threads[tid as usize].unwind.take() {
+            // a block the thread was in was disabled while it was suspended
+            self.unwind(tid, m, pc, e)?;
+            pc = e;
+        }
         let mut steps = 0u64;
         loop {
             steps += 1;
@@ -2075,9 +2143,13 @@ impl Kernel {
                                 return Ok(());
                             }
                         },
-                        Flow::Disable(b) => match ft.blocks.iter().rev().find(|x| x.0 == b) {
-                            Some((_, t)) => pc = *t,
-                            None => pc += 1,
+                        Flow::Disable(b) => match self.disable_block(b, Some((tid, pc))) {
+                            Disabled::No => pc += 1,
+                            Disabled::Killed => return Ok(()),
+                            Disabled::Unwind(m, e) => {
+                                self.unwind(tid, m, pc, e)?;
+                                pc = e;
+                            }
                         },
                     }
                     if !self.to_check.is_empty() {
@@ -2102,10 +2174,11 @@ impl Kernel {
                     let d = eval::delay_ticks(e, &v);
                     self.threads[tid as usize].pc = pc + 1;
                     if d == 0 {
+                        let g = self.threads[tid as usize].gen;
                         if self.threads[tid as usize].prog.is_some() {
-                            self.re_inactive.push_back(Item::Thread(tid));
+                            self.re_inactive.push_back(Item::Thread(tid, g));
                         } else {
-                            self.inactive.push_back(Item::Thread(tid));
+                            self.inactive.push_back(Item::Thread(tid, g));
                         }
                     } else {
                         let gen = self.threads[tid as usize].gen;
@@ -2367,14 +2440,33 @@ impl Kernel {
                             }
                         }
                     }
-                    self.threads[tid as usize].calls.push(Call { ret: pc + 1, outs: outs.clone(), saved, frame });
+                    let cdepth = self.threads[tid as usize].counters.len();
+                    self.threads[tid as usize].calls.push(Call { ret: pc + 1, cdepth, outs: outs.clone(), saved, frame });
                     pc = *entry;
                 }
                 Op::Ret => {
+                    pc = self.pop_frame(tid, true)?;
+                }
+                Op::End => {
+                    self.stats.thread_steps += steps;
+                    self.end_thread(tid);
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// leave the innermost task frame of the running thread `tid` (copying
+    /// the outputs, unless the task was disabled); returns the return pc
+    fn pop_frame(&mut self, tid: ThreadId, copy_outs: bool) -> Result<usize, String> {
                     let call = self.threads[tid as usize].calls.pop().ok_or("return outside a task")?;
+                    // repeat counters left by a `return` from inside a repeat loop
+                    self.threads[tid as usize].counters.truncate(call.cdepth);
                     let mut outv = Vec::with_capacity(call.outs.len());
-                    for (_, fv) in call.outs.iter() {
-                        outv.push(Ev::new(self).read_formal(*fv));
+                    if copy_outs {
+                        for (_, fv) in call.outs.iter() {
+                            outv.push(Ev::new(self).read_formal(*fv));
+                        }
                     }
                     // leave the frame: restore the caller's cells (recursion) or give the variables up
                     let old = call.saved.unwrap_or_default();
@@ -2407,13 +2499,118 @@ impl Kernel {
                     for ((lv, fv), x) in call.outs.iter().zip(outv) {
                         Ev::new(self).assign_formal(lv, *fv, x)?;
                     }
-                    pc = call.ret;
-                }
-                Op::End => {
-                    self.stats.thread_steps += steps;
-                    self.end_thread(tid);
-                    return Ok(());
-                }
+                    Ok(call.ret)
+    }
+
+    /// `disable b` (IEEE 1800-2017 9.6.2): every process executing block
+    /// `b` stops executing it. A thread that entered the block continues
+    /// after it (leaving the task frames called from inside it); a thread
+    /// started inside the block (a fork branch) is killed. `cur` is the
+    /// running thread and its pc; the result says what it has to do.
+    fn disable_block(&mut self, b: BlockId, cur: Option<(ThreadId, usize)>) -> Disabled {
+        let b = self.d.block_alias.get(&b).copied().unwrap_or(b);
+        let Some(ranges) = self.blocks.ranges.get(&b).cloned() else {
+            return Disabled::No;
+        };
+        let mut victims = Vec::new();
+        let mut owners = Vec::new();
+        for (t, th) in self.threads.iter().enumerate() {
+            if !th.alive {
+                continue;
+            }
+            let n = th.calls.len();
+            let pos = |m: usize| match cur {
+                _ if m < n => th.calls[m].ret - 1,
+                Some((c, p)) if c as usize == t => p,
+                _ => th.pc,
+            };
+            // the outermost frame executing the block
+            let Some((m, (s, e))) = (0..=n).find_map(|m| {
+                let p = pos(m);
+                ranges.iter().find(|(s, e)| p >= *s && p < *e).map(|r| (m, *r))
+            }) else {
+                continue;
+            };
+            if m == 0 && th.start > s && th.start < e {
+                victims.push(t as ThreadId);
+            } else {
+                owners.push((t as ThreadId, m, e));
+            }
+        }
+        let me = cur.map(|c| c.0);
+        for v in victims {
+            if self.threads[v as usize].alive {
+                self.kill_thread(v);
+            }
+        }
+        let mut r = Disabled::No;
+        if let Some(c) = me {
+            if !self.threads[c as usize].alive {
+                r = Disabled::Killed;
+            }
+        }
+        for (t, m, e) in owners {
+            if !self.threads[t as usize].alive {
+                continue;
+            }
+            if Some(t) == me {
+                r = Disabled::Unwind(m, e);
+                continue;
+            }
+            let th = &mut self.threads[t as usize];
+            th.unwind = Some((m, e));
+            th.gen = th.gen.wrapping_add(1);
+            th.ev_terms = None;
+            th.wait_cond = None;
+            th.ev_prev.clear();
+            th.join = None;
+            th.join_set.clear();
+            th.waiting_fork = false;
+            self.ready(t);
+        }
+        r
+    }
+
+    /// the running thread `tid` at `pc` leaves the task frames above call
+    /// level `m` and continues at `e` (in frame `m`) after a disable
+    fn unwind(&mut self, tid: ThreadId, m: usize, pc: usize, e: usize) -> Result<(), String> {
+        let rd = |p: usize| self.blocks.rdepth.get(p).copied().unwrap_or(0) as usize;
+        let th = &self.threads[tid as usize];
+        let n = th.calls.len();
+        let mut drop = rd(pc);
+        for k in m..n {
+            drop += rd(th.calls[k].ret - 1);
+        }
+        let keep = (th.counters.len() + rd(e)).saturating_sub(drop);
+        while self.threads[tid as usize].calls.len() > m {
+            self.pop_frame(tid, false)?;
+        }
+        self.threads[tid as usize].counters.truncate(keep);
+        Ok(())
+    }
+
+    /// kill thread `tid` and its descendants (process::kill): its parent's
+    /// join or wait fork may complete
+    fn kill_thread(&mut self, tid: ThreadId) {
+        if self.procs_used {
+            if let Some(&serial) = self.thread_serial.get(tid as usize) {
+                self.killed.insert(serial);
+            }
+        }
+        // detach from the parent's join
+        if let Some(p) = self.threads[tid as usize].parent {
+            self.threads[p as usize].children.retain(|c| *c != tid);
+        }
+        let parent = self.threads[tid as usize].parent;
+        self.kill_tree(tid);
+        if let Some(p) = parent {
+            let pt = &mut self.threads[p as usize];
+            let resume = pt.join_done(tid) || (pt.waiting_fork && pt.children.is_empty());
+            if resume && pt.alive && Some(p) != self.cur_thread {
+                pt.join = None;
+                pt.join_set.clear();
+                pt.waiting_fork = false;
+                self.ready(p);
             }
         }
     }
@@ -3600,23 +3797,7 @@ impl Env for Kernel {
                         if let Some(crate::heap::Obj::Process(tid, serial)) = self.heap.get(h) {
                             let (tid, serial) = (*tid, *serial);
                             if self.thread_serial.get(tid as usize) == Some(&serial) && self.threads[tid as usize].alive {
-                                self.killed.insert(serial);
-                                // detach from the parent's join
-                                if let Some(p) = self.threads[tid as usize].parent {
-                                    self.threads[p as usize].children.retain(|c| *c != tid);
-                                }
-                                let parent = self.threads[tid as usize].parent;
-                                self.kill_tree(tid);
-                                if let Some(p) = parent {
-                                    let pt = &mut self.threads[p as usize];
-                                    let resume = pt.join_done(tid) || (pt.waiting_fork && pt.children.is_empty());
-                                    if resume && pt.alive && Some(p) != self.cur_thread {
-                                        pt.join = None;
-                                        pt.join_set.clear();
-                                        pt.waiting_fork = false;
-                                        self.ready(p);
-                                    }
-                                }
+                                self.kill_thread(tid);
                             }
                         }
                         V::zero(w)
@@ -3786,11 +3967,12 @@ impl Kernel {
             "toupper" => mkstr(&s.to_uppercase()),
             "tolower" => mkstr(&s.to_lowercase()),
             "substr" => {
-                let (i, j) = (num(0).max(0) as usize, num(1));
-                if j < i as i64 || i >= s.len() {
+                // 6.16.8: an out-of-range i or j gives ""
+                let (i, j) = (num(0), num(1));
+                if i < 0 || j < i || j >= s.len() as i64 {
                     mkstr("")
                 } else {
-                    mkstr(&s[i..((j as usize) + 1).min(s.len())])
+                    mkstr(&String::from_utf8_lossy(&s.as_bytes()[i as usize..=j as usize]))
                 }
             }
             "getc" => V::from_u64(w, s.as_bytes().get(num(0) as usize).copied().unwrap_or(0) as u64),

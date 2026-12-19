@@ -121,7 +121,13 @@ pub fn format(conv: char, width: Option<usize>, v: &V, w: u32, signed: bool) -> 
                 _ => s,
             }
         }
-        'c' | 'C' => ((v.lo() & 0xff) as u8 as char).to_string(),
+        'c' | 'C' => {
+            let s = ((v.lo() & 0xff) as u8 as char).to_string();
+            match width {
+                Some(n) if n > 0 => pad_left(n, s),
+                _ => s,
+            }
+        }
         's' | 'S' => {
             let s = val::to_str(w1, v);
             match width {

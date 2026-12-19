@@ -14,7 +14,7 @@ fn int_expr(k: EK) -> Expr {
 
 /// the runtime type of a stream of bits (a queue of single bits)
 pub(super) fn bit_queue_ct() -> Rc<CTy> {
-    Rc::new(CTy { kind: CKind::Queue(None), ew: 1, es: false, ereal: false, est: false, einit: V::zero(1), econt: None, ecls: None, eev: false, ehh: false, eevo: Vec::new(), eenm: None, kcls: None })
+    Rc::new(CTy { kind: CKind::Queue(None), ew: 1, es: false, ereal: false, est: false, einit: V::zero(1), econt: None, ecls: None, eev: false, ehh: false, eevo: Vec::new(), eenm: None, kcls: None, epf: None })
 }
 
 /// is `e` a stream of containers
@@ -735,6 +735,43 @@ impl Elab {
         Ok(x)
     }
 
+    /// assign the elements of the one-dimensional fixed-size array `v`
+    /// from the bits of `s` (a packed value or a stream of bits), the
+    /// left element from the leftmost bits; a narrower stream is padded
+    /// on the right
+    pub(super) fn fixed_from_bits(&mut self, sc: &ScopeRef, v: VarId, s: Expr, nb: bool, l: Loc) -> R<Stmt> {
+        let var = self.d.vars[v as usize].clone();
+        let (lb, rb) = match var.udims.as_slice() {
+            [d] => *d,
+            _ => return err(l, "streaming into a multi-dimensional unpacked array is not supported"),
+        };
+        let et = self.var_ty[v as usize].clone();
+        if et.kind == VKind::Real || et.kind == VKind::Str || et.cls.is_some() || et.cont.is_some() {
+            return err(l, "streaming into an array of this element type is not supported");
+        }
+        let n = var.elems() as u32;
+        let tw = n * var.w;
+        let s = if s.ct.is_some() {
+            self.stream_to(s, &Rc::new(Ty::bits(tw, false, false)), l)?
+        } else if s.w > tw {
+            return err(l, format!("stream of {} bits is wider than the {}-bit target", s.w, tw));
+        } else {
+            left_justify(s, tw)
+        };
+        // evaluate the stream once into a temporary
+        self.tmp_count += 1;
+        let tmp = self.make_var(sc, &format!("$tmp{}", self.tmp_count), &Rc::new(Ty::bits(tw, false, false)), vec![], false, l);
+        let mut stmts = vec![Stmt::Assign(LV::Var(tmp), s)];
+        let step = if lb <= rb { 1 } else { -1 };
+        for k in 0..n {
+            let ix = lb + step * k as i64;
+            let src = Expr::new(EK::Slice { base: Box::new(Expr::new(EK::Var(tmp), tw, false)), idx: None, mul: 0, c: (tw - (k + 1) * var.w) as i64 }, var.w, false);
+            let lv = LV::Elem(v, vec![Expr::int32(ix)]);
+            stmts.push(if nb { Stmt::Nba(lv, src, None) } else { Stmt::Assign(lv, src) });
+        }
+        Ok(Stmt::Block(None, stmts))
+    }
+
     /// `{<< N {a, b}}` / `{>> {a, b}}` as a value
     pub(super) fn stream_expr(&mut self, sc: &ScopeRef, left: bool, slice: &Option<Box<ast::Expr>>, items: &[ast::Expr], l: Loc) -> R<Expr> {
         let n = self.stream_slice(sc, slice)?;
@@ -765,6 +802,33 @@ impl Elab {
         let n = self.stream_slice(sc, slice)?;
         if self.stream_has_cont(sc, items)? {
             // a single container target takes the whole stream
+            if let [x] = items {
+                if let Some(v) = self.whole_array(sc, x)? {
+                    // `{<< N {fixed_array}} = rhs`: the leftmost bits of
+                    // the rhs, reordered by the stream
+                    let tw = self.d.vars[v as usize].elems() as u32 * self.d.vars[v as usize].w;
+                    let r = self.expr(sc, rhs)?;
+                    if r.real {
+                        return err(rhs.loc, "streaming of a real value");
+                    }
+                    let r = if r.ct.is_some() {
+                        let mut pk = Expr::new(EK::Sys("$__cpack".into(), vec![Expr::int32(left as i64), Expr::int32(n as i64), r]), 64, false);
+                        pk.ct = Some(bit_queue_ct());
+                        pk
+                    } else {
+                        if r.w < tw {
+                            return err(rhs.loc, format!("a {}-bit value streamed into a {}-bit target", r.w, tw));
+                        }
+                        let r = left_justify(self_det(r), tw);
+                        if left && n < tw {
+                            Expr::new(EK::Sys("$__stream".into(), vec![r, Expr::int32(n as i64)]), tw, false)
+                        } else {
+                            r
+                        }
+                    };
+                    return self.fixed_from_bits(sc, v, r, nb, l);
+                }
+            }
             let (lv, t) = match items {
                 [x] => self.lval(sc, x)?,
                 _ => return err(l, "streaming into several targets including a dynamic array or queue is not supported"),

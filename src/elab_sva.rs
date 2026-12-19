@@ -21,6 +21,9 @@ pub struct SvaCtx {
     disables: Vec<(String, ast::Expr)>,
     /// clock of the assertion being elaborated (for $past and friends)
     cur_clock: Option<u32>,
+    /// elaborating an action block: it runs after the sampled values of
+    /// the current tick entered the history
+    in_action: bool,
     /// event control of the always block being elaborated
     pub proc_ev: Option<EventSpec>,
     clock_keys: Vec<String>,
@@ -489,14 +492,24 @@ impl Elab {
         let prop = self.conv_p(sc, &body, &mut cx, a.kind == "cover");
         self.sva.cur_clock = prev;
         let prop = prop?;
-        let pass = match &a.pass {
-            Some(s) => Some(self.sva_action(sc, s)?),
-            None => None,
-        };
-        let fail = match &a.fail {
-            Some(s) => Some(self.sva_action(sc, s)?),
-            None => None,
-        };
+        // sampled value functions in the action blocks use the clock of
+        // the assertion (16.9.3)
+        let prev = self.sva.cur_clock.replace(clock);
+        self.sva.in_action = true;
+        let actions = (|| -> R<_> {
+            let pass = match &a.pass {
+                Some(s) => Some(self.sva_action(sc, s)?),
+                None => None,
+            };
+            let fail = match &a.fail {
+                Some(s) => Some(self.sva_action(sc, s)?),
+                None => None,
+            };
+            Ok((pass, fail))
+        })();
+        self.sva.cur_clock = prev;
+        self.sva.in_action = false;
+        let (pass, fail) = actions?;
         let name = match &a.label {
             Some(n) => hname(sc, n),
             None => hname(sc, &format!("{}@{}", a.kind, l.line)),
@@ -882,6 +895,13 @@ impl Elab {
             }
             (1, None)
         };
+        // in an action block one more sample is in the history
+        let shifted = self.sva.in_action && explicit.is_none();
+        let depth = match (shifted, name) {
+            (false, _) => depth,
+            (true, "$past") => depth + 1,
+            (true, _) => 2,
+        };
         let clock = match explicit {
             Some(ev) => self.sva_clock_id(sc, &ev, l)?,
             None => self.sva_proc_clock(sc, name, l)?,
@@ -906,7 +926,7 @@ impl Elab {
                 r.real = x.real;
                 r
             }
-            _ => Expr::new(EK::Sys(format!("$__sva_{}", &name[1..]), vec![Expr::int32(id as i64)]), 1, false),
+            _ => Expr::new(EK::Sys(format!("$__sva_{}", &name[1..]), vec![Expr::int32(id as i64), Expr::int32(shifted as i64)]), 1, false),
         })
     }
 

@@ -155,6 +155,60 @@ impl Ty {
     }
 }
 
+/// the `%p` layout of a value of type `t` holding a struct (None for other
+/// types, printed as plain values): `S<w>(name:off:sub;...)` for a struct,
+/// `A<n>,<ew>(sub)` for a fixed-size array, `L<w>,<flags>` for a leaf
+/// (flags: s signed, t string, r real, c class handle)
+pub fn pfmt_desc(t: &Ty) -> Option<String> {
+    fn go(t: &Ty, out: &mut String) -> bool {
+        if t.cont.is_some() {
+            return false;
+        }
+        if let Some(si) = &t.strukt {
+            out.push_str(&format!("S{}(", t.w));
+            for (k, (n, off, ft)) in si.fields.iter().enumerate() {
+                if k > 0 {
+                    out.push(';');
+                }
+                out.push_str(&format!("{}:{}:", n, off));
+                go(ft, out);
+            }
+            out.push(')');
+            return true;
+        }
+        if let (Some(e), [d]) = (&t.elem, t.dims.as_slice()) {
+            let n = dim_len(*d) as u32;
+            if e.w * n == t.w {
+                out.push_str(&format!("A{},{}(", n, e.w));
+                let r = go(e, out);
+                out.push(')');
+                return r;
+            }
+        }
+        let mut f = String::new();
+        if t.s {
+            f.push('s');
+        }
+        if t.kind == VKind::Str {
+            f.push('t');
+        }
+        if t.kind == VKind::Real {
+            f.push('r');
+        }
+        if t.cls.is_some() {
+            f.push('c');
+        }
+        out.push_str(&format!("L{},{}", t.w, f));
+        false
+    }
+    let mut s = String::new();
+    if go(t, &mut s) {
+        Some(s)
+    } else {
+        None
+    }
+}
+
 fn dim_len(d: (i64, i64)) -> i64 {
     (d.0 - d.1).abs() + 1
 }
@@ -333,6 +387,12 @@ pub struct Elab {
     tops: HashMap<String, ScopeRef>,
     var_ty: Vec<Rc<Ty>>,
     nblocks: u32,
+    /// the named block that is the body of a task (see func_ir_inner)
+    task_block: HashMap<FuncId, BlockId>,
+    /// named blocks (and task bodies) by hierarchical path
+    block_paths: HashMap<String, BlockId>,
+    /// `disable` of a block not known yet: placeholder id, candidate paths
+    pending_disables: Vec<(BlockId, Vec<String>, Loc)>,
     tmp_count: u32,
     /// instance depth guard
     depth: u32,
@@ -548,6 +608,9 @@ impl Elab {
             tops: HashMap::new(),
             var_ty: Vec::new(),
             nblocks: 0,
+            task_block: HashMap::new(),
+            block_paths: HashMap::new(),
+            pending_disables: Vec::new(),
             tmp_count: 0,
             depth: 0,
             port_alias: HashMap::new(),
@@ -873,7 +936,7 @@ impl Elab {
         };
         let kcls = key.as_ref().and_then(|k| k.cls);
         let ct = match &et.cont {
-            Some(c) => CTy { kind, ew: 64, es: false, ereal: false, est: false, einit: V::zero(64), econt: Some(c.ct.clone()), ecls: None, eev: false, ehh: false, eevo: vec![], eenm: None, kcls },
+            Some(c) => CTy { kind, ew: 64, es: false, ereal: false, est: false, einit: V::zero(64), econt: Some(c.ct.clone()), ecls: None, eev: false, ehh: false, eevo: vec![], eenm: None, kcls, epf: None },
             None => {
                 let einit = if et.kind == VKind::Real {
                     V::N(0f64.to_bits(), 0)
@@ -883,7 +946,7 @@ impl Elab {
                     V::xall(et.w)
                 };
                 let eev = et.kind == VKind::Event && et.elem.is_none();
-                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eev, ehh: et.hh(), eevo: et.ev_offs(), eenm: et.enm.clone(), kcls }
+                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eev, ehh: et.hh(), eevo: et.ev_offs(), eenm: et.enm.clone(), kcls, epf: pfmt_desc(&et).map(Rc::from) }
             }
         };
         let info = CInfo { ct: Rc::new(ct), elem: et, key };
@@ -1182,8 +1245,10 @@ impl Elab {
                         if w <= 0 {
                             return err(l, "bad cast width");
                         }
+                        // like an assignment to a [w-1:0] variable (6.24.1):
+                        // the operand is evaluated in the wider of the widths
                         let s = ta.s;
-                        let ta = if ta.real { to_width(ta, w as u32) } else { self_det(ta) };
+                        let ta = to_width(ta, w as u32);
                         Expr::new(EK::Ext(Box::new(ta)), w as u32, s)
                     }
                     ast::Cast::Type(dt) if matches!(&dt.kind, TypeKind::Named(None, n) if !matches!(lookup(sc, n), Some(Sym::Type(_)))) => {
@@ -1197,7 +1262,7 @@ impl Elab {
                             return err(l, "bad cast width");
                         }
                         let s = ta.s;
-                        let ta = if ta.real { to_width(ta, w as u32) } else { self_det(ta) };
+                        let ta = to_width(ta, w as u32);
                         Expr::new(EK::Ext(Box::new(ta)), w as u32, s)
                     }
                     ast::Cast::Type(dt) => {
@@ -1213,9 +1278,13 @@ impl Elab {
                             return Ok(to_real(ta));
                         }
                         if ta.real {
-                            return Ok(to_width(ta, t.w));
+                            // int'(-2.5) is the signed -3
+                            let mut x = to_width(ta, t.w);
+                            x.s = t.s;
+                            return Ok(x);
                         }
-                        let ta = self_det(ta);
+                        // like an assignment to a variable of the type (6.24.1)
+                        let ta = if t.kind != VKind::Str && !ta.st && ta.w < t.w { to_width(ta, t.w) } else { self_det(ta) };
                         let s0 = ta.s;
                         let e1 = if ta.w == t.w { ta } else { Expr::new(EK::Ext(Box::new(ta)), t.w, s0) };
                         let e2 = if e1.s == t.s { e1 } else { Expr::new(EK::Ext(Box::new(e1)), t.w, t.s) };
@@ -1278,6 +1347,17 @@ impl Elab {
             }
             AK::Dollar => self.dollar_expr(l)?,
             AK::IncDec(a, op, prefix) => self.incdec_expr(sc, a, op, *prefix, l)?,
+            AK::AssignX(a, r) => {
+                let (lv, t) = self.lval(sc, a)?;
+                if t.cont.is_some() || t.cls.is_some() {
+                    return err(l, "an assignment expression of a container or class handle is not supported");
+                }
+                let v = self.assign_rhs(sc, &lv, &t, r)?;
+                let mut e = Expr::new(EK::AssignE(Box::new(lv), Box::new(v), None), t.w, t.s);
+                e.real = t.kind == VKind::Real;
+                e.st = t.kind == VKind::Str;
+                e
+            }
             AK::Stream(left, slice, items) => self.stream_expr(sc, *left, slice, items, l)?,
             AK::New(..) => return err(l, "new[] is only allowed as the right-hand side of a dynamic array assignment"),
             AK::With(call, w) => match &call.k {
@@ -1577,6 +1657,26 @@ impl Elab {
         err(l, format!("unsupported method {}", m))
     }
 
+    /// an argument of a system task or $sformatf: a struct value carries its
+    /// layout for `%p` (`$__pfmt`)
+    fn disp_arg(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Expr> {
+        if matches!(x.k, AK::Id(_) | AK::Member(..) | AK::Index(..) | AK::Scoped(..)) {
+            if let Ok((e, t)) = self.select(sc, x) {
+                if e.ct.is_none() && e.cls.is_none() {
+                    if let Some(d) = pfmt_desc(&t) {
+                        let (w, s) = (e.w, e.s);
+                        let (dw, dv) = val::from_str(&d);
+                        let mut de = Expr::konst(dw, false, dv);
+                        de.st = true;
+                        return Ok(Expr::new(EK::Sys("$__pfmt".into(), vec![e, de]), w, s));
+                    }
+                }
+            }
+        }
+        let e = self.expr(sc, x)?;
+        Ok(if e.real { e } else { self_det(e) })
+    }
+
     fn sysfunc(&mut self, sc: &ScopeRef, l: Loc, name: &str, args: &[Option<ast::Expr>]) -> R<Expr> {
         if let Some(e) = self.cover_sysfunc(sc, name, args, l)? {
             return Ok(e);
@@ -1585,6 +1685,10 @@ impl Elab {
         let a = |el: &mut Elab| -> R<Vec<Expr>> {
             let mut out = Vec::new();
             for x in &args_e {
+                if matches!(name, "$sformatf" | "$psprintf") {
+                    out.push(el.disp_arg(sc, x)?);
+                    continue;
+                }
                 let e = el.expr(sc, x)?;
                 out.push(if e.real { e } else { self_det(e) });
             }
@@ -2189,6 +2293,16 @@ impl Elab {
             }
             _ => {
                 let x = self.expr(sc, e)?;
+                if let AK::MethodCall(b, m, _) = &e.k {
+                    if matches!(m.as_str(), "first" | "last") && x.is_const() {
+                        // `e.first()` / `e.last()` keep the enum type
+                        if let Ok((_, bt)) = self.select(sc, b) {
+                            if bt.enm.is_some() {
+                                return Ok((x, bt));
+                            }
+                        }
+                    }
+                }
                 let t = self.expr_ty(&x);
                 Ok((x, t))
             }
@@ -2205,6 +2319,18 @@ impl Elab {
                 let ret = match &x.k {
                     EK::Call(f, _) | EK::VCall(f, _, _) => self.d.funcs[*f as usize].ret,
                     EK::Seq(_, e) => return self.expr_ty(e),
+                    EK::Sys(n, _) if n == "$__h_proc_status" => {
+                        // process::status() returns a process::state
+                        let mut t = Ty::bits(x.w, x.s, true);
+                        t.enm = Some(elab_class::process_state_enum());
+                        return Rc::new(t);
+                    }
+                    EK::EnumMethod(info, m, _, _) if m.as_str() != "name" => {
+                        // `e.next()` / `e.prev()` keep the enum type (for chained methods)
+                        let mut t = Ty::bits(x.w, x.s, false);
+                        t.enm = Some(info.clone());
+                        return Rc::new(t);
+                    }
                     _ => None,
                 };
                 if let Some(r) = ret {
@@ -2360,9 +2486,20 @@ impl Elab {
             self.d.vars[*v as usize].automatic = def.automatic;
         }
         let saved_auto = if def.automatic { self.auto_locals.replace(Vec::new()) } else { self.auto_locals.take() };
+        // the body of a task is a named block (for `disable task`)
+        let bid = if def.is_task {
+            let b = self.new_block();
+            self.task_block.insert(id, b);
+            if mcls.is_none() {
+                self.block_paths.insert(fsc.borrow().path.clone(), b);
+            }
+            Some(b)
+        } else {
+            None
+        };
         let r = self.func_body(&fsc, def, inits);
         let extra = std::mem::replace(&mut self.auto_locals, saved_auto).unwrap_or_default();
-        let mut body = Stmt::Block(None, r?);
+        let mut body = Stmt::Block(bid, r?);
         if !def.is_task {
             spawn_forks(&mut body, &mut self.d.fn_forks);
         }
@@ -2735,6 +2872,12 @@ impl Elab {
                     _ => return err(rhs.loc, "unsupported whole-array assignment"),
                 }
             }
+            AK::Stream(left, slice, items) => {
+                // a stream into a fixed-size array: its bits fill the
+                // elements from the left
+                let s = self.stream_expr(sc, *left, slice, items, rhs.loc)?;
+                return self.fixed_from_bits(sc, v, s, nb, rhs.loc).map(Some);
+            }
             _ => return err(rhs.loc, "unsupported whole-array assignment"),
         }
         Ok(Some(Stmt::Block(None, stmts)))
@@ -2821,6 +2964,7 @@ impl Elab {
                     Some(n) => {
                         let b = self.new_block();
                         bsc.borrow_mut().tbl.insert(n.clone(), Sym::Block(b));
+                        self.block_paths.insert(path.clone(), b);
                         Some(b)
                     }
                     None => None,
@@ -3188,6 +3332,16 @@ impl Elab {
                     Some(n) => hname(sc, n),
                     None => sc.borrow().path.clone(),
                 });
+                // a named fork can be disabled: a named block around it
+                let bid = match name {
+                    Some(n) => {
+                        let b = self.new_block();
+                        bsc.borrow_mut().tbl.insert(n.clone(), Sym::Block(b));
+                        self.block_paths.insert(bsc.borrow().path.clone(), b);
+                        Some(b)
+                    }
+                    None => None,
+                };
                 let mut pre = Vec::new();
                 for d in decls {
                     if d.kind == DKind::Typedef {
@@ -3225,11 +3379,15 @@ impl Elab {
                     _ => ForkKind::None,
                 };
                 let f = Stmt::Fork(k, b);
-                if pre.is_empty() {
+                let f = if pre.is_empty() {
                     f
                 } else {
                     pre.push(f);
                     Stmt::Block(None, pre)
+                };
+                match bid {
+                    Some(b) => Stmt::Block(Some(b), vec![f]),
+                    None => f,
                 }
             }
             SK::Force(kind, lhs, rhs) => self.force_stmt(sc, kind, lhs, rhs.as_ref(), l)?,
@@ -3237,11 +3395,38 @@ impl Elab {
                 if n == "fork" {
                     Stmt::DisableFork
                 } else {
+                    let tb = match lookup(sc, n) {
+                        Some(Sym::Func(fe)) if fe.borrow().def.is_task => {
+                            let f = self.func_ir(&fe)?;
+                            self.task_block.get(&f).copied()
+                        }
+                        _ => None,
+                    };
                     match lookup(sc, n) {
                         Some(Sym::Block(b)) => Stmt::Disable(b),
+                        // `disable task`: the task body is a named block
+                        _ if tb.is_some() => Stmt::Disable(tb.unwrap()),
                         _ => {
-                            self.d.notes.push(format!("line {}: disable {} ignored (only enclosing named blocks are supported)", l.line, n));
-                            Stmt::Null
+                            // a block elsewhere: a (relative or absolute)
+                            // hierarchical name, resolved now or at the end
+                            let mut cands = Vec::new();
+                            let mut s = Some(sc.clone());
+                            while let Some(x) = s {
+                                let p = x.borrow().path.clone();
+                                if !p.is_empty() && cands.last() != Some(&format!("{}.{}", p, n)) {
+                                    cands.push(format!("{}.{}", p, n));
+                                }
+                                s = x.borrow().parent.clone();
+                            }
+                            cands.push(n.clone());
+                            match cands.iter().find_map(|c| self.block_paths.get(c)) {
+                                Some(b) => Stmt::Disable(*b),
+                                None => {
+                                    let b = self.new_block();
+                                    self.pending_disables.push((b, cands, l));
+                                    Stmt::Disable(b)
+                                }
+                            }
                         }
                     }
                 }
@@ -3432,8 +3617,7 @@ impl Elab {
                             continue;
                         }
                     }
-                    let e = self.expr(sc, x)?;
-                    a.push(SysArg::E(if e.real { e } else { self_det(e) }));
+                    a.push(SysArg::E(self.disp_arg(sc, x)?));
                 }
             }
         }
@@ -4459,6 +4643,14 @@ impl Elab {
         for (n, (k, l)) in &self.vif_used {
             if self.vif_insts.get(n).map_or(0, |v| v.len()) > *k {
                 return err(*l, format!("virtual interface access elaborated before all instances of interface {} (declare the instances earlier)", n));
+            }
+        }
+        for (b, cands, l) in std::mem::take(&mut self.pending_disables) {
+            match cands.iter().find_map(|c| self.block_paths.get(c)) {
+                Some(r) => {
+                    self.d.block_alias.insert(b, *r);
+                }
+                None => self.d.notes.push(format!("line {}: disable {} ignored (no such block or task)", l.line, cands.last().unwrap())),
             }
         }
         self.record_var_decls();

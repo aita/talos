@@ -590,6 +590,20 @@ impl Parser {
             Tok::Op("(") => {
                 self.adv();
                 let e = self.expr()?;
+                // an assignment in parentheses is an expression (11.3.6)
+                if self.at("=") {
+                    self.adv();
+                    let r = self.expr()?;
+                    self.expect(")")?;
+                    return self.postfix(mk(ExprKind::AssignX(Box::new(e), Box::new(r)), l));
+                }
+                if let Some((_, op)) = ASSIGN_OPS.iter().find(|(a, _)| self.at(a)) {
+                    self.adv();
+                    let r = self.expr()?;
+                    self.expect(")")?;
+                    let v = mk(ExprKind::Binop(op, Box::new(e.clone()), Box::new(r)), l);
+                    return self.postfix(mk(ExprKind::AssignX(Box::new(e), Box::new(v)), l));
+                }
                 self.expect(")")?;
                 return self.postfix(e);
             }
@@ -1652,6 +1666,42 @@ impl Parser {
                 self.adv();
                 Ok(mks(StmtKind::Forever(Box::new(self.stmt_or_null()?))))
             }
+            Tok::Id(ref s) if s == "wait_order" && self.at_k(1, "(") => {
+                // wait_order (e1, e2, ...) [pass] [else fail] (15.5.4):
+                // wait for any event not triggered yet; one triggered ahead
+                // of the next expected one fails the wait
+                self.adv();
+                self.expect("(")?;
+                let mut evs = vec![self.expr()?];
+                while self.accept(",") {
+                    evs.push(self.expr()?);
+                }
+                self.expect(")")?;
+                let null = Stmt { s: StmtKind::Null, loc: l };
+                let (pass, fail) = if self.accept("else") {
+                    (null.clone(), self.stmt_or_null()?)
+                } else {
+                    let p = self.stmt_or_null()?;
+                    let f = if self.accept("else") {
+                        self.stmt_or_null()?
+                    } else {
+                        let msg = mk(ExprKind::Str("wait_order: events triggered out of order".into()), l);
+                        mks(StmtKind::SysTask("$error".into(), vec![Some(msg)]))
+                    };
+                    (p, f)
+                };
+                let mut body = pass;
+                for i in (0..evs.len()).rev() {
+                    let wait = mks(StmtKind::Timed(Timing::Event(EventSpec::Events(evs[i..].iter().map(|e| (Edge::Any, e.clone(), None)).collect())), Box::new(null.clone())));
+                    let ahead = evs[i + 1..].iter().map(|e| mk(ExprKind::Member(Box::new(e.clone()), "triggered".into()), l)).reduce(|a, b| mk(ExprKind::Binop("||", Box::new(a), Box::new(b)), l));
+                    let next = match ahead {
+                        Some(c) => mks(StmtKind::If(c, Box::new(fail.clone()), Some(Box::new(body)))),
+                        None => body,
+                    };
+                    body = mks(StmtKind::Block(None, vec![], vec![wait, next]));
+                }
+                Ok(body)
+            }
             Tok::Kw("wait") => {
                 self.adv();
                 if self.accept("fork") {
@@ -1699,7 +1749,12 @@ impl Parser {
                     self.expect(";")?;
                     return Ok(mks(StmtKind::Disable("fork".into())));
                 }
-                let n = self.ident()?;
+                // a (hierarchical) block or task name
+                let mut n = self.ident()?;
+                while self.accept(".") {
+                    n.push('.');
+                    n.push_str(&self.ident()?);
+                }
                 self.expect(";")?;
                 Ok(mks(StmtKind::Disable(n)))
             }
@@ -1771,6 +1826,7 @@ impl Parser {
                     ExprKind::Call(f, a) => Ok(mks(StmtKind::Call(*f, a))),
                     ExprKind::MethodCall(o, m, a) => Ok(mks(StmtKind::MethodCall(*o, m, a))),
                     ExprKind::SysCall(n, a) => Ok(mks(StmtKind::SysTask(n, a))),
+                    k @ (ExprKind::With(..) | ExprKind::RandWith(..)) => Ok(mks(StmtKind::ExprStmt(mk(k, e.loc)))),
                     _ => self.err("void'() needs a function call"),
                 }
             }

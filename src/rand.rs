@@ -226,6 +226,40 @@ impl SE {
             None
         }
     }
+    /// the dependencies of the opaque subexpressions
+    fn opaques(&self, out: &mut Vec<Rc<Vec<usize>>>) {
+        match &self.k {
+            SK::K(_) | SK::V(_) => {}
+            SK::Un(_, a) | SK::Ext(a) | SK::Ones(a) | SK::OneHot(a, _) => a.opaques(out),
+            SK::Bin(_, a, b) => {
+                a.opaques(out);
+                b.opaques(out);
+            }
+            SK::Cond(a, b, c) => {
+                a.opaques(out);
+                b.opaques(out);
+                c.opaques(out);
+            }
+            SK::Slice(a, i, ..) => {
+                a.opaques(out);
+                if let Some(i) = i {
+                    i.opaques(out);
+                }
+            }
+            SK::Concat(l) => l.iter().for_each(|x| x.opaques(out)),
+            SK::Inside(a, l) => {
+                a.opaques(out);
+                for (x, y) in l {
+                    x.opaques(out);
+                    if let Some(y) = y {
+                        y.opaques(out);
+                    }
+                }
+            }
+            SK::Opaque(_, _, d) => out.push(d.clone()),
+        }
+    }
+
     fn vars(&self, out: &mut Vec<usize>) {
         match &self.k {
             SK::K(_) => {}
@@ -890,6 +924,16 @@ impl<'a, E: Env> Ev<'a, E> {
         e.vars(&mut vars);
         vars.sort();
         vars.dedup();
+        // the arguments of a function call are solved before the other
+        // variables of the constraint
+        let mut ops = Vec::new();
+        e.opaques(&mut ops);
+        for d in ops {
+            let rest: Vec<usize> = vars.iter().copied().filter(|v| !d.contains(v)).collect();
+            if !rest.is_empty() && d.len() < p.vars.len() {
+                p.befores.push((d.to_vec(), rest));
+            }
+        }
         p.cons.push(Con { e, vars, soft });
     }
 
@@ -1148,7 +1192,31 @@ impl<'a, E: Env> Ev<'a, E> {
         Ok(SE::k(v2u(&v, e.w), e.w, e.s))
     }
 
-    fn opaque(&mut self, p: &Prob, e: &Expr) -> CR<SE> {
+    fn opaque(&mut self, p: &mut Prob, e: &Expr) -> CR<SE> {
+        // a function call reads the random variables of its arguments
+        // (they are solved before it, IEEE 1800-2017 18.5.12); the handle
+        // of the object of a method is not one
+        if let EK::Call(_, args) | EK::VCall(_, _, args) = &e.k {
+            let mut deps = Vec::new();
+            let mut ok = true;
+            for a in args.iter() {
+                if a.cls.is_some() || a.ct.is_some() || !self.mentions_random(p, a)? {
+                    continue;
+                }
+                match self.conv(p, a) {
+                    Ok(se) => se.vars(&mut deps),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                deps.sort_unstable();
+                deps.dedup();
+                return Ok(SE { k: SK::Opaque(Rc::new(e.clone()), Rc::new(p.binds.clone()), Rc::new(deps)), w: e.w, s: e.s });
+            }
+        }
         // the random variables an opaque expression reads: all of them, conservatively
         let deps: Vec<usize> = (0..p.vars.len()).filter(|i| !matches!(p.vars[*i].loc, Loc::Size(..)) || !p.phase2).collect();
         Ok(SE { k: SK::Opaque(Rc::new(e.clone()), Rc::new(p.binds.clone()), Rc::new(deps)), w: e.w, s: e.s })
@@ -2214,6 +2282,16 @@ impl<'a, E: Env> Ev<'a, E> {
             SK::K(x) => {
                 *k += mul * nat(*x, e.w, e.s);
                 true
+            }
+            SK::Opaque(_, _, deps) if deps.iter().all(|d| st.asg[*d].is_some()) => {
+                // a function of variables already chosen: a constant
+                match self.ev(p, e, &st.asg) {
+                    Some(x) => {
+                        *k += mul * nat(x, e.w, e.s);
+                        true
+                    }
+                    None => false,
+                }
             }
             SK::V(i) => {
                 let rv = &p.vars[*i];
