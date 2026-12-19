@@ -1313,6 +1313,11 @@ impl Kernel {
 
     /// run a statement of a compiled process with the interpreter
     pub fn jit_exec(&mut self, st: &Stmt) {
+        // after a run-time error the rest of the compiled step has no effect
+        // that can be seen
+        if self.jit_err.is_some() {
+            return;
+        }
         let mut ev = Ev::new(self);
         match ev.exec(st) {
             Ok(Flow::Finish) => self.finished = true,
@@ -1345,6 +1350,35 @@ impl Kernel {
                 self.finished = true;
             }
         }
+    }
+
+    /// a tagged union member access in compiled code found the tag `tag`
+    /// (`unknown`: x/z) instead of the member's (`e`: `$__tagget` /
+    /// `$__tagchk`): a run-time error that ends the simulation
+    /// (in the process whose body is `body`)
+    pub fn jit_tag_error(&mut self, e: &Expr, tag: u64, unknown: bool, body: *const Stmt) {
+        if let EK::Sys(n, a) = &e.k {
+            let c = |x: &Expr| match &x.k {
+                EK::Const(v) => v.lo() as usize,
+                _ => 0,
+            };
+            let names = match &a[2].k {
+                EK::Const(v) => crate::value::to_str(a[2].w, v),
+                _ => String::new(),
+            };
+            let names: Vec<&str> = names.split(',').collect();
+            let cur = if unknown { None } else { Some(tag as usize) };
+            let m = crate::eval::tag_mismatch(&names, c(&a[1]), cur, n == "$__tagget");
+            let m = format!("{} [at file {} line {}]", m, c(&a[4]), c(&a[3]));
+            let m = match self.d.procs.iter().find(|p| std::ptr::eq(&p.body, body)) {
+                Some(p) => format!("{}: {}", p.name, m),
+                None => m,
+            };
+            if self.jit_err.is_none() {
+                self.jit_err = Some(m);
+            }
+        }
+        self.finished = true;
     }
 
     /// run static process `p`, which is compiled but has no function yet, with

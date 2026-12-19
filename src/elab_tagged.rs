@@ -6,8 +6,9 @@
 //! (7.3.2); unpacked tagged unions use the same layout. `tagged m v`
 //! builds that value with zero padding between the tag and a narrower
 //! member, so whole tagged unions compare by value. Member reads and
-//! writes check the tag at run time (`$__tagget`, `$__tagchk`, see
-//! eval.rs): a mismatch is a run-time error that ends the simulation.
+//! writes check the tag at run time (`$__tagget`, `$__tagchk`: value,
+//! member index, member names, source line and file; see eval.rs and
+//! jit.rs): a mismatch is a run-time error that ends the simulation.
 //!
 //! Pattern matching is lowered to plain statements: the value matched is
 //! copied to a temporary, each pattern becomes a condition on bit fields of
@@ -38,6 +39,31 @@ fn names(si: &StructInfo) -> Expr {
 /// the tagged union information of `t`, if it is one
 pub(super) fn tagged_info(t: &Ty) -> Option<&Rc<StructInfo>> {
     t.strukt.as_ref().filter(|s| s.tag.is_some())
+}
+
+/// whether evaluating `e` has no side effects (and no run-time errors)
+fn side_effect_free(e: &Expr) -> bool {
+    match &e.k {
+        EK::Const(_) | EK::Var(_) => true,
+        EK::Elem(_, l) | EK::Concat(l) => l.iter().all(side_effect_free),
+        EK::Slice { base, idx, .. } => side_effect_free(base) && idx.as_deref().map_or(true, side_effect_free),
+        EK::Un(_, a) | EK::Ext(a) | EK::Repl(_, a) | EK::ToReal(a) | EK::FromReal(a) => side_effect_free(a),
+        EK::Bin(_, a, b) => side_effect_free(a) && side_effect_free(b),
+        EK::Cond(a, b, c) => side_effect_free(a) && side_effect_free(b) && side_effect_free(c),
+        _ => false,
+    }
+}
+
+/// `c` is known to be true (an if statement's test): 1 or 0, never x
+fn known_true(c: Expr) -> Expr {
+    let c = if c.real {
+        Expr::new(EK::Bin(BOp::Ne, Box::new(c), Box::new(to_real(Expr::int32(0)))), 1, false)
+    } else if c.w > 1 {
+        Expr::new(EK::Un(UOp::ROr, Box::new(c)), 1, false)
+    } else {
+        c
+    };
+    Expr::new(EK::Bin(BOp::Ceq, Box::new(c), Box::new(bit1(true))), 1, false)
 }
 
 fn bit1(b: bool) -> Expr {
@@ -105,7 +131,7 @@ impl Elab {
         if si.tag == Some(0) {
             return Ok(field(&be, 0, ft));
         }
-        let mut x = Expr::new(EK::Sys("$__tagget".into(), vec![be, Expr::int32(k as i64), names(si)]), ft.w, ft.s);
+        let mut x = Expr::new(EK::Sys("$__tagget".into(), vec![be, Expr::int32(k as i64), names(si), Expr::int32(l.line as i64), Expr::int32(l.file as i64)]), ft.w, ft.s);
         x.real = ft.kind == VKind::Real;
         x.st = ft.kind == VKind::Str;
         Ok(x)
@@ -122,7 +148,7 @@ impl Elab {
             return Ok(());
         }
         let (be, _) = self.select(sc, b)?;
-        let x = Expr::new(EK::Sys("$__tagchk".into(), vec![be, Expr::int32(k as i64), names(si)]), 1, false);
+        let x = Expr::new(EK::Sys("$__tagchk".into(), vec![be, Expr::int32(k as i64), names(si), Expr::int32(l.line as i64), Expr::int32(l.file as i64)]), 1, false);
         self.tag_writes.push(x);
         Ok(())
     }
@@ -266,6 +292,55 @@ impl Elab {
                 }
             }
         }
+        // the same as an expression, when every subject is free of side
+        // effects: the subjects and pattern variables are replaced by the
+        // expressions they hold
+        let mut map: Vec<(VarId, Expr)> = Vec::new();
+        let mut pure: Option<Vec<Expr>> = Some(Vec::new());
+        for (pre, c, binds) in &levels {
+            let Some(pc) = pure.as_mut() else { break };
+            if let Some(Stmt::Line(_, a)) = pre {
+                match &**a {
+                    Stmt::Assign(LV::Var(tv), x) if side_effect_free(x) => match elab_cover::subst_vars(x, &map, &[]) {
+                        Some(x) => map.push((*tv, x)),
+                        None => {
+                            pure = None;
+                            break;
+                        }
+                    },
+                    _ => {
+                        pure = None;
+                        break;
+                    }
+                }
+            }
+            match elab_cover::subst_vars(c, &map, &[]).filter(side_effect_free) {
+                // a level holds when its condition is known to be true
+                Some(c) => pc.push(known_true(c)),
+                None => {
+                    pure = None;
+                    break;
+                }
+            }
+            for b in binds {
+                match b {
+                    Stmt::Assign(LV::Var(v), x) => match elab_cover::subst_vars(x, &map, &[]) {
+                        Some(x) => map.push((*v, x)),
+                        None => {
+                            pure = None;
+                            break;
+                        }
+                    },
+                    _ => {
+                        pure = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(pc) = pure {
+            self.pred_pure.insert(flag, (and_all(pc), map));
+        }
         let mut inner = Stmt::Assign(LV::Var(flag), bit1(true));
         for (pre, c, mut binds) in levels.into_iter().rev() {
             binds.push(inner);
@@ -277,6 +352,26 @@ impl Elab {
         }
         let st = Stmt::Line(l, Box::new(Stmt::Block(None, vec![Stmt::Assign(LV::Var(flag), bit1(false)), inner])));
         Ok((st, self.var_expr(flag).0, bsc))
+    }
+
+    /// `cond_predicate ? a : b` (12.6.3): `pre` evaluates the predicate into
+    /// the flag `x` tests. When the predicate has an expression form, the
+    /// pattern variables in `a` are replaced by the values they hold, so
+    /// the result is a plain expression (compiled code can evaluate it);
+    /// otherwise the statement runs before the expression
+    pub(super) fn matches_cond(&mut self, pre: Stmt, x: Expr) -> Expr {
+        if let EK::Cond(c, a, b) = &x.k {
+            if let EK::Var(flag) = c.k {
+                if let Some((pc, map)) = self.pred_pure.get(&flag) {
+                    if let Some(a) = elab_cover::subst_vars(a, map, &[]) {
+                        return Expr { k: EK::Cond(Box::new(pc.clone()), Box::new(a), b.clone()), ..x.clone() };
+                    }
+                }
+            }
+        }
+        let mut y = x.clone();
+        y.k = EK::Seq(Box::new(pre), Box::new(x));
+        y
     }
 
     /// `if (cond_predicate) t else e` with pattern matches

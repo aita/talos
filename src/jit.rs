@@ -111,6 +111,10 @@ extern "C" fn rt_log(ctx: *mut Ctx, var: i64, off: i64, mask: i64, a: i64, b: i6
     unsafe { (*(*ctx).log).push(LogEnt { var: var as VarId, off: off as u32, mask: mask as u64, a: a as u64, b: b as u64 }) }
 }
 
+extern "C" fn rt_tagerr(ctx: *mut Ctx, e: i64, tag: i64, unknown: i64, body: i64) {
+    unsafe { (*(*ctx).kernel).jit_tag_error(&*(e as *const Expr), tag as u64, unknown != 0, body as *const Stmt) }
+}
+
 /// run a statement with the interpreter; with the low bit set, `st` is an
 /// expression to evaluate instead (a DPI call, see dpi_interp)
 extern "C" fn rt_exec(ctx: *mut Ctx, st: i64) {
@@ -349,6 +353,8 @@ impl<'a> Check<'a> {
                 "$time" | "$stime" => Ok(()),
                 "$__2state" => args.iter().try_for_each(|x| self.e(x)),
                 "$countones" | "$onehot" | "$onehot0" | "$isunknown" | "$clog2" => args.iter().try_for_each(|x| self.narrow(x, "argument")),
+                // a tagged union member access (see Cg::tag_access)
+                "$__tagget" | "$__tagchk" if args.len() == 5 && args[1..].iter().all(|x| matches!(x.k, EK::Const(_))) => self.narrow(&args[0], "tagged union"),
                 _ => Err(format!("system function {}", n)),
             },
             // the interpreter evaluates the whole call (see dpi_interp)
@@ -840,6 +846,7 @@ struct Helpers {
     exec: FuncRef,
     pow: FuncRef,
     start: FuncRef,
+    tagerr: FuncRef,
 }
 
 /// A 4-state value in generated code: its a and b planes (see value.rs) as
@@ -923,6 +930,8 @@ struct Cg<'a, 'b> {
     fresh: HashMap<(VarId, u32), Variable>,
     /// Gen::nba_multi
     nba_multi: &'a [bool],
+    /// the process body being compiled (for run-time error messages)
+    body: i64,
 }
 
 /// shadow entry layout (bytes): a plane, b plane, mask of the written bits
@@ -1007,9 +1016,12 @@ fn calls_c(d: &Design, s: &Stmt) -> bool {
     st(d, s, 0)
 }
 
+/// or stop with a run-time error (a tagged union member access): it is
+/// evaluated only where the interpreter evaluates it
 fn has_call(e: &Expr) -> bool {
     match &e.k {
         EK::Const(_) | EK::Var(_) => false,
+        EK::Sys(n, _) if n == "$__tagget" || n == "$__tagchk" => true,
         EK::Elem(_, l) | EK::Concat(l) | EK::Sys(_, l) => l.iter().any(has_call),
         EK::Slice { base, idx, .. } => has_call(base) || idx.as_ref().map_or(false, |i| has_call(i)),
         EK::Un(_, a) | EK::Ext(a) | EK::Repl(_, a) => has_call(a),
@@ -1480,6 +1492,55 @@ impl<'a, 'b> Cg<'a, 'b> {
         P { a, b }
     }
     /// apply a plane-wise operation to both planes
+    /// `$__tagget(u, k, names, line, file)` / `$__tagchk(...)`: member `k` of
+    /// the tagged union value `u` (the bits below the tag) or 1, after a
+    /// check of the tag in the most significant bits; a mismatch reports the
+    /// run-time error (rt_tagerr), and the simulation ends after this step
+    fn tag_access(&mut self, e: &Expr, args: &[Expr], w: u32) -> P {
+        let n = match &args[2].k {
+            EK::Const(v) => val::to_str(args[2].w, v).split(',').count(),
+            _ => 1,
+        };
+        let tagw = if n <= 1 { 0 } else { usize::BITS - (n - 1).leading_zeros() };
+        let k = match &args[1].k {
+            EK::Const(v) => v.lo() as i64,
+            _ => 0,
+        };
+        let bw = args[0].w;
+        let x = self.e(&args[0]);
+        if tagw > 0 && tagw <= bw {
+            let t = self.planes(x, |cg, v| {
+                let v = cg.shr_c(v, bw - tagw);
+                let v = cg.retype(v, bw, tagw);
+                cg.mask(v, tagw)
+            });
+            let bad = self.b.ins().icmp_imm_s(IntCC::NotEqual, t.a, k);
+            let (bad, unk) = match t.b {
+                Some(b) => {
+                    let f = self.nzf(b, tagw);
+                    (self.b.ins().bor(bad, f), Some(self.b2i(f)))
+                }
+                None => (bad, None),
+            };
+            let (err, cont) = (self.block(), self.block());
+            self.b.ins().brif(bad, err, &[], cont, &[]);
+            self.b.switch_to_block(err);
+            let ep = self.c(e as *const Expr as i64);
+            let unk = unk.unwrap_or_else(|| self.c(0));
+            let body = self.c(self.body);
+            self.b.ins().call(self.h.tagerr, &[self.ctx, ep, t.a, unk, body]);
+            self.b.ins().jump(cont, &[]);
+            self.b.switch_to_block(cont);
+        }
+        if matches!(&e.k, EK::Sys(n, _) if n == "$__tagchk") {
+            return P::known(self.c(1));
+        }
+        self.planes(x, |cg, v| {
+            let v = cg.retype(v, bw, w);
+            cg.mask(v, w)
+        })
+    }
+
     fn planes(&mut self, p: P, f: impl Fn(&mut Self, Value) -> Value) -> P {
         let a = f(self, p.a);
         let b = match p.b {
@@ -1974,6 +2035,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                 acc.unwrap_or_else(|| P::known(self.c(0)))
             }
             EK::Sys(n, args) => match n.as_str() {
+                "$__tagget" | "$__tagchk" => self.tag_access(e, args, w),
                 "$time" | "$stime" => {
                     let t = self.b.ins().load(I64, Self::fl(), self.ctx, OFF_TIME);
                     let t = self.fit(t, 64, w, false);
@@ -2901,6 +2963,12 @@ impl<'a, 'b> Cg<'a, 'b> {
 
     // ---------------------------------------------------------- statements
 
+    /// the body of a process
+    fn body_s(&mut self, s: &Stmt) {
+        self.body = s as *const Stmt as i64;
+        self.s(s);
+    }
+
     fn s(&mut self, s: &Stmt) {
         // the body of an always @* that runs only once woken (see jit_started)
         if let Some(&(at, pi)) = self.guards.get(&(s as *const Stmt)) {
@@ -3162,8 +3230,9 @@ struct Gen {
     base: Vec<usize>,
     promotable: Vec<bool>,
     four: bool,
-    /// rt_changed, rt_nba, rt_log, rt_exec, rt_pow, rt_lazy, rt_respec
-    hf: [FuncId; 8],
+    /// rt_changed, rt_nba, rt_log, rt_exec, rt_pow, rt_lazy, rt_respec,
+    /// rt_start, rt_tagerr
+    hf: [FuncId; 9],
     fctx: FunctionBuilderContext,
     /// state of the whole-unit fast versions (see Gen::unit)
     cells: Vec<Box<[u64; 2]>>,
@@ -3864,6 +3933,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     jb.symbol("rt_lazy", rt_lazy as *const u8);
     jb.symbol("rt_respec", rt_respec as *const u8);
     jb.symbol("rt_start", rt_start as *const u8);
+    jb.symbol("rt_tagerr", rt_tagerr as *const u8);
     let mut module = JITModule::new(jb);
     let decl = |module: &mut JITModule, name: &str, nargs: usize, ret: bool| -> FuncId {
         let mut sig = module.make_signature();
@@ -3883,6 +3953,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     let h_lazy = decl(&mut module, "rt_lazy", 2, false);
     let h_respec = decl(&mut module, "rt_respec", 2, false);
     let h_start = decl(&mut module, "rt_start", 2, false);
+    let h_tagerr = decl(&mut module, "rt_tagerr", 5, false);
     let base: Vec<usize> = (0..d.vars.len()).map(|v| k.var_base(v as VarId).0).collect();
     // register promotion: no other code runs while a compiled process runs
     // (calls into the interpreter flush and reload), so every scalar it uses
@@ -3967,7 +4038,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         base,
         promotable,
         four,
-        hf: [h_changed, h_nba, h_log, h_exec, h_pow, h_lazy, h_respec, h_start],
+        hf: [h_changed, h_nba, h_log, h_exec, h_pow, h_lazy, h_respec, h_start, h_tagerr],
         fctx: FunctionBuilderContext::new(),
         cells: Vec::new(),
         table: table.as_mut_ptr(),
@@ -4262,6 +4333,7 @@ impl Gen {
                 exec: module.declare_func_in_func(hf[3], &mut cx.func),
                 pow: module.declare_func_in_func(hf[4], &mut cx.func),
                 start: module.declare_func_in_func(hf[7], &mut cx.func),
+                tagerr: module.declare_func_in_func(hf[8], &mut cx.func),
             };
             let lazy_ref = module.declare_func_in_func(hf[5], &mut cx.func);
             let respec_ref = module.declare_func_in_func(hf[6], &mut cx.func);
@@ -4319,6 +4391,7 @@ impl Gen {
                     dirty,
                     fresh,
                     nba_multi: &nba_multi[..],
+                    body: 0,
                 };
                 for (slot, &v) in commit.iter().enumerate() {
                     let vw = d.vars[v as usize].w;
@@ -4497,7 +4570,7 @@ impl Gen {
                         }
                         cg.load_promoted();
                         for body in bodies {
-                            cg.s(body);
+                            cg.body_s(body);
                         }
                         cg.flush_promoted();
                         cg.known.clear();
@@ -4529,7 +4602,7 @@ impl Gen {
                             // (a single body whose whole-unit check failed has no use for one)
                             let kb: Vec<(VarId, u32)> = if bodies.len() == 1 && (!uk.is_empty() || !fast) { Vec::new() } else { cands[bi].iter().filter(|k| !excluded.contains(k)).copied().collect() };
                             if kb.is_empty() {
-                                cg.s(body);
+                                cg.body_s(body);
                                 continue;
                             }
                             // any x/z in the elements the fast version assumes known
@@ -4555,12 +4628,12 @@ impl Gen {
                                 let (fast, slow) = (cg.block(), cg.block());
                                 cg.b.ins().brif(acc, slow, &[], fast, &[]);
                                 cg.b.switch_to_block(slow);
-                                cg.s(body);
+                                cg.body_s(body);
                                 cg.b.ins().jump(end, &[]);
                                 cg.b.switch_to_block(fast);
                             }
                             cg.known = kb.iter().copied().collect();
-                            cg.s(body);
+                            cg.body_s(body);
                             cg.known.clear();
                             cg.b.ins().jump(end, &[]);
                             cg.b.switch_to_block(end);

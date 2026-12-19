@@ -49,6 +49,9 @@ All notable changes to Talos are documented here. The format follows
 - Streaming unpack: a `with [range]` item on a dynamic array or queue may
   start at any index, and multi-dimensional unpacked arrays may be one of
   several targets (IEEE 1800-2017 11.4.14.4).
+- The JIT compiles processes with tagged union member accesses (the tag
+  check reports the interpreter's run-time error) and conditional
+  expressions with pattern matching (`v matches tagged Valid .x ? x : 0`).
 - Language versions (22.14): source read under a 1364 keyword set
   (`` `begin_keywords "1364-2005" ``, `--std 1364-2005`, `-g2005`) reports
   SystemVerilog-only syntax as an error (operators such as `++`, `+=`,

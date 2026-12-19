@@ -29,7 +29,7 @@ pub struct CoverCtx {
 
 /// `e` with the variables of `m` replaced by expressions; None if `e` uses
 /// a variable of `bad` or a construct not handled here
-fn subst_vars(e: &Expr, m: &[(VarId, Expr)], bad: &[VarId]) -> Option<Expr> {
+pub(super) fn subst_vars(e: &Expr, m: &[(VarId, Expr)], bad: &[VarId]) -> Option<Expr> {
     let b = |x: &Expr| subst_vars(x, m, bad).map(Box::new);
     let k = match &e.k {
         EK::Var(v) => {

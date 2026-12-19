@@ -889,12 +889,7 @@ impl<'a, E: Env> Ev<'a, E> {
                     let t = val::get_bits(&x, b.w, (b.w - tagw) as i64, tagw);
                     let cur = if t.has_xz() { None } else { Some(t.lo() as usize) };
                     if cur != Some(k) {
-                        let what = if name == "$__tagget" { "read" } else { "written" };
-                        let now = match cur.and_then(|c| names.get(c)) {
-                            Some(c) => format!("the tag is {}", c),
-                            None => "the tag is unknown".to_string(),
-                        };
-                        return Err(format!("tagged union member {} {} while {}", names.get(k).unwrap_or(&"?"), what, now));
+                        return Err(tag_mismatch(&names, k, cur, name == "$__tagget"));
                     }
                 }
                 if name == "$__tagchk" {
@@ -2466,4 +2461,15 @@ impl<'a, E: Env> Ev<'a, E> {
 /// digits of `radix` accumulated modulo 2^64
 fn radix_value(d: &str, radix: u32) -> u64 {
     d.chars().fold(0u64, |a, c| a.wrapping_mul(radix as u64).wrapping_add(c.to_digit(16).unwrap_or(0) as u64))
+}
+
+/// the run-time error of a read (`read`) or write of member `k` of a tagged
+/// union whose current tag is `cur` (None: unknown)
+pub fn tag_mismatch(names: &[&str], k: usize, cur: Option<usize>, read: bool) -> String {
+    let what = if read { "read" } else { "written" };
+    let now = match cur.and_then(|c| names.get(c)) {
+        Some(c) => format!("the tag is {}", c),
+        None => "the tag is unknown".to_string(),
+    };
+    format!("tagged union member {} {} while {}", names.get(k).unwrap_or(&"?"), what, now)
 }

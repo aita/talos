@@ -112,12 +112,12 @@ with a `note:`).
   simulation continues.
 - **Tagged unions** (7.3.2, 11.9) use the packed layout also when unpacked
   (tag in the most significant bits, the member right-justified, zero
-  padding written by `tagged` expressions). Reading or writing a member that
-  is not the current one is a run-time error that ends the simulation (the
-  LRM gives no value for it). `%p` prints a tagged union as `tagged member
-  value`. Processes with tagged union member accesses or pattern-matching
-  conditional expressions run in the interpreter (the JIT does not compile
-  them).
+  padding written by `tagged` expressions); the standard defines the layout
+  of packed tagged unions only. Reading or writing a member that is not the
+  current one is a run-time error that ends the simulation (the LRM gives
+  no value for it). `%p` prints a tagged union as `tagged member value`.
+  A conditional expression with pattern matching whose matched expressions
+  call functions is evaluated by the interpreter.
 - **Timing**: specify blocks, timing checks and `$sdf_annotate` are only
   active with `--specify`.
 - **`` `__LINE__ `` in a multi-line macro call**: the standard does not say

@@ -1,0 +1,3 @@
+r=10 s=5 c=6 q=1007
+r=-1 s=1 c=2 q=57
+error at time 5: top.always: tagged union member Valid read while the tag is Invalid (tests/sv/tagged_jit.sv:17)

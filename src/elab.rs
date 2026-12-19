@@ -705,6 +705,9 @@ pub struct Elab {
     /// tag checks of the tagged union members written by the statement
     /// being elaborated (see elab_tagged.rs)
     tag_writes: Vec<Expr>,
+    /// conditional predicates with patterns (by flag variable): the same
+    /// condition as an expression and the values of its pattern variables
+    pred_pure: HashMap<VarId, (Expr, Vec<(VarId, Expr)>)>,
 }
 
 /// the part of a variable written by an assignment: the element (None:
@@ -965,6 +968,7 @@ impl Elab {
             const_vars: Default::default(),
             stream_lv: false,
             tag_writes: Vec::new(),
+            pred_pure: HashMap::new(),
             drivers: HashMap::new(),
             local_defparam: None,
             defparam_locs: HashMap::new(),
@@ -1722,11 +1726,7 @@ impl Elab {
                     x
                 };
                 match pre {
-                    Some(st) => {
-                        let mut y = x.clone();
-                        y.k = EK::Seq(Box::new(st), Box::new(x));
-                        y
-                    }
+                    Some(st) => self.matches_cond(st, x),
                     None => x,
                 }
             }
@@ -4277,11 +4277,7 @@ impl Elab {
             let tb = self.assign_rhs_ty(sc, t, b)?;
             let x = Expr::new(EK::Cond(Box::new(c), Box::new(to_width(ta, t.w)), Box::new(to_width(tb, t.w))), t.w, false);
             return Ok(match pre {
-                Some(st) => {
-                    let mut y = x.clone();
-                    y.k = EK::Seq(Box::new(st), Box::new(x));
-                    y
-                }
+                Some(st) => self.matches_cond(st, x),
                 None => x,
             });
         }
