@@ -105,9 +105,11 @@ Waveforms:
                               calls $dumpvars
 
 Timing:
-  --specify                   enable specify blocks: module path delays, timing
-                              checks and $sdf_annotate (ignored otherwise, as
-                              in iverilog)
+  --specify                   apply specify blocks: module path delays, timing
+                              checks and $sdf_annotate (the default)
+  --no-specify                ignore specify blocks and $sdf_annotate
+                              (iverilog's default): zero-delay paths, no timing
+                              checks, delayed signals are copies
   --delay-select min|typ|max  the value of min:typ:max expressions that is used
                               (default typ; -Tmin / -Ttyp / -Tmax as in
                               iverilog)
@@ -164,7 +166,7 @@ Compatibility aliases (iverilog / vvp / Questa / Xcelium spellings):
   +libext+EXT+..., -Y EXT     --lib-ext (each extension)
   -l FILE                     --lib-file FILE
   -sNAME                      --top NAME
-  -gspecify                   --specify
+  -gspecify, -gno-specify     --specify / --no-specify
   -gno-strict-declaration     --relaxed-declaration-order (iverilog; also
                               -gno-strict-net-var-declaration and
                               -gno-strict-parameter-declaration)
@@ -191,7 +193,7 @@ Compatibility aliases (iverilog / vvp / Questa / Xcelium spellings):
 
 Parses and elaborates without simulating; prints `ok: N variables, ...` to
 stderr and exits 0, or reports the error and exits 1. Options that matter:
-the Input options, `--specify`, `--dpi-header FILE`.
+the Input options, `--no-specify`, `--dpi-header FILE`.
 
 ## talos preprocess
 

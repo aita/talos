@@ -1,4 +1,4 @@
-// specify blocks are ignored without -gspecify (as in iverilog)
+// specify blocks are ignored with -gno-specify (iverilog's default)
 `timescale 1ns/1ps
 module mux_cell(input a, input b, input s, output y, output z, output [3:0] v);
   assign y = s ? a : b;

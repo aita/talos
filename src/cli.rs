@@ -124,7 +124,7 @@ impl Opts {
             params: vec![],
             fst: false,
             coverage_db: None,
-            specify: false,
+            specify: true,
             relaxed_order: false,
             mtm: 1,
             sv_libs: vec![],
@@ -176,6 +176,7 @@ enum Act {
     JitReport,
     Fst,
     Specify,
+    NoSpecify,
     RelaxedOrder,
     DelaySelect,
     Coverage,
@@ -308,7 +309,9 @@ static SPECS: &[Spec] = &[
       "write $dumpfile / $dumpvars waveforms as FST instead of VCD (a .fst\nfile name also selects FST); waveforms are written only when the\ndesign calls $dumpvars"),
     // ------------------------------------------------------------ Timing
     s(&["--specify", "-gspecify"], false, Act::Specify, Grp::Timing, DESIGN, "--specify",
-      "enable specify blocks: module path delays, timing checks and\n$sdf_annotate (ignored otherwise, as in iverilog)"),
+      "apply specify blocks: module path delays, timing checks and\n$sdf_annotate (the default)"),
+    s(&["--no-specify", "-gno-specify"], false, Act::NoSpecify, Grp::Timing, DESIGN, "--no-specify",
+      "ignore specify blocks and $sdf_annotate (iverilog's default):\nzero-delay paths, no timing checks, delayed signals are copies"),
     s(&["--delay-select", "-T"], true, Act::DelaySelect, Grp::Timing, DESIGN, "--delay-select min|typ|max",
       "the value of min:typ:max expressions that is used (default typ;\n-Tmin / -Ttyp / -Tmax as in iverilog)"),
     // ---------------------------------------------------------- Coverage
@@ -378,7 +381,7 @@ static COMPAT: &[(&str, &str, u8)] = &[
     ("+libext+EXT+..., -Y EXT", "--lib-ext (each extension)", DESIGN),
     ("-l FILE", "--lib-file FILE", DESIGN),
     ("-sNAME", "--top NAME", DESIGN),
-    ("-gspecify", "--specify", DESIGN),
+    ("-gspecify, -gno-specify", "--specify / --no-specify", DESIGN),
     ("-gno-strict-declaration", "--relaxed-declaration-order (iverilog; also -gno-strict-net-var-declaration and -gno-strict-parameter-declaration)", DESIGN),
     ("-E", "talos preprocess (iverilog)", RUN | CHECK),
     ("-o FILE", "ignored (iverilog output file); with -E: --output", RUN | CHECK),
@@ -562,6 +565,7 @@ fn apply(o: &mut Opts, act: Act, opt: &str, v: String) -> Result<(), CliErr> {
         Act::JitReport => o.jit_report = true,
         Act::Fst => o.fst = true,
         Act::Specify => o.specify = true,
+        Act::NoSpecify => o.specify = false,
         Act::RelaxedOrder => o.relaxed_order = true,
         Act::DelaySelect => {
             o.mtm = match v.as_str() {

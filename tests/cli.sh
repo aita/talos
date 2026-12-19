@@ -184,6 +184,26 @@ expect "--two-state: no warning" 0 '' $TALOS run --two-state -I inc t.sv
 if grep -q warning out.txt; then bad "--two-state warns"; else ok; fi
 same "-fst = --fst" $TALOS run -fst -I inc t.sv -- $TALOS run --fst -I inc t.sv
 same "-gspecify = --specify" $TALOS check -gspecify t.sv -I inc -- $TALOS check --specify t.sv -I inc
+cat > spec.sv <<'SV'
+module cell(input a, output y);
+  assign y = a;
+  specify (a => y) = 3; endspecify
+endmodule
+module top;
+  reg a = 0; wire y;
+  cell c(a, y);
+  initial begin #10 a = 1; #10 $finish; end
+  always @(y) if ($time > 0) $display("%0t y=%b", $time, y);
+endmodule
+SV
+expect "specify blocks apply by default" 0 '^13 y=1$' $TALOS run spec.sv
+same "default = --specify" $TALOS run spec.sv -- $TALOS run --specify spec.sv
+expect "--no-specify: zero-delay paths" 0 '^10 y=1$' $TALOS run --no-specify spec.sv
+same "-gno-specify = --no-specify" $TALOS run -gno-specify spec.sv -- $TALOS run --no-specify spec.sv
+expect "--no-specify -gspecify: last wins" 0 '^13 y=1$' $TALOS run --no-specify -gspecify spec.sv
+ex="$ROOT/examples/sdf"
+expect "examples/sdf: no SDF" 0 '^  25.200 ns  a=1 b=0  y=1  q=1$' $TALOS run $ex/cells.v $ex/netlist.v $ex/tb.v
+expect "examples/sdf: SDF setup violation" 0 'Timing violation in tb.dut.u_ff: \$setuphold \(setup\) at 25000ps' sh -c "cd '$ROOT' && exec '$TALOS' run -DSDF examples/sdf/cells.v examples/sdf/netlist.v examples/sdf/tb.v"
 expect "-sv_lib missing" 1 'cannot find DPI library nolib' $TALOS run -sv_lib nolib dpi.sv
 expect "--sv_lib missing" 1 'cannot find DPI library nolib' $TALOS run --sv_lib nolib dpi.sv
 expect "--sv-lib=missing" 1 'cannot find DPI library nolib' $TALOS run --sv-lib=nolib dpi.sv

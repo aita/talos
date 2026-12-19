@@ -1,7 +1,8 @@
 // The delayed_reference / delayed_data nets of $setuphold / $recrem are
 // implicitly declared even when the module refers to them before the
-// specify block (IEEE 1800-2017 §31.9); without --specify (timing checks
+// specify block (IEEE 1800-2017 §31.9); with --no-specify (timing checks
 // off) they are undelayed copies of their signals.
+// talos-flags: --no-specify
 `timescale 1ns/1ns
 module ff(input clk, input rst, input d, output reg q);
   always @(posedge dclk or posedge drst)

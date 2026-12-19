@@ -105,7 +105,9 @@ fn load_tests(ivtest: &Path, lists: &[String]) -> Result<Vec<Test>, String> {
 
 /// iverilog flags as Talos options (iverilog spellings are aliases)
 fn map_flags(args: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
+    // iverilog ignores specify blocks unless -gspecify is given (a later
+    // -gspecify / -gno-specify in the test's arguments overrides this)
+    let mut out = vec!["--no-specify".to_string()];
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
