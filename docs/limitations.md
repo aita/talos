@@ -74,10 +74,8 @@ with a `note:`).
   the same local variable values run them once.
 - **Assertion control tasks** (`$assertcontrol`, `$asserton`, ...): a
   `levels` argument without a list of scopes is ignored (the task applies to
-  every assertion), and the `unique`/`unique0`/`priority` assertion types
-  (bits 32, 64, 128) select nothing because violations of `unique` and
-  `priority` are not checked. Kill also drops the pending reports of
-  deferred immediate assertions.
+  every assertion). Kill also drops the pending reports of deferred
+  immediate assertions.
 - **`seq.triggered` outside assertions** is evaluated when read (`if`,
   `wait`, `@`); a continuous assignment or `always_comb` reading it is
   re-evaluated at a new match but not when the triggered state ends at the
@@ -86,11 +84,18 @@ with a `note:`).
   with more than one loop variable are not supported. The solver is not
   guaranteed to produce the same sequences as other simulators; randomization
   is deterministic for a given `--seed`.
-- **Not implemented**: `type(expr)'(x)` casts; the `%+d` format flag; streaming into
-  multi-dimensional unpacked arrays and `{>>{f}} = g` with a whole fixed array
-  on the right-hand side.
-- **`unique` / `priority`** are parsed but violations are not reported
-  (also for `case ... matches`).
+- **Not implemented**: the `%+d` format flag.
+- **Streaming into several targets**: a `with [range]` item on a dynamic
+  array or queue must start at index 0, and a multi-dimensional unpacked
+  array can only be the sole target of a streaming assignment.
+- **`unique` / `priority` violations** (12.4.2, 12.5.3) are reported as
+  warnings (`'unique if' statement violated ...`) when the process
+  resumes or at the end of the time step, like deferred assertions, and the
+  simulation continues.
+- **`let` declarations** (11.12): names in the body of a `let` declared in
+  a module or block that are not formal arguments are looked up where the
+  `let` is used, not where it is declared (package `let`s resolve them in
+  the package).
 - **Tagged unions** (7.3.2, 11.9) use the packed layout also when unpacked
   (tag in the most significant bits, the member right-justified, zero
   padding written by `tagged` expressions). Reading or writing a member that

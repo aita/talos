@@ -3,7 +3,7 @@
 # Grouped by category; see "Known failures" in tests/ext/README.md.
 # A listed test that passes is reported as xpass (remove its line).
 
-# ==== Not implemented in Talos (105) ====
+# ==== Not implemented in Talos (99) ====
 always_comb_part_read  # always_comb sensitivity to selected bits (LRM 9.2.2.2.1 allows whole-longest-static-prefix; iverilog is finer)
 always_comb_part_write  # always_comb sensitivity to selected bits (LRM 9.2.2.2.1 allows whole-longest-static-prefix; iverilog is finer)
 array_of_packed_struct  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
@@ -34,10 +34,6 @@ sv_array_fixed_reduce  # array reduction/locator methods with a `with` clause, i
 sv_assertion_label_disable  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_assertion_label_scope  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_assign_pattern_typed  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
-sv_byte_array_string1  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
-sv_byte_array_string2  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
-sv_byte_array_string3  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
-sv_byte_array_string4  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
 sv_cast_darray_target  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
 sv_cast_type_dimension  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 sv_class_darray_prop_locators  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
@@ -73,12 +69,10 @@ sv_statement_label_disabled_assert  # scope/name-lookup rules: typedef names reu
 sv_statement_label_loop_hierarchy  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_static_prop_with  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
 sv_str_real_agg_with  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
-sv_streaming_concat2  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 sv_task_call_instance_lookup  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_task_call_receiver_unit_order  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_type_identifier_assert_item_label  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_type_identifier_attribute_target  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
-sv_type_identifier_enum_item_name  # constant evaluation of string methods ($__str_*), enum member ranges
 sv_type_identifier_event_trigger  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_type_identifier_function_name  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_type_identifier_inherited_property_shadow  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
