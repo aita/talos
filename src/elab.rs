@@ -435,8 +435,6 @@ pub struct Elab {
     /// `disable` of a block not known yet: placeholder id, candidate paths
     pending_disables: Vec<(BlockId, Vec<String>, Loc)>,
     tmp_count: u32,
-    /// unpacked array variables driven as a whole by continuous assignments
-    cont_arrays: HashMap<VarId, Loc>,
     /// instance depth guard
     depth: u32,
     /// input ports of the module being elaborated that are connected to a
@@ -702,7 +700,6 @@ impl Elab {
             pending_disables: Vec::new(),
             tmp_count: 0,
             unbounded: Default::default(),
-            cont_arrays: HashMap::new(),
             depth: 0,
             port_alias: HashMap::new(),
             sva: elab_sva::SvaCtx::default(),
@@ -1404,7 +1401,9 @@ impl Elab {
                         // operand; the signedness passes through
                         let s = ta.s;
                         let ta = to_width(ta, w as u32);
-                        if ta.w == w as u32 && ta.s == s {
+                        // a cast is a width barrier: the outer context must
+                        // not widen the operand's operators again
+                        if ta.w == w as u32 && ta.s == s && !matches!(ta.k, EK::Bin(..) | EK::Un(..) | EK::Cond(..)) {
                             ta
                         } else {
                             Expr::new(EK::Ext(Box::new(ta)), w as u32, s)
@@ -1422,7 +1421,9 @@ impl Elab {
                         }
                         let s = ta.s;
                         let ta = to_width(ta, w as u32);
-                        if ta.w == w as u32 && ta.s == s {
+                        // a cast is a width barrier: the outer context must
+                        // not widen the operand's operators again
+                        if ta.w == w as u32 && ta.s == s && !matches!(ta.k, EK::Bin(..) | EK::Un(..) | EK::Cond(..)) {
                             ta
                         } else {
                             Expr::new(EK::Ext(Box::new(ta)), w as u32, s)
@@ -1452,7 +1453,7 @@ impl Elab {
                         }
                         let ta = if ta.cls.is_some() || ta.st || t.kind == VKind::Str { self_det(ta) } else { to_width(ta, t.w) };
                         let s0 = ta.s;
-                        let e1 = if ta.w == t.w { ta } else { Expr::new(EK::Ext(Box::new(ta)), t.w, s0) };
+                        let e1 = if ta.w == t.w && !matches!(ta.k, EK::Bin(..) | EK::Un(..) | EK::Cond(..)) { ta } else { Expr::new(EK::Ext(Box::new(ta)), t.w, s0) };
                         let e2 = if e1.s == t.s { e1 } else { Expr::new(EK::Ext(Box::new(e1)), t.w, t.s) };
                         let mut e3 = if t.two { Expr::new(EK::Sys("$__2state".into(), vec![e2]), t.w, t.s) } else { e2 };
                         e3.st = t.kind == VKind::Str;
@@ -3442,34 +3443,10 @@ impl Elab {
         Ok(())
     }
 
-    /// a variable array driven by a continuous assignment must not also be
-    /// written procedurally (IEEE 1800 6.5)
-    fn check_cont_arrays(&self) -> R<()> {
-        if self.cont_arrays.is_empty() {
-            return Ok(());
-        }
-        for p in &self.d.procs {
-            if p.kind == PK::Assign {
-                continue;
-            }
-            let mut w = Vec::new();
-            crate::ir::stmt_writes(&p.body, &mut w, &self.d);
-            for s in w {
-                if let Some(l) = self.cont_arrays.get(&s.var) {
-                    return err(*l, format!("variable {} is driven by a continuous assignment and also written procedurally", self.d.vars[s.var as usize].name));
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// `assign a = ...` to a whole unpacked array: one continuous
     /// assignment per element
     fn array_cont_assign(&mut self, sc: &ScopeRef, v: VarId, rhs: &ast::Expr, l: Loc, drive: &ast::Drive) -> R<()> {
         let var = self.d.vars[v as usize].clone();
-        if !var.is_net {
-            self.cont_arrays.insert(v, l);
-        }
         if var.elems() > 65536 {
             return err(l, "array too large for whole-array assignment");
         }
@@ -3486,12 +3463,13 @@ impl Elab {
 
     /// assignments of values to elements (index lists) of array `v`; all
     /// values are read before any element is written
-    fn elem_writes(&mut self, sc: &ScopeRef, v: VarId, lvs: Vec<Vec<Expr>>, vals: Vec<Expr>, nb: bool, l: Loc) -> Vec<Stmt> {
+    fn elem_writes(&mut self, sc: &ScopeRef, v: VarId, lvs: Vec<Vec<Expr>>, vals: Vec<Expr>, nb: bool, l: Loc) -> R<Vec<Stmt>> {
         let simple = vals.iter().all(|x| pure(x) || side_effect_free(x) && !reads_var(x, v));
         let mut stmts = Vec::new();
         let mut writes = Vec::new();
         for (ix, r) in lvs.into_iter().zip(vals) {
             let lv = LV::Elem(v, ix);
+            self.proc_write(&lv, l)?;
             let r = if self.lv_two_state(&lv) && !r.real && !r.st && r.ct.is_none() && r.cls.is_none() && !pure(&r) { Expr::new(EK::Sys("$__2state".into(), vec![r.clone()]), r.w, r.s) } else { r };
             if simple || nb || r.ct.is_some() || r.cls.is_some() {
                 stmts.push(if nb { Stmt::Nba(lv, r, None) } else { Stmt::Assign(lv, r) });
@@ -3511,7 +3489,7 @@ impl Elab {
             }
         }
         stmts.extend(writes);
-        stmts
+        Ok(stmts)
     }
 
     /// assignment to a sub-array or slice of a fixed-size unpacked array
@@ -3519,7 +3497,7 @@ impl Elab {
         let t = self.var_ty[rg.v as usize].clone();
         let mut vals = Vec::new();
         self.uarray_elems(sc, &rg.dims, &t, rhs, &mut vals)?;
-        let stmts = self.elem_writes(sc, rg.v, rg.elems, vals, nb, rhs.loc);
+        let stmts = self.elem_writes(sc, rg.v, rg.elems, vals, nb, rhs.loc)?;
         Ok(Stmt::Block(None, stmts))
     }
 
@@ -3557,7 +3535,7 @@ impl Elab {
                 let mut vals = Vec::new();
                 self.uarray_elems(sc, &var.udims, &t, rhs, &mut vals)?;
                 let lvs = idxs.iter().map(|ix| ix.iter().map(|i| Expr::int32(*i)).collect()).collect();
-                stmts = self.elem_writes(sc, v, lvs, vals, nb, rhs.loc);
+                stmts = self.elem_writes(sc, v, lvs, vals, nb, rhs.loc)?;
             }
             AK::Id(_) | AK::Member(..) | AK::Scoped(..) => {
                 let src = match &rhs.k {
@@ -5648,7 +5626,6 @@ impl Elab {
             return err(l, format!("defparam {}: a local parameter cannot be overridden", k));
         }
         self.check_drivers()?;
-        self.check_cont_arrays()?;
         self.resolve_nets();
         self.dpi_finalize()?;
         self.finalize_classes()?;

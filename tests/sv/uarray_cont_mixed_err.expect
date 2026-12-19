@@ -1,1 +1,1 @@
-tests/sv/uarray_cont_mixed_err.sv:6: variable top.q is driven by a continuous assignment and also written procedurally
+tests/sv/uarray_cont_mixed_err.sv:7: procedural assignment to the variable top.q, which is also continuously assigned
