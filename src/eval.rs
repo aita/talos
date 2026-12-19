@@ -921,6 +921,51 @@ impl<'a, E: Env> Ev<'a, E> {
                     _ => x.abs(),
                 })
             }
+            "$asin" | "$acos" | "$atan" | "$sinh" | "$cosh" | "$tanh" | "$asinh" | "$acosh" | "$atanh" => {
+                let x = real_of(&self.eval(arg(0)?)?);
+                real_v(match name {
+                    "$asin" => x.asin(),
+                    "$acos" => x.acos(),
+                    "$atan" => x.atan(),
+                    "$sinh" => x.sinh(),
+                    "$cosh" => x.cosh(),
+                    "$tanh" => x.tanh(),
+                    "$asinh" => x.asinh(),
+                    "$acosh" => x.acosh(),
+                    _ => x.atanh(),
+                })
+            }
+            "$atan2" | "$hypot" => {
+                let y = real_of(&self.eval(arg(0)?)?);
+                let x = real_of(&self.eval(arg(1)?)?);
+                real_v(if name == "$atan2" { y.atan2(x) } else { y.hypot(x) })
+            }
+            "$bitstoshortreal" => {
+                let x = self.eval(arg(0)?)?;
+                real_v(f32::from_bits(x.lo() as u32) as f64)
+            }
+            "$shortrealtobits" => {
+                let x = real_of(&self.eval(arg(0)?)?);
+                V::from_u64(w, (x as f32).to_bits() as u64)
+            }
+            "$countbits" => {
+                // bits of the first argument equal to any of the control bits
+                let a = arg(0)?;
+                let x = self.eval(a)?;
+                let mut want = [false; 4];
+                for c in &args[1..] {
+                    let cv = self.eval(c)?;
+                    want[(cv.a_word(0) & 1 | (cv.b_word(0) & 1) << 1) as usize] = true;
+                }
+                let mut n = 0u64;
+                for k in 0..a.w as usize {
+                    let (aw, bw) = (x.a_word(k / 64) >> (k % 64) & 1, x.b_word(k / 64) >> (k % 64) & 1);
+                    if want[(aw | bw << 1) as usize] {
+                        n += 1;
+                    }
+                }
+                V::from_u64(w, n)
+            }
             "$pow" => {
                 let x = real_of(&self.eval(arg(0)?)?);
                 let y = real_of(&self.eval(arg(1)?)?);

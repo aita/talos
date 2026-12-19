@@ -366,6 +366,8 @@ impl<'a> Env for ConstEnv<'a> {
 
 pub struct Elab {
     pub d: Design,
+    /// parameters whose value is `$` (unbounded): "scope path.name"
+    unbounded: std::collections::HashSet<String>,
     /// variables declared with a built-in integer type (integer, int, ...), for VPI
     base_types: HashMap<VarId, &'static str>,
     /// declarations of the typedefs (by the type they name; the Rc keeps the
@@ -619,6 +621,7 @@ impl Elab {
             block_paths: HashMap::new(),
             pending_disables: Vec::new(),
             tmp_count: 0,
+            unbounded: Default::default(),
             depth: 0,
             port_alias: HashMap::new(),
             sva: elab_sva::SvaCtx::default(),
@@ -1830,7 +1833,53 @@ impl Elab {
             }
             "$fopen" => Expr::new(EK::Sys(name.into(), a(self)?), 32, false),
             "$rose" | "$fell" | "$stable" | "$changed" | "$past" | "$sampled" | "$__sva_triggered" => return self.sva_sysfunc(sc, l, name, args),
-            "$feof" | "$fgetc" | "$test$plusargs" | "$ferror" | "$system" | "$ftell" | "$fseek" | "$rewind" | "$ungetc" => Expr::new(EK::Sys(name.into(), a(self)?), 32, true),
+            "$ferror" => {
+                // $ferror(fd, str): str is an output
+                if args_e.len() != 2 {
+                    return err(l, "$ferror needs two arguments");
+                }
+                let fd = self_det(self.expr(sc, args_e[0])?);
+                let (lv, _) = self.lval(sc, args_e[1])?;
+                Expr::new(EK::Sys(name.into(), vec![fd, lv_as_expr(&lv)]), 32, true)
+            }
+            "$countbits" => {
+                if args_e.len() < 2 {
+                    return err(l, "$countbits needs an expression and at least one control bit");
+                }
+                Expr::new(EK::Sys(name.into(), a(self)?), 32, true)
+            }
+            "$isunbounded" => {
+                // true for a parameter whose value is $ (IEEE 1800-2017 20.6.3)
+                let x = args_e.first().ok_or_else(|| ElabError { loc: l, msg: "$isunbounded needs an argument".into() })?;
+                let unb = match &x.k {
+                    AK::Dollar => true,
+                    AK::Id(n) => self.is_unbounded_param(sc, n),
+                    _ => {
+                        let e = self.expr(sc, x)?;
+                        self.ceval(&e, l)?;
+                        false
+                    }
+                };
+                Expr::konst(1, false, V::bool1(unb))
+            }
+            "$bitstoshortreal" => {
+                let x = one(a(self)?)?;
+                let mut x = Expr::new(EK::Sys(name.into(), vec![to_width(x, 32)]), 64, true);
+                x.real = true;
+                x
+            }
+            "$shortrealtobits" => Expr::new(EK::Sys(name.into(), a(self)?.into_iter().map(to_real).collect()), 32, false),
+            "$asin" | "$acos" | "$atan" | "$atan2" | "$hypot" | "$sinh" | "$cosh" | "$tanh" | "$asinh" | "$acosh" | "$atanh" => {
+                let v: Vec<Expr> = a(self)?.into_iter().map(to_real).collect();
+                let n = if matches!(name, "$atan2" | "$hypot") { 2 } else { 1 };
+                if v.len() != n {
+                    return err(l, format!("{} needs {} argument{}", name, n, if n == 1 { "" } else { "s" }));
+                }
+                let mut x = Expr::new(EK::Sys(name.into(), v), 64, true);
+                x.real = true;
+                x
+            }
+            "$feof" | "$fgetc" | "$test$plusargs" | "$system" | "$ftell" | "$fseek" | "$rewind" | "$ungetc" => Expr::new(EK::Sys(name.into(), a(self)?), 32, true),
             "$fread" => {
                 let mut out = Vec::new();
                 for (k, x) in args_e.iter().enumerate() {
@@ -3483,6 +3532,7 @@ impl Elab {
                 };
                 Stmt::Trigger(x, *nb, d)
             }
+            SK::ConcAssert(a) if a.kind == "expect" => self.sva_expect(sc, a)?,
             SK::ConcAssert(a) => match self.sva_proc_assert(sc, a) {
                 Err(e) if e.msg.contains("not supported") => {
                     self.d.notes.push(format!("line {}: concurrent assertion ignored: {}", e.loc.line, e.msg));
@@ -3735,6 +3785,22 @@ impl Elab {
             };
             return Ok(Sym::Type(t));
         }
+        if ov.is_none() && matches!(p.val.as_ref().map(|e| &e.k), Some(AK::Dollar)) {
+            // `parameter int p = $;`: unbounded (IEEE 1800-2017 6.20.2), the
+            // largest value of its type
+            let t = match &p.dt {
+                Some(dt) if !(matches!(dt.kind, TypeKind::Implicit) && dt.packed.is_empty()) => self.resolve_type(sc, dt)?,
+                _ => Rc::new(Ty::bits(32, true, false)),
+            };
+            if t.kind == VKind::Real || t.cont.is_some() || t.w == 0 {
+                return err(p.loc, format!("parameter {} of this type cannot be $", p.name));
+            }
+            let path = sc.borrow().path.clone();
+            self.unbounded.insert(format!("{}.{}", path, p.name));
+            let w = t.w.min(64);
+            let max = if t.s { (1u64 << (w - 1)) - 1 } else if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+            return Ok(Sym::Const(val::ext(&V::from_u64(w, max), w, t.w, false), t));
+        }
         let (v, vt) = match ov {
             Some(OverrideVal::Val(e)) => (e.clone(), None),
             Some(OverrideVal::Type(_)) => return err(p.loc, format!("value parameter {} given a type", p.name)),
@@ -3787,6 +3853,24 @@ impl Elab {
         };
         let x = self.ceval(&e, p.loc)?;
         Ok(Sym::Const(x, t))
+    }
+
+    /// `n` names a parameter whose value is `$`
+    fn is_unbounded_param(&self, sc: &ScopeRef, n: &str) -> bool {
+        let s = sc.borrow();
+        if s.tbl.contains_key(n) {
+            return self.unbounded.contains(&format!("{}.{}", s.path, n));
+        }
+        for imp in &s.imports {
+            let i = imp.borrow();
+            if i.tbl.contains_key(n) {
+                return self.unbounded.contains(&format!("{}.{}", i.path, n));
+            }
+        }
+        match &s.parent {
+            Some(p) => self.is_unbounded_param(p, n),
+            None => false,
+        }
     }
 
     fn elab_package(&mut self, m: &Module) -> R<()> {

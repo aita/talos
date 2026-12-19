@@ -143,6 +143,23 @@ impl Parser {
         Ok(Some(Item::Assertion(Box::new(ConcAssert { kind, label, prop, pass, fail, loc: l }))))
     }
 
+    /// `expect (property_spec) action_block`
+    pub(super) fn sva_expect(&mut self) -> R<ConcAssert> {
+        let l = self.loc();
+        self.adv();
+        let end = self.paren_end();
+        self.sva_glue(self.i, end);
+        self.expect("(")?;
+        let prop = self.prop_spec()?;
+        self.expect(")")?;
+        let pass = if self.at("else") || self.at(";") { None } else { Some(self.stmt()?) };
+        if pass.is_none() {
+            let _ = self.accept(";");
+        }
+        let fail = if self.accept("else") { Some(self.stmt_or_null()?) } else { None };
+        Ok(ConcAssert { kind: "expect", label: None, prop, pass, fail, loc: l })
+    }
+
     /// property / sequence declaration
     pub(super) fn sva_decl(&mut self) -> R<Item> {
         let l = self.loc();

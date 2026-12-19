@@ -145,6 +145,8 @@ pub struct AssertDef {
     pub fail: Option<Stmt>,
     /// in procedural code: attempts start only when the statement was executed
     pub procedural: bool,
+    /// `expect`: set to 1 when the attempt completes (the waiting process resumes)
+    pub done: Option<VarId>,
 }
 
 /// history of a sampled expression at the ticks of a clock ($past, $rose ...)
@@ -1089,7 +1091,7 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
                 }
                 continue;
             }
-            let has_pass = def.pass.is_some();
+            let has_pass = def.pass.is_some() || def.done.is_some();
             let is_cover = def.kind == AKind::Cover;
             let outcome = |rt: &mut ARt, actions: &mut Vec<Action>, r: PR, start: u64| match r {
                 PR::T(nv) => {
@@ -1202,6 +1204,10 @@ fn run_actions(k: &mut Kernel, actions: &[Action]) -> Result<(), String> {
     let d = k.d.clone();
     for a in actions {
         let def = &d.sva.asserts[a.a];
+        if let Some(v) = def.done {
+            let w = d.vars[v as usize].w;
+            Ev::new(k).exec(&Stmt::Assign(LV::Var(v), Expr::konst(w, false, V::from_u64(w, 1))))?;
+        }
         let st = match (&a.out, def.kind) {
             (Outcome::Pass(nv), AKind::Cover) => {
                 if !*nv {

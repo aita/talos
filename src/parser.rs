@@ -1493,6 +1493,9 @@ impl Parser {
                 other => Stmt { s: StmtKind::Block(Some(name), vec![], vec![Stmt { s: other, loc: s.loc }]), loc: l },
             });
         }
+        if (self.at("expect") || self.id_kw(0, "expect")) && self.at_k(1, "(") {
+            return Ok(mks(StmtKind::ConcAssert(Box::new(self.sva_expect()?))));
+        }
         let t = self.tok().clone();
         match t {
             Tok::Kw("unique" | "priority" | "unique0") => {
@@ -2189,6 +2192,11 @@ impl Parser {
             Tok::Kw("assert" | "assume" | "cover") | Tok::Id(_) if self.is_deferred_assertion_item() => Ok(vec![Item::Always("always_comb", self.stmt()?)]),
             Tok::Id(_) if self.id_kw(0, "property") || self.id_kw(0, "sequence") => Ok(vec![self.sva_decl()?]),
             Tok::Id(_) if self.id_kw(0, "clocking") => Ok(vec![self.sva_clocking()?]),
+            // global clocking (IEEE 1800-2017 14.14): a named clocking block
+            Tok::Kw("global") | Tok::Id(_) if (self.at("global") || self.id_kw(0, "global")) && (self.at_k(1, "clocking") || self.id_kw(1, "clocking")) => {
+                self.adv();
+                Ok(vec![self.sva_clocking()?])
+            }
             Tok::Kw("default") if self.word_k(1, "clocking") || self.at_k(1, "disable") => Ok(vec![self.sva_clocking()?]),
             Tok::Id(_) if self.id_kw(0, "covergroup") => Ok(vec![self.covergroup()?]),
             Tok::Op(";") => {

@@ -777,7 +777,12 @@ pub struct Kernel {
     pub time: u64,
     pub finished: bool,
     pub out: std::io::BufWriter<std::io::Stdout>,
-    strobe_q: Vec<(Vec<Expr>, char, Rc<str>)>,
+    /// $strobe / $fstrobe (file descriptor) texts to format in the postponed region
+    strobe_q: Vec<(Vec<Expr>, char, Rc<str>, Option<u32>)>,
+    /// directories searched by $readmemb/$readmemh ($readmempath)
+    readmem_path: Vec<String>,
+    /// active $fmonitor tasks: file descriptor, monitor
+    fmonitors: Vec<(u32, Monitor)>,
     /// deferred assertion report queue: (owner process, final, action with
     /// its arguments captured); see `$__deferred`
     deferred_q: Vec<(u64, bool, Stmt)>,
@@ -980,6 +985,8 @@ impl Kernel {
             finished: false,
             out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()),
             strobe_q: Vec::new(),
+            fmonitors: Vec::new(),
+            readmem_path: Vec::new(),
             deferred_q: Vec::new(),
             defer_owner: 0,
             monitor: None,
@@ -1940,6 +1947,32 @@ impl Kernel {
         })
     }
 
+    /// A monitor in the postponed region: its text if an argument changed.
+    fn monitor_step(&mut self, m: &mut Monitor) -> Result<Option<String>, String> {
+        let mut ev = Ev::new(self);
+        let mut now = Vec::new();
+        for a in &m.args {
+            now.push(ev.eval(a)?);
+        }
+        let mut changed = match &m.last {
+            None => true,
+            Some(l) => l.iter().zip(now.iter()).zip(m.args.iter()).any(|((a, b), e)| !val::ceq(e.w.max(1), a, b)),
+        };
+        if !changed && !ev.env.force_poked.is_empty() {
+            let mut r = Vec::new();
+            for a in &m.args {
+                expr_reads(a, &mut r, &ev.env.d);
+            }
+            changed = r.iter().any(|s| ev.env.force_poked.contains(&s.var));
+        }
+        if !changed {
+            return Ok(None);
+        }
+        let s = ev.format(&m.fmt_args, m.conv, &m.scope)?;
+        m.last = Some(now);
+        Ok(Some(s))
+    }
+
     fn postponed(&mut self) -> Result<(), String> {
         // after $finish no action block runs any more: pending reports never mature
         if self.finished {
@@ -1951,39 +1984,35 @@ impl Kernel {
             crate::vpi::read_only(self);
         }
         if self.monitor_on {
-            if let Some(m) = self.monitor.take() {
-                let mut ev = Ev::new(self);
-                let mut now = Vec::new();
-                for a in &m.args {
-                    now.push(ev.eval(a)?);
-                }
-                let mut changed = match &m.last {
-                    None => true,
-                    Some(l) => l.iter().zip(now.iter()).zip(m.args.iter()).any(|((a, b), e)| !val::ceq(e.w.max(1), a, b)),
-                };
-                if !changed && !ev.env.force_poked.is_empty() {
-                    let mut r = Vec::new();
-                    for a in &m.args {
-                        expr_reads(a, &mut r, &ev.env.d);
-                    }
-                    changed = r.iter().any(|s| ev.env.force_poked.contains(&s.var));
-                }
-                let mut m = m;
-                if changed {
-                    let s = ev.format(&m.fmt_args, m.conv, &m.scope)?;
+            if let Some(mut m) = self.monitor.take() {
+                if let Some(s) = self.monitor_step(&mut m)? {
                     let _ = writeln!(self.out, "{}", s);
-                    m.last = Some(now);
                 }
                 if self.monitor.is_none() {
                     self.monitor = Some(m);
                 }
             }
         }
+        // $fmonitor: any number may be active, each until its file is closed
+        let mut fms = std::mem::take(&mut self.fmonitors);
+        for (fd, m) in fms.iter_mut() {
+            if let Some(mut s) = self.monitor_step(m)? {
+                s.push('\n');
+                self.write_fd(*fd, &s);
+            }
+        }
+        fms.extend(std::mem::take(&mut self.fmonitors));
+        self.fmonitors = fms;
         self.force_poked.clear();
-        for (a, conv, scope) in std::mem::take(&mut self.strobe_q) {
+        for (a, conv, scope, fd) in std::mem::take(&mut self.strobe_q) {
             let mut ev = Ev::new(self);
             let s = ev.format(&a, conv, &scope)?;
-            let _ = writeln!(self.out, "{}", s);
+            match fd {
+                None => {
+                    let _ = writeln!(self.out, "{}", s);
+                }
+                Some(fd) => self.write_fd(fd, &format!("{}\n", s)),
+            }
         }
         if self.vcd.is_some() || self.dump_sel.is_some() {
             self.vcd_dump();
@@ -2927,6 +2956,32 @@ impl Kernel {
             .collect()
     }
 
+    /// A $monitor / $fmonitor display list.
+    fn new_monitor(&self, args: &[SysArg], conv: char, scope: &str) -> Monitor {
+        let a = self.display_args(args);
+        let watched: Vec<Expr> = a.iter().filter(|e| !(e.st && e.is_const()) && !matches!(&e.k, EK::Sys(n, _) if matches!(n.as_str(), "$time" | "$stime" | "$realtime" | "$__time" | "$__stime" | "$__realtime"))).cloned().collect();
+        // %v: a change of strength alone is a change, too
+        let mut watched = watched;
+        if a.iter().any(|e| eval::is_string_lit(e) && has_v_conv(&val::to_str(e.w, &eval_const(e)))) {
+            let mut extra = Vec::new();
+            for e in &watched {
+                let u = match &e.k {
+                    EK::Var(u) => Some(*u),
+                    EK::Slice { base, idx: None, .. } => match base.k {
+                        EK::Var(u) => Some(u),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(sv) = u.and_then(|u| self.d.str_of.get(&u)) {
+                    extra.push(Expr::new(EK::Var(*sv), self.d.vars[*sv as usize].w, false));
+                }
+            }
+            watched.extend(extra);
+        }
+        Monitor { args: watched, fmt_args: a, scope: Rc::from(scope), conv, last: None }
+    }
+
     fn fd_arg(&mut self, args: &[SysArg]) -> Result<u32, String> {
         match args.first() {
             Some(SysArg::E(e)) => {
@@ -2999,29 +3054,18 @@ impl Kernel {
                 let _ = tid;
                 self.strobes_pending(a, conv, scope.to_string());
             }
+            "$fstrobe" | "$fstrobeb" | "$fstrobeh" | "$fstrobeo" => {
+                let fd = self.fd_arg(args)?;
+                let a = self.display_args(&args[1..]);
+                self.strobe_q.push((a, conv, Rc::from(scope), Some(fd)));
+            }
+            "$fmonitor" | "$fmonitorb" | "$fmonitorh" | "$fmonitoro" => {
+                let fd = self.fd_arg(args)?;
+                let m = self.new_monitor(&args[1..], conv, scope);
+                self.fmonitors.push((fd, m));
+            }
             "$monitor" | "$monitorb" | "$monitorh" | "$monitoro" => {
-                let a = self.display_args(args);
-                let watched: Vec<Expr> = a.iter().filter(|e| !(e.st && e.is_const()) && !matches!(&e.k, EK::Sys(n, _) if matches!(n.as_str(), "$time" | "$stime" | "$realtime" | "$__time" | "$__stime" | "$__realtime"))).cloned().collect();
-                // %v: a change of strength alone is a change, too
-                let mut watched = watched;
-                if a.iter().any(|e| eval::is_string_lit(e) && has_v_conv(&val::to_str(e.w, &eval_const(e)))) {
-                    let mut extra = Vec::new();
-                    for e in &watched {
-                        let u = match &e.k {
-                            EK::Var(u) => Some(*u),
-                            EK::Slice { base, idx: None, .. } => match base.k {
-                                EK::Var(u) => Some(u),
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        if let Some(sv) = u.and_then(|u| self.d.str_of.get(&u)) {
-                            extra.push(Expr::new(EK::Var(*sv), self.d.vars[*sv as usize].w, false));
-                        }
-                    }
-                    watched.extend(extra);
-                }
-                self.monitor = Some(Monitor { args: watched, fmt_args: a, scope: Rc::from(scope), conv, last: None });
+                self.monitor = Some(self.new_monitor(args, conv, scope));
             }
             "$__spawn" => {
                 let k = match args.first() {
@@ -3080,9 +3124,57 @@ impl Kernel {
                 let _ = writeln!(self.out, "ERROR: {}:{}: assertion failed in {}", file, loc.line, scope);
             }
             "$readmemh" | "$readmemb" => self.readmem(name == "$readmemh", args, loc)?,
+            "$readmempath" => {
+                // directories ("a:b:c") searched for relative $readmem files (an
+                // Icarus Verilog extension)
+                let file = self.d.files.get(loc.file as usize).cloned().unwrap_or_default();
+                let warn = format!("WARNING: {}:{}: ", file, loc.line);
+                let (w, v) = match args.first() {
+                    Some(SysArg::E(e)) => {
+                        let mut ev = Ev::new(self);
+                        (e.w, ev.eval(e)?)
+                    }
+                    _ => (0, V::zero(1)),
+                };
+                let mut bytes = Vec::new();
+                if !v.has_xz() {
+                    for k in (0..w.div_ceil(8)).rev() {
+                        let b = val::get_bits(&v, w, 8 * k as i64, 8).lo() as u8;
+                        if b != 0 || !bytes.is_empty() {
+                            bytes.push(b);
+                        }
+                    }
+                }
+                if bytes.is_empty() {
+                    let _ = writeln!(self.out, "{}$readmempath's argument has an empty or undefined value.", warn);
+                } else if bytes.iter().any(|b| !(0x20..0x7f).contains(b)) {
+                    let mut q = String::from("\"");
+                    for b in &bytes {
+                        if (0x20..0x7f).contains(b) {
+                            q.push(*b as char);
+                        } else {
+                            q.push_str(&format!("\\{:03o}", b));
+                        }
+                    }
+                    q.push('"');
+                    let _ = writeln!(self.out, "{}$readmempath's argument contains non-printable characters.\n{:w$}{}", warn, "", q, w = warn.len());
+                } else {
+                    self.readmem_path.clear();
+                    for dir in String::from_utf8_lossy(&bytes).split(':') {
+                        if std::path::Path::new(dir).is_dir() {
+                            self.readmem_path.push(dir.to_string());
+                        } else {
+                            let _ = writeln!(self.out, "{}$readmempath could not find directory \"{}\"!", warn, dir);
+                        }
+                    }
+                }
+            }
             "$writememh" | "$writememb" => self.writemem(name == "$writememh", args)?,
             "$fclose" => {
                 let fd = self.fd_arg(args)?;
+                // closing a file cancels its $fmonitor and $fstrobe tasks
+                self.fmonitors.retain(|(f, _)| !fd_closes(*f, fd));
+                self.strobe_q.retain(|(.., f)| f.map_or(true, |f| !fd_closes(f, fd)));
                 if let Some(mut f) = self.files.remove(&fd) {
                     let _ = f.flush();
                 }
@@ -3180,7 +3272,7 @@ impl Kernel {
 
     fn strobes_pending(&mut self, a: Vec<Expr>, conv: char, scope: String) {
         // strobe values are those at the end of the time slot: format in the postponed region
-        self.strobe_q.push((a, conv, Rc::from(scope.as_str())));
+        self.strobe_q.push((a, conv, Rc::from(scope.as_str()), None));
     }
 
     fn readmem(&mut self, hex: bool, args: &[SysArg], loc: Loc) -> Result<(), String> {
@@ -3200,7 +3292,17 @@ impl Kernel {
         let var = self.d.vars[v as usize].clone();
         let (l, r) = var.udims[0];
         let lo = l.min(r);
-        let text = match std::fs::read_to_string(&fname) {
+        // a relative name not found as is: the $readmempath directories
+        let mut found = std::fs::read_to_string(&fname);
+        if found.is_err() && !std::path::Path::new(&fname).is_absolute() {
+            for dir in &self.readmem_path {
+                if let Ok(t) = std::fs::read_to_string(std::path::Path::new(dir).join(&fname)) {
+                    found = Ok(t);
+                    break;
+                }
+            }
+        }
+        let text = match found {
             Ok(t) => t,
             Err(e) => {
                 let _ = writeln!(self.out, "WARNING: {}:{}: $readmem: {}: {}", self.d.files.get(loc.file as usize).cloned().unwrap_or_default(), loc.line, fname, e);
@@ -3290,6 +3392,15 @@ fn has_v_conv(s: &str) -> bool {
         i += 1;
     }
     false
+}
+
+/// closing descriptor `fd` closes (some channel of) descriptor `f`
+fn fd_closes(f: u32, fd: u32) -> bool {
+    if fd & 0x8000_0000 != 0 {
+        f == fd
+    } else {
+        f & 0x8000_0000 == 0 && f & fd != 0
+    }
 }
 
 fn eval_const(e: &Expr) -> V {
@@ -3803,6 +3914,15 @@ impl Env for Kernel {
                 }
                 Ok(V::from_i64(w, n as i64))
             }
+            "$ferror" => {
+                // no I/O error is recorded: code 0 and an empty message
+                if let Some(lv) = args.get(1).and_then(expr_as_lv) {
+                    let tw = self.d.vars[lv_var(&lv) as usize].w;
+                    let mut ev = Ev::new(self);
+                    ev.assign_val(&lv, V::zero(tw), tw)?;
+                }
+                Ok(V::zero(w))
+            }
             "$fgets" => {
                 let lv = expr_as_lv(&args[0]).ok_or("bad $fgets target")?;
                 let mut ev = Ev::new(self);
@@ -3881,9 +4001,14 @@ impl Env for Kernel {
             "$ftell" => {
                 let mut ev = Ev::new(self);
                 let fd = ev.eval(&args[0])?.lo() as u32;
+                use std::io::Seek;
                 Ok(match self.read_files.get(&fd) {
                     Some((_, p)) => V::from_u64(w, *p as u64),
-                    None => V::from_i64(w, -1),
+                    None => match self.files.get_mut(&fd).map(|f| f.stream_position()) {
+                        // a file open for writing
+                        Some(Ok(p)) if fd & 0x8000_0000 != 0 => V::from_u64(w, p),
+                        _ => V::from_i64(w, -1),
+                    },
                 })
             }
             "$fseek" | "$rewind" => {
@@ -3907,7 +4032,18 @@ impl Env for Kernel {
                         *p = (base + off).clamp(0, b.len() as i64) as usize;
                         V::zero(w)
                     }
-                    None => V::from_i64(w, -1),
+                    None => {
+                        use std::io::{Seek, SeekFrom};
+                        let to = match whence {
+                            1 => SeekFrom::Current(off),
+                            2 => SeekFrom::End(off),
+                            _ => SeekFrom::Start(off.max(0) as u64),
+                        };
+                        match self.files.get_mut(&fd).map(|f| f.seek(to)) {
+                            Some(Ok(_)) if fd & 0x8000_0000 != 0 => V::zero(w),
+                            _ => V::from_i64(w, -1),
+                        }
+                    }
                 })
             }
             "$ungetc" => {
@@ -3920,7 +4056,12 @@ impl Env for Kernel {
                         b[*p] = c as u8;
                         V::zero(w)
                     }
-                    _ => V::from_i64(w, -1),
+                    Some((b, _)) => {
+                        // pushed back before the first character read
+                        b.insert(0, c as u8);
+                        V::zero(w)
+                    }
+                    None => V::from_i64(w, -1),
                 })
             }
             "$system" => {

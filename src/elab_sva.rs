@@ -471,6 +471,30 @@ impl Elab {
         Ok(Stmt::Sys("$__sva_queue".into(), vec![SysArg::E(Expr::int32(id as i64))], Rc::from(path.as_str()), a.loc))
     }
 
+    /// `expect (property_spec) action_block` (IEEE 1800-2017 16.17): one
+    /// attempt, starting at the next clock tick; the process waits until it
+    /// completes.
+    pub(super) fn sva_expect(&mut self, sc: &ScopeRef, a: &ConcAssert) -> R<Stmt> {
+        self.tmp_count += 1;
+        let tt = Rc::new(Ty::bits(1, false, false));
+        let done = self.make_var(sc, &format!("$expect{}", self.tmp_count), &tt, vec![], false, a.loc);
+        let mut a2 = a.clone();
+        a2.kind = "assert";
+        let id = self.sva_assert_def(sc, &a2, true)?;
+        self.d.sva.asserts[id].done = Some(done);
+        let path = sc.borrow().path.clone();
+        let (de, _) = self.var_expr(done);
+        let cond = Expr::new(EK::Bin(BOp::Eq, Box::new(de), Box::new(Expr::konst(1, false, V::N(1, 0)))), 1, false);
+        Ok(Stmt::Block(
+            None,
+            vec![
+                Stmt::Assign(LV::Var(done), Expr::konst(1, false, V::zero(1))),
+                Stmt::Sys("$__sva_queue".into(), vec![SysArg::E(Expr::int32(id as i64))], Rc::from(path.as_str()), a.loc),
+                Stmt::Wait(cond, Box::new(Stmt::Null)),
+            ],
+        ))
+    }
+
     fn sva_assert_def(&mut self, sc: &ScopeRef, a: &ConcAssert, procedural: bool) -> R<usize> {
         let path = sc.borrow().path.clone();
         let l = a.loc;
@@ -519,7 +543,7 @@ impl Elab {
             "assume" => AKind::Assume,
             _ => AKind::Cover,
         };
-        self.d.sva.asserts.push(AssertDef { kind, name, loc: l, scope: Rc::from(path.as_str()), clock, disable, prop, leaves: cx.leaves, pass, fail, procedural });
+        self.d.sva.asserts.push(AssertDef { kind, name, loc: l, scope: Rc::from(path.as_str()), clock, disable, prop, leaves: cx.leaves, pass, fail, procedural, done: None });
         Ok(self.d.sva.asserts.len() - 1)
     }
 
@@ -567,6 +591,7 @@ impl Elab {
             pass: None,
             fail: None,
             procedural: false,
+            done: None,
         });
         self.sva.trackers.insert(key, id);
         Ok(id)
