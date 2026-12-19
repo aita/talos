@@ -655,7 +655,7 @@ impl Elab {
             let un = self.uds(&xsc, &[ast::UDim::Queue(None)])?;
             self.declare(&xsc, "CrossQueueType", Sym::Type(Rc::new(Ty { un, ..(*t).clone() })), l)?;
             for f in &x.funcs {
-                let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(f.clone()), scope: xsc.clone(), id: None, cls: None, is_static: false, slot: None, pure_: false }));
+                let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(f.clone()), scope: xsc.clone(), id: None, cls: None, is_static: false, slot: None, pure_: false, body: None }));
                 self.declare(&xsc, &f.name, Sym::Func(fe), f.loc)?;
             }
         }

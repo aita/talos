@@ -59,7 +59,7 @@ impl Elab {
     pub(super) fn dpi_import_decl(&mut self, sc: &ScopeRef, di: &Rc<ast::DpiImport>) -> R<()> {
         let def = Rc::new(di.func.clone());
         self.dpi.imports.insert(Rc::as_ptr(&def) as usize, di.clone());
-        let fe = Rc::new(RefCell::new(FEntry { def, scope: sc.clone(), id: None, cls: None, is_static: false, slot: None, pure_: false }));
+        let fe = Rc::new(RefCell::new(FEntry { def, scope: sc.clone(), id: None, cls: None, is_static: false, slot: None, pure_: false, body: None }));
         self.declare(sc, &di.func.name, Sym::Func(fe), di.loc)
     }
 

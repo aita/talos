@@ -696,7 +696,7 @@ impl Elab {
                             None => None,
                         }
                     };
-                    let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(def), scope: scope.clone(), id: None, cls: Some(c), is_static: *stat, slot, pure_: *pure_ }));
+                    let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(def), scope: scope.clone(), id: None, cls: Some(c), is_static: *stat, slot, pure_: *pure_, body: None }));
                     if let (Some(s), false) = (slot, decl.is_iface) {
                         if s as usize == vslots.len() {
                             vslots.push(fe.clone());
@@ -782,7 +782,7 @@ impl Elab {
             }
             body.extend(rest);
             def.body = body;
-            let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(def), scope: scope.clone(), id: None, cls: Some(c), is_static: false, slot: None, pure_: false }));
+            let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(def), scope: scope.clone(), id: None, cls: Some(c), is_static: false, slot: None, pure_: false, body: None }));
             methods.insert("new".into(), fe);
         }
         let this_var = {

@@ -291,6 +291,8 @@ struct FEntry {
     slot: Option<u32>,
     /// pure virtual (no body)
     pure_: bool,
+    /// the scope of its arguments and variables, once elaborated
+    body: Option<ScopeRef>,
 }
 
 type ScopeRef = Rc<RefCell<Scope>>;
@@ -2925,6 +2927,7 @@ impl Elab {
         Ok(match &e.k {
             AK::Id(n) => match lookup(sc, n) {
                 Some(Sym::Scope(s)) => Some(s),
+                Some(Sym::Func(fe)) => self.static_func_scope(&fe)?,
                 Some(_) => None,
                 None => self.tops.get(n).cloned().or_else(|| if n == "$root" { None } else { None }),
             },
@@ -2969,6 +2972,20 @@ impl Elab {
             },
             _ => None,
         })
+    }
+
+    /// the scope of the arguments and variables of a static task or
+    /// function of a module, interface or package, which can be referenced
+    /// hierarchically (IEEE 1800-2017 13.3.1, 23.6)
+    fn static_func_scope(&mut self, fe: &Rc<RefCell<FEntry>>) -> R<Option<ScopeRef>> {
+        {
+            let f = fe.borrow();
+            if f.cls.is_some() || f.def.automatic || self.dpi.import_of(&f.def).is_some() {
+                return Ok(None);
+            }
+        }
+        self.func_ir(fe)?;
+        Ok(fe.borrow().body.clone())
     }
 
     fn var_expr(&self, v: VarId) -> (Expr, Rc<Ty>) {
@@ -3182,10 +3199,12 @@ impl Elab {
                 }
                 if let Some(s) = self.scope_of(sc, b)? {
                     let sym = s.borrow().tbl.get(f).cloned();
-                    return match sym {
-                        Some(sym) => self.sym_value(sym, f, l),
-                        None => err(l, format!("{} not found in {}", f, s.borrow().path)),
-                    };
+                    match sym {
+                        Some(sym) => return self.sym_value(sym, f, l),
+                        // a member of the value of a function called without parentheses
+                        None if matches!(&b.k, AK::Id(n) if matches!(lookup(sc, n), Some(Sym::Func(_)))) => {}
+                        None => return err(l, format!("{} not found in {}", f, s.borrow().path)),
+                    }
                 }
                 if let (AK::Id(n), "index") = (&b.k, f.as_str()) {
                     if let Some(Sym::Var(v)) = lookup(sc, &format!("{}.index", n)) {
@@ -3429,6 +3448,7 @@ impl Elab {
         };
         self.d.funcs.push(Func { name: fname, ret: None, args: vec![], locals: vec![], body: Stmt::Null, is_task: def.is_task, automatic: def.automatic, autos: vec![], refs: vec![], statics: vec![] });
         fe.borrow_mut().id = Some(id);
+        fe.borrow_mut().body = Some(fsc.clone());
         if mcls.is_none() && self.dpi.import_of(&def).is_none() {
             self.d.func_scopes.push((fsc.borrow().path.clone(), id));
         }
@@ -6083,7 +6103,7 @@ impl Elab {
                 }
                 let done = matches!(sc.borrow().tbl.get(&f.name), Some(Sym::Func(fe)) if fe.borrow().def.loc == f.loc);
                 if !done {
-                    let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(f.clone()), scope: sc.clone(), id: None, cls: None, is_static: false, slot: None, pure_: false }));
+                    let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(f.clone()), scope: sc.clone(), id: None, cls: None, is_static: false, slot: None, pure_: false, body: None }));
                     self.declare(sc, &f.name, Sym::Func(fe), f.loc)?;
                 }
             }
