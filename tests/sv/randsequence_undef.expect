@@ -1,0 +1,1 @@
+tests/sv/randsequence_undef.sv:4: syntax error: undefined production 'secnd'

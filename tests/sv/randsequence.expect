@@ -1,0 +1,7 @@
+seq 123
+[small . a b t]
+[two ... a b t]
+[many ..... a b t]
+aborts 11121 10021 121
+values 742
+weights 1 2000

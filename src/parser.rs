@@ -20,6 +20,8 @@ mod sva;
 mod cover;
 #[path = "parser_specify.rs"]
 mod specify;
+#[path = "parser_rand.rs"]
+mod rand;
 
 pub fn parse_number(loc: Loc, text: &str) -> R<Num> {
     let text: String = text.chars().filter(|c| *c != '_').collect();
@@ -132,6 +134,8 @@ pub struct Parser {
     class_tparams: std::collections::HashMap<String, HashSet<String>>,
     /// `timescale changes from the lexer
     pub ts_marks: Vec<(usize, Option<(i32, i32)>)>,
+    /// counter for the names of internal variables and blocks
+    uniq: u32,
 }
 
 fn binprec(o: &str) -> i32 {
@@ -199,6 +203,7 @@ impl Parser {
             ts_marks: Vec::new(),
             fwd_types: Vec::new(),
             defined_types: HashSet::new(),
+            uniq: 0,
         }
     }
 
@@ -1524,6 +1529,14 @@ impl Parser {
                 self.stmt()
             }
             Tok::Kw("begin") => self.block(),
+            _ if self.word_k(0, "randcase") => {
+                self.adv();
+                self.randcase(l)
+            }
+            _ if self.word_k(0, "randsequence") => {
+                self.adv();
+                self.randsequence(l)
+            }
             Tok::Kw("fork") => {
                 self.adv();
                 let name = if self.accept(":") { Some(self.ident()?) } else { None };
