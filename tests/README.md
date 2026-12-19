@@ -170,15 +170,21 @@ cargo xtask fuzz-ref 1000 -j 8 --keep         # keep the failing designs
 cargo xtask fuzz-ref --emit 42                # print the design of seed 42
 ```
 
-- **fuzz-jit**: 4-state designs with clocked and combinational processes,
-  run with `talos run --no-jit` (the reference) and `--jit`; the outputs,
+- **fuzz-jit**: 4-state designs with clocked processes (several clock
+  domains, asynchronous resets) and combinational ones (assign,
+  always_comb, always @*) over signed and unsigned variables of 1 to 130
+  bits, memories, functions, case/casez/casex and for loops, run with
+  `talos run --no-jit` (the reference) and `--jit`; the outputs,
   including counts of how often processes run, must be equal. Designs the
-  reference rejects or does not finish are skipped. `--flags`,
+  reference rejects or does not finish are skipped. Most seeds lower the
+  JIT's compilation thresholds (`TALOS_JIT_LAZY`, `TALOS_JIT_RESPEC`; a
+  failure prints them) so that general versions get compiled too. `--flags`,
   `--ref-flags` and `--ref-talos` (or `FLAGS`, `REF_FLAGS`, `REF_TALOS`)
   change the two runs, e.g. `--ref-talos old/talos --ref-flags
   '--jit --two-state' --flags '--jit --two-state'` compares two builds.
-- **fuzz-ref**: Verilog designs (expressions, nets with delays and
-  strengths, clocked processes, parameters and generate blocks) run in
+- **fuzz-ref**: Verilog designs (expressions, also in clocked and
+  combinational processes the JIT compiles, nets with delays and
+  strengths, parameters and generate blocks) run in
   `iverilog -g2012 -gstrict-expr-width` and in Talos; each seed gives a
   4-state design (`--no-jit`, `--jit`) and a 2-state one (`SEEDt`:
   `--jit --two-state`, `--no-jit`; `--emit-two SEED` prints it).
