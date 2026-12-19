@@ -1,0 +1,3 @@
+[alias]
+# developer tasks: `cargo xtask regress [quick|full|ext] ...` (see tests/README.md)
+xtask = "run --package xtask --release --"

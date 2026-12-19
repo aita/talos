@@ -1,0 +1,10 @@
+# Expected failures of the external ivtest suite (tests/ext/run_ivtest.py),
+# one test name (as in ivtest's list files and the CSV's `test` column)
+# per line: test-name  # reason
+#
+# status: placeholder
+#
+# While the line above is present, the list has not been filled in yet:
+# `regress ext` reports ivtest failures as informational and they do not
+# affect the exit status. To start tracking regressions, fill the list from
+# a run (tests that fail now, with a reason each) and delete that line.

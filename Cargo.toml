@@ -9,6 +9,12 @@ keywords = ["systemverilog", "verilog", "simulator", "jit", "eda"]
 categories = ["simulation", "command-line-utilities"]
 rust-version = "1.97"
 
+[workspace]
+# xtask holds developer tasks (`cargo xtask ...`); a plain `cargo build` or
+# `cargo test` at the root still builds and tests only talos
+members = [".", "xtask"]
+default-members = ["."]
+
 [[bin]]
 name = "talos"
 path = "src/main.rs"

@@ -1,0 +1,10 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2021"
+description = "Developer tasks for Talos (regression runs); not part of the simulator"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# standard library only: no dependencies
+[dependencies]

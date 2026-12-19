@@ -1,0 +1,17 @@
+# Expected failures of tests/run_e2.sh with FLAGS="--jit --two-state".
+# 2-state semantics turn x and z into 0, so tests whose reference output
+# shows x or z values differ by design. Format: test-name  # reason
+# (see tests/README.md). Remove a line when the test starts to pass.
+
+assign_delay_same   # delayed nets start x before the first assignment; 0 in 2-state
+cont_assign_delay   # delayed continuous assignments are x until the delay elapses; with 0 there is no change for $monitor to print
+gates_basic         # gate primitive truth tables with x and z inputs and outputs
+gates_delay_array   # delayed gate array outputs are x until the delay elapses
+net_delayed_init    # delayed nets are x at time 0
+net_inout           # undriven inout nets read z; 2-state reads 0
+net_multi_driver    # multiple drivers resolve to x/z (wired logic, tri-state bus)
+proc_assign         # flip-flop output is x before the first clock; with 0 the first $monitor line merges
+real_cond_x         # ?: with an x condition combines both real operands; 2-state picks one branch
+real_logical_x      # logical operators on x operands give x; 2-state gives 0
+udp_seq             # sequential UDP state starts x and has x table entries
+vec_net_delay_xz    # delayed vector net is x at time 0

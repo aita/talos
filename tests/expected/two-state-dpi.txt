@@ -1,0 +1,3 @@
+# Expected failures of tests/run_dpi.sh with FLAGS="--jit --two-state".
+# Format: test-name  # reason (see tests/README.md). None at present: every
+# DPI test passes in 2-state mode.

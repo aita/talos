@@ -1,0 +1,10 @@
+# Expected failures of the external sv-tests suite (tests/ext/run_sv_tests.py),
+# one test path (relative to sv-tests/tests, as in the CSV's `test` column)
+# per line: test-name  # reason
+#
+# status: placeholder
+#
+# While the line above is present, the list has not been filled in yet:
+# `regress ext` reports sv-tests failures as informational and they do not
+# affect the exit status. To start tracking regressions, fill the list from
+# a run (tests that fail now, with a reason each) and delete that line.
