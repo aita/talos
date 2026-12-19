@@ -1,0 +1,1 @@
+tests/sv/err_vif_net_decl_assign.sv:9: vif.data: a member of a virtual interface cannot be used in a continuous assignment

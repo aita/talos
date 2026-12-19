@@ -6355,6 +6355,7 @@ impl Elab {
                 Item::Decl(d) if d.kind == DKind::Net && d.init.is_some() => {
                     let e = d.init.as_ref().unwrap();
                     if let Some(Sym::Var(v)) = sc.borrow().tbl.get(&d.name).cloned() {
+                        self.no_vif_member(sc, e)?;
                         if self.d.vars[v as usize].is_array() {
                             self.array_cont_assign(sc, v, e, d.loc, &d.drive)?;
                         } else {
