@@ -1,0 +1,579 @@
+//! Elaborated, width-annotated intermediate representation.
+//!
+//! The interpreter (`eval`/`sim`) and the JIT (`jit`) both consume this IR.
+
+use crate::ast::Loc;
+use crate::value::V;
+
+pub type VarId = u32;
+pub type FuncId = u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VKind {
+    Logic,
+    Real,
+    Str,
+    Event,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumInfo {
+    pub name: String,
+    pub w: u32,
+    pub items: Vec<(String, V)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Var {
+    pub name: String,
+    pub w: u32,
+    pub signed: bool,
+    pub two_state: bool,
+    pub kind: VKind,
+    /// unpacked dimensions [left:right], outermost first; empty = scalar
+    pub udims: Vec<(i64, i64)>,
+    pub is_net: bool,
+    /// initial value of every element
+    pub init: V,
+    /// per-element initial values of an unpacked array (constant initializer)
+    pub arr_init: Option<Vec<V>>,
+    pub enm: Option<std::rc::Rc<EnumInfo>>,
+    pub loc: Loc,
+    /// automatic function/task local: saved and restored around recursive calls
+    pub automatic: bool,
+}
+
+impl Var {
+    pub fn elems(&self) -> usize {
+        self.udims.iter().map(|(l, r)| ((l - r).unsigned_abs() + 1) as usize).product::<usize>().max(1)
+    }
+    pub fn is_array(&self) -> bool {
+        !self.udims.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UOp {
+    Neg,
+    Not,
+    LNot,
+    RAnd,
+    ROr,
+    RXor,
+    RNand,
+    RNor,
+    RXnor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    And,
+    Or,
+    Xor,
+    Xnor,
+    Shl,
+    Shr,
+    Ashl,
+    Ashr,
+    Eq,
+    Ne,
+    Ceq,
+    Cne,
+    Weq,
+    Wne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    LAnd,
+    LOr,
+    Impl,
+    Equiv,
+}
+
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub k: EK,
+    pub w: u32,
+    pub s: bool,
+    /// value is an IEEE double stored in 64 bits
+    pub real: bool,
+    /// string-typed (string literal or `string` variable): printed with %s by default
+    pub st: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum InsideItem {
+    Val(Expr),
+    Range(Expr, Expr),
+}
+
+#[derive(Debug, Clone)]
+pub enum EK {
+    Const(V),
+    Var(VarId),
+    /// array element: per-dimension index expressions
+    Elem(VarId, Vec<Expr>),
+    /// bit field of `base`: offset = mul * idx + c (bits); width = expr width
+    Slice { base: Box<Expr>, idx: Option<Box<Expr>>, mul: i64, c: i64 },
+    Un(UOp, Box<Expr>),
+    Bin(BOp, Box<Expr>, Box<Expr>),
+    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
+    Concat(Vec<Expr>),
+    Repl(u32, Box<Expr>),
+    /// resize the child to this width; widening extends with this node's signedness
+    Ext(Box<Expr>),
+    Call(FuncId, Vec<Expr>),
+    Sys(String, Vec<Expr>),
+    Inside(Box<Expr>, Vec<InsideItem>),
+    /// integer -> real
+    ToReal(Box<Expr>),
+    /// real -> integer (rounded) of this width
+    FromReal(Box<Expr>),
+    /// enum method on a value: name/next/prev
+    EnumMethod(std::rc::Rc<EnumInfo>, String, Box<Expr>, Option<Box<Expr>>),
+}
+
+impl Expr {
+    pub fn new(k: EK, w: u32, s: bool) -> Expr {
+        Expr { k, w, s, real: false, st: false }
+    }
+    pub fn konst(w: u32, s: bool, v: V) -> Expr {
+        Expr::new(EK::Const(v), w, s)
+    }
+    pub fn int32(n: i64) -> Expr {
+        Expr::konst(32, true, V::from_i64(32, n))
+    }
+    pub fn is_const(&self) -> bool {
+        matches!(self.k, EK::Const(_))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum LV {
+    Var(VarId),
+    Elem(VarId, Vec<Expr>),
+    /// bit field of base: offset = mul * idx + c; width w; base width bw
+    Slice { base: Box<LV>, idx: Option<Expr>, mul: i64, c: i64, w: u32, bw: u32 },
+    /// parts with widths, most significant first
+    Concat(Vec<(LV, u32)>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Any,
+    Pos,
+    Neg,
+}
+
+#[derive(Debug, Clone)]
+pub struct EvTerm {
+    pub edge: Edge,
+    pub e: Expr,
+    pub iff: Option<Expr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseKind {
+    Case,
+    Casez,
+    Casex,
+    Inside,
+}
+
+#[derive(Debug, Clone)]
+pub enum Timing {
+    Delay(Expr),
+    Event(Vec<EvTerm>),
+}
+
+#[derive(Debug, Clone)]
+pub enum SysArg {
+    Empty,
+    E(Expr),
+    /// whole unpacked array ($readmemh, $dumpvars)
+    Arr(VarId),
+    /// a scope name ($dumpvars(0, top))
+    Scope(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkKind {
+    All,
+    Any,
+    None,
+}
+
+pub type BlockId = u32;
+
+#[derive(Debug, Clone)]
+pub enum Stmt {
+    Block(Option<BlockId>, Vec<Stmt>),
+    Assign(LV, Expr),
+    Nba(LV, Expr, Option<Timing>),
+    If(Expr, Box<Stmt>, Box<Stmt>),
+    Case(CaseKind, Expr, Vec<(Vec<InsideItem>, Stmt)>, Box<Stmt>),
+    /// init, cond, step, body
+    For(Box<Stmt>, Option<Expr>, Box<Stmt>, Box<Stmt>),
+    While(Expr, Box<Stmt>),
+    DoWhile(Box<Stmt>, Expr),
+    Repeat(Expr, Box<Stmt>),
+    Forever(Box<Stmt>),
+    Timed(Timing, Box<Stmt>),
+    Wait(Expr, Box<Stmt>),
+    WaitFork,
+    Sys(String, Vec<SysArg>, std::rc::Rc<str>, Loc),
+    /// task call: callee, input values, (output lvalue, formal var)
+    Task(FuncId, Vec<Expr>, Vec<(LV, VarId)>),
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    Disable(BlockId),
+    DisableFork,
+    Null,
+    Fork(ForkKind, Vec<Stmt>),
+    Trigger(VarId),
+    Line(Loc, Box<Stmt>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Func {
+    pub name: String,
+    pub ret: Option<VarId>,
+    pub args: Vec<(&'static str, VarId)>,
+    pub locals: Vec<VarId>,
+    pub body: Stmt,
+    pub is_task: bool,
+    pub automatic: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PK {
+    Initial,
+    Always,
+    Comb,
+    Latch,
+    Ff,
+    Assign,
+    Final,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sens {
+    pub var: VarId,
+    pub edge: Edge,
+    /// a single array element (element-precise sensitivity), None = any part
+    pub elem: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Proc {
+    pub kind: PK,
+    pub body: Stmt,
+    pub name: String,
+    pub loc: Loc,
+    /// static sensitivity: the body runs to completion on each trigger
+    pub sens: Option<Vec<Sens>>,
+    pub run_at_start: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Design {
+    pub vars: Vec<Var>,
+    pub procs: Vec<Proc>,
+    pub funcs: Vec<Func>,
+    pub top: String,
+    pub files: Vec<String>,
+    /// hierarchical scopes (for $dumpvars / the debugger): scope path -> var ids
+    pub scopes: Vec<(String, Vec<VarId>)>,
+    pub notes: Vec<String>,
+}
+
+// ------------------------------------------------------------------ analysis helpers
+
+pub fn has_timing(s: &Stmt) -> bool {
+    match s {
+        Stmt::Timed(..) | Stmt::Wait(..) | Stmt::Fork(..) | Stmt::WaitFork => true,
+        Stmt::Nba(_, _, Some(_)) => false,
+        Stmt::Block(_, l) => l.iter().any(has_timing),
+        Stmt::If(_, a, b) => has_timing(a) || has_timing(b),
+        Stmt::Case(_, _, items, d) => items.iter().any(|(_, s)| has_timing(s)) || has_timing(d),
+        Stmt::For(a, _, b, c) => has_timing(a) || has_timing(b) || has_timing(c),
+        Stmt::While(_, b) | Stmt::Repeat(_, b) | Stmt::Forever(b) | Stmt::DoWhile(b, _) => has_timing(b),
+        Stmt::Line(_, s) => has_timing(s),
+        // task calls may contain timing; resolved by the caller using task_timing
+        Stmt::Task(..) => true,
+        _ => false,
+    }
+}
+
+/// like has_timing, but task calls count only if the task body has timing
+pub fn has_timing_f(s: &Stmt, funcs: &[Func]) -> bool {
+    fn go(s: &Stmt, funcs: &[Func], depth: u32) -> bool {
+        match s {
+            Stmt::Task(f, ..) => {
+                depth < 32 && funcs.get(*f as usize).map(|f| go(&f.body, funcs, depth + 1)).unwrap_or(true)
+            }
+            Stmt::Timed(..) | Stmt::Wait(..) | Stmt::Fork(..) | Stmt::WaitFork => true,
+            Stmt::Block(_, l) => l.iter().any(|s| go(s, funcs, depth)),
+            Stmt::If(_, a, b) => go(a, funcs, depth) || go(b, funcs, depth),
+            Stmt::Case(_, _, items, d) => items.iter().any(|(_, s)| go(s, funcs, depth)) || go(d, funcs, depth),
+            Stmt::For(a, _, b, c) => go(a, funcs, depth) || go(b, funcs, depth) || go(c, funcs, depth),
+            Stmt::While(_, b) | Stmt::Repeat(_, b) | Stmt::Forever(b) | Stmt::DoWhile(b, _) => go(b, funcs, depth),
+            Stmt::Line(_, s) => go(s, funcs, depth),
+            _ => false,
+        }
+    }
+    go(s, funcs, 0)
+}
+
+/// Variables read by an expression, with element precision for constant array indices.
+pub fn expr_reads(e: &Expr, out: &mut Vec<Sens>, funcs: &[Func]) {
+    match &e.k {
+        EK::Const(_) => {}
+        EK::Var(v) => out.push(Sens { var: *v, edge: Edge::Any, elem: None }),
+        EK::Elem(v, idx) => {
+            for i in idx {
+                expr_reads(i, out, funcs);
+            }
+            out.push(Sens { var: *v, edge: Edge::Any, elem: None });
+        }
+        EK::Slice { base, idx, .. } => {
+            expr_reads(base, out, funcs);
+            if let Some(i) = idx {
+                expr_reads(i, out, funcs);
+            }
+        }
+        EK::Un(_, a) | EK::Ext(a) | EK::Repl(_, a) | EK::ToReal(a) | EK::FromReal(a) => expr_reads(a, out, funcs),
+        EK::Bin(_, a, b) => {
+            expr_reads(a, out, funcs);
+            expr_reads(b, out, funcs);
+        }
+        EK::Cond(a, b, c) => {
+            expr_reads(a, out, funcs);
+            expr_reads(b, out, funcs);
+            expr_reads(c, out, funcs);
+        }
+        EK::Concat(l) | EK::Sys(_, l) => {
+            for x in l {
+                expr_reads(x, out, funcs);
+            }
+        }
+        EK::Call(f, args) => {
+            for x in args {
+                expr_reads(x, out, funcs);
+            }
+            // a function reads globals referenced in its body
+            if let Some(func) = funcs.get(*f as usize) {
+                let mut inner = Vec::new();
+                stmt_reads_depth(&func.body, &mut inner, funcs, 1);
+                let own: Vec<VarId> = func.args.iter().map(|a| a.1).chain(func.locals.iter().copied()).chain(func.ret).collect();
+                out.extend(inner.into_iter().filter(|s| !own.contains(&s.var)));
+            }
+        }
+        EK::Inside(a, items) => {
+            expr_reads(a, out, funcs);
+            for it in items {
+                match it {
+                    InsideItem::Val(x) => expr_reads(x, out, funcs),
+                    InsideItem::Range(x, y) => {
+                        expr_reads(x, out, funcs);
+                        expr_reads(y, out, funcs);
+                    }
+                }
+            }
+        }
+        EK::EnumMethod(_, _, a, b) => {
+            expr_reads(a, out, funcs);
+            if let Some(b) = b {
+                expr_reads(b, out, funcs);
+            }
+        }
+    }
+}
+
+fn lv_reads(lv: &LV, out: &mut Vec<Sens>, funcs: &[Func]) {
+    match lv {
+        LV::Var(_) => {}
+        LV::Elem(_, idx) => {
+            for i in idx {
+                expr_reads(i, out, funcs)
+            }
+        }
+        LV::Slice { base, idx, .. } => {
+            lv_reads(base, out, funcs);
+            if let Some(i) = idx {
+                expr_reads(i, out, funcs);
+            }
+        }
+        LV::Concat(l) => {
+            for (x, _) in l {
+                lv_reads(x, out, funcs)
+            }
+        }
+    }
+}
+
+pub fn stmt_reads(s: &Stmt, out: &mut Vec<Sens>, funcs: &[Func]) {
+    stmt_reads_depth(s, out, funcs, 0)
+}
+
+fn stmt_reads_depth(s: &Stmt, out: &mut Vec<Sens>, funcs: &[Func], depth: u32) {
+    if depth > 16 {
+        return;
+    }
+    let mut r = |e: &Expr, out: &mut Vec<Sens>| expr_reads(e, out, funcs);
+    match s {
+        Stmt::Block(_, l) => {
+            for x in l {
+                stmt_reads_depth(x, out, funcs, depth)
+            }
+        }
+        Stmt::Assign(lv, e) | Stmt::Nba(lv, e, _) => {
+            r(e, out);
+            lv_reads(lv, out, funcs);
+        }
+        Stmt::If(c, a, b) => {
+            r(c, out);
+            stmt_reads_depth(a, out, funcs, depth);
+            stmt_reads_depth(b, out, funcs, depth);
+        }
+        Stmt::Case(_, sel, items, d) => {
+            r(sel, out);
+            for (labels, body) in items {
+                for l in labels {
+                    match l {
+                        InsideItem::Val(x) => r(x, out),
+                        InsideItem::Range(x, y) => {
+                            r(x, out);
+                            r(y, out);
+                        }
+                    }
+                }
+                stmt_reads_depth(body, out, funcs, depth);
+            }
+            stmt_reads_depth(d, out, funcs, depth);
+        }
+        Stmt::For(a, c, b, body) => {
+            stmt_reads_depth(a, out, funcs, depth);
+            if let Some(c) = c {
+                r(c, out);
+            }
+            stmt_reads_depth(b, out, funcs, depth);
+            stmt_reads_depth(body, out, funcs, depth);
+        }
+        Stmt::While(c, b) | Stmt::DoWhile(b, c) | Stmt::Repeat(c, b) | Stmt::Wait(c, b) => {
+            r(c, out);
+            stmt_reads_depth(b, out, funcs, depth);
+        }
+        Stmt::Forever(b) | Stmt::Line(_, b) | Stmt::Timed(_, b) => stmt_reads_depth(b, out, funcs, depth),
+        Stmt::Sys(_, args, _, _) => {
+            for a in args {
+                if let SysArg::E(e) = a {
+                    r(e, out)
+                }
+            }
+        }
+        Stmt::Task(f, ins, outs) => {
+            for e in ins {
+                r(e, out);
+            }
+            for (lv, _) in outs {
+                lv_reads(lv, out, funcs);
+            }
+            if let Some(func) = funcs.get(*f as usize) {
+                let mut inner = Vec::new();
+                stmt_reads_depth(&func.body, &mut inner, funcs, depth + 1);
+                let own: Vec<VarId> = func.args.iter().map(|a| a.1).chain(func.locals.iter().copied()).collect();
+                out.extend(inner.into_iter().filter(|s| !own.contains(&s.var)));
+            }
+        }
+        Stmt::Return(Some(e)) => r(e, out),
+        Stmt::Fork(_, l) => {
+            for x in l {
+                stmt_reads_depth(x, out, funcs, depth)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Variables (and constant elements) written by a statement.
+pub fn stmt_writes(s: &Stmt, out: &mut Vec<Sens>, funcs: &[Func]) {
+    fn lv_w(lv: &LV, out: &mut Vec<Sens>) {
+        match lv {
+            LV::Var(v) => out.push(Sens { var: *v, edge: Edge::Any, elem: None }),
+            LV::Elem(v, _) => out.push(Sens { var: *v, edge: Edge::Any, elem: None }),
+            LV::Slice { base, .. } => lv_w(base, out),
+            LV::Concat(l) => {
+                for (x, _) in l {
+                    lv_w(x, out)
+                }
+            }
+        }
+    }
+    fn go(s: &Stmt, out: &mut Vec<Sens>, funcs: &[Func], depth: u32) {
+        match s {
+            Stmt::Block(_, l) | Stmt::Fork(_, l) => {
+                for x in l {
+                    go(x, out, funcs, depth)
+                }
+            }
+            Stmt::Assign(lv, _) | Stmt::Nba(lv, _, _) => lv_w(lv, out),
+            Stmt::If(_, a, b) => {
+                go(a, out, funcs, depth);
+                go(b, out, funcs, depth)
+            }
+            Stmt::Case(_, _, items, d) => {
+                for (_, b) in items {
+                    go(b, out, funcs, depth)
+                }
+                go(d, out, funcs, depth)
+            }
+            Stmt::For(a, _, b, c) => {
+                go(a, out, funcs, depth);
+                go(b, out, funcs, depth);
+                go(c, out, funcs, depth)
+            }
+            Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Repeat(_, b) | Stmt::Forever(b) | Stmt::Line(_, b) | Stmt::Timed(_, b) | Stmt::Wait(_, b) => {
+                go(b, out, funcs, depth)
+            }
+            Stmt::Task(f, _, outs) => {
+                for (lv, _) in outs {
+                    lv_w(lv, out)
+                }
+                if depth < 16 {
+                    if let Some(func) = funcs.get(*f as usize) {
+                        go(&func.body, out, funcs, depth + 1)
+                    }
+                }
+            }
+            Stmt::Trigger(v) => out.push(Sens { var: *v, edge: Edge::Any, elem: None }),
+            _ => {}
+        }
+    }
+    go(s, out, funcs, 0)
+}
+
+pub fn normalize_sens(mut l: Vec<Sens>) -> Vec<Sens> {
+    let mut out: Vec<Sens> = Vec::new();
+    l.sort_by_key(|s| (s.var, s.elem.map(|e| e as i64).unwrap_or(-1)));
+    for s in l {
+        // whole-var any-edge subsumes element and other entries of the same var
+        if let Some(prev) = out.last() {
+            if prev.var == s.var && prev.edge == Edge::Any && prev.elem.is_none() {
+                continue;
+            }
+        }
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}

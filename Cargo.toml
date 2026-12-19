@@ -1,0 +1,24 @@
+[package]
+name = "talos"
+version = "0.1.0"
+edition = "2021"
+description = "Talos: a SystemVerilog simulator with an event-driven 4-state kernel and a Cranelift JIT"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "talos"
+path = "src/main.rs"
+
+[dependencies]
+num-bigint = "0.4"
+num-traits = "0.2"
+num-integer = "0.1"
+cranelift-codegen = "0.138.1"
+cranelift-frontend = "0.138.1"
+cranelift-jit = "0.138.1"
+cranelift-module = "0.138.1"
+cranelift-native = "0.138.1"
+
+[profile.release]
+debug = 1
+panic = "unwind"

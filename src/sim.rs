@@ -1,0 +1,1928 @@
+//! The event-driven simulation kernel (IEEE 1800 stratified scheduling).
+//!
+//! Regions per time slot: Active -> Inactive (#0) -> NBA -> Postponed ($strobe, $monitor, VCD).
+//! Static processes (continuous assignments, always_comb, always @(...) without inner timing)
+//! run to completion when triggered.  Everything else runs as a thread executing bytecode
+//! lowered from the IR, so it can suspend at delays, event controls and waits.
+
+use crate::ast::Loc;
+use crate::eval::{self, Env, Ev, Flow, Target};
+use crate::fmt;
+use crate::ir::*;
+use crate::value::{self as val, V};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::Write;
+use std::rc::Rc;
+
+pub type ProcId = u32;
+pub type ThreadId = u32;
+
+// ------------------------------------------------------------------ bytecode for threads
+
+#[derive(Debug, Clone)]
+pub enum Op {
+    /// timing-free statement; flows are mapped to jump targets
+    Exec(Rc<Stmt>, Rc<FlowTargets>),
+    Jmp(usize),
+    /// jump if the condition is not true
+    JmpIfNot(Expr, usize),
+    Delay(Expr),
+    Event(Rc<Vec<EvTerm>>),
+    Wait(Expr),
+    /// fork: branch entry points, join kind
+    Fork(ForkKind, Vec<usize>),
+    WaitFork,
+    DisableFork,
+    RepeatInit(Expr),
+    /// if the counter is exhausted jump (to a PopCounter), else decrement
+    RepeatTest(usize),
+    PopCounter,
+    /// call a task containing timing: entry pc, inputs, outputs
+    Call(FuncId, usize, Rc<Vec<Expr>>, Rc<Vec<(LV, VarId)>>),
+    Ret,
+    /// end of a thread (or a fork branch)
+    End,
+}
+
+#[derive(Debug, Default)]
+pub struct FlowTargets {
+    pub brk: Option<usize>,
+    pub cont: Option<usize>,
+    pub ret: Option<usize>,
+    pub blocks: Vec<(BlockId, usize)>,
+}
+
+struct Lower<'a> {
+    code: Vec<Op>,
+    funcs: &'a [Func],
+    task_entry: HashMap<FuncId, usize>,
+    pending_tasks: Vec<FuncId>,
+}
+
+#[derive(Clone, Default)]
+struct Ctx {
+    brk: Option<usize>,
+    cont: Option<usize>,
+    ret: Option<usize>,
+    blocks: Vec<(BlockId, usize)>,
+}
+
+// labels are resolved by patching: we emit placeholder targets usize::MAX - k and fix up later
+impl<'a> Lower<'a> {
+    fn emit(&mut self, op: Op) -> usize {
+        self.code.push(op);
+        self.code.len() - 1
+    }
+    fn here(&self) -> usize {
+        self.code.len()
+    }
+    fn targets(ctx: &Ctx) -> Rc<FlowTargets> {
+        Rc::new(FlowTargets { brk: ctx.brk, cont: ctx.cont, ret: ctx.ret, blocks: ctx.blocks.clone() })
+    }
+
+    fn timed(&self, s: &Stmt) -> bool {
+        has_timing_f(s, self.funcs)
+    }
+
+    /// lower a statement; jumps to labels not yet known are patched through `fix`
+    fn stmt(&mut self, s: &Stmt, ctx: &Ctx, fix: &mut Vec<(usize, Label)>) {
+        if !self.timed(s) {
+            let t = Self::targets(ctx);
+            // labels in ctx that are still placeholders are resolved later via patch list
+            self.emit(Op::Exec(Rc::new(s.clone()), t));
+            let at = self.code.len() - 1;
+            fix.push((at, Label::ExecTargets));
+            return;
+        }
+        match s {
+            Stmt::Line(_, x) => self.stmt(x, ctx, fix),
+            Stmt::Block(id, l) => {
+                match id {
+                    Some(b) => {
+                        // disable target: after the block; known only after lowering
+                        let mut c = ctx.clone();
+                        let lbl = self.new_label();
+                        c.blocks.push((*b, lbl));
+                        for x in l {
+                            self.stmt(x, &c, fix);
+                        }
+                        self.bind(lbl);
+                    }
+                    None => {
+                        for x in l {
+                            self.stmt(x, ctx, fix);
+                        }
+                    }
+                }
+            }
+            Stmt::If(c, a, b) => {
+                let jf = self.emit(Op::JmpIfNot(c.clone(), 0));
+                self.stmt(a, ctx, fix);
+                let je = self.emit(Op::Jmp(0));
+                let else_pc = self.here();
+                self.patch(jf, else_pc);
+                self.stmt(b, ctx, fix);
+                let end = self.here();
+                self.patch(je, end);
+            }
+            Stmt::Case(kind, sel, items, default) => {
+                // lower into a chain of tests using a synthetic Exec that evaluates the match
+                // (case selection itself has no timing): test each item in order
+                let mut ends = Vec::new();
+                for (labels, body) in items {
+                    let cond = case_cond(*kind, sel, labels);
+                    let jf = self.emit(Op::JmpIfNot(cond, 0));
+                    self.stmt(body, ctx, fix);
+                    ends.push(self.emit(Op::Jmp(0)));
+                    let next = self.here();
+                    self.patch(jf, next);
+                }
+                self.stmt(default, ctx, fix);
+                let end = self.here();
+                for j in ends {
+                    self.patch(j, end);
+                }
+            }
+            Stmt::For(init, c, step, body) => {
+                self.stmt(init, ctx, fix);
+                let top = self.here();
+                let jf = c.as_ref().map(|c| self.emit(Op::JmpIfNot(c.clone(), 0)));
+                let brk = self.new_label();
+                let cont = self.new_label();
+                let mut cc = ctx.clone();
+                cc.brk = Some(brk);
+                cc.cont = Some(cont);
+                self.stmt(body, &cc, fix);
+                self.bind(cont);
+                self.stmt(step, ctx, fix);
+                self.emit(Op::Jmp(top));
+                let end = self.here();
+                if let Some(j) = jf {
+                    self.patch(j, end);
+                }
+                self.bind(brk);
+            }
+            Stmt::While(c, body) => {
+                let top = self.here();
+                let jf = self.emit(Op::JmpIfNot(c.clone(), 0));
+                let brk = self.new_label();
+                let mut cc = ctx.clone();
+                cc.brk = Some(brk);
+                cc.cont = Some(top);
+                self.stmt(body, &cc, fix);
+                self.emit(Op::Jmp(top));
+                let end = self.here();
+                self.patch(jf, end);
+                self.bind(brk);
+            }
+            Stmt::DoWhile(body, c) => {
+                let top = self.here();
+                let brk = self.new_label();
+                let cont = self.new_label();
+                let mut cc = ctx.clone();
+                cc.brk = Some(brk);
+                cc.cont = Some(cont);
+                self.stmt(body, &cc, fix);
+                self.bind(cont);
+                let jf = self.emit(Op::JmpIfNot(c.clone(), 0));
+                self.emit(Op::Jmp(top));
+                let end = self.here();
+                self.patch(jf, end);
+                self.bind(brk);
+            }
+            Stmt::Repeat(c, body) => {
+                self.emit(Op::RepeatInit(c.clone()));
+                let top = self.here();
+                let jt = self.emit(Op::RepeatTest(0));
+                let brk = self.new_label();
+                let mut cc = ctx.clone();
+                cc.brk = Some(brk);
+                cc.cont = Some(top);
+                self.stmt(body, &cc, fix);
+                self.emit(Op::Jmp(top));
+                self.bind(brk);
+                let pop = self.emit(Op::PopCounter);
+                self.patch(jt, pop);
+            }
+            Stmt::Forever(body) => {
+                let top = self.here();
+                let brk = self.new_label();
+                let mut cc = ctx.clone();
+                cc.brk = Some(brk);
+                cc.cont = Some(top);
+                self.stmt(body, &cc, fix);
+                self.emit(Op::Jmp(top));
+                self.bind(brk);
+            }
+            Stmt::Timed(t, body) => {
+                match t {
+                    Timing::Delay(d) => self.emit(Op::Delay(d.clone())),
+                    Timing::Event(ev) => self.emit(Op::Event(Rc::new(ev.clone()))),
+                };
+                self.stmt(body, ctx, fix);
+            }
+            Stmt::Wait(c, body) => {
+                self.emit(Op::Wait(c.clone()));
+                self.stmt(body, ctx, fix);
+            }
+            Stmt::WaitFork => {
+                self.emit(Op::WaitFork);
+            }
+            Stmt::Fork(kind, branches) => {
+                let at = self.emit(Op::Fork(*kind, vec![]));
+                let skip = self.emit(Op::Jmp(0));
+                let mut entries = Vec::new();
+                for b in branches {
+                    entries.push(self.here());
+                    // branches do not see the parent's break/continue targets
+                    self.stmt(b, &Ctx::default(), fix);
+                    self.emit(Op::End);
+                }
+                let end = self.here();
+                self.patch(skip, end);
+                self.code[at] = Op::Fork(*kind, entries);
+            }
+            Stmt::Task(f, ins, outs) => {
+                let entry = match self.task_entry.get(f) {
+                    Some(e) => *e,
+                    None => {
+                        self.pending_tasks.push(*f);
+                        usize::MAX - *f as usize
+                    }
+                };
+                self.emit(Op::Call(*f, entry, Rc::new(ins.clone()), Rc::new(outs.clone())));
+            }
+            _ => {
+                let t = Self::targets(ctx);
+                self.emit(Op::Exec(Rc::new(s.clone()), t));
+                let at = self.code.len() - 1;
+                fix.push((at, Label::ExecTargets));
+            }
+        }
+    }
+
+    fn patch(&mut self, at: usize, target: usize) {
+        match &mut self.code[at] {
+            Op::Jmp(t) | Op::JmpIfNot(_, t) | Op::RepeatTest(t) => *t = target,
+            _ => {}
+        }
+    }
+
+    // labels: indices into a side table, encoded as usize::MAX/2 + k
+    fn new_label(&mut self) -> usize {
+        LABELS.with(|l| {
+            let mut l = l.borrow_mut();
+            l.push(usize::MAX);
+            LABEL_BASE + l.len() - 1
+        })
+    }
+    fn bind(&mut self, lbl: usize) {
+        let here = self.here();
+        LABELS.with(|l| l.borrow_mut()[lbl - LABEL_BASE] = here);
+    }
+}
+
+const LABEL_BASE: usize = usize::MAX / 2;
+thread_local! {
+    static LABELS: std::cell::RefCell<Vec<usize>> = std::cell::RefCell::new(Vec::new());
+}
+
+#[derive(Clone, Copy)]
+enum Label {
+    ExecTargets,
+}
+
+fn resolve_label(x: usize) -> usize {
+    if x >= LABEL_BASE && x < usize::MAX - 1_000_000 {
+        LABELS.with(|l| l.borrow()[x - LABEL_BASE])
+    } else {
+        x
+    }
+}
+
+fn case_cond(kind: CaseKind, sel: &Expr, labels: &[InsideItem]) -> Expr {
+    // encoded as a system call evaluated by the kernel's sysfunc
+    let mut args = vec![sel.clone()];
+    for l in labels {
+        match l {
+            InsideItem::Val(x) => args.push(x.clone()),
+            InsideItem::Range(a, b) => {
+                args.push(Expr::new(EK::Sys("$__range".into(), vec![a.clone(), b.clone()]), a.w, a.s));
+            }
+        }
+    }
+    let k = match kind {
+        CaseKind::Case => "$__case",
+        CaseKind::Casez => "$__casez",
+        CaseKind::Casex => "$__casex",
+        CaseKind::Inside => "$__caseinside",
+    };
+    Expr::new(EK::Sys(k.into(), args), 1, false)
+}
+
+pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>) {
+    LABELS.with(|l| l.borrow_mut().clear());
+    let mut lw = Lower { code: Vec::new(), funcs: &d.funcs, task_entry: HashMap::new(), pending_tasks: Vec::new() };
+    let mut fix = Vec::new();
+    let mut entries = Vec::new();
+    for p in &d.procs {
+        if p.sens.is_some() {
+            entries.push(None);
+            continue;
+        }
+        let e = lw.here();
+        lw.stmt(&p.body, &Ctx::default(), &mut fix);
+        // `always` without a static sensitivity loops forever
+        if p.kind == PK::Always {
+            lw.emit(Op::Jmp(e));
+        }
+        lw.emit(Op::End);
+        entries.push(Some(e));
+    }
+    // tasks with timing
+    while let Some(f) = lw.pending_tasks.pop() {
+        if lw.task_entry.contains_key(&f) {
+            continue;
+        }
+        let e = lw.here();
+        lw.task_entry.insert(f, e);
+        let ret = lw.new_label();
+        let ctx = Ctx { ret: Some(ret), ..Default::default() };
+        let body = d.funcs[f as usize].body.clone();
+        lw.stmt(&body, &ctx, &mut fix);
+        lw.bind(ret);
+        lw.emit(Op::Ret);
+    }
+    let entries_map = lw.task_entry.clone();
+    let mut code = lw.code;
+    for op in code.iter_mut() {
+        match op {
+            Op::Jmp(t) | Op::JmpIfNot(_, t) | Op::RepeatTest(t) => *t = resolve_label(*t),
+            Op::Exec(_, ft) => {
+                let f = FlowTargets {
+                    brk: ft.brk.map(resolve_label),
+                    cont: ft.cont.map(resolve_label),
+                    ret: ft.ret.map(resolve_label),
+                    blocks: ft.blocks.iter().map(|(b, t)| (*b, resolve_label(*t))).collect(),
+                };
+                *ft = Rc::new(f);
+            }
+            Op::Call(f, entry, _, _) => {
+                if *entry >= usize::MAX - 1_000_000 {
+                    *entry = entries_map[f];
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = fix;
+    (code, entries)
+}
+
+// ------------------------------------------------------------------ kernel state
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Item {
+    Proc(ProcId),
+    Thread(ThreadId),
+}
+
+struct Thread {
+    pc: usize,
+    calls: Vec<(usize, Rc<Vec<(LV, VarId)>>, FuncId)>,
+    counters: Vec<i64>,
+    parent: Option<ThreadId>,
+    /// children still running (for join / wait fork)
+    children: Vec<ThreadId>,
+    join: Option<ForkKind>,
+    waiting_fork: bool,
+    alive: bool,
+    /// generation of the current wait; stale waiter entries are ignored
+    gen: u32,
+    /// previous values of the event terms being waited on
+    ev_prev: Vec<V>,
+    ev_terms: Option<Rc<Vec<EvTerm>>>,
+    wait_cond: Option<Expr>,
+    name: Rc<str>,
+}
+
+#[derive(Clone, Copy)]
+struct DynWaiter {
+    tid: ThreadId,
+    gen: u32,
+}
+
+#[derive(Clone)]
+struct StaticWaiter {
+    proc: ProcId,
+    edge: Edge,
+    elem: Option<u32>,
+}
+
+enum Future {
+    Wake(ThreadId),
+    Nba(Vec<(Target, V)>),
+}
+
+struct VarMeta {
+    base: usize,
+    nw: usize,
+    stride: usize,
+    elems: usize,
+}
+
+struct Monitor {
+    args: Vec<Expr>,
+    fmt_args: Vec<Expr>,
+    scope: Rc<str>,
+    conv: char,
+    last: Option<Vec<V>>,
+}
+
+struct Vcd {
+    out: std::io::BufWriter<std::fs::File>,
+    ids: HashMap<VarId, String>,
+    last_time: Option<u64>,
+    on: bool,
+}
+
+pub struct Kernel {
+    pub d: Rc<Design>,
+    meta: Vec<VarMeta>,
+    pub slab: Vec<u64>,
+    code: Rc<Vec<Op>>,
+    entries: Vec<Option<usize>>,
+    threads: Vec<Thread>,
+    free_threads: Vec<ThreadId>,
+    static_waiters: Vec<Vec<StaticWaiter>>,
+    dyn_waiters: Vec<Vec<DynWaiter>>,
+    proc_scheduled: Vec<bool>,
+    active: VecDeque<Item>,
+    inactive: VecDeque<Item>,
+    nba: Vec<(Target, V)>,
+    future: BTreeMap<u64, Vec<Future>>,
+    to_check: Vec<ThreadId>,
+    pub time: u64,
+    finished: bool,
+    pub out: std::io::BufWriter<std::io::Stdout>,
+    strobe_q: Vec<(Vec<Expr>, char, Rc<str>)>,
+    monitor: Option<Monitor>,
+    monitor_on: bool,
+    rng: u32,
+    call_depth: u32,
+    files: HashMap<u32, std::io::BufWriter<std::fs::File>>,
+    read_files: HashMap<u32, (Vec<u8>, usize)>,
+    next_fd: u32,
+    plusargs: Vec<String>,
+    vcd: Option<Vcd>,
+    vcd_path: String,
+    dirty: Vec<VarId>,
+    dirty_mark: Vec<bool>,
+    pub max_time: Option<u64>,
+    pub stats: Stats,
+    cur_thread: Option<ThreadId>,
+    pub errors: u32,
+    pub jit: Option<Box<dyn JitHook>>,
+}
+
+/// Interface for natively compiled static processes.
+pub trait JitHook {
+    /// run process p if it was compiled; returns false if the interpreter should run it
+    fn run(&mut self, k: &mut Kernel, p: ProcId) -> bool;
+}
+
+#[derive(Default, Debug)]
+pub struct Stats {
+    pub proc_runs: u64,
+    pub thread_steps: u64,
+    pub writes: u64,
+    pub nba: u64,
+    pub time_slots: u64,
+}
+
+pub struct SimOptions {
+    pub max_time: Option<u64>,
+    pub plusargs: Vec<String>,
+}
+
+impl Kernel {
+    pub fn new(d: Rc<Design>, opts: SimOptions) -> Kernel {
+        let mut meta = Vec::with_capacity(d.vars.len());
+        let mut base = 0usize;
+        for v in &d.vars {
+            let nw = val::nwords(v.w).max(1);
+            let elems = v.elems();
+            meta.push(VarMeta { base, nw, stride: 2 * nw, elems });
+            base += 2 * nw * elems;
+        }
+        let mut slab = vec![0u64; base];
+        for (i, v) in d.vars.iter().enumerate() {
+            let m = &meta[i];
+            for e in 0..m.elems {
+                let init = match &v.arr_init {
+                    Some(ai) => ai.get(e).unwrap_or(&v.init),
+                    None => &v.init,
+                };
+                let o = m.base + e * m.stride;
+                for k in 0..m.nw {
+                    slab[o + k] = init.a_word(k);
+                    slab[o + m.nw + k] = init.b_word(k);
+                }
+            }
+        }
+        let (code, entries) = lower_program(&d);
+        let nvars = d.vars.len();
+        let nprocs = d.procs.len();
+        let mut k = Kernel {
+            meta,
+            slab,
+            code: Rc::new(code),
+            entries,
+            threads: Vec::new(),
+            free_threads: Vec::new(),
+            static_waiters: vec![Vec::new(); nvars],
+            dyn_waiters: vec![Vec::new(); nvars],
+            proc_scheduled: vec![false; nprocs],
+            active: VecDeque::new(),
+            inactive: VecDeque::new(),
+            nba: Vec::new(),
+            future: BTreeMap::new(),
+            to_check: Vec::new(),
+            time: 0,
+            finished: false,
+            out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()),
+            strobe_q: Vec::new(),
+            monitor: None,
+            monitor_on: true,
+            rng: 0x12345678,
+            call_depth: 0,
+            files: HashMap::new(),
+            read_files: HashMap::new(),
+            next_fd: 3,
+            plusargs: opts.plusargs,
+            vcd: None,
+            vcd_path: "dump.vcd".into(),
+            dirty: Vec::new(),
+            dirty_mark: vec![false; nvars],
+            max_time: opts.max_time,
+            stats: Stats::default(),
+            cur_thread: None,
+            errors: 0,
+            jit: None,
+            d,
+        };
+        for (pi, p) in k.d.procs.iter().enumerate() {
+            if let Some(sens) = &p.sens {
+                for s in sens {
+                    k.static_waiters[s.var as usize].push(StaticWaiter { proc: pi as ProcId, edge: s.edge, elem: s.elem });
+                }
+            }
+        }
+        k
+    }
+
+    pub fn design(&self) -> &Design {
+        &self.d
+    }
+
+    pub fn var_base(&self, v: VarId) -> (usize, usize, usize) {
+        let m = &self.meta[v as usize];
+        (m.base, m.nw, m.stride)
+    }
+
+    fn spawn(&mut self, pc: usize, parent: Option<ThreadId>, name: Rc<str>) -> ThreadId {
+        let t = Thread {
+            pc,
+            calls: Vec::new(),
+            counters: Vec::new(),
+            parent,
+            children: Vec::new(),
+            join: None,
+            waiting_fork: false,
+            alive: true,
+            gen: 0,
+            ev_prev: Vec::new(),
+            ev_terms: None,
+            wait_cond: None,
+            name,
+        };
+        match self.free_threads.pop() {
+            Some(id) => {
+                let g = self.threads[id as usize].gen;
+                self.threads[id as usize] = t;
+                self.threads[id as usize].gen = g.wrapping_add(1);
+                id
+            }
+            None => {
+                self.threads.push(t);
+                (self.threads.len() - 1) as ThreadId
+            }
+        }
+    }
+
+    fn schedule_proc(&mut self, p: ProcId) {
+        if !self.proc_scheduled[p as usize] {
+            self.proc_scheduled[p as usize] = true;
+            self.active.push_back(Item::Proc(p));
+        }
+    }
+
+    // ------------------------------------------------------------ writes and notification
+
+    /// called on every value change of element `off` of `v`
+    #[inline]
+    pub fn notify(&mut self, v: VarId, off: usize, old_lsb: (bool, bool), new_lsb: (bool, bool)) {
+        self.stats.writes += 1;
+        let vi = v as usize;
+        if !self.static_waiters[vi].is_empty() {
+            let pos = is_posedge(old_lsb, new_lsb);
+            let neg = is_negedge(old_lsb, new_lsb);
+            let n = self.static_waiters[vi].len();
+            for i in 0..n {
+                let w = &self.static_waiters[vi][i];
+                if let Some(e) = w.elem {
+                    if e as usize != off {
+                        continue;
+                    }
+                }
+                let hit = match w.edge {
+                    Edge::Any => true,
+                    Edge::Pos => pos,
+                    Edge::Neg => neg,
+                };
+                if hit {
+                    let p = w.proc;
+                    self.schedule_proc(p);
+                }
+            }
+        }
+        if !self.dyn_waiters[vi].is_empty() {
+            let ws = std::mem::take(&mut self.dyn_waiters[vi]);
+            let mut keep = Vec::with_capacity(ws.len());
+            for w in ws {
+                let t = &self.threads[w.tid as usize];
+                if !t.alive || t.gen != w.gen {
+                    continue;
+                }
+                // simple @(edge var) waits are decided immediately (edge visible even if it reverts)
+                if let Some(terms) = &t.ev_terms {
+                    let mut decided = None;
+                    if terms.len() == 1 && terms[0].iff.is_none() {
+                        if let EK::Var(tv) = terms[0].e.k {
+                            if tv == v && !self.d.vars[vi].is_array() {
+                                decided = Some(match terms[0].edge {
+                                    Edge::Any => true,
+                                    Edge::Pos => is_posedge(old_lsb, new_lsb),
+                                    Edge::Neg => is_negedge(old_lsb, new_lsb),
+                                });
+                            }
+                        }
+                    }
+                    match decided {
+                        Some(true) => {
+                            self.wake(w.tid);
+                            continue;
+                        }
+                        Some(false) => {
+                            keep.push(w);
+                            continue;
+                        }
+                        None => {}
+                    }
+                }
+                if !self.to_check.contains(&w.tid) {
+                    self.to_check.push(w.tid);
+                }
+                keep.push(w);
+            }
+            // a thread woken above is removed lazily via gen
+            let mut cur = std::mem::take(&mut self.dyn_waiters[vi]);
+            keep.append(&mut cur);
+            self.dyn_waiters[vi] = keep;
+        }
+        if self.vcd.is_some() && !self.dirty_mark[vi] {
+            self.dirty_mark[vi] = true;
+            self.dirty.push(v);
+        }
+    }
+
+    fn wake(&mut self, tid: ThreadId) {
+        let t = &mut self.threads[tid as usize];
+        t.gen = t.gen.wrapping_add(1);
+        t.ev_terms = None;
+        t.wait_cond = None;
+        t.ev_prev.clear();
+        self.active.push_back(Item::Thread(tid));
+    }
+
+    /// re-evaluate complex waits after a process step
+    fn check_waits(&mut self) {
+        while let Some(tid) = self.to_check.pop() {
+            let t = &self.threads[tid as usize];
+            if !t.alive {
+                continue;
+            }
+            if let Some(terms) = t.ev_terms.clone() {
+                let prev = t.ev_prev.clone();
+                let mut fire = false;
+                let mut now = Vec::with_capacity(terms.len());
+                for (i, term) in terms.iter().enumerate() {
+                    let x = self.eval_quiet(&term.e);
+                    let p = prev.get(i).cloned().unwrap_or_else(|| x.clone());
+                    let changed = !val::ceq(term.e.w.max(1), &p, &x);
+                    let is_arr = matches!(term.e.k, EK::Var(v) if self.d.vars[v as usize].is_array());
+                    let hit = match term.edge {
+                        Edge::Any => changed || is_arr,
+                        Edge::Pos => is_posedge(p.bit(0), x.bit(0)),
+                        Edge::Neg => is_negedge(p.bit(0), x.bit(0)),
+                    };
+                    let hit = hit && match &term.iff {
+                        Some(c) => self.eval_quiet(c).is_true(),
+                        None => true,
+                    };
+                    fire |= hit;
+                    now.push(x);
+                }
+                if fire {
+                    self.wake(tid);
+                } else {
+                    self.threads[tid as usize].ev_prev = now;
+                }
+            } else if let Some(c) = t.wait_cond.clone() {
+                if self.eval_quiet(&c).is_true() {
+                    self.wake(tid);
+                }
+            }
+        }
+    }
+
+    fn eval_quiet(&mut self, e: &Expr) -> V {
+        let mut ev = Ev::new(self);
+        ev.eval(e).unwrap_or_else(|_| V::xall(e.w.max(1)))
+    }
+
+    // ------------------------------------------------------------ running
+
+    pub fn init(&mut self) {
+        for i in 0..self.d.procs.len() {
+            let p = &self.d.procs[i];
+            if p.kind == PK::Final {
+                continue;
+            }
+            if p.sens.is_some() {
+                if p.run_at_start {
+                    self.schedule_proc(i as ProcId);
+                }
+            } else if let Some(e) = self.entries[i] {
+                let name: Rc<str> = Rc::from(p.name.as_str());
+                let t = self.spawn(e, None, name);
+                self.active.push_back(Item::Thread(t));
+            }
+        }
+    }
+
+    /// run until no events remain, $finish, or the time limit
+    pub fn run(&mut self) -> Result<(), String> {
+        loop {
+            self.run_slot()?;
+            if self.finished {
+                break;
+            }
+            // advance time
+            let next = match self.future.keys().next() {
+                Some(t) => *t,
+                None => break,
+            };
+            if let Some(m) = self.max_time {
+                if next > m {
+                    break;
+                }
+            }
+            self.time = next;
+            self.stats.time_slots += 1;
+            let evs = self.future.remove(&next).unwrap();
+            for e in evs {
+                match e {
+                    Future::Wake(t) => {
+                        if self.threads[t as usize].alive {
+                            self.active.push_back(Item::Thread(t));
+                        }
+                    }
+                    Future::Nba(ws) => self.nba.extend(ws),
+                }
+            }
+        }
+        self.run_finals()?;
+        if let Some(v) = &mut self.vcd {
+            let _ = writeln!(v.out, "#{}", self.time);
+            let _ = v.out.flush();
+        }
+        let _ = self.out.flush();
+        for f in self.files.values_mut() {
+            let _ = f.flush();
+        }
+        Ok(())
+    }
+
+    fn run_finals(&mut self) -> Result<(), String> {
+        self.finished = false;
+        for i in 0..self.d.procs.len() {
+            if self.d.procs[i].kind == PK::Final {
+                let body = self.d.procs[i].body.clone();
+                let mut ev = Ev::new(self);
+                ev.exec(&body)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_slot(&mut self) -> Result<(), String> {
+        loop {
+            while let Some(it) = self.active.pop_front() {
+                match it {
+                    Item::Proc(p) => {
+                        self.proc_scheduled[p as usize] = false;
+                        self.run_proc(p)?;
+                    }
+                    Item::Thread(t) => self.run_thread(t)?,
+                }
+                if !self.to_check.is_empty() {
+                    self.check_waits();
+                }
+                if self.finished {
+                    return Ok(());
+                }
+            }
+            if !self.inactive.is_empty() {
+                std::mem::swap(&mut self.active, &mut self.inactive);
+                continue;
+            }
+            if !self.nba.is_empty() {
+                let ws = std::mem::take(&mut self.nba);
+                self.stats.nba += ws.len() as u64;
+                for (t, x) in ws {
+                    let mut ev = Ev::new(self);
+                    ev.store(&t, x);
+                }
+                if !self.to_check.is_empty() {
+                    self.check_waits();
+                }
+                continue;
+            }
+            break;
+        }
+        self.postponed()
+    }
+
+    fn postponed(&mut self) -> Result<(), String> {
+        if self.monitor_on {
+            if let Some(m) = self.monitor.take() {
+                let mut ev = Ev::new(self);
+                let mut now = Vec::new();
+                for a in &m.args {
+                    now.push(ev.eval(a)?);
+                }
+                let changed = match &m.last {
+                    None => true,
+                    Some(l) => l.iter().zip(now.iter()).zip(m.args.iter()).any(|((a, b), e)| !val::ceq(e.w.max(1), a, b)),
+                };
+                let mut m = m;
+                if changed {
+                    let s = ev.format(&m.fmt_args, m.conv, &m.scope)?;
+                    let _ = writeln!(self.out, "{}", s);
+                    m.last = Some(now);
+                }
+                if self.monitor.is_none() {
+                    self.monitor = Some(m);
+                }
+            }
+        }
+        for (a, conv, scope) in std::mem::take(&mut self.strobe_q) {
+            let mut ev = Ev::new(self);
+            let s = ev.format(&a, conv, &scope)?;
+            let _ = writeln!(self.out, "{}", s);
+        }
+        if self.vcd.is_some() {
+            self.vcd_dump();
+        }
+        Ok(())
+    }
+
+    fn run_proc(&mut self, p: ProcId) -> Result<(), String> {
+        self.stats.proc_runs += 1;
+        if let Some(mut j) = self.jit.take() {
+            let done = j.run(self, p);
+            self.jit = Some(j);
+            if done {
+                return Ok(());
+            }
+        }
+        let d = self.d.clone();
+        let body = &d.procs[p as usize].body;
+        let mut ev = Ev::new(self);
+        match ev.exec(body) {
+            Ok(Flow::Finish) => self.finished = true,
+            Ok(_) => {}
+            Err(e) => return Err(format!("{}: {}", d.procs[p as usize].name, e)),
+        }
+        Ok(())
+    }
+
+    fn end_thread(&mut self, tid: ThreadId) {
+        let parent = self.threads[tid as usize].parent;
+        self.threads[tid as usize].alive = false;
+        self.threads[tid as usize].gen = self.threads[tid as usize].gen.wrapping_add(1);
+        // orphan children keep running
+        self.free_threads.push(tid);
+        if let Some(p) = parent {
+            let pt = &mut self.threads[p as usize];
+            pt.children.retain(|c| *c != tid);
+            let resume = match pt.join {
+                Some(ForkKind::All) => pt.children.is_empty(),
+                Some(ForkKind::Any) => true,
+                _ => false,
+            } || (pt.waiting_fork && pt.children.is_empty());
+            if resume && pt.alive {
+                pt.join = None;
+                pt.waiting_fork = false;
+                self.active.push_back(Item::Thread(p));
+            }
+        }
+    }
+
+    fn run_thread(&mut self, tid: ThreadId) -> Result<(), String> {
+        if !self.threads[tid as usize].alive {
+            return Ok(());
+        }
+        self.cur_thread = Some(tid);
+        let code = self.code.clone();
+        let mut pc = self.threads[tid as usize].pc;
+        let mut steps = 0u64;
+        loop {
+            steps += 1;
+            if steps > 50_000_000 {
+                return Err(format!("{}: zero-delay loop (no time advance)", self.threads[tid as usize].name));
+            }
+            match &code[pc] {
+                Op::Exec(s, ft) => {
+                    let mut ev = Ev::new(self);
+                    let fl = match ev.exec(s) {
+                        Ok(f) => f,
+                        Err(e) => return Err(format!("{}: {}", self.threads[tid as usize].name, e)),
+                    };
+                    match fl {
+                        Flow::Normal => pc += 1,
+                        Flow::Finish => {
+                            self.finished = true;
+                            self.threads[tid as usize].pc = pc + 1;
+                            return Ok(());
+                        }
+                        Flow::Break => pc = ft.brk.ok_or("break outside a loop")?,
+                        Flow::Continue => pc = ft.cont.ok_or("continue outside a loop")?,
+                        Flow::Return => match ft.ret {
+                            Some(r) => pc = r,
+                            None => {
+                                self.end_thread(tid);
+                                return Ok(());
+                            }
+                        },
+                        Flow::Disable(b) => match ft.blocks.iter().rev().find(|x| x.0 == b) {
+                            Some((_, t)) => pc = *t,
+                            None => pc += 1,
+                        },
+                    }
+                    if !self.to_check.is_empty() {
+                        self.check_waits();
+                    }
+                    if self.finished {
+                        return Ok(());
+                    }
+                }
+                Op::Jmp(t) => pc = *t,
+                Op::JmpIfNot(c, t) => {
+                    let mut ev = Ev::new(self);
+                    if ev.truth(c)? == Some(true) {
+                        pc += 1
+                    } else {
+                        pc = *t
+                    }
+                }
+                Op::Delay(e) => {
+                    let mut ev = Ev::new(self);
+                    let v = ev.eval(e)?;
+                    let d = eval::delay_ticks(e, &v);
+                    self.threads[tid as usize].pc = pc + 1;
+                    if d == 0 {
+                        self.inactive.push_back(Item::Thread(tid));
+                    } else {
+                        self.future.entry(self.time + d).or_default().push(Future::Wake(tid));
+                    }
+                    self.stats.thread_steps += steps;
+                    return Ok(());
+                }
+                Op::Event(terms) => {
+                    let mut prev = Vec::with_capacity(terms.len());
+                    for t in terms.iter() {
+                        prev.push(self.eval_quiet(&t.e));
+                    }
+                    let gen = self.threads[tid as usize].gen;
+                    let mut vars = Vec::new();
+                    for t in terms.iter() {
+                        let mut r = Vec::new();
+                        expr_reads(&t.e, &mut r, &self.d.funcs);
+                        if let Some(c) = &t.iff {
+                            expr_reads(c, &mut r, &self.d.funcs);
+                        }
+                        for s in r {
+                            if !vars.contains(&s.var) {
+                                vars.push(s.var);
+                            }
+                        }
+                    }
+                    for v in vars {
+                        self.dyn_waiters[v as usize].push(DynWaiter { tid, gen });
+                    }
+                    let t = &mut self.threads[tid as usize];
+                    t.ev_terms = Some(terms.clone());
+                    t.ev_prev = prev;
+                    t.pc = pc + 1;
+                    self.stats.thread_steps += steps;
+                    return Ok(());
+                }
+                Op::Wait(c) => {
+                    let mut ev = Ev::new(self);
+                    if ev.truth(c)? == Some(true) {
+                        pc += 1;
+                        continue;
+                    }
+                    let gen = self.threads[tid as usize].gen;
+                    let mut r = Vec::new();
+                    expr_reads(c, &mut r, &self.d.funcs);
+                    for s in r {
+                        self.dyn_waiters[s.var as usize].push(DynWaiter { tid, gen });
+                    }
+                    let t = &mut self.threads[tid as usize];
+                    t.wait_cond = Some(c.clone());
+                    t.pc = pc + 1;
+                    self.stats.thread_steps += steps;
+                    return Ok(());
+                }
+                Op::Fork(kind, entries) => {
+                    let name = self.threads[tid as usize].name.clone();
+                    let mut kids = Vec::new();
+                    for e in entries {
+                        let c = self.spawn(*e, Some(tid), name.clone());
+                        kids.push(c);
+                    }
+                    // children run in the active region after the parent suspends (or immediately for join_none,
+                    // after the parent's next blocking point)
+                    for c in &kids {
+                        self.active.push_back(Item::Thread(*c));
+                    }
+                    let t = &mut self.threads[tid as usize];
+                    t.children.extend(kids.iter().copied());
+                    t.pc = pc + 1;
+                    match kind {
+                        ForkKind::None => {
+                            pc += 1;
+                        }
+                        _ => {
+                            if kids.is_empty() {
+                                pc += 1;
+                                continue;
+                            }
+                            t.join = Some(*kind);
+                            self.stats.thread_steps += steps;
+                            return Ok(());
+                        }
+                    }
+                }
+                Op::WaitFork => {
+                    let t = &mut self.threads[tid as usize];
+                    t.children.retain(|_| true);
+                    let alive: Vec<ThreadId> = t.children.clone();
+                    let any_alive = alive.iter().any(|c| self.threads[*c as usize].alive);
+                    if !any_alive {
+                        self.threads[tid as usize].children.clear();
+                        pc += 1;
+                        continue;
+                    }
+                    let t = &mut self.threads[tid as usize];
+                    t.waiting_fork = true;
+                    t.pc = pc + 1;
+                    return Ok(());
+                }
+                Op::DisableFork => {
+                    let kids = std::mem::take(&mut self.threads[tid as usize].children);
+                    for c in kids {
+                        self.kill_tree(c);
+                    }
+                    pc += 1;
+                }
+                Op::RepeatInit(e) => {
+                    let mut ev = Ev::new(self);
+                    let v = ev.eval(e)?;
+                    let n = eval::to_i64(&v, e.w, e.s).unwrap_or(0);
+                    self.threads[tid as usize].counters.push(n);
+                    pc += 1;
+                }
+                Op::RepeatTest(t) => {
+                    let c = self.threads[tid as usize].counters.last_mut().unwrap();
+                    if *c <= 0 {
+                        pc = *t;
+                    } else {
+                        *c -= 1;
+                        pc += 1;
+                    }
+                }
+                Op::PopCounter => {
+                    self.threads[tid as usize].counters.pop();
+                    pc += 1;
+                }
+                Op::Call(f, entry, ins, outs) => {
+                    let func = &self.d.funcs[*f as usize];
+                    let args: Vec<(&'static str, VarId)> = func.args.clone();
+                    let mut ev = Ev::new(self);
+                    let mut vals = Vec::new();
+                    for e in ins.iter() {
+                        vals.push(ev.eval(e)?);
+                    }
+                    let mut k = 0;
+                    for (dir, v) in args {
+                        if dir != "output" {
+                            if k < vals.len() {
+                                self.put(v, 0, vals[k].clone());
+                            }
+                            k += 1;
+                        }
+                    }
+                    self.threads[tid as usize].calls.push((pc + 1, outs.clone(), *f));
+                    pc = *entry;
+                }
+                Op::Ret => {
+                    let (ret, outs, _f) = self.threads[tid as usize].calls.pop().ok_or("return outside a task")?;
+                    for (lv, fv) in outs.iter() {
+                        let x = self.get(*fv, 0);
+                        let w = self.d.vars[*fv as usize].w;
+                        let mut ev = Ev::new(self);
+                        ev.assign_val(lv, x, w)?;
+                    }
+                    pc = ret;
+                }
+                Op::End => {
+                    self.stats.thread_steps += steps;
+                    self.end_thread(tid);
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn kill_tree(&mut self, tid: ThreadId) {
+        let kids = std::mem::take(&mut self.threads[tid as usize].children);
+        for c in kids {
+            self.kill_tree(c);
+        }
+        if self.threads[tid as usize].alive {
+            self.threads[tid as usize].alive = false;
+            self.threads[tid as usize].gen = self.threads[tid as usize].gen.wrapping_add(1);
+            self.threads[tid as usize].parent = None;
+            self.free_threads.push(tid);
+        }
+    }
+
+    // ------------------------------------------------------------ system tasks
+
+    fn display_args(&self, args: &[SysArg]) -> Vec<Expr> {
+        args.iter()
+            .map(|a| match a {
+                SysArg::E(e) => e.clone(),
+                SysArg::Empty => {
+                    let mut e = Expr::konst(8, false, V::N(b' ' as u64, 0));
+                    e.st = true;
+                    e
+                }
+                SysArg::Arr(v) => Expr::new(EK::Var(*v), self.d.vars[*v as usize].w, false),
+                SysArg::Scope(s) => {
+                    let (w, v) = val::from_str(s);
+                    let mut e = Expr::konst(w, false, v);
+                    e.st = true;
+                    e
+                }
+            })
+            .collect()
+    }
+
+    fn fd_arg(&mut self, args: &[SysArg]) -> Result<u32, String> {
+        match args.first() {
+            Some(SysArg::E(e)) => {
+                let mut ev = Ev::new(self);
+                Ok(ev.eval(e)?.lo() as u32)
+            }
+            _ => Err("missing file descriptor".into()),
+        }
+    }
+
+    fn write_fd(&mut self, fd: u32, s: &str) {
+        if fd & 0x8000_0000 == 0 {
+            // multichannel descriptor: bit 0 = stdout
+            if fd & 1 != 0 {
+                let _ = self.out.write_all(s.as_bytes());
+            }
+            for b in 1..31 {
+                if fd & (1 << b) != 0 {
+                    if let Some(f) = self.files.get_mut(&(1 << b)) {
+                        let _ = f.write_all(s.as_bytes());
+                    }
+                }
+            }
+        } else if fd == 0x8000_0001 {
+            let _ = self.out.write_all(s.as_bytes());
+        } else if fd == 0x8000_0002 {
+            let _ = self.out.flush();
+            eprint!("{}", s);
+        } else if let Some(f) = self.files.get_mut(&fd) {
+            let _ = f.write_all(s.as_bytes());
+        }
+    }
+
+    fn sys(&mut self, name: &str, args: &[SysArg], scope: &str, loc: Loc) -> Result<Flow, String> {
+        let conv = match name.chars().last().unwrap_or('d') {
+            'b' => 'b',
+            'h' => 'h',
+            'o' => 'o',
+            _ => 'd',
+        };
+        match name {
+            "$display" | "$displayb" | "$displayh" | "$displayo" | "$write" | "$writeb" | "$writeh" | "$writeo" => {
+                let a = self.display_args(args);
+                let mut ev = Ev::new(self);
+                let s = ev.format(&a, conv, scope)?;
+                let _ = self.out.write_all(s.as_bytes());
+                if name.starts_with("$display") {
+                    let _ = self.out.write_all(b"\n");
+                }
+            }
+            "$fdisplay" | "$fdisplayb" | "$fdisplayh" | "$fdisplayo" | "$fwrite" | "$fwriteb" | "$fwriteh" | "$fwriteo" => {
+                let fd = self.fd_arg(args)?;
+                let a = self.display_args(&args[1..]);
+                let mut ev = Ev::new(self);
+                let mut s = ev.format(&a, conv, scope)?;
+                if name.starts_with("$fdisplay") {
+                    s.push('\n');
+                }
+                self.write_fd(fd, &s);
+            }
+            "$strobe" | "$strobeb" | "$strobeh" | "$strobeo" => {
+                // evaluated in the postponed region: capture the args now, format later
+                // (values must be the ones at the end of the time slot)
+                let a = self.display_args(args);
+                let tid = self.cur_thread;
+                let _ = tid;
+                self.strobes_pending(a, conv, scope.to_string());
+            }
+            "$monitor" | "$monitorb" | "$monitorh" | "$monitoro" => {
+                let a = self.display_args(args);
+                let watched: Vec<Expr> = a.iter().filter(|e| !(e.st && e.is_const()) && !matches!(&e.k, EK::Sys(n, _) if n == "$time" || n == "$stime" || n == "$realtime")).cloned().collect();
+                self.monitor = Some(Monitor { args: watched, fmt_args: a, scope: Rc::from(scope), conv, last: None });
+            }
+            "$monitoron" => self.monitor_on = true,
+            "$monitoroff" => self.monitor_on = false,
+            "$finish" | "$stop" => {
+                return Ok(Flow::Finish);
+            }
+            "$info" | "$warning" | "$error" | "$fatal" => {
+                let skip = if name == "$fatal" && matches!(args.first(), Some(SysArg::E(e)) if !e.st) { 1 } else { 0 };
+                let a = self.display_args(&args[skip.min(args.len())..]);
+                let mut ev = Ev::new(self);
+                let s = ev.format(&a, 'd', scope)?;
+                let sev = match name {
+                    "$info" => "INFO",
+                    "$warning" => "WARNING",
+                    "$error" => "ERROR",
+                    _ => "FATAL",
+                };
+                if name == "$error" || name == "$fatal" {
+                    self.errors += 1;
+                }
+                let file = self.d.files.get(loc.file as usize).cloned().unwrap_or_default();
+                let _ = writeln!(self.out, "{}: {}:{}: {}", sev, file, loc.line, s);
+                if name == "$fatal" {
+                    return Ok(Flow::Finish);
+                }
+            }
+            "$__assert_fail" => {
+                self.errors += 1;
+                let file = self.d.files.get(loc.file as usize).cloned().unwrap_or_default();
+                let _ = writeln!(self.out, "ERROR: {}:{}: assertion failed in {}", file, loc.line, scope);
+            }
+            "$readmemh" | "$readmemb" => self.readmem(name == "$readmemh", args, loc)?,
+            "$writememh" | "$writememb" => self.writemem(name == "$writememh", args)?,
+            "$fclose" => {
+                let fd = self.fd_arg(args)?;
+                if let Some(mut f) = self.files.remove(&fd) {
+                    let _ = f.flush();
+                }
+                self.read_files.remove(&fd);
+            }
+            "$fflush" => {
+                let _ = self.out.flush();
+                for f in self.files.values_mut() {
+                    let _ = f.flush();
+                }
+            }
+            "$dumpfile" => {
+                if let Some(SysArg::E(e)) = args.first() {
+                    let mut ev = Ev::new(self);
+                    let v = ev.eval(e)?;
+                    self.vcd_path = val::to_str(e.w, &v);
+                }
+            }
+            "$dumpvars" => self.dumpvars(args)?,
+            "$dumpon" => {
+                if let Some(v) = &mut self.vcd {
+                    v.on = true;
+                }
+            }
+            "$dumpoff" => {
+                if let Some(v) = &mut self.vcd {
+                    v.on = false;
+                }
+            }
+            "$dumpall" | "$dumpflush" | "$dumplimit" | "$timeformat" | "$printtimescale" => {}
+            "$__fill" => {}
+            _ => return Err(format!("line {}: unsupported system task {}", loc.line, name)),
+        }
+        Ok(Flow::Normal)
+    }
+
+    fn strobes_pending(&mut self, a: Vec<Expr>, conv: char, scope: String) {
+        // strobe values are those at the end of the time slot: format in the postponed region
+        self.strobe_q.push((a, conv, Rc::from(scope.as_str())));
+    }
+
+    fn readmem(&mut self, hex: bool, args: &[SysArg], loc: Loc) -> Result<(), String> {
+        let (fname, v) = match (args.first(), args.get(1)) {
+            (Some(SysArg::E(f)), Some(SysArg::Arr(v))) => {
+                let mut ev = Ev::new(self);
+                let fv = ev.eval(f)?;
+                (val::to_str(f.w, &fv), *v)
+            }
+            _ => return Err(format!("line {}: $readmem expects (file, memory)", loc.line)),
+        };
+        let mut ev = Ev::new(self);
+        let start = match args.get(2) {
+            Some(SysArg::E(e)) => Some(ev.eval(e)?.lo() as i64),
+            _ => None,
+        };
+        let var = self.d.vars[v as usize].clone();
+        let (l, r) = var.udims[0];
+        let lo = l.min(r);
+        let text = match std::fs::read_to_string(&fname) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = writeln!(self.out, "WARNING: {}:{}: $readmem: {}: {}", self.d.files.get(loc.file as usize).cloned().unwrap_or_default(), loc.line, fname, e);
+                return Ok(());
+            }
+        };
+        let text = strip_comments(&text);
+        let mut addr = start.unwrap_or(lo);
+        let radix = if hex { 4 } else { 1 };
+        let w = var.w;
+        for tok in text.split_whitespace() {
+            if let Some(a) = tok.strip_prefix('@') {
+                addr = i64::from_str_radix(a, 16).map_err(|_| format!("bad address {}", tok))?;
+                continue;
+            }
+            let mut a = vec![0u64; val::nwords(w).max(1)];
+            let mut b = vec![0u64; val::nwords(w).max(1)];
+            let mut av = V::from_words(w.max(1), &a, &b);
+            let mut bitpos = 0u32;
+            for c in tok.chars().rev() {
+                if c == '_' {
+                    continue;
+                }
+                let (da, db) = match c.to_ascii_lowercase() {
+                    'x' => ((1u64 << radix) - 1, (1u64 << radix) - 1),
+                    'z' | '?' => (0, (1u64 << radix) - 1),
+                    d => (d.to_digit(16).ok_or_else(|| format!("bad digit in {}", tok))? as u64, 0),
+                };
+                if bitpos < w {
+                    val::set_bits(&mut av, w, bitpos as i64, radix.min(w - bitpos), &V::N(da, db));
+                }
+                bitpos += radix;
+            }
+            let _ = (&mut a, &mut b);
+            // element offset for this address (first dimension only)
+            if var.udims.len() == 1 {
+                if addr >= lo && addr <= l.max(r) {
+                    let off = (addr - lo) as usize;
+                    self.put(v, off, av);
+                }
+            }
+            addr += 1;
+        }
+        Ok(())
+    }
+
+    fn writemem(&mut self, hex: bool, args: &[SysArg]) -> Result<(), String> {
+        let (fname, v) = match (args.first(), args.get(1)) {
+            (Some(SysArg::E(f)), Some(SysArg::Arr(v))) => {
+                let mut ev = Ev::new(self);
+                let fv = ev.eval(f)?;
+                (val::to_str(f.w, &fv), *v)
+            }
+            _ => return Err("$writemem expects (file, memory)".into()),
+        };
+        let n = self.meta[v as usize].elems;
+        let w = self.d.vars[v as usize].w;
+        let mut s = String::new();
+        for o in 0..n {
+            let x = self.get(v, o);
+            s.push_str(&fmt::format(if hex { 'h' } else { 'b' }, None, &x, w, false));
+            s.push('\n');
+        }
+        std::fs::write(&fname, s).map_err(|e| e.to_string())
+    }
+
+    // ------------------------------------------------------------ VCD
+
+    fn dumpvars(&mut self, args: &[SysArg]) -> Result<(), String> {
+        if self.vcd.is_some() {
+            return Ok(());
+        }
+        let mut sel: Vec<VarId> = Vec::new();
+        let mut scopes: Vec<String> = Vec::new();
+        for a in args.iter().skip(1) {
+            match a {
+                SysArg::Scope(s) => scopes.push(s.clone()),
+                SysArg::E(e) => {
+                    if let EK::Var(v) = e.k {
+                        sel.push(v)
+                    }
+                }
+                SysArg::Arr(v) => sel.push(*v),
+                _ => {}
+            }
+        }
+        let all = args.len() <= 1;
+        for (i, v) in self.d.vars.iter().enumerate() {
+            if v.name.contains('$') || v.is_array() {
+                continue;
+            }
+            let in_scope = all || scopes.iter().any(|s| v.name.starts_with(&format!("{}.", s)));
+            if in_scope && !sel.contains(&(i as VarId)) {
+                sel.push(i as VarId);
+            }
+        }
+        let f = std::fs::File::create(&self.vcd_path).map_err(|e| format!("{}: {}", self.vcd_path, e))?;
+        let mut out = std::io::BufWriter::new(f);
+        let _ = writeln!(out, "$date\n\ttoday\n$end\n$version\n\tTalos {}\n$end\n$timescale\n\t1ns\n$end", env!("CARGO_PKG_VERSION"));
+        // build the scope tree from hierarchical names
+        let mut ids = HashMap::new();
+        let mut items: Vec<(Vec<String>, VarId)> = sel
+            .iter()
+            .map(|v| (self.d.vars[*v as usize].name.split('.').map(|s| s.to_string()).collect::<Vec<_>>(), *v))
+            .collect();
+        items.sort();
+        let mut cur: Vec<String> = Vec::new();
+        for (k, (path, v)) in items.iter().enumerate() {
+            let scope = &path[..path.len() - 1];
+            let mut common = 0;
+            while common < cur.len() && common < scope.len() && cur[common] == scope[common] {
+                common += 1;
+            }
+            for _ in common..cur.len() {
+                let _ = writeln!(out, "$upscope $end");
+            }
+            for s in &scope[common..] {
+                let _ = writeln!(out, "$scope module {} $end", s);
+            }
+            cur = scope.to_vec();
+            let id = vcd_id(k);
+            let var = &self.d.vars[*v as usize];
+            let kind = if var.kind == VKind::Real { "real" } else if var.is_net { "wire" } else { "reg" };
+            let range = if var.w > 1 && var.kind != VKind::Real { format!(" [{}:0]", var.w - 1) } else { String::new() };
+            let _ = writeln!(out, "$var {} {} {} {}{} $end", kind, if var.kind == VKind::Real { 64 } else { var.w }, id, path.last().unwrap(), range);
+            ids.insert(*v, id);
+        }
+        for _ in 0..cur.len() {
+            let _ = writeln!(out, "$upscope $end");
+        }
+        let _ = writeln!(out, "$enddefinitions $end");
+        let _ = writeln!(out, "#{}\n$dumpvars", self.time);
+        let mut vcd = Vcd { out, ids, last_time: Some(self.time), on: true };
+        let mut list: Vec<(VarId, String)> = vcd.ids.iter().map(|(a, b)| (*a, b.clone())).collect();
+        list.sort();
+        for (v, id) in list {
+            let x = self.get(v, 0);
+            vcd_value(&mut vcd.out, &self.d.vars[v as usize], &x, &id);
+        }
+        let _ = writeln!(vcd.out, "$end");
+        self.vcd = Some(vcd);
+        Ok(())
+    }
+
+    fn vcd_dump(&mut self) {
+        let dirty = std::mem::take(&mut self.dirty);
+        for v in &dirty {
+            self.dirty_mark[*v as usize] = false;
+        }
+        let mut vcd = self.vcd.take().unwrap();
+        if vcd.on {
+            let mut wrote_time = false;
+            for v in dirty {
+                if let Some(id) = vcd.ids.get(&v).cloned() {
+                    if !wrote_time && vcd.last_time != Some(self.time) {
+                        let _ = writeln!(vcd.out, "#{}", self.time);
+                        vcd.last_time = Some(self.time);
+                    }
+                    wrote_time = true;
+                    let x = self.get(v, 0);
+                    vcd_value(&mut vcd.out, &self.d.vars[v as usize], &x, &id);
+                }
+            }
+        }
+        self.vcd = Some(vcd);
+    }
+}
+
+
+fn vcd_id(mut k: usize) -> String {
+    let mut s = String::new();
+    loop {
+        s.push((33 + (k % 94)) as u8 as char);
+        k /= 94;
+        if k == 0 {
+            break;
+        }
+    }
+    s
+}
+
+fn vcd_value(out: &mut impl Write, var: &Var, x: &V, id: &str) {
+    if var.kind == VKind::Real {
+        let _ = writeln!(out, "r{} {}", f64::from_bits(x.lo()), id);
+        return;
+    }
+    if var.w == 1 {
+        let c = match x.bit(0) {
+            (false, false) => '0',
+            (true, false) => '1',
+            (true, true) => 'x',
+            (false, true) => 'z',
+        };
+        let _ = writeln!(out, "{}{}", c, id);
+    } else {
+        let mut s = String::with_capacity(var.w as usize);
+        for i in (0..var.w).rev() {
+            s.push(match x.bit(i) {
+                (false, false) => '0',
+                (true, false) => '1',
+                (true, true) => 'x',
+                (false, true) => 'z',
+            });
+        }
+        let t = s.trim_start_matches('0');
+        let t = if t.is_empty() { "0" } else { t };
+        let _ = writeln!(out, "b{} {}", t, id);
+    }
+}
+
+fn strip_comments(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i += 2;
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+#[inline]
+fn is_posedge(o: (bool, bool), n: (bool, bool)) -> bool {
+    // 0->1, 0->x/z, x/z->1
+    let ov = if o.1 { 2 } else { o.0 as u8 };
+    let nv = if n.1 { 2 } else { n.0 as u8 };
+    (ov == 0 && nv != 0) || (ov == 2 && nv == 1)
+}
+#[inline]
+fn is_negedge(o: (bool, bool), n: (bool, bool)) -> bool {
+    let ov = if o.1 { 2 } else { o.0 as u8 };
+    let nv = if n.1 { 2 } else { n.0 as u8 };
+    (ov == 1 && nv != 1) || (ov == 2 && nv == 0)
+}
+
+impl Env for Kernel {
+    fn var(&self, v: VarId) -> &Var {
+        &self.d.vars[v as usize]
+    }
+    fn func(&self, f: FuncId) -> &Func {
+        &self.d.funcs[f as usize]
+    }
+    #[inline]
+    fn get(&mut self, v: VarId, off: usize) -> V {
+        let m = &self.meta[v as usize];
+        let o = m.base + off * m.stride;
+        let w = self.d.vars[v as usize].w;
+        if m.nw == 1 {
+            V::N(self.slab[o], self.slab[o + 1])
+        } else {
+            V::from_words(w, &self.slab[o..o + m.nw], &self.slab[o + m.nw..o + 2 * m.nw])
+        }
+    }
+    #[inline]
+    fn put(&mut self, v: VarId, off: usize, x: V) {
+        let m = &self.meta[v as usize];
+        if off >= m.elems {
+            return;
+        }
+        let o = m.base + off * m.stride;
+        let nw = m.nw;
+        let two = self.d.vars[v as usize].two_state;
+        let x = if two && x.has_xz() { x.two_state() } else { x };
+        match x {
+            V::N(a, b) if nw == 1 => {
+                let (oa, ob) = (self.slab[o], self.slab[o + 1]);
+                if oa == a && ob == b {
+                    return;
+                }
+                self.slab[o] = a;
+                self.slab[o + 1] = b;
+                self.notify(v, off, ((oa & 1) != 0, (ob & 1) != 0), ((a & 1) != 0, (b & 1) != 0));
+            }
+            _ => {
+                let mut changed = false;
+                let (oa0, ob0) = (self.slab[o], self.slab[o + nw]);
+                for k in 0..nw {
+                    let (a, b) = (x.a_word(k), x.b_word(k));
+                    if self.slab[o + k] != a || self.slab[o + nw + k] != b {
+                        changed = true;
+                        self.slab[o + k] = a;
+                        self.slab[o + nw + k] = b;
+                    }
+                }
+                if changed {
+                    let (a0, b0) = (self.slab[o], self.slab[o + nw]);
+                    self.notify(v, off, ((oa0 & 1) != 0, (ob0 & 1) != 0), ((a0 & 1) != 0, (b0 & 1) != 0));
+                }
+            }
+        }
+    }
+    fn time(&self) -> u64 {
+        self.time
+    }
+    fn random(&mut self) -> u32 {
+        // xorshift
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng = x;
+        x
+    }
+    fn systask(&mut self, name: &str, args: &[SysArg], scope: &str, loc: Loc) -> Result<Flow, String> {
+        self.sys(name, args, scope, loc)
+    }
+    fn sysfunc(&mut self, name: &str, args: &[Expr], w: u32) -> Result<V, String> {
+        match name {
+            "$__case" | "$__casez" | "$__casex" | "$__caseinside" => {
+                let kind = match name {
+                    "$__case" => CaseKind::Case,
+                    "$__casez" => CaseKind::Casez,
+                    "$__casex" => CaseKind::Casex,
+                    _ => CaseKind::Inside,
+                };
+                let sel = &args[0];
+                let mut ev = Ev::new(self);
+                let x = ev.eval(sel)?;
+                for l in &args[1..] {
+                    let item = match &l.k {
+                        EK::Sys(n, ab) if n == "$__range" => InsideItem::Range(ab[0].clone(), ab[1].clone()),
+                        _ => InsideItem::Val(l.clone()),
+                    };
+                    if ev.case_match(kind, sel, &x, &item)? {
+                        return Ok(V::bool1(true));
+                    }
+                }
+                Ok(V::bool1(false))
+            }
+            n if n.starts_with("$__fill") => Ok(match n.as_bytes()[7] {
+                b'0' => V::zero(w),
+                b'1' => V::ones(w),
+                b'x' => V::xall(w),
+                _ => V::zall(w),
+            }),
+            "$test$plusargs" => {
+                let mut ev = Ev::new(self);
+                let a = ev.eval(&args[0])?;
+                let s = val::to_str(args[0].w, &a);
+                Ok(V::from_u64(w, self.plusargs.iter().any(|p| p.starts_with(&s)) as u64))
+            }
+            "$value$plusargs" => {
+                let mut ev = Ev::new(self);
+                let a = ev.eval(&args[0])?;
+                let fmt_s = val::to_str(args[0].w, &a);
+                let (prefix, conv) = match fmt_s.find('%') {
+                    Some(p) => (fmt_s[..p].to_string(), fmt_s[p + 1..].chars().next().unwrap_or('d')),
+                    None => (fmt_s.clone(), 'd'),
+                };
+                let found = self.plusargs.iter().find(|p| p.starts_with(&prefix)).cloned();
+                match found {
+                    Some(p) => {
+                        let rest = &p[prefix.len()..];
+                        if let Some(target) = args.get(1) {
+                            let lv = expr_as_lv(target).ok_or("bad $value$plusargs target")?;
+                            let tw = self.d.vars[lv_var(&lv) as usize].w;
+                            let x = match conv {
+                                'd' => V::from_i64(tw, rest.parse::<i64>().unwrap_or(0)),
+                                'h' | 'x' => V::from_u64(tw, u64::from_str_radix(rest, 16).unwrap_or(0)),
+                                'b' => V::from_u64(tw, u64::from_str_radix(rest, 2).unwrap_or(0)),
+                                's' => {
+                                    let (sw, sv) = val::from_str(rest);
+                                    val::ext(&sv, sw, tw, false)
+                                }
+                                _ => V::zero(tw),
+                            };
+                            let mut ev = Ev::new(self);
+                            ev.assign_val(&lv, x, tw)?;
+                        }
+                        Ok(V::from_u64(w, 1))
+                    }
+                    None => Ok(V::zero(w)),
+                }
+            }
+            "$fopen" => {
+                let mut ev = Ev::new(self);
+                let a = ev.eval(&args[0])?;
+                let fname = val::to_str(args[0].w, &a);
+                let mode = match args.get(1) {
+                    Some(m) => {
+                        let mv = ev.eval(m)?;
+                        Some(val::to_str(m.w, &mv))
+                    }
+                    None => None,
+                };
+                match mode.as_deref() {
+                    Some(m) if m.starts_with('r') => match std::fs::read(&fname) {
+                        Ok(bytes) => {
+                            let fd = 0x8000_0000 | self.next_fd;
+                            self.next_fd += 1;
+                            self.read_files.insert(fd, (bytes, 0));
+                            Ok(V::from_u64(w, fd as u64))
+                        }
+                        Err(_) => Ok(V::zero(w)),
+                    },
+                    Some(m) => {
+                        let f = if m.starts_with('a') {
+                            std::fs::OpenOptions::new().append(true).create(true).open(&fname)
+                        } else {
+                            std::fs::File::create(&fname)
+                        };
+                        match f {
+                            Ok(f) => {
+                                let fd = 0x8000_0000 | self.next_fd;
+                                self.next_fd += 1;
+                                self.files.insert(fd, std::io::BufWriter::new(f));
+                                Ok(V::from_u64(w, fd as u64))
+                            }
+                            Err(_) => Ok(V::zero(w)),
+                        }
+                    }
+                    None => {
+                        // multichannel descriptor
+                        let bit = (1..31).find(|b| !self.files.contains_key(&(1u32 << b))).unwrap_or(30);
+                        match std::fs::File::create(&fname) {
+                            Ok(f) => {
+                                self.files.insert(1 << bit, std::io::BufWriter::new(f));
+                                Ok(V::from_u64(w, 1u64 << bit))
+                            }
+                            Err(_) => Ok(V::zero(w)),
+                        }
+                    }
+                }
+            }
+            "$feof" => {
+                let mut ev = Ev::new(self);
+                let fd = ev.eval(&args[0])?.lo() as u32;
+                Ok(V::from_u64(w, match self.read_files.get(&fd) {
+                    Some((b, p)) => (*p >= b.len()) as u64,
+                    None => 1,
+                }))
+            }
+            "$fgetc" => {
+                let mut ev = Ev::new(self);
+                let fd = ev.eval(&args[0])?.lo() as u32;
+                Ok(match self.read_files.get_mut(&fd) {
+                    Some((b, p)) if *p < b.len() => {
+                        *p += 1;
+                        V::from_u64(w, b[*p - 1] as u64)
+                    }
+                    _ => V::from_i64(w, -1),
+                })
+            }
+            "$fscanf" | "$sscanf" | "$fgets" => Err(format!("{} is not supported yet", name)),
+            n if n.starts_with("$__str_") => self.string_method(&n[7..], args, w),
+            "$__2state" => {
+                let mut ev = Ev::new(self);
+                Ok(ev.eval(&args[0])?.two_state())
+            }
+            _ => Err(format!("unsupported system function {}", name)),
+        }
+    }
+    fn nba(&mut self, targets: Vec<(Target, V)>, delay: Option<u64>) -> Result<(), String> {
+        match delay {
+            None | Some(0) => self.nba.extend(targets),
+            Some(d) => self.future.entry(self.time + d).or_default().push(Future::Nba(targets)),
+        }
+        Ok(())
+    }
+    fn trigger(&mut self, v: VarId) {
+        // named event: toggle a hidden value so that waiters see a change
+        let x = self.get(v, 0);
+        let nx = V::N(x.lo() ^ 1, 0);
+        self.put(v, 0, nx);
+    }
+    fn call_depth(&mut self) -> &mut u32 {
+        &mut self.call_depth
+    }
+}
+
+impl Kernel {
+    fn string_method(&mut self, m: &str, args: &[Expr], w: u32) -> Result<V, String> {
+        let mut ev = Ev::new(self);
+        let sv = ev.eval(&args[0])?;
+        let s = val::to_str(args[0].w, &sv);
+        let mut rest = Vec::new();
+        for a in &args[1..] {
+            let x = ev.eval(a)?;
+            rest.push((x, a.clone()));
+        }
+        let num = |i: usize| -> i64 { rest.get(i).and_then(|(x, e)| eval::to_i64(x, e.w, e.s)).unwrap_or(0) };
+        let mkstr = |t: &str| {
+            let (sw, sv) = val::from_str(t);
+            val::ext(&sv, sw, w, false)
+        };
+        Ok(match m {
+            "toupper" => mkstr(&s.to_uppercase()),
+            "tolower" => mkstr(&s.to_lowercase()),
+            "substr" => {
+                let (i, j) = (num(0).max(0) as usize, num(1));
+                if j < i as i64 || i >= s.len() {
+                    mkstr("")
+                } else {
+                    mkstr(&s[i..((j as usize) + 1).min(s.len())])
+                }
+            }
+            "getc" => V::from_u64(w, s.as_bytes().get(num(0) as usize).copied().unwrap_or(0) as u64),
+            "atoi" => V::from_i64(w, s.trim().parse::<i64>().unwrap_or(0)),
+            "atohex" => V::from_u64(w, u64::from_str_radix(s.trim(), 16).unwrap_or(0)),
+            "atobin" => V::from_u64(w, u64::from_str_radix(s.trim(), 2).unwrap_or(0)),
+            "compare" | "icompare" => {
+                let o = rest.first().map(|(x, e)| val::to_str(e.w, x)).unwrap_or_default();
+                let (a, b) = if m == "icompare" { (s.to_lowercase(), o.to_lowercase()) } else { (s.clone(), o) };
+                V::from_i64(w, match a.cmp(&b) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                })
+            }
+            _ => return Err(format!("unsupported string method {}", m)),
+        })
+    }
+
+    /// run the whole simulation
+    pub fn simulate(&mut self) -> Result<(), String> {
+        self.init();
+        self.run()
+    }
+}
+
+fn expr_as_lv(e: &Expr) -> Option<LV> {
+    match &e.k {
+        EK::Var(v) => Some(LV::Var(*v)),
+        EK::Elem(v, i) => Some(LV::Elem(*v, i.clone())),
+        _ => None,
+    }
+}
+
+fn lv_var(lv: &LV) -> VarId {
+    match lv {
+        LV::Var(v) | LV::Elem(v, _) => *v,
+        LV::Slice { base, .. } => lv_var(base),
+        LV::Concat(l) => lv_var(&l[0].0),
+    }
+}

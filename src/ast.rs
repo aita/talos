@@ -1,0 +1,321 @@
+//! Abstract syntax of the supported SystemVerilog subset.
+
+use num_bigint::BigUint;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Loc {
+    pub line: u32,
+    pub file: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct Num {
+    /// explicit size, None = unsized
+    pub size: Option<u32>,
+    pub signed: bool,
+    pub a: BigUint,
+    pub b: BigUint,
+    pub width: u32,
+    /// unbased unsized literal '0 '1 'x 'z
+    pub fill: Option<char>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub k: ExprKind,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone)]
+pub enum PatItem {
+    Pos(Expr),
+    Named(String, Expr),
+    Default(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub enum ExprKind {
+    Num(Num),
+    Real(f64),
+    Time(f64, i32),
+    Str(String),
+    Id(String),
+    /// pkg::name
+    Scoped(String, String),
+    Index(Box<Expr>, Box<Expr>),
+    Range(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// base, start, width, true = +:
+    IdxRange(Box<Expr>, Box<Expr>, Box<Expr>, bool),
+    Member(Box<Expr>, String),
+    Unop(&'static str, Box<Expr>),
+    Binop(&'static str, Box<Expr>, Box<Expr>),
+    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
+    Concat(Vec<Expr>),
+    Repl(Box<Expr>, Vec<Expr>),
+    Call(Box<Expr>, Vec<Option<Expr>>),
+    MethodCall(Box<Expr>, String, Vec<Expr>),
+    SysCall(String, Vec<Option<Expr>>),
+    Cast(Box<Cast>, Box<Expr>),
+    Inside(Box<Expr>, Vec<Expr>),
+    /// '{ ... }
+    Pattern(Vec<PatItem>),
+    /// [a:b] value range inside `inside` / case-inside
+    ValRange(Box<Expr>, Box<Expr>),
+    /// a type used where an expression is expected ($bits(type), type casts)
+    Type(Box<DataType>),
+    Null,
+}
+
+#[derive(Debug, Clone)]
+pub enum Cast {
+    Signed,
+    Unsigned,
+    Type(DataType),
+    Width(Expr),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Any,
+    Pos,
+    Neg,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructField {
+    pub dt: DataType,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum TypeKind {
+    /// logic reg bit int integer byte shortint longint time wire ...
+    Base(&'static str),
+    /// a typedef name, optionally package-qualified
+    Named(Option<String>, String),
+    Enum(Option<Box<DataType>>, Vec<(String, Option<Expr>)>),
+    Struct { packed: bool, union: bool, fields: Vec<StructField> },
+    String,
+    Real,
+    Event,
+    /// implicit type: only signing / packed dims given
+    Implicit,
+}
+
+#[derive(Debug, Clone)]
+pub struct DataType {
+    pub kind: TypeKind,
+    pub signed: Option<bool>,
+    pub packed: Vec<(Expr, Expr)>,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone)]
+pub enum UDim {
+    Range(Expr, Expr),
+    Size(Expr),
+    /// [] dynamic array / [$] queue / [type] associative (unsupported for now)
+    Unsized,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DKind {
+    Var,
+    Net,
+}
+
+#[derive(Debug, Clone)]
+pub struct Decl {
+    pub kind: DKind,
+    pub dt: DataType,
+    pub name: String,
+    pub udims: Vec<UDim>,
+    pub init: Option<Expr>,
+    pub loc: Loc,
+    pub is_const: bool,
+    pub automatic: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Stmt {
+    pub s: StmtKind,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseKind {
+    Case,
+    Casez,
+    Casex,
+    Inside,
+}
+
+#[derive(Debug, Clone)]
+pub enum StmtKind {
+    Block(Option<String>, Vec<Decl>, Vec<Stmt>),
+    /// lhs, rhs, nonblocking, intra-assignment delay / event
+    Assign(Expr, Expr, bool, Option<Timing>),
+    IncDec(Expr, &'static str),
+    If(Expr, Box<Stmt>, Option<Box<Stmt>>),
+    Case(CaseKind, Expr, Vec<(Option<Vec<Expr>>, Stmt)>),
+    For(Vec<Stmt>, Option<Expr>, Vec<Stmt>, Box<Stmt>),
+    Foreach(Expr, Vec<Option<String>>, Box<Stmt>),
+    While(Expr, Box<Stmt>),
+    DoWhile(Box<Stmt>, Expr),
+    Repeat(Expr, Box<Stmt>),
+    Forever(Box<Stmt>),
+    Timed(Timing, Box<Stmt>),
+    Wait(Expr, Box<Stmt>),
+    WaitFork,
+    SysTask(String, Vec<Option<Expr>>),
+    /// task call or void function call; the callee may be hierarchical (a.b.t)
+    Call(Expr, Vec<Option<Expr>>),
+    MethodCall(Expr, String, Vec<Expr>),
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    Null,
+    Fork(&'static str, Option<String>, Vec<Decl>, Vec<Stmt>),
+    Disable(String),
+    Trigger(Expr),
+    /// immediate assertion: expr, pass action, fail action, kind
+    Assert(Expr, Option<Box<Stmt>>, Option<Box<Stmt>>, &'static str),
+}
+
+#[derive(Debug, Clone)]
+pub enum Timing {
+    Delay(Expr),
+    Event(EventSpec),
+}
+
+#[derive(Debug, Clone)]
+pub enum EventSpec {
+    Star,
+    Events(Vec<(Edge, Expr, Option<Expr>)>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub dt: Option<DataType>,
+    pub val: Option<Expr>,
+    pub local: bool,
+    pub is_type: bool,
+    pub type_val: Option<DataType>,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone)]
+pub struct Port {
+    /// None: non-ANSI name only
+    pub dir: Option<&'static str>,
+    pub kind: DKind,
+    pub dt: Option<DataType>,
+    pub name: String,
+    pub udims: Vec<UDim>,
+    pub loc: Loc,
+    /// interface port: interface name and optional modport
+    pub iface: Option<(String, Option<String>)>,
+    pub default: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Conn {
+    Named(String, Option<Expr>),
+    Positional(Expr),
+    Wild,
+}
+
+#[derive(Debug, Clone)]
+pub struct FuncArg {
+    pub dir: &'static str,
+    pub dt: DataType,
+    pub name: String,
+    pub udims: Vec<UDim>,
+    pub default: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Func {
+    pub name: String,
+    /// None = void / task
+    pub rtype: Option<DataType>,
+    pub args: Vec<FuncArg>,
+    pub decls: Vec<Decl>,
+    pub body: Vec<Stmt>,
+    pub is_task: bool,
+    pub automatic: bool,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone)]
+pub struct Inst {
+    pub mname: String,
+    pub params: Vec<(Option<String>, Expr)>,
+    pub iname: String,
+    pub range: Option<(Expr, Expr)>,
+    pub conns: Vec<Conn>,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone)]
+pub struct GenFor {
+    pub var: String,
+    pub init: Expr,
+    pub cond: Expr,
+    pub step: Expr,
+    pub name: Option<String>,
+    pub items: Vec<Item>,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone)]
+pub struct GBlock {
+    pub name: Option<String>,
+    pub items: Vec<Item>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Item {
+    Decl(Decl),
+    Param(Param),
+    Port(Port),
+    ContAssign(Expr, Expr, Loc),
+    Always(&'static str, Stmt),
+    Initial(Stmt),
+    Final(Stmt),
+    Inst(Inst),
+    Func(Func),
+    GenFor(GenFor),
+    GenIf(Expr, GBlock, Option<GBlock>),
+    GenCase(Expr, Vec<(Option<Vec<Expr>>, GBlock)>),
+    GenBlock(GBlock),
+    Typedef(String, DataType),
+    Genvar(Vec<String>),
+    /// import pkg::name / pkg::*
+    Import(String, Option<String>),
+    Modport(String),
+    /// concurrent assertion: ignored with a note
+    Ignored(&'static str, Loc),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitKind {
+    Module,
+    Interface,
+    Package,
+}
+
+#[derive(Debug, Clone)]
+pub struct Module {
+    pub kind: UnitKind,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ports: Vec<Port>,
+    pub items: Vec<Item>,
+    pub loc: Loc,
+}
+
+pub fn mk(k: ExprKind, loc: Loc) -> Expr {
+    Expr { k, loc }
+}

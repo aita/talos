@@ -1,0 +1,2109 @@
+//! Recursive-descent parser.
+
+use crate::ast::*;
+use crate::lexer::{Tok, Token};
+use num_bigint::BigUint;
+use num_traits::{One, Zero};
+use std::collections::HashSet;
+
+#[derive(Debug)]
+pub struct ParseError {
+    pub loc: Loc,
+    pub msg: String,
+}
+
+type R<T> = Result<T, ParseError>;
+
+pub fn parse_number(loc: Loc, text: &str) -> R<Num> {
+    let text: String = text.chars().filter(|c| *c != '_').collect();
+    let err = |m: String| ParseError { loc, msg: m };
+    match text.find('\'') {
+        None => {
+            let v = BigUint::parse_bytes(text.as_bytes(), 10).ok_or_else(|| err(format!("bad number {}", text)))?;
+            let w = std::cmp::max(32, v.bits() as u32);
+            Ok(Num { size: None, signed: true, a: v, b: BigUint::zero(), width: w, fill: None })
+        }
+        Some(q) => {
+            let size_s = &text[..q];
+            let rest = &text[q + 1..];
+            if size_s.is_empty() && rest.len() == 1 && "01xXzZ".contains(rest) {
+                return Ok(Num {
+                    size: None,
+                    signed: false,
+                    a: BigUint::zero(),
+                    b: BigUint::zero(),
+                    width: 1,
+                    fill: Some(rest.chars().next().unwrap().to_ascii_lowercase()),
+                });
+            }
+            let (signed, rest) = if rest.starts_with('s') || rest.starts_with('S') { (true, &rest[1..]) } else { (false, rest) };
+            let base = rest.chars().next().ok_or_else(|| err("bad number".into()))?.to_ascii_lowercase();
+            let digits = rest[1..].to_ascii_lowercase();
+            let size = if size_s.is_empty() {
+                None
+            } else {
+                Some(size_s.parse::<u32>().map_err(|_| err(format!("bad size in {}", text)))?)
+            };
+            if size == Some(0) {
+                return Err(err("zero-width literal".into()));
+            }
+            let bits_per = match base {
+                'b' => 1,
+                'o' => 3,
+                'h' => 4,
+                _ => 0,
+            };
+            let mut a = BigUint::zero();
+            let mut b = BigUint::zero();
+            let mut nbits: u32;
+            if bits_per == 0 {
+                if digits == "x" || digits == "z" || digits == "?" {
+                    let w = size.unwrap_or(32);
+                    let m = (BigUint::one() << w) - 1u32;
+                    if digits == "x" {
+                        a = m.clone();
+                    }
+                    b = m;
+                    nbits = w;
+                } else {
+                    a = BigUint::parse_bytes(digits.as_bytes(), 10).ok_or_else(|| err(format!("bad number {}", text)))?;
+                    nbits = std::cmp::max(1, a.bits() as u32);
+                }
+            } else {
+                nbits = 0;
+                let m = BigUint::from((1u32 << bits_per) - 1);
+                for d in digits.chars() {
+                    a <<= bits_per;
+                    b <<= bits_per;
+                    match d {
+                        'x' => {
+                            a |= &m;
+                            b |= &m;
+                        }
+                        'z' | '?' => b |= &m,
+                        c => {
+                            let v = c.to_digit(16).ok_or_else(|| err(format!("bad digit in {}", text)))?;
+                            if v >= (1 << bits_per) {
+                                return Err(err(format!("bad digit in {}", text)));
+                            }
+                            a |= BigUint::from(v);
+                        }
+                    }
+                    nbits += bits_per;
+                }
+            }
+            let width = size.unwrap_or(std::cmp::max(32, nbits));
+            let nb = std::cmp::max(nbits, 1);
+            if width > nb && b.bit((nb - 1) as u64) {
+                let ext = ((BigUint::one() << width) - 1u32) ^ ((BigUint::one() << nb) - 1u32);
+                b |= &ext;
+                if a.bit((nb - 1) as u64) {
+                    a |= &ext;
+                }
+            }
+            let m = (BigUint::one() << width) - 1u32;
+            Ok(Num { size, signed, a: a & &m, b: b & &m, width, fill: None })
+        }
+    }
+}
+
+pub struct Parser {
+    toks: Vec<Token>,
+    i: usize,
+    typedefs: HashSet<String>,
+    /// names of packages seen so far (for pkg::name)
+    packages: HashSet<String>,
+    /// names of interfaces seen so far (for interface ports)
+    interfaces: HashSet<String>,
+    /// type parameter names in the current module
+    type_params: HashSet<String>,
+}
+
+fn binprec(o: &str) -> i32 {
+    match o {
+        "->" | "<->" => 0,
+        "||" => 1,
+        "&&" => 2,
+        "|" => 3,
+        "^" | "~^" | "^~" => 4,
+        "&" => 5,
+        "==" | "!=" | "===" | "!==" | "==?" | "!=?" => 6,
+        "<" | "<=" | ">" | ">=" => 7,
+        "<<" | ">>" | "<<<" | ">>>" => 8,
+        "+" | "-" => 9,
+        "*" | "/" | "%" => 10,
+        "**" => 11,
+        _ => -1,
+    }
+}
+
+const UNARY_OPS: &[&str] = &["+", "-", "!", "~", "&", "~&", "|", "~|", "^", "~^", "^~"];
+const ASSIGN_OPS: &[(&str, &str)] = &[
+    ("+=", "+"),
+    ("-=", "-"),
+    ("*=", "*"),
+    ("/=", "/"),
+    ("%=", "%"),
+    ("&=", "&"),
+    ("|=", "|"),
+    ("^=", "^"),
+    ("<<=", "<<"),
+    (">>=", ">>"),
+    ("<<<=", "<<<"),
+    (">>>=", ">>>"),
+];
+const TYPE_KWS: &[&str] = &[
+    "logic", "reg", "bit", "int", "integer", "byte", "shortint", "longint", "wire", "tri", "supply0",
+    "supply1", "time", "wand", "wor", "uwire", "triand", "trior", "tri0", "tri1",
+];
+const NET_KWS: &[&str] = &["wire", "tri", "supply0", "supply1", "wand", "wor", "uwire", "triand", "trior", "tri0", "tri1"];
+const VAR_TYPE_KWS: &[&str] = &["logic", "reg", "bit", "int", "integer", "byte", "shortint", "longint", "time"];
+
+fn tok_text(t: &Tok) -> String {
+    match t {
+        Tok::Id(s) | Tok::Num(s) | Tok::Str(s) | Tok::Sys(s) | Tok::Time(s) => s.clone(),
+        Tok::Kw(s) | Tok::Op(s) => s.to_string(),
+        Tok::Eof => "<eof>".into(),
+    }
+}
+
+impl Parser {
+    pub fn new(toks: Vec<Token>) -> Self {
+        Parser {
+            toks,
+            i: 0,
+            typedefs: HashSet::new(),
+            packages: HashSet::new(),
+            interfaces: HashSet::new(),
+            type_params: HashSet::new(),
+        }
+    }
+
+    fn tok(&self) -> &Tok {
+        &self.toks[self.i].t
+    }
+    fn peek(&self, k: usize) -> &Tok {
+        &self.toks[std::cmp::min(self.i + k, self.toks.len() - 1)].t
+    }
+    fn loc(&self) -> Loc {
+        let t = &self.toks[self.i];
+        Loc { line: t.line, file: t.file }
+    }
+    fn err<T>(&self, msg: impl Into<String>) -> R<T> {
+        Err(ParseError { loc: self.loc(), msg: msg.into() })
+    }
+    fn at_k(&self, k: usize, s: &str) -> bool {
+        match self.peek(k) {
+            Tok::Op(x) | Tok::Kw(x) => *x == s,
+            _ => false,
+        }
+    }
+    fn at(&self, s: &str) -> bool {
+        self.at_k(0, s)
+    }
+    fn accept(&mut self, s: &str) -> bool {
+        if self.at(s) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn expect(&mut self, s: &str) -> R<()> {
+        if self.accept(s) {
+            Ok(())
+        } else {
+            self.err(format!("expected '{}', got '{}'", s, tok_text(self.tok())))
+        }
+    }
+    fn adv(&mut self) {
+        self.i += 1;
+    }
+    fn ident(&mut self) -> R<String> {
+        match self.tok().clone() {
+            Tok::Id(s) => {
+                self.adv();
+                Ok(s)
+            }
+            t => self.err(format!("expected identifier, got '{}'", tok_text(&t))),
+        }
+    }
+    fn is_id(&self, k: usize) -> bool {
+        matches!(self.peek(k), Tok::Id(_))
+    }
+    fn id_at(&self, k: usize) -> Option<&str> {
+        match self.peek(k) {
+            Tok::Id(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    fn end_label(&mut self) {
+        if self.at(":") && self.is_id(1) {
+            self.i += 2;
+        }
+    }
+    fn kw_in(&self, l: &[&str]) -> bool {
+        match self.tok() {
+            Tok::Kw(s) => l.contains(s),
+            _ => false,
+        }
+    }
+    fn is_type_name(&self, s: &str) -> bool {
+        self.typedefs.contains(s) || self.type_params.contains(s)
+    }
+    /// at `pkg::Type` where pkg is a known package
+    fn at_scoped_type(&self, k: usize) -> bool {
+        match (self.peek(k), self.peek(k + 2)) {
+            (Tok::Id(p), Tok::Id(_)) => self.packages.contains(p) && self.at_k(k + 1, "::"),
+            _ => false,
+        }
+    }
+
+    // ---------------------------------------------------------------- expressions
+    pub fn expr(&mut self) -> R<Expr> {
+        let c = self.binary(0)?;
+        if self.at("?") {
+            let l = self.loc();
+            self.adv();
+            let t = self.expr()?;
+            self.expect(":")?;
+            let f = self.expr()?;
+            return Ok(mk(ExprKind::Cond(Box::new(c), Box::new(t), Box::new(f)), l));
+        }
+        Ok(c)
+    }
+
+    fn binary(&mut self, minp: i32) -> R<Expr> {
+        let mut lhs = self.unary()?;
+        loop {
+            let o = match self.tok() {
+                Tok::Op(o) if binprec(o) >= minp && binprec(o) >= 0 => *o,
+                Tok::Kw("inside") if minp <= 7 => {
+                    let l = self.loc();
+                    self.adv();
+                    let set = self.inside_set()?;
+                    lhs = mk(ExprKind::Inside(Box::new(lhs), set), l);
+                    continue;
+                }
+                _ => break,
+            };
+            let l = self.loc();
+            self.adv();
+            // right-assoc for **, left for others
+            let rhs = if o == "**" { self.binary(binprec(o))? } else { self.binary(binprec(o) + 1)? };
+            lhs = mk(ExprKind::Binop(o, Box::new(lhs), Box::new(rhs)), l);
+        }
+        Ok(lhs)
+    }
+
+    fn inside_set(&mut self) -> R<Vec<Expr>> {
+        self.expect("{")?;
+        let mut out = Vec::new();
+        loop {
+            out.push(self.range_or_expr()?);
+            if !self.accept(",") {
+                break;
+            }
+        }
+        self.expect("}")?;
+        Ok(out)
+    }
+
+    fn range_or_expr(&mut self) -> R<Expr> {
+        if self.at("[") {
+            let l = self.loc();
+            self.adv();
+            let a = self.expr()?;
+            self.expect(":")?;
+            let b = self.expr()?;
+            self.expect("]")?;
+            Ok(mk(ExprKind::ValRange(Box::new(a), Box::new(b)), l))
+        } else {
+            self.expr()
+        }
+    }
+
+    fn unary(&mut self) -> R<Expr> {
+        if let Tok::Op(o) = self.tok() {
+            if UNARY_OPS.contains(o) {
+                let o = *o;
+                let l = self.loc();
+                self.adv();
+                let a = self.unary()?;
+                return Ok(mk(ExprKind::Unop(o, Box::new(a)), l));
+            }
+            if *o == "++" || *o == "--" {
+                return self.err("increment/decrement in expressions is not supported");
+            }
+        }
+        self.primary()
+    }
+
+    fn call_args(&mut self) -> R<Vec<Option<Expr>>> {
+        let mut args = Vec::new();
+        if !self.at(")") {
+            loop {
+                if self.at(",") || self.at(")") {
+                    args.push(None);
+                } else if self.at(".") && self.is_id(1) {
+                    // named argument binding: treat positionally (rare)
+                    self.i += 2;
+                    self.expect("(")?;
+                    let e = if self.at(")") { None } else { Some(self.expr()?) };
+                    self.expect(")")?;
+                    args.push(e);
+                } else {
+                    args.push(Some(self.expr()?));
+                }
+                if !self.accept(",") {
+                    break;
+                }
+            }
+        }
+        self.expect(")")?;
+        Ok(args)
+    }
+
+    fn at_type_start(&self) -> bool {
+        match self.tok() {
+            Tok::Kw(k) => TYPE_KWS.contains(k) || matches!(*k, "string" | "struct" | "union" | "enum" | "real"),
+            Tok::Id(s) => self.is_type_name(s) && !self.at_k(1, "(") || self.at_scoped_type(0),
+            _ => false,
+        }
+    }
+
+    fn primary(&mut self) -> R<Expr> {
+        let l = self.loc();
+        let t = self.tok().clone();
+        let e = match t {
+            Tok::Num(s) => {
+                self.adv();
+                if s.contains('.') || ((s.contains('e') || s.contains('E')) && !s.contains('\'')) {
+                    mk(ExprKind::Real(s.parse::<f64>().map_err(|_| ParseError { loc: l, msg: "bad real".into() })?), l)
+                } else {
+                    mk(ExprKind::Num(parse_number(l, &s)?), l)
+                }
+            }
+            Tok::Time(s) => {
+                self.adv();
+                let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap();
+                let v: f64 = s[..split].parse().map_err(|_| ParseError { loc: l, msg: "bad time".into() })?;
+                let exp = match &s[split..] {
+                    "s" => 0,
+                    "ms" => -3,
+                    "us" => -6,
+                    "ns" => -9,
+                    "ps" => -12,
+                    _ => -15,
+                };
+                mk(ExprKind::Time(v, exp), l)
+            }
+            Tok::Str(s) => {
+                self.adv();
+                mk(ExprKind::Str(s), l)
+            }
+            Tok::Sys(s) => {
+                self.adv();
+                let args = if self.accept("(") {
+                    let mut args = Vec::new();
+                    if !self.at(")") {
+                        loop {
+                            if self.at(",") || self.at(")") {
+                                args.push(None);
+                            } else if self.at_type_start() && !self.is_value_id() {
+                                let dt = self.data_type()?;
+                                args.push(Some(mk(ExprKind::Type(Box::new(dt)), l)));
+                            } else {
+                                args.push(Some(self.expr()?));
+                            }
+                            if !self.accept(",") {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(")")?;
+                    args
+                } else {
+                    Vec::new()
+                };
+                mk(ExprKind::SysCall(s, args), l)
+            }
+            Tok::Op("(") => {
+                self.adv();
+                let e = self.expr()?;
+                self.expect(")")?;
+                return self.postfix(e);
+            }
+            Tok::Op("'{") => {
+                self.adv();
+                let items = self.pattern_items()?;
+                mk(ExprKind::Pattern(items), l)
+            }
+            Tok::Op("{") => {
+                self.adv();
+                if self.accept("}") {
+                    return self.err("empty concatenation");
+                }
+                let first = self.expr()?;
+                if self.at("{") {
+                    self.adv();
+                    let mut items = vec![self.expr()?];
+                    while self.accept(",") {
+                        items.push(self.expr()?);
+                    }
+                    self.expect("}")?;
+                    self.expect("}")?;
+                    mk(ExprKind::Repl(Box::new(first), items), l)
+                } else {
+                    let mut items = vec![first];
+                    while self.accept(",") {
+                        items.push(self.expr()?);
+                    }
+                    self.expect("}")?;
+                    mk(ExprKind::Concat(items), l)
+                }
+            }
+            Tok::Kw(k @ ("signed" | "unsigned")) if self.at_k(1, "'") => {
+                self.i += 2;
+                self.expect("(")?;
+                let e = self.expr()?;
+                self.expect(")")?;
+                let c = if k == "signed" { Cast::Signed } else { Cast::Unsigned };
+                mk(ExprKind::Cast(Box::new(c), Box::new(e)), l)
+            }
+            Tok::Kw(k) if (TYPE_KWS.contains(&k) || k == "string") && self.at_k(1, "'") => {
+                let dt = self.data_type()?;
+                self.expect("'")?;
+                self.expect("(")?;
+                let e = self.expr()?;
+                self.expect(")")?;
+                mk(ExprKind::Cast(Box::new(Cast::Type(dt)), Box::new(e)), l)
+            }
+            Tok::Kw("null") => {
+                self.adv();
+                mk(ExprKind::Null, l)
+            }
+            Tok::Id(name) => {
+                self.adv();
+                let base = if self.at("::") && self.is_id(1) {
+                    self.adv();
+                    let n = self.ident()?;
+                    mk(ExprKind::Scoped(name, n), l)
+                } else {
+                    mk(ExprKind::Id(name), l)
+                };
+                if self.at("'") && self.at_k(1, "(") {
+                    self.i += 2;
+                    let e = self.expr()?;
+                    self.expect(")")?;
+                    let dt = match base.k {
+                        ExprKind::Id(n) => DataType { kind: TypeKind::Named(None, n), signed: None, packed: vec![], loc: l },
+                        ExprKind::Scoped(p, n) => DataType { kind: TypeKind::Named(Some(p), n), signed: None, packed: vec![], loc: l },
+                        _ => unreachable!(),
+                    };
+                    return Ok(mk(ExprKind::Cast(Box::new(Cast::Type(dt)), Box::new(e)), l));
+                }
+                if self.at("'") && self.at_k(1, "{") {
+                    // typed assignment pattern Type'{...}: the type is implied by context
+                    self.i += 2;
+                    let items = self.pattern_items()?;
+                    return Ok(mk(ExprKind::Pattern(items), l));
+                }
+                base
+            }
+            Tok::Num(_) | Tok::Kw(_) | Tok::Op(_) | Tok::Eof => {
+                // sized cast: number'(expr) handled here when number is followed by '
+                return self.err(format!("unexpected '{}' in expression", tok_text(&t)));
+            }
+        };
+        // width cast N'(e)
+        if matches!(e.k, ExprKind::Num(_)) && self.at("'") && self.at_k(1, "(") {
+            self.i += 2;
+            let x = self.expr()?;
+            self.expect(")")?;
+            return Ok(mk(ExprKind::Cast(Box::new(Cast::Width(e)), Box::new(x)), l));
+        }
+        self.postfix(e)
+    }
+
+    /// an identifier that names a value rather than a type
+    fn is_value_id(&self) -> bool {
+        match self.tok() {
+            Tok::Id(s) => !self.is_type_name(s) && !self.at_scoped_type(0),
+            _ => false,
+        }
+    }
+
+    fn pattern_items(&mut self) -> R<Vec<PatItem>> {
+        let mut items = Vec::new();
+        if self.accept("}") {
+            return Ok(items);
+        }
+        loop {
+            if self.accept("default") {
+                self.expect(":")?;
+                items.push(PatItem::Default(self.expr()?));
+            } else if self.is_id(0) && self.at_k(1, ":") {
+                let n = self.ident()?;
+                self.adv();
+                items.push(PatItem::Named(n, self.expr()?));
+            } else {
+                let e = self.expr()?;
+                if self.at("{") {
+                    // replication inside pattern: '{n{x}}
+                    self.adv();
+                    let mut inner = vec![self.expr()?];
+                    while self.accept(",") {
+                        inner.push(self.expr()?);
+                    }
+                    self.expect("}")?;
+                    let l = e.loc;
+                    items.push(PatItem::Pos(mk(ExprKind::Repl(Box::new(e), inner), l)));
+                } else if self.at(":") {
+                    // index key: treat numeric keys positionally by value later
+                    self.adv();
+                    let v = self.expr()?;
+                    let key = match &e.k {
+                        ExprKind::Id(n) => n.clone(),
+                        _ => format!("#{}", items.len()),
+                    };
+                    items.push(PatItem::Named(key, v));
+                } else {
+                    items.push(PatItem::Pos(e));
+                }
+            }
+            if !self.accept(",") {
+                break;
+            }
+        }
+        self.expect("}")?;
+        Ok(items)
+    }
+
+    fn postfix(&mut self, mut e: Expr) -> R<Expr> {
+        loop {
+            let l = self.loc();
+            if self.at("[") {
+                self.adv();
+                let a = self.expr()?;
+                e = if self.accept(":") {
+                    let b = self.expr()?;
+                    self.expect("]")?;
+                    mk(ExprKind::Range(Box::new(e), Box::new(a), Box::new(b)), l)
+                } else if self.at("+:") || self.at("-:") {
+                    let plus = self.at("+:");
+                    self.adv();
+                    let w = self.expr()?;
+                    self.expect("]")?;
+                    mk(ExprKind::IdxRange(Box::new(e), Box::new(a), Box::new(w), plus), l)
+                } else {
+                    self.expect("]")?;
+                    mk(ExprKind::Index(Box::new(e), Box::new(a)), l)
+                };
+            } else if self.at(".") && self.is_id(1) {
+                self.adv();
+                let n = self.ident()?;
+                if self.at("(") {
+                    self.adv();
+                    let args = self.call_args()?;
+                    let args = args.into_iter().flatten().collect();
+                    e = mk(ExprKind::MethodCall(Box::new(e), n, args), l);
+                } else {
+                    e = mk(ExprKind::Member(Box::new(e), n), l);
+                }
+            } else if self.at("(") && matches!(e.k, ExprKind::Id(_) | ExprKind::Scoped(..) | ExprKind::Member(..)) {
+                self.adv();
+                let args = self.call_args()?;
+                e = mk(ExprKind::Call(Box::new(e), args), l);
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+
+    fn range_(&mut self) -> R<(Expr, Option<Expr>)> {
+        self.expect("[")?;
+        let msb = self.expr()?;
+        let lsb = if self.accept(":") { Some(self.expr()?) } else { None };
+        self.expect("]")?;
+        Ok((msb, lsb))
+    }
+
+    // ---------------------------------------------------------------- types
+    fn packed_dims(&mut self) -> R<Vec<(Expr, Expr)>> {
+        let mut ds = Vec::new();
+        while self.at("[") {
+            match self.range_()? {
+                (m, Some(ls)) => ds.push((m, ls)),
+                (_, None) => return self.err("packed dimension needs [msb:lsb]"),
+            }
+        }
+        Ok(ds)
+    }
+
+    fn data_type(&mut self) -> R<DataType> {
+        match self.opt_dtype(false)? {
+            Some(d) => Ok(d),
+            None => self.err(format!("expected a type, got '{}'", tok_text(self.tok()))),
+        }
+    }
+
+    pub fn opt_dtype(&mut self, default_logic: bool) -> R<Option<DataType>> {
+        let l = self.loc();
+        let mkdt = |kind, signed, packed| DataType { kind, signed, packed, loc: l };
+        match self.tok().clone() {
+            Tok::Kw("enum") => {
+                self.adv();
+                let ebase = if self.at("{") { None } else { Some(Box::new(self.data_type()?)) };
+                self.expect("{")?;
+                let mut members = Vec::new();
+                loop {
+                    let n = self.ident()?;
+                    if self.at("[") {
+                        return self.err("enum member ranges are not supported");
+                    }
+                    let v = if self.accept("=") { Some(self.expr()?) } else { None };
+                    members.push((n, v));
+                    if !self.accept(",") {
+                        break;
+                    }
+                }
+                self.expect("}")?;
+                let packed = self.packed_dims()?;
+                Ok(Some(mkdt(TypeKind::Enum(ebase, members), None, packed)))
+            }
+            Tok::Kw(k @ ("struct" | "union")) => {
+                self.adv();
+                let packed = self.accept("packed");
+                let _ = self.accept("tagged");
+                let signed = if self.accept("signed") {
+                    Some(true)
+                } else if self.accept("unsigned") {
+                    Some(false)
+                } else {
+                    None
+                };
+                self.expect("{")?;
+                let mut fields = Vec::new();
+                while !self.accept("}") {
+                    let _ = self.accept("rand") || self.accept("randc");
+                    let dt = self.data_type()?;
+                    loop {
+                        let n = self.ident()?;
+                        if self.at("[") {
+                            return self.err("unpacked arrays inside structs are not supported");
+                        }
+                        fields.push(StructField { dt: dt.clone(), name: n });
+                        if !self.accept(",") {
+                            break;
+                        }
+                    }
+                    self.expect(";")?;
+                }
+                let pd = self.packed_dims()?;
+                Ok(Some(mkdt(TypeKind::Struct { packed, union: k == "union", fields }, signed, pd)))
+            }
+            Tok::Kw("string") => {
+                self.adv();
+                Ok(Some(mkdt(TypeKind::String, None, vec![])))
+            }
+            Tok::Kw(k @ ("real" | "realtime" | "shortreal")) => {
+                let _ = k;
+                self.adv();
+                Ok(Some(mkdt(TypeKind::Real, None, vec![])))
+            }
+            Tok::Kw("event") => {
+                self.adv();
+                Ok(Some(mkdt(TypeKind::Event, None, vec![])))
+            }
+            Tok::Kw("type") if self.at_k(1, "(") => {
+                self.err("type(expr) is not supported")
+            }
+            Tok::Id(s) if self.is_type_name(&s) => {
+                self.adv();
+                let signed = if self.accept("signed") { Some(true) } else if self.accept("unsigned") { Some(false) } else { None };
+                let pd = self.packed_dims()?;
+                Ok(Some(mkdt(TypeKind::Named(None, s), signed, pd)))
+            }
+            Tok::Id(p) if self.at_scoped_type(0) => {
+                self.i += 2;
+                let n = self.ident()?;
+                let pd = self.packed_dims()?;
+                Ok(Some(mkdt(TypeKind::Named(Some(p), n), None, pd)))
+            }
+            _ => {
+                let base = match self.tok() {
+                    Tok::Kw(s) if TYPE_KWS.contains(s) => {
+                        let s = *s;
+                        self.adv();
+                        Some(s)
+                    }
+                    _ => None,
+                };
+                let signed = match self.tok() {
+                    Tok::Kw("signed") => {
+                        self.adv();
+                        Some(true)
+                    }
+                    Tok::Kw("unsigned") => {
+                        self.adv();
+                        Some(false)
+                    }
+                    _ => None,
+                };
+                let packed = self.packed_dims()?;
+                if base.is_none() && signed.is_none() && packed.is_empty() {
+                    if default_logic {
+                        Ok(Some(mkdt(TypeKind::Implicit, None, vec![])))
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    Ok(Some(mkdt(base.map(TypeKind::Base).unwrap_or(TypeKind::Implicit), signed, packed)))
+                }
+            }
+        }
+    }
+
+    fn udims(&mut self) -> R<Vec<UDim>> {
+        let mut ds = Vec::new();
+        while self.at("[") {
+            if self.at_k(1, "]") || self.at_k(1, "$") || self.at_k(1, "*") {
+                self.adv();
+                while !self.accept("]") {
+                    self.adv();
+                }
+                ds.push(UDim::Unsized);
+                continue;
+            }
+            match self.range_()? {
+                (a, Some(b)) => ds.push(UDim::Range(a, b)),
+                (a, None) => ds.push(UDim::Size(a)),
+            }
+        }
+        Ok(ds)
+    }
+
+    fn typedef(&mut self) -> R<Item> {
+        self.expect("typedef")?;
+        // forward typedef: typedef [enum|struct] name;
+        if (self.is_id(0) && self.at_k(1, ";")) || ((self.at("enum") || self.at("struct")) && self.is_id(1) && self.at_k(2, ";")) {
+            if !self.is_id(0) {
+                self.adv();
+            }
+            let n = self.ident()?;
+            self.expect(";")?;
+            self.typedefs.insert(n);
+            return Ok(Item::Ignored("forward typedef", self.loc()));
+        }
+        let dt = self.data_type()?;
+        let name = self.ident()?;
+        if self.at("[") {
+            return self.err("unpacked typedefs are not supported");
+        }
+        self.expect(";")?;
+        self.typedefs.insert(name.clone());
+        Ok(Item::Typedef(name, dt))
+    }
+
+    fn is_decl_start(&self) -> bool {
+        match self.tok() {
+            Tok::Kw(
+                "logic" | "reg" | "bit" | "int" | "integer" | "byte" | "shortint" | "longint" | "time" | "automatic"
+                | "static" | "var" | "enum" | "struct" | "union" | "string" | "const" | "real" | "realtime"
+                | "shortreal" | "event",
+            ) => true,
+            Tok::Id(s) if self.is_type_name(s) => self.is_id(1) || self.at_k(1, "[") || self.at_k(1, "signed") || self.at_k(1, "unsigned"),
+            Tok::Id(_) if self.at_scoped_type(0) => true,
+            _ => false,
+        }
+    }
+
+    fn decl(&mut self) -> R<Vec<Decl>> {
+        let kind = if self.kw_in(NET_KWS) { DKind::Net } else { DKind::Var };
+        let is_const = self.accept("const");
+        let _ = self.accept("var");
+        let automatic = self.accept("automatic");
+        let _ = self.accept("static");
+        let dt = match self.opt_dtype(kind == DKind::Net)? {
+            Some(d) => d,
+            None => return self.err(format!("unexpected '{}'", tok_text(self.tok()))),
+        };
+        if kind == DKind::Net && self.at("#") {
+            // net delay: wire #1 w = ...; ignore the delay value
+            self.adv();
+            self.delay_value()?;
+        }
+        let mut out = Vec::new();
+        loop {
+            let l = self.loc();
+            let name = self.ident()?;
+            let ud = self.udims()?;
+            let init = if self.accept("=") { Some(self.expr()?) } else { None };
+            out.push(Decl { kind, dt: dt.clone(), name, udims: ud, init, loc: l, is_const, automatic });
+            if !self.accept(",") {
+                break;
+            }
+        }
+        self.expect(";")?;
+        Ok(out)
+    }
+
+    // ---------------------------------------------------------------- statements
+    fn lvalue(&mut self) -> R<Expr> {
+        if self.at("{") {
+            let l = self.loc();
+            self.adv();
+            let mut items = vec![self.lvalue()?];
+            while self.accept(",") {
+                items.push(self.lvalue()?);
+            }
+            self.expect("}")?;
+            return Ok(mk(ExprKind::Concat(items), l));
+        }
+        if self.at("'{") {
+            let l = self.loc();
+            self.adv();
+            let items = self.pattern_items()?;
+            return Ok(mk(ExprKind::Pattern(items), l));
+        }
+        let l = self.loc();
+        let name = self.ident()?;
+        let base = if self.at("::") && self.is_id(1) {
+            self.adv();
+            let n = self.ident()?;
+            mk(ExprKind::Scoped(name, n), l)
+        } else {
+            mk(ExprKind::Id(name), l)
+        };
+        self.lv_postfix(base)
+    }
+
+    /// postfix for lvalues: selects and member access, but no calls
+    fn lv_postfix(&mut self, mut e: Expr) -> R<Expr> {
+        loop {
+            let l = self.loc();
+            if self.at("[") {
+                self.adv();
+                let a = self.expr()?;
+                e = if self.accept(":") {
+                    let b = self.expr()?;
+                    self.expect("]")?;
+                    mk(ExprKind::Range(Box::new(e), Box::new(a), Box::new(b)), l)
+                } else if self.at("+:") || self.at("-:") {
+                    let plus = self.at("+:");
+                    self.adv();
+                    let w = self.expr()?;
+                    self.expect("]")?;
+                    mk(ExprKind::IdxRange(Box::new(e), Box::new(a), Box::new(w), plus), l)
+                } else {
+                    self.expect("]")?;
+                    mk(ExprKind::Index(Box::new(e), Box::new(a)), l)
+                };
+            } else if self.at(".") && self.is_id(1) {
+                self.adv();
+                let n = self.ident()?;
+                e = mk(ExprKind::Member(Box::new(e), n), l);
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+
+    fn delay_value(&mut self) -> R<Expr> {
+        if self.accept("(") {
+            let e = self.expr()?;
+            // min:typ:max -> typ
+            if self.accept(":") {
+                let t = self.expr()?;
+                self.expect(":")?;
+                self.expr()?;
+                self.expect(")")?;
+                return Ok(t);
+            }
+            self.expect(")")?;
+            return Ok(e);
+        }
+        let l = self.loc();
+        match self.tok().clone() {
+            Tok::Num(s) => {
+                self.adv();
+                if s.contains('.') {
+                    return Ok(mk(ExprKind::Real(s.parse().unwrap_or(0.0)), l));
+                }
+                Ok(mk(ExprKind::Num(parse_number(l, &s)?), l))
+            }
+            Tok::Time(_) => self.primary(),
+            Tok::Id(s) => {
+                self.adv();
+                Ok(mk(ExprKind::Id(s), l))
+            }
+            _ => self.err("bad delay"),
+        }
+    }
+
+    fn event_expr(&mut self) -> R<EventSpec> {
+        if self.accept("*") {
+            return Ok(EventSpec::Star);
+        }
+        if self.at("(*)") {
+            unreachable!()
+        }
+        if !self.at("(") {
+            // @ident or @hier.name
+            let l = self.loc();
+            let n = self.ident()?;
+            let mut e = mk(ExprKind::Id(n), l);
+            while self.at(".") && self.is_id(1) {
+                self.adv();
+                let m = self.ident()?;
+                e = mk(ExprKind::Member(Box::new(e), m), l);
+            }
+            return Ok(EventSpec::Events(vec![(Edge::Any, e, None)]));
+        }
+        self.expect("(")?;
+        if self.accept("*") {
+            self.expect(")")?;
+            return Ok(EventSpec::Star);
+        }
+        let mut evs = Vec::new();
+        loop {
+            let edge = match self.tok() {
+                Tok::Kw("posedge") => {
+                    self.adv();
+                    Edge::Pos
+                }
+                Tok::Kw("negedge") => {
+                    self.adv();
+                    Edge::Neg
+                }
+                Tok::Kw("edge") => {
+                    self.adv();
+                    Edge::Any
+                }
+                _ => Edge::Any,
+            };
+            let e = self.expr()?;
+            let iff = if self.accept("iff") { Some(self.expr()?) } else { None };
+            evs.push((edge, e, iff));
+            if !(self.accept("or") || self.accept(",")) {
+                break;
+            }
+        }
+        self.expect(")")?;
+        Ok(EventSpec::Events(evs))
+    }
+
+    fn timing(&mut self) -> R<Option<Timing>> {
+        if self.accept("#") {
+            return Ok(Some(Timing::Delay(self.delay_value()?)));
+        }
+        if self.accept("@") {
+            return Ok(Some(Timing::Event(self.event_expr()?)));
+        }
+        Ok(None)
+    }
+
+    pub fn stmt(&mut self) -> R<Stmt> {
+        let l = self.loc();
+        let mks = |s| Stmt { s, loc: l };
+        // labelled statement  name: stmt
+        if self.is_id(0) && self.at_k(1, ":") && !self.at_k(2, ":") {
+            let name = self.ident()?;
+            self.adv();
+            let s = self.stmt()?;
+            return Ok(match s.s {
+                StmtKind::Block(None, d, b) => Stmt { s: StmtKind::Block(Some(name), d, b), loc: s.loc },
+                StmtKind::Assert(..) => s,
+                other => Stmt { s: StmtKind::Block(Some(name), vec![], vec![Stmt { s: other, loc: s.loc }]), loc: l },
+            });
+        }
+        let t = self.tok().clone();
+        match t {
+            Tok::Kw("unique" | "priority" | "unique0") => {
+                self.adv();
+                self.stmt()
+            }
+            Tok::Kw("begin") => self.block(),
+            Tok::Kw("fork") => {
+                self.adv();
+                let name = if self.accept(":") { Some(self.ident()?) } else { None };
+                let mut decls = Vec::new();
+                let mut stmts = Vec::new();
+                while !(self.at("join") || self.at("join_any") || self.at("join_none")) {
+                    if self.is_decl_start() && stmts.is_empty() {
+                        decls.extend(self.decl()?);
+                    } else {
+                        stmts.push(self.stmt()?);
+                    }
+                }
+                let kind = match self.tok() {
+                    Tok::Kw(k) => *k,
+                    _ => unreachable!(),
+                };
+                self.adv();
+                self.end_label();
+                Ok(mks(StmtKind::Fork(kind, name, decls, stmts)))
+            }
+            Tok::Kw("if") => {
+                self.adv();
+                self.expect("(")?;
+                let c = self.expr()?;
+                self.expect(")")?;
+                let th = self.stmt_or_null()?;
+                let el = if self.accept("else") { Some(Box::new(self.stmt_or_null()?)) } else { None };
+                Ok(mks(StmtKind::If(c, Box::new(th), el)))
+            }
+            Tok::Kw(k @ ("case" | "casez" | "casex")) => {
+                self.adv();
+                self.expect("(")?;
+                let e = self.expr()?;
+                self.expect(")")?;
+                let kind = if self.accept("inside") {
+                    CaseKind::Inside
+                } else {
+                    match k {
+                        "casez" => CaseKind::Casez,
+                        "casex" => CaseKind::Casex,
+                        _ => CaseKind::Case,
+                    }
+                };
+                let mut items = Vec::new();
+                while !self.accept("endcase") {
+                    if self.accept("default") {
+                        let _ = self.accept(":");
+                        items.push((None, self.stmt_or_null()?));
+                    } else {
+                        let mut vals = vec![if kind == CaseKind::Inside { self.range_or_expr()? } else { self.expr()? }];
+                        while self.accept(",") {
+                            vals.push(if kind == CaseKind::Inside { self.range_or_expr()? } else { self.expr()? });
+                        }
+                        self.expect(":")?;
+                        items.push((Some(vals), self.stmt_or_null()?));
+                    }
+                }
+                Ok(mks(StmtKind::Case(kind, e, items)))
+            }
+            Tok::Kw("for") => {
+                self.adv();
+                self.expect("(")?;
+                let mut init = Vec::new();
+                let mut decls = Vec::new();
+                if !self.at(";") {
+                    loop {
+                        if self.is_decl_start() {
+                            let _ = self.accept("automatic");
+                            let dt = self.data_type()?;
+                            let n = self.ident()?;
+                            self.expect("=")?;
+                            let v = self.expr()?;
+                            decls.push(Decl {
+                                kind: DKind::Var,
+                                dt,
+                                name: n.clone(),
+                                udims: vec![],
+                                init: None,
+                                loc: l,
+                                is_const: false,
+                                automatic: true,
+                            });
+                            init.push(mks(StmtKind::Assign(mk(ExprKind::Id(n), l), v, false, None)));
+                        } else {
+                            init.push(self.simple_assign(false)?);
+                        }
+                        if !self.accept(",") {
+                            break;
+                        }
+                    }
+                }
+                self.expect(";")?;
+                let cond = if self.at(";") { None } else { Some(self.expr()?) };
+                self.expect(";")?;
+                let mut step = Vec::new();
+                if !self.at(")") {
+                    loop {
+                        step.push(self.simple_assign(false)?);
+                        if !self.accept(",") {
+                            break;
+                        }
+                    }
+                }
+                self.expect(")")?;
+                let body = self.stmt_or_null()?;
+                let f = mks(StmtKind::For(init, cond, step, Box::new(body)));
+                if !decls.is_empty() {
+                    Ok(mks(StmtKind::Block(None, decls, vec![f])))
+                } else {
+                    Ok(f)
+                }
+            }
+            Tok::Kw("foreach") => {
+                self.adv();
+                self.expect("(")?;
+                // arr[i, j]
+                let al = self.loc();
+                let name = self.ident()?;
+                let mut arr = mk(ExprKind::Id(name), al);
+                while self.at(".") && self.is_id(1) {
+                    self.adv();
+                    let m = self.ident()?;
+                    arr = mk(ExprKind::Member(Box::new(arr), m), al);
+                }
+                self.expect("[")?;
+                let mut vars = Vec::new();
+                loop {
+                    if self.at(",") || self.at("]") {
+                        vars.push(None);
+                    } else {
+                        vars.push(Some(self.ident()?));
+                    }
+                    if !self.accept(",") {
+                        break;
+                    }
+                }
+                self.expect("]")?;
+                self.expect(")")?;
+                let body = self.stmt_or_null()?;
+                Ok(mks(StmtKind::Foreach(arr, vars, Box::new(body))))
+            }
+            Tok::Kw("while") => {
+                self.adv();
+                self.expect("(")?;
+                let c = self.expr()?;
+                self.expect(")")?;
+                Ok(mks(StmtKind::While(c, Box::new(self.stmt_or_null()?))))
+            }
+            Tok::Kw("do") => {
+                self.adv();
+                let body = self.stmt_or_null()?;
+                self.expect("while")?;
+                self.expect("(")?;
+                let c = self.expr()?;
+                self.expect(")")?;
+                self.expect(";")?;
+                Ok(mks(StmtKind::DoWhile(Box::new(body), c)))
+            }
+            Tok::Kw("repeat") => {
+                self.adv();
+                self.expect("(")?;
+                let c = self.expr()?;
+                self.expect(")")?;
+                Ok(mks(StmtKind::Repeat(c, Box::new(self.stmt_or_null()?))))
+            }
+            Tok::Kw("forever") => {
+                self.adv();
+                Ok(mks(StmtKind::Forever(Box::new(self.stmt_or_null()?))))
+            }
+            Tok::Kw("wait") => {
+                self.adv();
+                if self.accept("fork") {
+                    self.expect(";")?;
+                    return Ok(mks(StmtKind::WaitFork));
+                }
+                self.expect("(")?;
+                let c = self.expr()?;
+                self.expect(")")?;
+                Ok(mks(StmtKind::Wait(c, Box::new(self.stmt_or_null()?))))
+            }
+            Tok::Kw("return") => {
+                self.adv();
+                let e = if self.at(";") { None } else { Some(self.expr()?) };
+                self.expect(";")?;
+                Ok(mks(StmtKind::Return(e)))
+            }
+            Tok::Kw("break") => {
+                self.adv();
+                self.expect(";")?;
+                Ok(mks(StmtKind::Break))
+            }
+            Tok::Kw("continue") => {
+                self.adv();
+                self.expect(";")?;
+                Ok(mks(StmtKind::Continue))
+            }
+            Tok::Kw("disable") => {
+                self.adv();
+                if self.accept("fork") {
+                    self.expect(";")?;
+                    return Ok(mks(StmtKind::Disable("fork".into())));
+                }
+                let n = self.ident()?;
+                self.expect(";")?;
+                Ok(mks(StmtKind::Disable(n)))
+            }
+            Tok::Kw(k @ ("assert" | "assume" | "cover")) => {
+                self.adv();
+                if self.at("property") || self.accept("final") || self.at("#") {
+                    return self.err("deferred/concurrent assertions in procedural code are not supported");
+                }
+                self.expect("(")?;
+                let c = self.expr()?;
+                self.expect(")")?;
+                let pass = if self.at("else") || self.at(";") { None } else { Some(Box::new(self.stmt()?)) };
+                if pass.is_none() {
+                    let _ = self.at(";") && { self.adv(); true };
+                }
+                let fail = if self.accept("else") { Some(Box::new(self.stmt_or_null()?)) } else { None };
+                Ok(mks(StmtKind::Assert(c, pass, fail, k)))
+            }
+            Tok::Op("->") => {
+                self.adv();
+                let el = self.loc();
+                let n = self.ident()?;
+                let mut e = mk(ExprKind::Id(n), el);
+                while self.at(".") && self.is_id(1) {
+                    self.adv();
+                    let m = self.ident()?;
+                    e = mk(ExprKind::Member(Box::new(e), m), el);
+                }
+                self.expect(";")?;
+                Ok(mks(StmtKind::Trigger(e)))
+            }
+            Tok::Op("#") | Tok::Op("@") => {
+                let tm = self.timing()?.unwrap();
+                Ok(mks(StmtKind::Timed(tm, Box::new(self.stmt_or_null()?))))
+            }
+            Tok::Op(";") => {
+                self.adv();
+                Ok(mks(StmtKind::Null))
+            }
+            Tok::Sys(name) => {
+                self.adv();
+                let mut args = Vec::new();
+                if self.accept("(") {
+                    if !self.at(")") {
+                        loop {
+                            if self.at(",") || self.at(")") {
+                                args.push(None);
+                            } else {
+                                args.push(Some(self.expr()?));
+                            }
+                            if !self.accept(",") {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(")")?;
+                }
+                self.expect(";")?;
+                Ok(mks(StmtKind::SysTask(name, args)))
+            }
+            Tok::Kw("void") if self.at_k(1, "'") => {
+                self.i += 2;
+                self.expect("(")?;
+                let e = self.expr()?;
+                self.expect(")")?;
+                self.expect(";")?;
+                match e.k {
+                    ExprKind::Call(f, a) => Ok(mks(StmtKind::Call(*f, a))),
+                    ExprKind::MethodCall(o, m, a) => Ok(mks(StmtKind::MethodCall(*o, m, a))),
+                    ExprKind::SysCall(n, a) => Ok(mks(StmtKind::SysTask(n, a))),
+                    _ => self.err("void'() needs a function call"),
+                }
+            }
+            _ => {
+                if self.is_decl_start() {
+                    return self.err("declarations must appear at the start of a block");
+                }
+                let s = self.simple_assign(true)?;
+                self.expect(";")?;
+                Ok(s)
+            }
+        }
+    }
+
+    fn stmt_or_null(&mut self) -> R<Stmt> {
+        if self.at(";") {
+            let l = self.loc();
+            self.adv();
+            Ok(Stmt { s: StmtKind::Null, loc: l })
+        } else {
+            self.stmt()
+        }
+    }
+
+    fn block(&mut self) -> R<Stmt> {
+        let l = self.loc();
+        self.expect("begin")?;
+        let name = if self.accept(":") { Some(self.ident()?) } else { None };
+        let mut decls = Vec::new();
+        let mut stmts = Vec::new();
+        while !self.at("end") {
+            if self.at("typedef") {
+                return self.err("typedef inside a procedural block is not supported");
+            }
+            if self.is_decl_start() && stmts.is_empty() {
+                decls.extend(self.decl()?);
+            } else {
+                stmts.push(self.stmt()?);
+            }
+        }
+        self.expect("end")?;
+        self.end_label();
+        Ok(Stmt { s: StmtKind::Block(name, decls, stmts), loc: l })
+    }
+
+    fn simple_assign(&mut self, allow_call: bool) -> R<Stmt> {
+        let l = self.loc();
+        let mks = |s| Stmt { s, loc: l };
+        if let Tok::Op(o @ ("++" | "--")) = self.tok() {
+            let o = *o;
+            self.adv();
+            return Ok(mks(StmtKind::IncDec(self.lvalue()?, o)));
+        }
+        // a call: name(...); or name; or a.b.c(...); or obj.method(...)
+        if allow_call && self.is_id(0) {
+            let save = self.i;
+            // try to parse an expression; if it is a call followed by ';', it's a call statement
+            let target = {
+                let mut j = 0;
+                // scan simple hierarchical name
+                loop {
+                    if !self.is_id(j) {
+                        break None;
+                    }
+                    if self.at_k(j + 1, ".") && self.is_id(j + 2) {
+                        j += 2;
+                        continue;
+                    }
+                    if self.at_k(j + 1, "::") && self.is_id(j + 2) {
+                        j += 2;
+                        continue;
+                    }
+                    break Some(j + 1);
+                }
+            };
+            if let Some(n) = target {
+                if self.at_k(n, "(") || self.at_k(n, ";") {
+                    let e = self.primary_call()?;
+                    if self.at(";") {
+                        return Ok(match e.k {
+                            ExprKind::Call(f, a) => mks(StmtKind::Call(*f, a)),
+                            ExprKind::MethodCall(o, m, a) => mks(StmtKind::MethodCall(*o, m, a)),
+                            other => mks(StmtKind::Call(mk(other, l), vec![])),
+                        });
+                    }
+                    self.i = save;
+                }
+            }
+        }
+        let lhs = self.lvalue()?;
+        match self.tok().clone() {
+            Tok::Op(o @ ("++" | "--")) => {
+                self.adv();
+                Ok(mks(StmtKind::IncDec(lhs, o)))
+            }
+            Tok::Op(o) if ASSIGN_OPS.iter().any(|(a, _)| *a == o) => {
+                self.adv();
+                let op = ASSIGN_OPS.iter().find(|(a, _)| *a == o).unwrap().1;
+                let rhs = self.expr()?;
+                Ok(mks(StmtKind::Assign(lhs.clone(), mk(ExprKind::Binop(op, Box::new(lhs), Box::new(rhs)), l), false, None)))
+            }
+            Tok::Op(o @ ("=" | "<=")) => {
+                self.adv();
+                let delay = if self.at("#") || self.at("@") {
+                    self.timing()?
+                } else if self.at("repeat") {
+                    return self.err("repeat event control is not supported");
+                } else {
+                    None
+                };
+                let rhs = self.expr()?;
+                Ok(mks(StmtKind::Assign(lhs, rhs, o == "<=", delay)))
+            }
+            t => self.err(format!("expected assignment, got '{}'", tok_text(&t))),
+        }
+    }
+
+    /// name / hier.name / pkg::name, optionally followed by a call
+    fn primary_call(&mut self) -> R<Expr> {
+        let l = self.loc();
+        let n = self.ident()?;
+        let mut e = if self.at("::") {
+            self.adv();
+            let m = self.ident()?;
+            mk(ExprKind::Scoped(n, m), l)
+        } else {
+            mk(ExprKind::Id(n), l)
+        };
+        loop {
+            if self.at(".") && self.is_id(1) {
+                self.adv();
+                let m = self.ident()?;
+                if self.at("(") {
+                    self.adv();
+                    let args = self.call_args()?;
+                    let args: Vec<Expr> = args.into_iter().flatten().collect();
+                    // method call or hierarchical task call: decide in elab
+                    e = mk(ExprKind::MethodCall(Box::new(e), m, args), l);
+                    return Ok(e);
+                }
+                e = mk(ExprKind::Member(Box::new(e), m), l);
+            } else {
+                break;
+            }
+        }
+        if self.at("(") {
+            self.adv();
+            let args = self.call_args()?;
+            return Ok(mk(ExprKind::Call(Box::new(e), args), l));
+        }
+        Ok(mk(ExprKind::Call(Box::new(e), vec![]), l))
+    }
+
+    // ---------------------------------------------------------------- module items
+    fn param_assign(&mut self, dt: Option<DataType>, local: bool, is_type: bool) -> R<Param> {
+        let l = self.loc();
+        let name = self.ident()?;
+        let _ = self.udims()?;
+        if is_type {
+            self.type_params.insert(name.clone());
+            let tv = if self.accept("=") { Some(self.data_type()?) } else { None };
+            return Ok(Param { name, dt: None, val: None, local, is_type: true, type_val: tv, loc: l });
+        }
+        let val = if self.accept("=") { Some(self.expr()?) } else { None };
+        Ok(Param { name, dt, val, local, is_type: false, type_val: None, loc: l })
+    }
+
+    fn module_item(&mut self) -> R<Vec<Item>> {
+        let l = self.loc();
+        let t = self.tok().clone();
+        match t {
+            Tok::Kw(d @ ("input" | "output" | "inout")) => {
+                self.adv();
+                let mut kind = if d == "output" { DKind::Var } else { DKind::Net };
+                if self.kw_in(NET_KWS) {
+                    self.adv();
+                    kind = DKind::Net;
+                }
+                let _ = self.accept("var");
+                if self.kw_in(VAR_TYPE_KWS) {
+                    kind = DKind::Var;
+                }
+                let dt = self.opt_dtype(true)?;
+                let mut out = Vec::new();
+                loop {
+                    let n = self.ident()?;
+                    let ud = self.udims()?;
+                    out.push(Item::Port(Port { dir: Some(d), kind, dt: dt.clone(), name: n, udims: ud, loc: l, iface: None, default: None }));
+                    if !self.accept(",") {
+                        break;
+                    }
+                }
+                self.expect(";")?;
+                Ok(out)
+            }
+            Tok::Kw(k @ ("parameter" | "localparam")) => {
+                self.adv();
+                let is_type = self.accept("type");
+                let dt = if is_type { None } else { self.opt_dtype(false)? };
+                let mut out = vec![Item::Param(self.param_assign(dt.clone(), k == "localparam", is_type)?)];
+                while self.accept(",") {
+                    out.push(Item::Param(self.param_assign(dt.clone(), k == "localparam", is_type)?));
+                }
+                self.expect(";")?;
+                Ok(out)
+            }
+            Tok::Kw("typedef") => Ok(vec![self.typedef()?]),
+            Tok::Kw("import") => self.import(),
+            Tok::Kw("assign") => {
+                self.adv();
+                if self.at("#") {
+                    self.adv();
+                    self.delay_value()?;
+                }
+                let mut out = Vec::new();
+                loop {
+                    let lhs = self.lvalue()?;
+                    self.expect("=")?;
+                    out.push(Item::ContAssign(lhs, self.expr()?, l));
+                    if !self.accept(",") {
+                        break;
+                    }
+                }
+                self.expect(";")?;
+                Ok(out)
+            }
+            Tok::Kw(k @ ("always" | "always_comb" | "always_ff" | "always_latch")) => {
+                self.adv();
+                Ok(vec![Item::Always(k, self.stmt()?)])
+            }
+            Tok::Kw("initial") => {
+                self.adv();
+                Ok(vec![Item::Initial(self.stmt()?)])
+            }
+            Tok::Kw("final") => {
+                self.adv();
+                Ok(vec![Item::Final(self.stmt()?)])
+            }
+            Tok::Kw("function" | "task") => Ok(vec![Item::Func(self.func()?)]),
+            Tok::Kw("generate") => {
+                self.adv();
+                let mut items = Vec::new();
+                while !self.at("endgenerate") {
+                    items.extend(self.module_item()?);
+                }
+                self.adv();
+                Ok(items)
+            }
+            Tok::Kw("genvar") => {
+                self.adv();
+                let mut names = vec![self.ident()?];
+                while self.accept(",") {
+                    names.push(self.ident()?);
+                }
+                self.expect(";")?;
+                Ok(vec![Item::Genvar(names)])
+            }
+            Tok::Kw("for") => Ok(vec![self.gen_for()?]),
+            Tok::Kw("if") => Ok(vec![self.gen_if()?]),
+            Tok::Kw("case") => Ok(vec![self.gen_case()?]),
+            Tok::Kw("begin") => Ok(vec![Item::GenBlock(self.gen_block()?)]),
+            Tok::Kw("modport") => {
+                // modport name (input a, output b, ...): direction checks are not enforced
+                self.adv();
+                loop {
+                    let n = self.ident()?;
+                    self.expect("(")?;
+                    let mut depth = 1;
+                    while depth > 0 {
+                        if self.at("(") {
+                            depth += 1;
+                        } else if self.at(")") {
+                            depth -= 1;
+                        } else if matches!(self.tok(), Tok::Eof) {
+                            return self.err("unterminated modport");
+                        }
+                        self.adv();
+                    }
+                    let _ = n;
+                    if !self.accept(",") {
+                        break;
+                    }
+                }
+                self.expect(";")?;
+                Ok(vec![Item::Modport(String::new())])
+            }
+            Tok::Kw("assert" | "assume" | "cover") | Tok::Id(_) if self.is_concurrent_assertion() => {
+                // skip concurrent assertion / property to ';' at depth 0
+                self.skip_to_semi()?;
+                Ok(vec![Item::Ignored("concurrent assertion", l)])
+            }
+            Tok::Kw("property" | "sequence" | "clocking" | "covergroup") => {
+                let end = match self.tok() {
+                    Tok::Kw("property") => "endproperty",
+                    Tok::Kw("sequence") => "endsequence",
+                    Tok::Kw("clocking") => "endclocking",
+                    _ => "endgroup",
+                };
+                while !matches!(self.tok(), Tok::Id(s) if s == end) && !matches!(self.tok(), Tok::Eof) {
+                    self.adv();
+                }
+                self.adv();
+                self.end_label();
+                Ok(vec![Item::Ignored("property", l)])
+            }
+            Tok::Op(";") => {
+                self.adv();
+                Ok(vec![])
+            }
+            Tok::Id(ref s)
+                if !self.is_type_name(s)
+                    && !self.at_scoped_type(0)
+                    && (self.at_k(1, "#") || (self.is_id(1) && (self.at_k(2, "(") || self.at_k(2, "[")))) =>
+            {
+                // interface instance without ports, e.g. `bus_if b();` is covered by the "(" case
+                Ok(vec![self.instance()?])
+            }
+            _ => Ok(self.decl()?.into_iter().map(Item::Decl).collect()),
+        }
+    }
+
+    fn is_concurrent_assertion(&self) -> bool {
+        // [label:] assert property ...
+        let mut k = 0;
+        if self.is_id(0) && self.at_k(1, ":") {
+            k = 2;
+        }
+        matches!(self.peek(k), Tok::Kw("assert" | "assume" | "cover")) && self.at_k(k + 1, "property")
+    }
+
+    fn skip_to_semi(&mut self) -> R<()> {
+        let mut depth = 0i32;
+        loop {
+            match self.tok() {
+                Tok::Eof => return self.err("unexpected end of file"),
+                Tok::Op("(") | Tok::Op("[") | Tok::Op("{") | Tok::Kw("begin") => depth += 1,
+                Tok::Op(")") | Tok::Op("]") | Tok::Op("}") | Tok::Kw("end") => depth -= 1,
+                Tok::Op(";") if depth <= 0 => {
+                    self.adv();
+                    // `else` action of an assertion
+                    if self.at("else") {
+                        self.adv();
+                        continue;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+            self.adv();
+        }
+    }
+
+    fn import(&mut self) -> R<Vec<Item>> {
+        self.expect("import")?;
+        let mut out = Vec::new();
+        loop {
+            let p = self.ident()?;
+            self.expect("::")?;
+            let n = if self.accept("*") { None } else { Some(self.ident()?) };
+            if let Some(n) = &n {
+                // an imported typedef becomes a type name here
+                let _ = n;
+            }
+            out.push(Item::Import(p, n));
+            if !self.accept(",") {
+                break;
+            }
+        }
+        self.expect(";")?;
+        Ok(out)
+    }
+
+    fn instance(&mut self) -> R<Item> {
+        let l = self.loc();
+        let mname = self.ident()?;
+        let params = if self.accept("#") {
+            self.expect("(")?;
+            let c = if self.at(")") { vec![] } else { self.conn_list(true)? };
+            self.expect(")")?;
+            c
+        } else {
+            vec![]
+        };
+        let mut out = Vec::new();
+        loop {
+            let il = self.loc();
+            let iname = self.ident()?;
+            let range = if self.at("[") {
+                let (a, b) = self.range_()?;
+                Some(match b {
+                    Some(b) => (a, b),
+                    None => {
+                        let z = mk(ExprKind::Num(parse_number(il, "0")?), il);
+                        let one = mk(ExprKind::Num(parse_number(il, "1")?), il);
+                        (z, mk(ExprKind::Binop("-", Box::new(a), Box::new(one)), il))
+                    }
+                })
+            } else {
+                None
+            };
+            self.expect("(")?;
+            let conns = if self.at(")") { vec![] } else { self.conn_list(false)? };
+            self.expect(")")?;
+            let iparams = params
+                .iter()
+                .map(|c| match c {
+                    Conn::Named(n, Some(e)) => Ok((Some(n.clone()), e.clone())),
+                    Conn::Positional(e) => Ok((None, e.clone())),
+                    _ => Err(ParseError { loc: l, msg: "bad parameter override".into() }),
+                })
+                .collect::<R<Vec<_>>>()?;
+            out.push(Inst { mname: mname.clone(), params: iparams, iname, range, conns, loc: il });
+            if !self.accept(",") {
+                break;
+            }
+        }
+        self.expect(";")?;
+        if out.len() == 1 {
+            Ok(Item::Inst(out.pop().unwrap()))
+        } else {
+            Ok(Item::GenBlock(GBlock { name: Some(String::new()), items: out.into_iter().map(Item::Inst).collect() }))
+        }
+    }
+
+    fn conn_list(&mut self, params: bool) -> R<Vec<Conn>> {
+        let mut out = Vec::new();
+        loop {
+            if self.accept(".*") {
+                out.push(Conn::Wild);
+            } else if self.accept(".") {
+                let l = self.loc();
+                let n = self.ident()?;
+                if self.accept("(") {
+                    let e = if self.at(")") {
+                        None
+                    } else if params && self.at_type_start() && !self.is_value_id() {
+                        let dt = self.data_type()?;
+                        Some(mk(ExprKind::Type(Box::new(dt)), l))
+                    } else {
+                        Some(self.expr()?)
+                    };
+                    self.expect(")")?;
+                    out.push(Conn::Named(n, e));
+                } else {
+                    out.push(Conn::Named(n.clone(), Some(mk(ExprKind::Id(n), l))));
+                }
+            } else if params && self.at_type_start() && !self.is_value_id() {
+                let l = self.loc();
+                let dt = self.data_type()?;
+                out.push(Conn::Positional(mk(ExprKind::Type(Box::new(dt)), l)));
+            } else {
+                out.push(Conn::Positional(self.expr()?));
+            }
+            if !self.accept(",") {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn func(&mut self) -> R<Func> {
+        let l = self.loc();
+        let is_task = self.at("task");
+        self.adv();
+        let automatic = self.accept("automatic");
+        let _ = self.accept("static");
+        let rtype = if is_task || self.accept("void") {
+            None
+        } else if (self.is_id(0) && (self.at_k(1, "(") || self.at_k(1, ";"))) && !self.is_type_name(self.id_at(0).unwrap()) {
+            // implicit 1-bit return type
+            Some(DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: l })
+        } else {
+            self.opt_dtype(true)?
+        };
+        let mut name = self.ident()?;
+        // class-scoped / package-scoped definitions are not supported, but allow `pkg::f` no-op
+        if self.accept("::") {
+            name = self.ident()?;
+        }
+        let mut args = Vec::new();
+        let mut decls = Vec::new();
+        let default_dt = DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: l };
+        if self.accept("(") {
+            let mut d = "input";
+            let mut dt = default_dt.clone();
+            while !self.at(")") {
+                match self.tok().clone() {
+                    Tok::Kw(k @ ("input" | "output" | "inout" | "ref")) => {
+                        self.adv();
+                        d = if k == "ref" { "inout" } else { k };
+                        let _ = self.accept("var");
+                        dt = self.opt_dtype(true)?.unwrap();
+                    }
+                    Tok::Kw("const") if self.at_k(1, "ref") => {
+                        self.i += 2;
+                        d = "input";
+                        dt = self.opt_dtype(true)?.unwrap();
+                    }
+                    _ => {
+                        // a new type without direction keeps the previous direction
+                        if !(self.is_id(0) && (self.at_k(1, ",") || self.at_k(1, ")") || self.at_k(1, "=") || self.at_k(1, "["))) {
+                            if let Some(t) = self.opt_dtype(false)? {
+                                dt = t;
+                            }
+                        }
+                    }
+                }
+                let n = self.ident()?;
+                let ud = self.udims()?;
+                let default = if self.accept("=") { Some(self.expr()?) } else { None };
+                args.push(FuncArg { dir: d, dt: dt.clone(), name: n, udims: ud, default });
+                if !self.accept(",") {
+                    break;
+                }
+            }
+            self.expect(")")?;
+        }
+        self.expect(";")?;
+        let mut stmts = Vec::new();
+        let endkw = if is_task { "endtask" } else { "endfunction" };
+        while !self.at(endkw) {
+            match self.tok().clone() {
+                Tok::Kw(k @ ("input" | "output" | "inout")) => {
+                    self.adv();
+                    let dt = self.opt_dtype(true)?.unwrap();
+                    loop {
+                        let n = self.ident()?;
+                        let ud = self.udims()?;
+                        args.push(FuncArg { dir: k, dt: dt.clone(), name: n, udims: ud, default: None });
+                        if !self.accept(",") {
+                            break;
+                        }
+                    }
+                    self.expect(";")?;
+                }
+                Tok::Kw("typedef") => return self.err("typedef inside a function is not supported"),
+                _ => {
+                    if self.is_decl_start() && stmts.is_empty() {
+                        decls.extend(self.decl()?);
+                    } else {
+                        stmts.push(self.stmt()?);
+                    }
+                }
+            }
+        }
+        self.expect(endkw)?;
+        self.end_label();
+        Ok(Func { name, rtype, args, decls, body: stmts, is_task, automatic, loc: l })
+    }
+
+    fn gen_items(&mut self) -> R<GBlock> {
+        if self.at("begin") {
+            self.gen_block()
+        } else {
+            Ok(GBlock { name: None, items: self.module_item()? })
+        }
+    }
+
+    fn gen_block(&mut self) -> R<GBlock> {
+        self.expect("begin")?;
+        let name = if self.accept(":") { Some(self.ident()?) } else { None };
+        let mut items = Vec::new();
+        while !self.at("end") {
+            items.extend(self.module_item()?);
+        }
+        self.expect("end")?;
+        self.end_label();
+        Ok(GBlock { name, items })
+    }
+
+    fn gen_for(&mut self) -> R<Item> {
+        let l = self.loc();
+        self.expect("for")?;
+        self.expect("(")?;
+        let _ = self.accept("genvar");
+        let var = self.ident()?;
+        self.expect("=")?;
+        let init = self.expr()?;
+        self.expect(";")?;
+        let cond = self.expr()?;
+        self.expect(";")?;
+        let sl = self.loc();
+        let one = mk(ExprKind::Num(parse_number(sl, "1")?), sl);
+        let vid = mk(ExprKind::Id(var.clone()), sl);
+        let step = match self.tok().clone() {
+            Tok::Op(o @ ("++" | "--")) => {
+                self.adv();
+                self.ident()?;
+                mk(ExprKind::Binop(if o == "++" { "+" } else { "-" }, Box::new(vid), Box::new(one)), sl)
+            }
+            _ => {
+                self.ident()?;
+                match self.tok().clone() {
+                    Tok::Op(o @ ("++" | "--")) => {
+                        self.adv();
+                        mk(ExprKind::Binop(if o == "++" { "+" } else { "-" }, Box::new(vid), Box::new(one)), sl)
+                    }
+                    Tok::Op("=") => {
+                        self.adv();
+                        self.expr()?
+                    }
+                    Tok::Op(o) if ASSIGN_OPS.iter().any(|(a, _)| *a == o) => {
+                        self.adv();
+                        let op = ASSIGN_OPS.iter().find(|(a, _)| *a == o).unwrap().1;
+                        let r = self.expr()?;
+                        mk(ExprKind::Binop(op, Box::new(vid), Box::new(r)), sl)
+                    }
+                    _ => return self.err("bad generate step"),
+                }
+            }
+        };
+        self.expect(")")?;
+        let blk = self.gen_items()?;
+        Ok(Item::GenFor(GenFor { var, init, cond, step, name: blk.name, items: blk.items, loc: l }))
+    }
+
+    fn gen_if(&mut self) -> R<Item> {
+        self.expect("if")?;
+        self.expect("(")?;
+        let c = self.expr()?;
+        self.expect(")")?;
+        let t = self.gen_items()?;
+        let e = if self.accept("else") { Some(self.gen_items()?) } else { None };
+        Ok(Item::GenIf(c, t, e))
+    }
+
+    fn gen_case(&mut self) -> R<Item> {
+        self.expect("case")?;
+        self.expect("(")?;
+        let e = self.expr()?;
+        self.expect(")")?;
+        let mut items = Vec::new();
+        while !self.accept("endcase") {
+            if self.accept("default") {
+                let _ = self.accept(":");
+                items.push((None, self.gen_items()?));
+            } else {
+                let mut vals = vec![self.expr()?];
+                while self.accept(",") {
+                    vals.push(self.expr()?);
+                }
+                self.expect(":")?;
+                items.push((Some(vals), self.gen_items()?));
+            }
+        }
+        Ok(Item::GenCase(e, items))
+    }
+
+    // ---------------------------------------------------------------- module header
+    fn port_list(&mut self) -> R<Vec<Port>> {
+        let mut ports = Vec::new();
+        let mut cur_dir: Option<&'static str> = None;
+        let mut cur_kind = DKind::Net;
+        let mut cur_dt: Option<DataType> = None;
+        let mut cur_iface: Option<(String, Option<String>)> = None;
+        loop {
+            let l = self.loc();
+            match self.tok().clone() {
+                Tok::Kw(d @ ("input" | "output" | "inout")) => {
+                    self.adv();
+                    cur_dir = Some(d);
+                    cur_iface = None;
+                    cur_kind = if d == "output" { DKind::Var } else { DKind::Net };
+                    if self.kw_in(NET_KWS) {
+                        self.adv();
+                        cur_kind = DKind::Net;
+                    }
+                    let _ = self.accept("var");
+                    if self.kw_in(VAR_TYPE_KWS) || self.at("struct") || self.at("enum") || self.at("string") {
+                        cur_kind = DKind::Var;
+                    }
+                    if self.is_id(0) && self.is_type_name(self.id_at(0).unwrap()) {
+                        cur_kind = DKind::Var;
+                    }
+                    cur_dt = self.opt_dtype(true)?;
+                    let n = self.ident()?;
+                    let ud = self.udims()?;
+                    let default = if self.accept("=") { Some(self.expr()?) } else { None };
+                    ports.push(Port { dir: cur_dir, kind: cur_kind, dt: cur_dt.clone(), name: n, udims: ud, loc: l, iface: None, default });
+                }
+                Tok::Id(s) if self.interfaces.contains(&s) || (self.is_id(1) && self.at_k(1, ".")) || (self.at_k(1, ".") && self.is_id(2) && self.is_id(3)) => {
+                    // interface port: ifname [.modport] name
+                    self.adv();
+                    let mp = if self.accept(".") { Some(self.ident()?) } else { None };
+                    cur_iface = Some((s, mp));
+                    cur_dir = Some("interface");
+                    let n = self.ident()?;
+                    ports.push(Port { dir: cur_dir, kind: DKind::Net, dt: None, name: n, udims: vec![], loc: l, iface: cur_iface.clone(), default: None });
+                }
+                _ if cur_dir.is_none() => {
+                    let n = self.ident()?;
+                    ports.push(Port { dir: None, kind: DKind::Net, dt: None, name: n, udims: vec![], loc: l, iface: None, default: None });
+                }
+                _ => {
+                    if (self.is_id(0) && self.is_id(1)) || self.at("[") || self.kw_in(TYPE_KWS) || self.at("signed") {
+                        cur_dt = self.opt_dtype(true)?;
+                    }
+                    let n = self.ident()?;
+                    let ud = self.udims()?;
+                    ports.push(Port { dir: cur_dir, kind: cur_kind, dt: cur_dt.clone(), name: n, udims: ud, loc: l, iface: cur_iface.clone(), default: None });
+                }
+            }
+            if !self.accept(",") {
+                break;
+            }
+        }
+        Ok(ports)
+    }
+
+    fn unit(&mut self, kind: UnitKind) -> R<Module> {
+        let l = self.loc();
+        self.adv();
+        let _ = self.accept("automatic") || self.accept("static");
+        let name = self.ident()?;
+        let endkw = match kind {
+            UnitKind::Module => "endmodule",
+            UnitKind::Interface => "endinterface",
+            UnitKind::Package => "endpackage",
+        };
+        if kind == UnitKind::Interface {
+            self.interfaces.insert(name.clone());
+        }
+        self.type_params.clear();
+        let mut items = Vec::new();
+        // package imports in the header
+        while self.at("import") {
+            items.extend(self.import()?);
+        }
+        let mut params = Vec::new();
+        if self.accept("#") {
+            self.expect("(")?;
+            if !self.at(")") {
+                let mut local = false;
+                let mut is_type = false;
+                let mut dt: Option<DataType> = None;
+                loop {
+                    if self.at("localparam") || self.at("parameter") {
+                        local = self.at("localparam");
+                        self.adv();
+                        is_type = self.accept("type");
+                        dt = if is_type { None } else { self.opt_dtype(false)? };
+                    } else if self.accept("type") {
+                        is_type = true;
+                        dt = None;
+                    } else if !(self.is_id(0) && (self.at_k(1, "=") || self.at_k(1, ",") || self.at_k(1, ")"))) {
+                        dt = self.opt_dtype(false)?;
+                    }
+                    params.push(self.param_assign(dt.clone(), local, is_type)?);
+                    if !self.accept(",") {
+                        break;
+                    }
+                }
+            }
+            self.expect(")")?;
+        }
+        let ports = if self.accept("(") {
+            let ps = if self.at(")") { vec![] } else { self.port_list()? };
+            self.expect(")")?;
+            ps
+        } else {
+            vec![]
+        };
+        self.expect(";")?;
+        if kind == UnitKind::Package {
+            self.packages.insert(name.clone());
+        }
+        while !self.at(endkw) {
+            if matches!(self.tok(), Tok::Eof) {
+                return self.err(format!("missing {}", endkw));
+            }
+            items.extend(self.module_item()?);
+        }
+        self.expect(endkw)?;
+        self.end_label();
+        Ok(Module { kind, name, params, ports, items, loc: l })
+    }
+
+    /// Parse a whole compilation (all files). Items outside any module form the
+    /// compilation-unit package "$unit", visible in every module.
+    pub fn parse(&mut self) -> R<Vec<Module>> {
+        let mut mods = Vec::new();
+        let mut unit_items = Vec::new();
+        let l0 = self.loc();
+        while !matches!(self.tok(), Tok::Eof) {
+            if self.at("module") || self.at("macromodule") {
+                mods.push(self.unit(UnitKind::Module)?);
+            } else if self.at("interface") {
+                mods.push(self.unit(UnitKind::Interface)?);
+            } else if self.at("package") {
+                let m = self.unit(UnitKind::Package)?;
+                // typedefs declared in a package are type names after pkg:: or import
+                mods.push(m);
+            } else if self.at("program") {
+                return self.err("program blocks are not supported");
+            } else if self.at("class") {
+                return self.err("classes are not supported");
+            } else {
+                unit_items.extend(self.module_item()?);
+            }
+        }
+        if !unit_items.is_empty() {
+            mods.insert(
+                0,
+                Module { kind: UnitKind::Package, name: "$unit".into(), params: vec![], ports: vec![], items: unit_items, loc: l0 },
+            );
+        }
+        Ok(mods)
+    }
+}

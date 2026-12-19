@@ -1,0 +1,2932 @@
+//! Elaboration: AST -> width-annotated IR.
+//!
+//! - scopes and symbol tables, packages and imports, parameters, typedefs, enums, packed structs
+//! - module and interface instances are flattened; ports become continuous assignments
+//! - generate for / if / case
+//! - expression sizing per IEEE 1800 11.6/11.8: `expr` computes self-determined types,
+//!   `fin` pushes the context width and signedness down
+
+use crate::ast::{self, Conn, DKind, ExprKind as AK, Item, Loc, Module, PatItem, StmtKind as SK, TypeKind, UDim, UnitKind};
+use crate::eval::{self, Env, Ev, Flow};
+use crate::ir::*;
+use crate::value::{self as val, V};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+pub const STR_W: u32 = 1024;
+
+#[derive(Debug)]
+pub struct ElabError {
+    pub loc: Loc,
+    pub msg: String,
+}
+type R<T> = Result<T, ElabError>;
+
+fn err<T>(loc: Loc, msg: impl Into<String>) -> R<T> {
+    Err(ElabError { loc, msg: msg.into() })
+}
+
+// ------------------------------------------------------------------ types
+
+#[derive(Debug, Clone)]
+pub struct StructInfo {
+    /// name, lsb offset, type
+    pub fields: Vec<(String, i64, Rc<Ty>)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Ty {
+    pub w: u32,
+    pub s: bool,
+    pub two: bool,
+    pub kind: VKind,
+    /// packed dimensions, outermost first (not including the element's own)
+    pub dims: Vec<(i64, i64)>,
+    /// element type below `dims` (struct / enum / named vector); None = single bits
+    pub elem: Option<Rc<Ty>>,
+    pub strukt: Option<Rc<StructInfo>>,
+    pub enm: Option<Rc<EnumInfo>>,
+}
+
+impl Ty {
+    fn bits(w: u32, s: bool, two: bool) -> Ty {
+        Ty { w, s, two, kind: VKind::Logic, dims: if w > 1 { vec![((w - 1) as i64, 0)] } else { vec![] }, elem: None, strukt: None, enm: None }
+    }
+    fn plain(&self) -> bool {
+        self.strukt.is_none() && self.enm.is_none()
+    }
+}
+
+fn dim_len(d: (i64, i64)) -> i64 {
+    (d.0 - d.1).abs() + 1
+}
+
+// ------------------------------------------------------------------ scopes
+
+#[derive(Clone)]
+enum Sym {
+    Var(VarId),
+    Const(V, Rc<Ty>),
+    Func(Rc<RefCell<FEntry>>),
+    Type(Rc<Ty>),
+    Scope(ScopeRef),
+    Block(BlockId),
+}
+
+struct FEntry {
+    def: Rc<ast::Func>,
+    scope: ScopeRef,
+    id: Option<FuncId>,
+}
+
+type ScopeRef = Rc<RefCell<Scope>>;
+
+struct Scope {
+    tbl: HashMap<String, Sym>,
+    parent: Option<ScopeRef>,
+    path: String,
+    gen_count: u32,
+    imports: Vec<ScopeRef>,
+    vars: Vec<VarId>,
+}
+
+fn new_scope(parent: Option<&ScopeRef>, path: &str) -> ScopeRef {
+    Rc::new(RefCell::new(Scope {
+        tbl: HashMap::new(),
+        parent: parent.cloned(),
+        path: path.to_string(),
+        gen_count: 0,
+        imports: Vec::new(),
+        vars: Vec::new(),
+    }))
+}
+
+/// Like `lookup`, but skips bindings that are not functions (a function's
+/// own name is bound to its return variable inside its body).
+fn lookup_func(sc: &ScopeRef, name: &str) -> Option<Sym> {
+    let s = sc.borrow();
+    if let Some(x @ Sym::Func(_)) = s.tbl.get(name) {
+        return Some(x.clone());
+    }
+    for imp in &s.imports {
+        if let Some(x @ Sym::Func(_)) = imp.borrow().tbl.get(name) {
+            return Some(x.clone());
+        }
+    }
+    match &s.parent {
+        Some(p) => lookup_func(p, name),
+        None => None,
+    }
+}
+
+fn lookup(sc: &ScopeRef, name: &str) -> Option<Sym> {
+    let s = sc.borrow();
+    if let Some(x) = s.tbl.get(name) {
+        return Some(x.clone());
+    }
+    for imp in &s.imports {
+        if let Some(x) = imp.borrow().tbl.get(name) {
+            return Some(x.clone());
+        }
+    }
+    match &s.parent {
+        Some(p) => lookup(p, name),
+        None => None,
+    }
+}
+
+fn hname(sc: &ScopeRef, n: &str) -> String {
+    let p = &sc.borrow().path;
+    if p.is_empty() {
+        n.to_string()
+    } else {
+        format!("{}.{}", p, n)
+    }
+}
+
+// ------------------------------------------------------------------ constant evaluation env
+
+struct ConstEnv<'a> {
+    vars: &'a [Var],
+    funcs: &'a [Func],
+    mem: HashMap<(VarId, usize), V>,
+    depth: u32,
+}
+
+impl<'a> Env for ConstEnv<'a> {
+    fn var(&self, v: VarId) -> &Var {
+        &self.vars[v as usize]
+    }
+    fn func(&self, f: FuncId) -> &Func {
+        &self.funcs[f as usize]
+    }
+    fn get(&mut self, v: VarId, off: usize) -> V {
+        match self.mem.get(&(v, off)) {
+            Some(x) => x.clone(),
+            None => {
+                let var = &self.vars[v as usize];
+                if let Some(ai) = &var.arr_init {
+                    if let Some(x) = ai.get(off) {
+                        return x.clone();
+                    }
+                }
+                var.init.clone()
+            }
+        }
+    }
+    fn put(&mut self, v: VarId, off: usize, x: V) {
+        self.mem.insert((v, off), x);
+    }
+    fn call_depth(&mut self) -> &mut u32 {
+        &mut self.depth
+    }
+    fn systask(&mut self, name: &str, _args: &[SysArg], _scope: &str, _loc: Loc) -> Result<Flow, String> {
+        match name {
+            "$display" | "$write" | "$info" | "$warning" => Ok(Flow::Normal),
+            _ => Err(format!("{} in a constant function", name)),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ the elaborator
+
+pub struct Elab {
+    pub d: Design,
+    modules: HashMap<String, Rc<Module>>,
+    packages: HashMap<String, ScopeRef>,
+    unit: Option<ScopeRef>,
+    tops: HashMap<String, ScopeRef>,
+    var_ty: Vec<Rc<Ty>>,
+    nblocks: u32,
+    tmp_count: u32,
+    /// instance depth guard
+    depth: u32,
+}
+
+fn bop_of(op: &str) -> Option<BOp> {
+    Some(match op {
+        "+" => BOp::Add,
+        "-" => BOp::Sub,
+        "*" => BOp::Mul,
+        "/" => BOp::Div,
+        "%" => BOp::Mod,
+        "**" => BOp::Pow,
+        "&" => BOp::And,
+        "|" => BOp::Or,
+        "^" => BOp::Xor,
+        "~^" | "^~" => BOp::Xnor,
+        "<<" => BOp::Shl,
+        ">>" => BOp::Shr,
+        "<<<" => BOp::Ashl,
+        ">>>" => BOp::Ashr,
+        "==" => BOp::Eq,
+        "!=" => BOp::Ne,
+        "===" => BOp::Ceq,
+        "!==" => BOp::Cne,
+        "==?" => BOp::Weq,
+        "!=?" => BOp::Wne,
+        "<" => BOp::Lt,
+        "<=" => BOp::Le,
+        ">" => BOp::Gt,
+        ">=" => BOp::Ge,
+        "&&" => BOp::LAnd,
+        "||" => BOp::LOr,
+        "->" => BOp::Impl,
+        "<->" => BOp::Equiv,
+        _ => return None,
+    })
+}
+
+fn is_ctx_bop(op: BOp) -> bool {
+    matches!(op, BOp::Add | BOp::Sub | BOp::Mul | BOp::Div | BOp::Mod | BOp::And | BOp::Or | BOp::Xor | BOp::Xnor)
+}
+
+/// push the context width/sign down into an expression produced by `expr`
+pub fn fin(e: Expr, w: u32, s: bool) -> Expr {
+    if e.real {
+        return e;
+    }
+    match e.k {
+        EK::Bin(op, a, b) if is_ctx_bop(op) => {
+            let a = fin(*a, w, s);
+            let b = fin(*b, w, s);
+            Expr::new(EK::Bin(op, Box::new(a), Box::new(b)), w, s)
+        }
+        EK::Bin(op @ (BOp::Shl | BOp::Shr | BOp::Ashl | BOp::Ashr | BOp::Pow), a, b) => {
+            let a = fin(*a, w, s);
+            Expr::new(EK::Bin(op, Box::new(a), b), w, s)
+        }
+        EK::Un(op @ (UOp::Neg | UOp::Not), a) => Expr::new(EK::Un(op, Box::new(fin(*a, w, s))), w, s),
+        EK::Cond(c, t, f) => {
+            let t = fin(*t, w, s);
+            let f = fin(*f, w, s);
+            Expr::new(EK::Cond(c, Box::new(t), Box::new(f)), w, s)
+        }
+        EK::Sys(ref n, _) if n.starts_with("$__fill") => {
+            let mut e = e;
+            e.w = w;
+            e.s = s;
+            e
+        }
+        _ => {
+            if e.w == w && e.s == s {
+                e
+            } else {
+                let st = e.st;
+                let mut x = Expr::new(EK::Ext(Box::new(e)), w, s);
+                x.st = st && w % 8 == 0;
+                x
+            }
+        }
+    }
+}
+
+pub fn self_det(e: Expr) -> Expr {
+    let (w, s) = (e.w, e.s);
+    fin(e, w, s)
+}
+
+/// convert to a target width (assignment-like): evaluate at max width with the rhs sign, then truncate
+pub fn to_width(e: Expr, w: u32) -> Expr {
+    if e.real {
+        return Expr::new(EK::FromReal(Box::new(e)), w, false);
+    }
+    let cw = w.max(e.w);
+    let s = e.s;
+    let e2 = fin(e, cw, s);
+    if cw == w {
+        e2
+    } else {
+        Expr::new(EK::Ext(Box::new(e2)), w, s)
+    }
+}
+
+fn to_real(e: Expr) -> Expr {
+    if e.real {
+        return e;
+    }
+    let e = self_det(e);
+    let mut x = Expr::new(EK::ToReal(Box::new(e)), 64, true);
+    x.real = true;
+    x
+}
+
+fn pure(e: &Expr) -> bool {
+    match &e.k {
+        EK::Sys(n, a) => n.starts_with("$__fill") || (n == "$__2state" && a.iter().all(pure)),
+        EK::Call(..) | EK::Var(_) | EK::Elem(..) | EK::EnumMethod(..) => false,
+        EK::Const(_) => true,
+        EK::Slice { base, idx, .. } => pure(base) && idx.as_ref().map(|i| pure(i)).unwrap_or(true),
+        EK::Un(_, a) | EK::Ext(a) | EK::Repl(_, a) | EK::ToReal(a) | EK::FromReal(a) => pure(a),
+        EK::Bin(_, a, b) => pure(a) && pure(b),
+        EK::Cond(a, b, c) => pure(a) && pure(b) && pure(c),
+        EK::Concat(l) => l.iter().all(pure),
+        EK::Inside(a, l) => {
+            pure(a)
+                && l.iter().all(|i| match i {
+                    InsideItem::Val(x) => pure(x),
+                    InsideItem::Range(x, y) => pure(x) && pure(y),
+                })
+        }
+    }
+}
+
+fn base_type(b: &str) -> (u32, bool, bool) {
+    match b {
+        "int" => (32, true, true),
+        "integer" => (32, true, false),
+        "byte" => (8, true, true),
+        "shortint" => (16, true, true),
+        "longint" => (64, true, true),
+        "time" => (64, false, false),
+        "bit" => (1, false, true),
+        _ => (1, false, false),
+    }
+}
+
+impl Elab {
+    pub fn new() -> Self {
+        Elab {
+            d: Design::default(),
+            modules: HashMap::new(),
+            packages: HashMap::new(),
+            unit: None,
+            tops: HashMap::new(),
+            var_ty: Vec::new(),
+            nblocks: 0,
+            tmp_count: 0,
+            depth: 0,
+        }
+    }
+
+    // ------------------------------------------------------------ constant evaluation
+
+    fn eval_const(&self, e: &Expr) -> Result<V, String> {
+        let mut env = ConstEnv { vars: &self.d.vars, funcs: &self.d.funcs, mem: HashMap::new(), depth: 0 };
+        let mut ev = Ev::new(&mut env);
+        ev.eval(e)
+    }
+
+    fn ceval(&self, e: &Expr, loc: Loc) -> R<V> {
+        self.eval_const(e).map_err(|m| ElabError { loc, msg: m })
+    }
+
+    fn cidx(&self, e: Expr) -> Expr {
+        if e.is_const() || !pure(&e) {
+            return e;
+        }
+        match self.eval_const(&e) {
+            Ok(v) => Expr::konst(e.w, e.s, v),
+            Err(_) => e,
+        }
+    }
+
+    fn const_int(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<i64> {
+        let ie = self.expr(sc, e)?;
+        let ie = if ie.real { to_width(ie, 64) } else { self_det(ie) };
+        let ie = if ie.real { ie } else { ie };
+        let v = self.ceval(&ie, e.loc)?;
+        match eval::to_i64(&v, ie.w, ie.s || ie.real) {
+            Some(n) => Ok(n),
+            None => err(e.loc, "constant expression has x/z bits"),
+        }
+    }
+
+    // ------------------------------------------------------------ variables
+
+    fn make_var(&mut self, sc: &ScopeRef, name: &str, t: &Rc<Ty>, udims: Vec<(i64, i64)>, is_net: bool, loc: Loc) -> VarId {
+        let id = self.d.vars.len() as VarId;
+        let init = if t.kind == VKind::Real {
+            V::N(0f64.to_bits(), 0)
+        } else if t.two || t.kind == VKind::Str {
+            V::zero(t.w)
+        } else if is_net {
+            V::zall(t.w)
+        } else {
+            V::xall(t.w)
+        };
+        self.d.vars.push(Var {
+            name: hname(sc, name),
+            w: t.w,
+            signed: t.s,
+            two_state: t.two,
+            kind: t.kind,
+            udims,
+            is_net,
+            init,
+            arr_init: None,
+            enm: t.enm.clone(),
+            loc,
+            automatic: false,
+        });
+        self.var_ty.push(t.clone());
+        sc.borrow_mut().vars.push(id);
+        id
+    }
+
+    fn declare(&mut self, sc: &ScopeRef, name: &str, sym: Sym, loc: Loc) -> R<()> {
+        let mut s = sc.borrow_mut();
+        if let Some(old) = s.tbl.get(name) {
+            // allow redeclaring the same port as a variable (non-ANSI style) handled by caller
+            let _ = old;
+            return err(loc, format!("redeclaration of {}", name));
+        }
+        s.tbl.insert(name.to_string(), sym);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ types
+
+    fn resolve_type(&mut self, sc: &ScopeRef, dt: &ast::DataType) -> R<Rc<Ty>> {
+        let mut dims = Vec::new();
+        for (a, b) in &dt.packed {
+            dims.push((self.const_int(sc, a)?, self.const_int(sc, b)?));
+        }
+        let dimw: i64 = dims.iter().map(|d| dim_len(*d)).product();
+        let base: Rc<Ty> = match &dt.kind {
+            TypeKind::Enum(ebase, members) => {
+                let bt = match ebase {
+                    Some(b) => self.resolve_type(sc, b)?,
+                    None => Rc::new(Ty::bits(32, true, true)),
+                };
+                let mut next = V::zero(bt.w);
+                let mut items = Vec::new();
+                for (n, init) in members {
+                    let v = match init {
+                        Some(e) => {
+                            let ie = to_width(self.expr(sc, e)?, bt.w);
+                            self.ceval(&ie, e.loc)?
+                        }
+                        None => next.clone(),
+                    };
+                    next = val::add(bt.w, &v, &V::from_u64(bt.w, 1));
+                    items.push((n.clone(), v));
+                }
+                let info = Rc::new(EnumInfo { name: String::new(), w: bt.w, items });
+                let t = Rc::new(Ty { enm: Some(info.clone()), ..(*bt).clone() });
+                for (n, v) in &info.items {
+                    if !sc.borrow().tbl.contains_key(n) {
+                        sc.borrow_mut().tbl.insert(n.clone(), Sym::Const(v.clone(), t.clone()));
+                    }
+                }
+                t
+            }
+            TypeKind::Struct { packed, union, fields } => {
+                if !packed {
+                    // unpacked structs are laid out like packed ones (no padding semantics differ for simulation)
+                }
+                let mut ftys = Vec::new();
+                for f in fields {
+                    ftys.push((f.name.clone(), self.resolve_type(sc, &f.dt)?));
+                }
+                let total: u32 = if *union { ftys.iter().map(|f| f.1.w).max().unwrap_or(1) } else { ftys.iter().map(|f| f.1.w).sum() };
+                let mut out = Vec::new();
+                let mut pos = total as i64;
+                for (n, t) in ftys {
+                    if *union {
+                        out.push((n, 0, t));
+                    } else {
+                        pos -= t.w as i64;
+                        out.push((n, pos, t));
+                    }
+                }
+                let two = out.iter().all(|f| f.2.two);
+                let s = dt.signed.unwrap_or(false);
+                Rc::new(Ty { w: total, s, two, kind: VKind::Logic, dims: vec![], elem: None, strukt: Some(Rc::new(StructInfo { fields: out })), enm: None })
+            }
+            TypeKind::Named(pkg, n) => {
+                let sym = match pkg {
+                    Some(p) => self.pkg_lookup(p, n, dt.loc)?,
+                    None => lookup(sc, n),
+                };
+                match sym {
+                    Some(Sym::Type(t)) => t,
+                    _ => return err(dt.loc, format!("unknown type {}", n)),
+                }
+            }
+            TypeKind::String => Rc::new(Ty { w: STR_W, s: false, two: true, kind: VKind::Str, dims: vec![], elem: None, strukt: None, enm: None }),
+            TypeKind::Real => Rc::new(Ty { w: 64, s: true, two: true, kind: VKind::Real, dims: vec![], elem: None, strukt: None, enm: None }),
+            TypeKind::Event => Rc::new(Ty { w: 1, s: false, two: true, kind: VKind::Event, dims: vec![], elem: None, strukt: None, enm: None }),
+            TypeKind::Base(b) => {
+                let (bw, bs, two) = base_type(b);
+                let s = dt.signed.unwrap_or(bs);
+                if dims.is_empty() {
+                    return Ok(Rc::new(Ty::bits(bw, s, two)));
+                }
+                if bw == 1 {
+                    return Ok(Rc::new(Ty { w: dimw as u32, s, two, kind: VKind::Logic, dims, elem: None, strukt: None, enm: None }));
+                }
+                let et = Rc::new(Ty::bits(bw, s, two));
+                return Ok(Rc::new(Ty { w: (dimw as u32) * bw, s, two, kind: VKind::Logic, dims, elem: Some(et), strukt: None, enm: None }));
+            }
+            TypeKind::Implicit => {
+                let s = dt.signed.unwrap_or(false);
+                if dims.is_empty() {
+                    return Ok(Rc::new(Ty::bits(1, s, false)));
+                }
+                return Ok(Rc::new(Ty { w: dimw as u32, s, two: false, kind: VKind::Logic, dims, elem: None, strukt: None, enm: None }));
+            }
+        };
+        if dims.is_empty() {
+            if let Some(s) = dt.signed {
+                let mut t = (*base).clone();
+                t.s = s;
+                return Ok(Rc::new(t));
+            }
+            return Ok(base);
+        }
+        // packed array of a named/struct/enum type
+        let elem = if base.plain() && base.elem.is_none() && base.dims.len() <= 1 && base.w == 1 { None } else { Some(base.clone()) };
+        let mut all = dims.clone();
+        if elem.is_none() {
+            // packed array of single bits
+        }
+        let w = (dimw as u32) * base.w;
+        let s = dt.signed.unwrap_or(false);
+        if elem.is_none() {
+            all.truncate(dims.len());
+        }
+        Ok(Rc::new(Ty { w, s, two: base.two, kind: VKind::Logic, dims: all, elem, strukt: None, enm: None }))
+    }
+
+    fn pkg_lookup(&self, p: &str, n: &str, loc: Loc) -> R<Option<Sym>> {
+        match self.packages.get(p) {
+            Some(ps) => Ok(ps.borrow().tbl.get(n).cloned()),
+            None => err(loc, format!("unknown package {}", p)),
+        }
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    fn konst_num(&self, n: &ast::Num) -> Expr {
+        Expr::konst(n.width, n.signed, V::from_big(n.width, &n.a, &n.b))
+    }
+
+    pub fn expr(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<Expr> {
+        let l = e.loc;
+        Ok(match &e.k {
+            AK::Num(n) => match n.fill {
+                Some(c) => Expr::new(EK::Sys(format!("$__fill{}", c), vec![]), 1, false),
+                None => self.konst_num(n),
+            },
+            AK::Real(f) => {
+                let mut x = Expr::konst(64, true, V::N(f.to_bits(), 0));
+                x.real = true;
+                x
+            }
+            AK::Time(v, exp) => {
+                // time unit: 1 ns
+                let ticks = v * 10f64.powi(exp + 9);
+                let mut x = Expr::konst(64, true, V::N(ticks.to_bits(), 0));
+                x.real = true;
+                x
+            }
+            AK::Str(s) => {
+                let (w, v) = val::from_str(s);
+                let mut x = Expr::konst(w, false, v);
+                x.st = true;
+                x
+            }
+            AK::Null => Expr::konst(32, false, V::zero(32)),
+            AK::Id(_) | AK::Scoped(..) | AK::Index(..) | AK::Range(..) | AK::IdxRange(..) | AK::Member(..) => self.select(sc, e)?.0,
+            AK::Unop(op, a) => {
+                let ta = self.expr(sc, a)?;
+                if ta.real {
+                    return Ok(match *op {
+                        "-" => {
+                            let mut x = Expr::new(EK::Un(UOp::Neg, Box::new(ta)), 64, true);
+                            x.real = true;
+                            x
+                        }
+                        "+" => ta,
+                        "!" => Expr::new(EK::Un(UOp::LNot, Box::new(ta)), 1, false),
+                        _ => return err(l, format!("operator {} on real", op)),
+                    });
+                }
+                let (w, s) = (ta.w, ta.s);
+                match *op {
+                    "-" => Expr::new(EK::Un(UOp::Neg, Box::new(ta)), w, s),
+                    "+" => ta,
+                    "~" => Expr::new(EK::Un(UOp::Not, Box::new(ta)), w, s),
+                    "!" => Expr::new(EK::Un(UOp::LNot, Box::new(self_det(ta))), 1, false),
+                    "&" => Expr::new(EK::Un(UOp::RAnd, Box::new(self_det(ta))), 1, false),
+                    "|" => Expr::new(EK::Un(UOp::ROr, Box::new(self_det(ta))), 1, false),
+                    "^" => Expr::new(EK::Un(UOp::RXor, Box::new(self_det(ta))), 1, false),
+                    "~&" => Expr::new(EK::Un(UOp::RNand, Box::new(self_det(ta))), 1, false),
+                    "~|" => Expr::new(EK::Un(UOp::RNor, Box::new(self_det(ta))), 1, false),
+                    "~^" | "^~" => Expr::new(EK::Un(UOp::RXnor, Box::new(self_det(ta))), 1, false),
+                    _ => return err(l, format!("unknown unary operator {}", op)),
+                }
+            }
+            AK::Binop(op, a, b) => {
+                let bop = bop_of(op).ok_or_else(|| ElabError { loc: l, msg: format!("unknown operator {}", op) })?;
+                let ta = self.expr(sc, a)?;
+                let tb = self.expr(sc, b)?;
+                if ta.real || tb.real {
+                    let ra = to_real(ta);
+                    let rb = to_real(tb);
+                    return Ok(match bop {
+                        BOp::Add | BOp::Sub | BOp::Mul | BOp::Div | BOp::Pow => {
+                            let mut x = Expr::new(EK::Bin(bop, Box::new(ra), Box::new(rb)), 64, true);
+                            x.real = true;
+                            x
+                        }
+                        BOp::Eq | BOp::Ne | BOp::Lt | BOp::Le | BOp::Gt | BOp::Ge | BOp::Ceq | BOp::Cne => {
+                            Expr::new(EK::Bin(bop, Box::new(ra), Box::new(rb)), 1, false)
+                        }
+                        BOp::LAnd | BOp::LOr => Expr::new(EK::Bin(bop, Box::new(ra), Box::new(rb)), 1, false),
+                        _ => return err(l, format!("operator {} on real operands", op)),
+                    });
+                }
+                match bop {
+                    BOp::Pow | BOp::Shl | BOp::Shr | BOp::Ashl | BOp::Ashr => {
+                        let (w, s) = (ta.w, ta.s);
+                        Expr::new(EK::Bin(bop, Box::new(ta), Box::new(self_det(tb))), w, s)
+                    }
+                    BOp::Eq | BOp::Ne | BOp::Ceq | BOp::Cne | BOp::Weq | BOp::Wne | BOp::Lt | BOp::Le | BOp::Gt | BOp::Ge => {
+                        let w = ta.w.max(tb.w);
+                        let s = ta.s && tb.s;
+                        Expr::new(EK::Bin(bop, Box::new(fin(ta, w, s)), Box::new(fin(tb, w, s))), 1, false)
+                    }
+                    BOp::LAnd | BOp::LOr | BOp::Impl | BOp::Equiv => {
+                        Expr::new(EK::Bin(bop, Box::new(self_det(ta)), Box::new(self_det(tb))), 1, false)
+                    }
+                    _ => {
+                        let w = ta.w.max(tb.w);
+                        let s = ta.s && tb.s;
+                        let st = ta.st && tb.st;
+                        let mut x = Expr::new(EK::Bin(bop, Box::new(ta), Box::new(tb)), w, s);
+                        x.st = st;
+                        x
+                    }
+                }
+            }
+            AK::Cond(c, t, f) => {
+                let tt = self.expr(sc, t)?;
+                let tf = self.expr(sc, f)?;
+                let c = self.expr(sc, c)?;
+                let c = if c.real { c } else { self_det(c) };
+                if tt.real || tf.real {
+                    let mut x = Expr::new(EK::Cond(Box::new(c), Box::new(to_real(tt)), Box::new(to_real(tf))), 64, true);
+                    x.real = true;
+                    return Ok(x);
+                }
+                let w = tt.w.max(tf.w);
+                let s = tt.s && tf.s;
+                let st = tt.st || tf.st;
+                let mut x = Expr::new(EK::Cond(Box::new(c), Box::new(tt), Box::new(tf)), w, s);
+                x.st = st;
+                x
+            }
+            AK::Concat(parts) => {
+                let mut ps = Vec::new();
+                let mut st = true;
+                for p in parts {
+                    let x = self.expr(sc, p)?;
+                    st &= x.st;
+                    // string concatenation: strip a string variable to its used bytes is not possible statically
+                    ps.push(self_det(x));
+                }
+                let w: u32 = ps.iter().map(|p| p.w).sum();
+                if w == 0 {
+                    return err(l, "empty concatenation");
+                }
+                let mut x = Expr::new(EK::Concat(ps), w, false);
+                if st {
+                    x.st = true;
+                    // string concat result must stay within the string width
+                    if w > STR_W {
+                        x = Expr::new(EK::Ext(Box::new(x)), STR_W, false);
+                        x.st = true;
+                    }
+                }
+                x
+            }
+            AK::Repl(n, parts) => {
+                let k = self.const_int(sc, n)?;
+                let inner = self.expr(sc, &ast::mk(AK::Concat(parts.clone()), l))?;
+                if k < 0 {
+                    return err(l, "replication count must be non-negative");
+                }
+                if k == 0 {
+                    return err(l, "zero replication is not supported");
+                }
+                let w = inner.w;
+                Expr::new(EK::Repl(k as u32, Box::new(inner)), (k as u32) * w, false)
+            }
+            AK::Call(f, args) => self.call_expr(sc, f, args, l)?,
+            AK::MethodCall(obj, m, args) => self.method_call(sc, obj, m, args, l)?,
+            AK::SysCall(name, args) => self.sysfunc(sc, l, name, args)?,
+            AK::Cast(c, a) => {
+                let ta = self.expr(sc, a)?;
+                match &**c {
+                    ast::Cast::Signed => {
+                        let ta = self_det(ta);
+                        let w = ta.w;
+                        Expr::new(EK::Ext(Box::new(ta)), w, true)
+                    }
+                    ast::Cast::Unsigned => {
+                        let ta = self_det(ta);
+                        let w = ta.w;
+                        Expr::new(EK::Ext(Box::new(ta)), w, false)
+                    }
+                    ast::Cast::Width(we) => {
+                        let w = self.const_int(sc, we)?;
+                        if w <= 0 {
+                            return err(l, "bad cast width");
+                        }
+                        let s = ta.s;
+                        let ta = if ta.real { to_width(ta, w as u32) } else { self_det(ta) };
+                        Expr::new(EK::Ext(Box::new(ta)), w as u32, s)
+                    }
+                    ast::Cast::Type(dt) => {
+                        let t = self.resolve_type(sc, dt)?;
+                        if t.kind == VKind::Real {
+                            return Ok(to_real(ta));
+                        }
+                        if ta.real {
+                            return Ok(to_width(ta, t.w));
+                        }
+                        let ta = self_det(ta);
+                        let s0 = ta.s;
+                        let e1 = if ta.w == t.w { ta } else { Expr::new(EK::Ext(Box::new(ta)), t.w, s0) };
+                        let e2 = if e1.s == t.s { e1 } else { Expr::new(EK::Ext(Box::new(e1)), t.w, t.s) };
+                        let mut e3 = if t.two { Expr::new(EK::Sys("$__2state".into(), vec![e2]), t.w, t.s) } else { e2 };
+                        e3.st = t.kind == VKind::Str;
+                        e3
+                    }
+                }
+            }
+            AK::Inside(a, set) => {
+                let ta = self.expr(sc, a)?;
+                let mut items = Vec::new();
+                let mut w = ta.w;
+                let mut tmp = Vec::new();
+                for x in set {
+                    match &x.k {
+                        AK::ValRange(lo, hi) => {
+                            let lo = self.expr(sc, lo)?;
+                            let hi = self.expr(sc, hi)?;
+                            w = w.max(lo.w).max(hi.w);
+                            tmp.push((lo, Some(hi)));
+                        }
+                        _ => {
+                            let v = self.expr(sc, x)?;
+                            w = w.max(v.w);
+                            tmp.push((v, None));
+                        }
+                    }
+                }
+                let s = ta.s && tmp.iter().all(|(a, b)| a.s && b.as_ref().map(|b| b.s).unwrap_or(true));
+                for (a, b) in tmp {
+                    match b {
+                        Some(b) => items.push(InsideItem::Range(fin(a, w, s), fin(b, w, s))),
+                        None => items.push(InsideItem::Val(fin(a, w, s))),
+                    }
+                }
+                Expr::new(EK::Inside(Box::new(fin(ta, w, s)), items), 1, false)
+            }
+            AK::Pattern(_) => return err(l, "assignment pattern needs a target type here"),
+            AK::ValRange(..) => return err(l, "value range outside inside/case"),
+            AK::Type(_) => return err(l, "type used as a value"),
+        })
+    }
+
+    fn call_expr(&mut self, sc: &ScopeRef, f: &ast::Expr, args: &[Option<ast::Expr>], l: Loc) -> R<Expr> {
+        let fe = self.func_sym(sc, f)?;
+        let fid = self.func_ir(&fe)?;
+        let func = self.d.funcs[fid as usize].clone();
+        let ret = match func.ret {
+            Some(r) => r,
+            None => return err(l, format!("void function {} used in an expression", func.name)),
+        };
+        let a = self.bind_args(sc, &fe, &func, args, l)?;
+        let rv = &self.d.vars[ret as usize];
+        let (w, s, kind) = (rv.w, rv.signed, rv.kind);
+        let mut x = Expr::new(EK::Call(fid, a.0), w, s);
+        x.real = kind == VKind::Real;
+        x.st = kind == VKind::Str;
+        Ok(x)
+    }
+
+    /// input argument expressions (with defaults) and output lvalues
+    fn bind_args(&mut self, sc: &ScopeRef, fe: &Rc<RefCell<FEntry>>, func: &Func, args: &[Option<ast::Expr>], l: Loc) -> R<(Vec<Expr>, Vec<(LV, VarId)>)> {
+        if args.len() > func.args.len() {
+            return err(l, format!("too many arguments to {}", func.name));
+        }
+        let def = fe.borrow().def.clone();
+        let fscope = fe.borrow().scope.clone();
+        let mut ins = Vec::new();
+        let mut outs = Vec::new();
+        for (k, (dir, v)) in func.args.iter().enumerate() {
+            let a = args.get(k).cloned().flatten();
+            let a = match a {
+                Some(a) => Some((a, sc.clone())),
+                None => def.args.get(k).and_then(|fa| fa.default.clone()).map(|d| (d, fscope.clone())),
+            };
+            let var = &self.d.vars[*v as usize];
+            let (vw, vreal) = (var.w, var.kind == VKind::Real);
+            if *dir != "output" {
+                match &a {
+                    Some((x, xs)) => {
+                        let t = self.var_ty[*v as usize].clone();
+                        let e = self.assign_rhs_ty(xs, &t, x)?;
+                        let e = if vreal { to_real(e) } else { to_width(e, vw) };
+                        ins.push(e)
+                    }
+                    None => return err(l, format!("missing argument {} of {}", k + 1, func.name)),
+                }
+            }
+            if *dir == "output" || *dir == "inout" {
+                if let Some((x, xs)) = &a {
+                    let (lv, _) = self.lval(xs, x)?;
+                    outs.push((lv, *v));
+                }
+            }
+        }
+        Ok((ins, outs))
+    }
+
+    fn func_sym(&mut self, sc: &ScopeRef, f: &ast::Expr) -> R<Rc<RefCell<FEntry>>> {
+        let sym = match &f.k {
+            AK::Id(n) => lookup_func(sc, n),
+            AK::Scoped(p, n) => self.pkg_lookup(p, n, f.loc)?,
+            AK::Member(b, n) => {
+                let s = self.scope_of(sc, b)?;
+                match s {
+                    Some(s) => s.borrow().tbl.get(n).cloned(),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        match sym {
+            Some(Sym::Func(fe)) => Ok(fe),
+            _ => err(f.loc, format!("unknown function or task {}", show_name(f))),
+        }
+    }
+
+    fn method_call(&mut self, sc: &ScopeRef, obj: &ast::Expr, m: &str, args: &[ast::Expr], l: Loc) -> R<Expr> {
+        // hierarchical function call a.b.f(...)
+        if let Ok(Some(s)) = self.scope_of(sc, obj) {
+            if let Some(Sym::Func(_)) = s.borrow().tbl.get(m) {
+                let f = ast::mk(AK::Member(Box::new(obj.clone()), m.to_string()), l);
+                let a: Vec<Option<ast::Expr>> = args.iter().cloned().map(Some).collect();
+                return self.call_expr(sc, &f, &a, l);
+            }
+        }
+        let (x, t) = self.select(sc, obj)?;
+        if let Some(info) = &t.enm {
+            return Ok(match m {
+                "name" => {
+                    let mut e = Expr::new(EK::EnumMethod(info.clone(), "name".into(), Box::new(x), None), STR_W, false);
+                    e.st = true;
+                    e
+                }
+                "next" | "prev" => {
+                    let n = match args.first() {
+                        Some(a) => Some(Box::new(self_det(self.expr(sc, a)?))),
+                        None => None,
+                    };
+                    Expr::new(EK::EnumMethod(info.clone(), m.into(), Box::new(x), n), t.w, t.s)
+                }
+                "first" => Expr::konst(t.w, t.s, info.items[0].1.clone()),
+                "last" => Expr::konst(t.w, t.s, info.items.last().unwrap().1.clone()),
+                "num" => Expr::int32(info.items.len() as i64),
+                _ => return err(l, format!("unknown enum method {}", m)),
+            });
+        }
+        if t.kind == VKind::Str {
+            return Ok(match m {
+                "len" => Expr::new(EK::Sys("$strlen".into(), vec![x]), 32, true),
+                "toupper" | "tolower" | "atoi" | "atohex" | "atobin" | "substr" | "getc" | "compare" | "icompare" => {
+                    let mut a = vec![x];
+                    for y in args {
+                        a.push(self_det(self.expr(sc, y)?));
+                    }
+                    let (w, s, st) = match m {
+                        "toupper" | "tolower" | "substr" => (STR_W, false, true),
+                        "getc" => (8, false, false),
+                        _ => (32, true, false),
+                    };
+                    let mut e = Expr::new(EK::Sys(format!("$__str_{}", m), a), w, s);
+                    e.st = st;
+                    e
+                }
+                _ => return err(l, format!("unsupported string method {}", m)),
+            });
+        }
+        err(l, format!("unsupported method {}", m))
+    }
+
+    fn sysfunc(&mut self, sc: &ScopeRef, l: Loc, name: &str, args: &[Option<ast::Expr>]) -> R<Expr> {
+        let args_e: Vec<&ast::Expr> = args.iter().flatten().collect();
+        let mut a = |el: &mut Elab| -> R<Vec<Expr>> {
+            let mut out = Vec::new();
+            for x in &args_e {
+                let e = el.expr(sc, x)?;
+                out.push(if e.real { e } else { self_det(e) });
+            }
+            Ok(out)
+        };
+        let one = |v: Vec<Expr>| -> R<Expr> {
+            v.into_iter().next().ok_or_else(|| ElabError { loc: l, msg: format!("{} needs an argument", name) })
+        };
+        Ok(match name {
+            "$signed" => {
+                let x = one(a(self)?)?;
+                let w = x.w;
+                Expr::new(EK::Ext(Box::new(x)), w, true)
+            }
+            "$unsigned" => {
+                let x = one(a(self)?)?;
+                let w = x.w;
+                Expr::new(EK::Ext(Box::new(x)), w, false)
+            }
+            "$bits" => {
+                let x = args_e.first().ok_or_else(|| ElabError { loc: l, msg: "$bits needs an argument".into() })?;
+                Expr::int32(self.type_of_arg(sc, x)?.0 as i64)
+            }
+            "$size" | "$high" | "$low" | "$left" | "$right" | "$increment" | "$dimensions" | "$unpacked_dimensions" => {
+                let x = args_e.first().ok_or_else(|| ElabError { loc: l, msg: format!("{} needs an argument", name) })?;
+                let dim = match args_e.get(1) {
+                    Some(d) => self.const_int(sc, d)? as usize,
+                    None => 1,
+                };
+                let (_, dims, nun) = self.type_of_arg(sc, x)?;
+                if name == "$dimensions" {
+                    return Ok(Expr::int32(dims.len() as i64));
+                }
+                if name == "$unpacked_dimensions" {
+                    return Ok(Expr::int32(nun as i64));
+                }
+                let (lft, rgt) = match dims.get(dim.saturating_sub(1)) {
+                    Some(d) => *d,
+                    None => return err(l, format!("{}: no dimension {}", name, dim)),
+                };
+                Expr::int32(match name {
+                    "$size" => dim_len((lft, rgt)),
+                    "$high" => lft.max(rgt),
+                    "$low" => lft.min(rgt),
+                    "$left" => lft,
+                    "$right" => rgt,
+                    _ => {
+                        if lft >= rgt {
+                            1
+                        } else {
+                            -1
+                        }
+                    }
+                })
+            }
+            "$time" | "$stime" => Expr::new(EK::Sys(name.into(), vec![]), if name == "$stime" { 32 } else { 64 }, false),
+            "$realtime" => {
+                let mut x = Expr::new(EK::Sys(name.into(), vec![]), 64, true);
+                x.real = true;
+                x
+            }
+            "$random" => Expr::new(EK::Sys(name.into(), a(self)?), 32, true),
+            "$urandom" | "$urandom_range" => Expr::new(EK::Sys(name.into(), a(self)?), 32, false),
+            "$clog2" | "$countones" => Expr::new(EK::Sys(name.into(), a(self)?), 32, true),
+            "$onehot" | "$onehot0" | "$isunknown" => Expr::new(EK::Sys(name.into(), a(self)?), 1, false),
+            "$itor" | "$bitstoreal" | "$sqrt" | "$ln" | "$log10" | "$exp" | "$floor" | "$ceil" | "$sin" | "$cos" | "$tan" | "$pow" => {
+                let mut v = a(self)?;
+                if !matches!(name, "$itor" | "$bitstoreal") {
+                    v = v.into_iter().map(to_real).collect();
+                }
+                let mut x = Expr::new(EK::Sys(name.into(), v), 64, true);
+                x.real = true;
+                x
+            }
+            "$rtoi" => Expr::new(EK::Sys(name.into(), a(self)?.into_iter().map(to_real).collect()), 32, true),
+            "$realtobits" => Expr::new(EK::Sys(name.into(), a(self)?.into_iter().map(to_real).collect()), 64, false),
+            "$sformatf" | "$psprintf" => {
+                let mut x = Expr::new(EK::Sys(name.into(), a(self)?), STR_W, false);
+                x.st = true;
+                x
+            }
+            "$fopen" => Expr::new(EK::Sys(name.into(), a(self)?), 32, false),
+            "$feof" | "$fgetc" | "$test$plusargs" | "$ferror" => Expr::new(EK::Sys(name.into(), a(self)?), 32, true),
+            "$value$plusargs" | "$fscanf" | "$sscanf" | "$fgets" => {
+                // first args are inputs, later ones are outputs: represent outputs as lvalue var ids
+                let mut out = Vec::new();
+                for (k, x) in args_e.iter().enumerate() {
+                    let keep_in = match name {
+                        "$value$plusargs" => 1,
+                        "$fgets" => 0,
+                        _ => 2,
+                    };
+                    if k < keep_in || (name == "$fgets" && k == 1) {
+                        if name == "$fgets" && k == 0 {
+                            let (lv, _) = self.lval(sc, x)?;
+                            out.push(lv_as_expr(&lv));
+                            continue;
+                        }
+                        out.push(self_det(self.expr(sc, x)?));
+                    } else {
+                        let (lv, _) = self.lval(sc, x)?;
+                        out.push(lv_as_expr(&lv));
+                    }
+                }
+                Expr::new(EK::Sys(name.into(), out), 32, true)
+            }
+            _ => return err(l, format!("unsupported system function {}", name)),
+        })
+    }
+
+    /// width, dimensions (unpacked first, then packed), number of unpacked dims
+    fn type_of_arg(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<(u32, Vec<(i64, i64)>, usize)> {
+        match &x.k {
+            AK::Type(dt) => {
+                let t = self.resolve_type(sc, dt)?;
+                Ok((t.w, packed_dims_all(&t), 0))
+            }
+            AK::Id(n) => match lookup(sc, n) {
+                Some(Sym::Type(t)) => Ok((t.w, packed_dims_all(&t), 0)),
+                Some(Sym::Var(v)) => {
+                    let var = &self.d.vars[v as usize];
+                    let t = self.var_ty[v as usize].clone();
+                    let mut dims = var.udims.clone();
+                    let nun = dims.len();
+                    dims.extend(packed_dims_all(&t));
+                    let total = var.w * var.elems() as u32;
+                    Ok((total, dims, nun))
+                }
+                _ => {
+                    let e = self.expr(sc, x)?;
+                    Ok((e.w, vec![((e.w - 1) as i64, 0)], 0))
+                }
+            },
+            _ => {
+                let (e, t) = self.select_or_expr(sc, x)?;
+                Ok((e.w, packed_dims_all(&t), 0))
+            }
+        }
+    }
+
+    fn select_or_expr(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<(Expr, Rc<Ty>)> {
+        match &x.k {
+            AK::Id(_) | AK::Index(..) | AK::Range(..) | AK::IdxRange(..) | AK::Member(..) | AK::Scoped(..) => self.select(sc, x),
+            _ => {
+                let e = self.expr(sc, x)?;
+                let t = Rc::new(Ty::bits(e.w, e.s, false));
+                Ok((e, t))
+            }
+        }
+    }
+
+    /// resolve an expression as an instance / generate scope, if it names one
+    fn scope_of(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<Option<ScopeRef>> {
+        Ok(match &e.k {
+            AK::Id(n) => match lookup(sc, n) {
+                Some(Sym::Scope(s)) => Some(s),
+                Some(_) => None,
+                None => self.tops.get(n).cloned().or_else(|| if n == "$root" { None } else { None }),
+            },
+            AK::Index(b, i) => {
+                if let AK::Id(n) = &b.k {
+                    let k = self.const_int(sc, i)?;
+                    let key = format!("{}[{}]", n, k);
+                    match lookup(sc, &key) {
+                        Some(Sym::Scope(s)) => Some(s),
+                        _ => None,
+                    }
+                } else if let Some(bs) = self.scope_of(sc, b)? {
+                    let _ = bs;
+                    None
+                } else {
+                    None
+                }
+            }
+            AK::Member(b, n) => match self.scope_of(sc, b)? {
+                Some(s) => {
+                    let found = s.borrow().tbl.get(n).cloned();
+                    match found {
+                        Some(Sym::Scope(c)) => Some(c),
+                        _ => None,
+                    }
+                }
+                None => None,
+            },
+            _ => None,
+        })
+    }
+
+    fn var_expr(&self, v: VarId) -> (Expr, Rc<Ty>) {
+        let var = &self.d.vars[v as usize];
+        let mut e = Expr::new(EK::Var(v), var.w, var.signed);
+        e.real = var.kind == VKind::Real;
+        e.st = var.kind == VKind::Str;
+        (e, self.var_ty[v as usize].clone())
+    }
+
+    fn sym_value(&mut self, sym: Sym, name: &str, l: Loc) -> R<(Expr, Rc<Ty>)> {
+        match sym {
+            Sym::Var(v) => {
+                if self.d.vars[v as usize].is_array() {
+                    return err(l, format!("array {} used without index", name));
+                }
+                Ok(self.var_expr(v))
+            }
+            Sym::Const(v, t) => {
+                let mut e = Expr::konst(t.w, t.s, v);
+                e.real = t.kind == VKind::Real;
+                e.st = t.kind == VKind::Str;
+                Ok((e, t))
+            }
+            Sym::Func(_) => {
+                // call without parentheses
+                let f = ast::mk(AK::Id(name.to_string()), l);
+                Err(ElabError { loc: l, msg: format!("CALL:{}", show_name(&f)) })
+            }
+            Sym::Type(_) => err(l, format!("type {} used as a value", name)),
+            Sym::Scope(_) => err(l, format!("instance {} used as a value", name)),
+            Sym::Block(_) => err(l, format!("block {} used as a value", name)),
+        }
+    }
+
+    /// selects: returns the expression and its type (for further indexing / member access)
+    fn select(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<(Expr, Rc<Ty>)> {
+        let l = e.loc;
+        match &e.k {
+            AK::Id(name) => match lookup(sc, name) {
+                Some(Sym::Func(_)) => {
+                    let ex = self.call_expr(sc, e, &[], l)?;
+                    let t = Rc::new(Ty::bits(ex.w, ex.s, false));
+                    Ok((ex, t))
+                }
+                Some(sym) => self.sym_value(sym, name, l),
+                None => err(l, format!("undeclared identifier {}", name)),
+            },
+            AK::Scoped(p, n) => match self.pkg_lookup(p, n, l)? {
+                Some(sym) => self.sym_value(sym, n, l),
+                None => err(l, format!("{}::{} not found", p, n)),
+            },
+            AK::Member(b, f) => {
+                if let Some(s) = self.scope_of(sc, b)? {
+                    let sym = s.borrow().tbl.get(f).cloned();
+                    return match sym {
+                        Some(sym) => self.sym_value(sym, f, l),
+                        None => err(l, format!("{} not found in {}", f, s.borrow().path)),
+                    };
+                }
+                let (be, bt) = self.select(sc, b)?;
+                match &bt.strukt {
+                    Some(si) => match si.fields.iter().find(|x| x.0 == *f) {
+                        Some((_, off, ft)) => {
+                            let mut x = Expr::new(EK::Slice { base: Box::new(be), idx: None, mul: 0, c: *off }, ft.w, ft.s);
+                            x.real = ft.kind == VKind::Real;
+                            Ok((x, ft.clone()))
+                        }
+                        None => err(l, format!("no field {}", f)),
+                    },
+                    None => err(l, format!("{} is not a struct or instance", show_name(b))),
+                }
+            }
+            AK::Index(b, i) => {
+                // array element
+                if let Some(v) = self.array_base(sc, b)? {
+                    return self.array_index(sc, v, b, i, l);
+                }
+                let (be, bt) = self.select(sc, b)?;
+                let ie = { let t = self_det(self.expr(sc, i)?); self.cidx(t) };
+                let (mul, c, ew, rt) = index_geom(&bt, l)?;
+                Ok((mk_slice(be, ie, mul, c, ew, rt.s), rt))
+            }
+            AK::Range(b, m, ls) => {
+                let (be, bt) = self.select(sc, b)?;
+                let m = self.const_int(sc, m)?;
+                let ls = self.const_int(sc, ls)?;
+                let (off, n, rt) = range_geom(&bt, m, ls, l)?;
+                let w = rt.w;
+                let _ = n;
+                Ok((Expr::new(EK::Slice { base: Box::new(be), idx: None, mul: 0, c: off }, w, false), rt))
+            }
+            AK::IdxRange(b, st, wd, plus) => {
+                let (be, bt) = self.select(sc, b)?;
+                let w = self.const_int(sc, wd)?;
+                let ie = { let t = self_det(self.expr(sc, st)?); self.cidx(t) };
+                let (mul, c, rt) = idxrange_geom(&bt, w, *plus, l)?;
+                let rw = rt.w;
+                Ok((mk_slice(be, ie, mul, c, rw, false), rt))
+            }
+            _ => {
+                let x = self.expr(sc, e)?;
+                let t = Rc::new(Ty::bits(x.w, x.s, false));
+                Ok((x, t))
+            }
+        }
+    }
+
+    /// if `b` (possibly with leading indices) names an unpacked array, return its var
+    fn array_base(&mut self, sc: &ScopeRef, b: &ast::Expr) -> R<Option<VarId>> {
+        let sym = match &b.k {
+            AK::Id(n) => lookup(sc, n),
+            AK::Scoped(p, n) => self.pkg_lookup(p, n, b.loc)?,
+            AK::Member(bb, n) => match self.scope_of(sc, bb)? {
+                Some(s) => s.borrow().tbl.get(n).cloned(),
+                None => None,
+            },
+            AK::Index(bb, _) => {
+                // multi-dimensional: a[i][j]
+                if let Some(v) = self.array_base(sc, bb)? {
+                    let depth = count_index_depth(b);
+                    if depth < self.d.vars[v as usize].udims.len() {
+                        return Ok(Some(v));
+                    }
+                }
+                None
+            }
+            _ => None,
+        };
+        Ok(match sym {
+            Some(Sym::Var(v)) if self.d.vars[v as usize].is_array() => Some(v),
+            _ => None,
+        })
+    }
+
+    fn array_index(&mut self, sc: &ScopeRef, v: VarId, b: &ast::Expr, i: &ast::Expr, l: Loc) -> R<(Expr, Rc<Ty>)> {
+        // collect all index expressions of a[i0][i1]...
+        let mut idx = vec![i.clone()];
+        let mut cur = b;
+        while let AK::Index(bb, ii) = &cur.k {
+            idx.push((**ii).clone());
+            cur = bb;
+        }
+        idx.reverse();
+        let nd = self.d.vars[v as usize].udims.len();
+        if idx.len() != nd {
+            return err(l, format!("array needs {} indices", nd));
+        }
+        let mut ie = Vec::new();
+        for x in &idx {
+            ie.push({ let t = self_det(self.expr(sc, x)?); self.cidx(t) });
+        }
+        let (mut e, t) = self.var_expr(v);
+        e.k = EK::Elem(v, ie);
+        Ok((e, t))
+    }
+
+    // ------------------------------------------------------------ functions and tasks
+
+    fn func_ir(&mut self, fe: &Rc<RefCell<FEntry>>) -> R<FuncId> {
+        if let Some(id) = fe.borrow().id {
+            return Ok(id);
+        }
+        let def = fe.borrow().def.clone();
+        let fscope = fe.borrow().scope.clone();
+        let fsc = new_scope(Some(&fscope), &hname(&fscope, &def.name));
+        let id = self.d.funcs.len() as FuncId;
+        self.d.funcs.push(Func { name: def.name.clone(), ret: None, args: vec![], locals: vec![], body: Stmt::Null, is_task: def.is_task, automatic: def.automatic });
+        fe.borrow_mut().id = Some(id);
+        let ret = match &def.rtype {
+            Some(t) => {
+                let rt = self.resolve_type(&fscope, t)?;
+                let v = self.make_var(&fsc, &def.name, &rt, vec![], false, def.loc);
+                fsc.borrow_mut().tbl.insert(def.name.clone(), Sym::Var(v));
+                fsc.borrow_mut().tbl.insert("$ret".into(), Sym::Var(v));
+                Some(v)
+            }
+            None => None,
+        };
+        let mut args = Vec::new();
+        for a in &def.args {
+            let t = self.resolve_type(&fscope, &a.dt)?;
+            let ud = self.udims(&fscope, &a.udims)?;
+            let v = self.make_var(&fsc, &a.name, &t, ud, false, def.loc);
+            self.declare(&fsc, &a.name, Sym::Var(v), def.loc)?;
+            args.push((a.dir, v));
+        }
+        let mut locals = Vec::new();
+        let mut inits = Vec::new();
+        for d in &def.decls {
+            let v = self.declare_local(&fsc, d)?;
+            locals.push(v);
+            if let Some(e) = &d.init {
+                inits.push((v, e.clone(), d.loc));
+            }
+        }
+        {
+            let f = &mut self.d.funcs[id as usize];
+            f.ret = ret;
+            f.args = args.clone();
+            f.locals = locals.clone();
+        }
+        for v in ret.iter().chain(args.iter().map(|a| &a.1)).chain(locals.iter()) {
+            self.d.vars[*v as usize].automatic = def.automatic;
+        }
+        let mut body = Vec::new();
+        for (v, e, l) in inits {
+            let t = self.var_ty[v as usize].clone();
+            let r = self.assign_rhs_ty(&fsc, &t, &e)?;
+            body.push(Stmt::Line(l, Box::new(Stmt::Assign(LV::Var(v), r))));
+        }
+        for s in &def.body {
+            body.push(self.stmt(&fsc, s)?);
+        }
+        self.d.funcs[id as usize].body = Stmt::Block(None, body);
+        Ok(id)
+    }
+
+    fn udims(&mut self, sc: &ScopeRef, ud: &[UDim]) -> R<Vec<(i64, i64)>> {
+        let mut out = Vec::new();
+        for d in ud {
+            match d {
+                UDim::Range(a, b) => out.push((self.const_int(sc, a)?, self.const_int(sc, b)?)),
+                UDim::Size(a) => out.push((0, self.const_int(sc, a)? - 1)),
+                UDim::Unsized => return Err(ElabError { loc: Loc::default(), msg: "dynamic arrays and queues are not supported".into() }),
+            }
+        }
+        Ok(out)
+    }
+
+    fn declare_local(&mut self, sc: &ScopeRef, d: &ast::Decl) -> R<VarId> {
+        let t = self.resolve_type(sc, &d.dt)?;
+        let ud = self.udims(sc, &d.udims).map_err(|mut e| {
+            e.loc = d.loc;
+            e
+        })?;
+        let v = self.make_var(sc, &d.name, &t, ud, d.kind == DKind::Net, d.loc);
+        self.declare(sc, &d.name, Sym::Var(v), d.loc)?;
+        Ok(v)
+    }
+
+    // ------------------------------------------------------------ lvalues
+
+    fn lval(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<(LV, Rc<Ty>)> {
+        let l = e.loc;
+        match &e.k {
+            AK::Id(_) | AK::Scoped(..) => {
+                let sym = match &e.k {
+                    AK::Id(n) => lookup(sc, n),
+                    AK::Scoped(p, n) => self.pkg_lookup(p, n, l)?,
+                    _ => unreachable!(),
+                };
+                match sym {
+                    Some(Sym::Var(v)) => Ok((LV::Var(v), self.var_ty[v as usize].clone())),
+                    Some(_) => err(l, format!("{} is not assignable", show_name(e))),
+                    None => err(l, format!("undeclared identifier {}", show_name(e))),
+                }
+            }
+            AK::Member(b, f) => {
+                if let Some(s) = self.scope_of(sc, b)? {
+                    let sym = s.borrow().tbl.get(f).cloned();
+                    return match sym {
+                        Some(Sym::Var(v)) => Ok((LV::Var(v), self.var_ty[v as usize].clone())),
+                        _ => err(l, format!("{} is not assignable", f)),
+                    };
+                }
+                let (bl, bt) = self.lval(sc, b)?;
+                match &bt.strukt {
+                    Some(si) => match si.fields.iter().find(|x| x.0 == *f) {
+                        Some((_, off, ft)) => Ok((LV::Slice { base: Box::new(bl), idx: None, mul: 0, c: *off, w: ft.w, bw: bt.w }, ft.clone())),
+                        None => err(l, format!("no field {}", f)),
+                    },
+                    None => err(l, "member access on a non-struct"),
+                }
+            }
+            AK::Index(b, i) => {
+                if let Some(v) = self.array_base(sc, b)? {
+                    let (ex, t) = self.array_index(sc, v, b, i, l)?;
+                    if let EK::Elem(v, idx) = ex.k {
+                        return Ok((LV::Elem(v, idx), t));
+                    }
+                    unreachable!()
+                }
+                let (bl, bt) = self.lval(sc, b)?;
+                let ie = { let t = self_det(self.expr(sc, i)?); self.cidx(t) };
+                let (mul, c, ew, rt) = index_geom(&bt, l)?;
+                Ok((lslice(bl, ie, mul, c, ew, bt.w), rt))
+            }
+            AK::Range(b, m, ls) => {
+                let (bl, bt) = self.lval(sc, b)?;
+                let m = self.const_int(sc, m)?;
+                let ls = self.const_int(sc, ls)?;
+                let (off, _, rt) = range_geom(&bt, m, ls, l)?;
+                Ok((LV::Slice { base: Box::new(bl), idx: None, mul: 0, c: off, w: rt.w, bw: bt.w }, rt))
+            }
+            AK::IdxRange(b, st, wd, plus) => {
+                let (bl, bt) = self.lval(sc, b)?;
+                let w = self.const_int(sc, wd)?;
+                let ie = { let t = self_det(self.expr(sc, st)?); self.cidx(t) };
+                let (mul, c, rt) = idxrange_geom(&bt, w, *plus, l)?;
+                Ok((lslice(bl, ie, mul, c, rt.w, bt.w), rt))
+            }
+            AK::Concat(parts) => {
+                let mut ps = Vec::new();
+                for p in parts {
+                    let (lv, t) = self.lval(sc, p)?;
+                    ps.push((lv, t.w));
+                }
+                let w: u32 = ps.iter().map(|p| p.1).sum();
+                Ok((LV::Concat(ps), Rc::new(Ty::bits(w, false, false))))
+            }
+            _ => err(l, "invalid assignment target"),
+        }
+    }
+
+    fn lv_two_state(&self, lv: &LV) -> bool {
+        match lv {
+            LV::Var(v) | LV::Elem(v, _) => self.d.vars[*v as usize].two_state,
+            LV::Slice { base, .. } => self.lv_two_state(base),
+            LV::Concat(_) => false,
+        }
+    }
+
+    /// rhs for an assignment to a target of type t
+    fn assign_rhs_ty(&mut self, sc: &ScopeRef, t: &Rc<Ty>, rhs: &ast::Expr) -> R<Expr> {
+        if let AK::Pattern(items) = &rhs.k {
+            return self.pattern(sc, t, items, rhs.loc);
+        }
+        let r = self.expr(sc, rhs)?;
+        if t.kind == VKind::Real {
+            return Ok(to_real(r));
+        }
+        let mut r = to_width(r, t.w);
+        if t.kind == VKind::Str {
+            r.st = true;
+        }
+        Ok(r)
+    }
+
+    fn assign_rhs(&mut self, sc: &ScopeRef, lv: &LV, t: &Rc<Ty>, rhs: &ast::Expr) -> R<Expr> {
+        let r = self.assign_rhs_ty(sc, t, rhs)?;
+        if self.lv_two_state(lv) && t.kind == VKind::Logic {
+            let (w, s) = (r.w, r.s);
+            return Ok(Expr::new(EK::Sys("$__2state".into(), vec![r]), w, s));
+        }
+        Ok(r)
+    }
+
+    /// '{...} for a packed struct or packed array type
+    fn pattern(&mut self, sc: &ScopeRef, t: &Rc<Ty>, items: &[PatItem], l: Loc) -> R<Expr> {
+        if let Some(si) = &t.strukt {
+            let mut parts = Vec::new();
+            let default = items.iter().find_map(|i| if let PatItem::Default(e) = i { Some(e) } else { None });
+            let positional: Vec<&ast::Expr> = items.iter().filter_map(|i| if let PatItem::Pos(e) = i { Some(e) } else { None }).collect();
+            if !positional.is_empty() && positional.len() != si.fields.len() {
+                return err(l, "assignment pattern has the wrong number of elements");
+            }
+            for (k, (name, _, ft)) in si.fields.iter().enumerate() {
+                let src = if !positional.is_empty() {
+                    Some(positional[k])
+                } else {
+                    items.iter().find_map(|i| if let PatItem::Named(n, e) = i { if n == name { Some(e) } else { None } } else { None }).or(default)
+                };
+                let e = match src {
+                    Some(e) => self.assign_rhs_ty(sc, ft, e)?,
+                    None => return err(l, format!("no value for field {}", name)),
+                };
+                parts.push(e);
+            }
+            return Ok(Expr::new(EK::Concat(parts), t.w, false));
+        }
+        if !t.dims.is_empty() {
+            let (lft, rgt) = t.dims[0];
+            let n = dim_len((lft, rgt)) as usize;
+            let et = index_geom(t, l)?.3;
+            let default = items.iter().find_map(|i| if let PatItem::Default(e) = i { Some(e) } else { None });
+            let positional: Vec<&ast::Expr> = items.iter().filter_map(|i| if let PatItem::Pos(e) = i { Some(e) } else { None }).collect();
+            let mut parts = Vec::new();
+            if !positional.is_empty() {
+                // replication '{n{x}}
+                if positional.len() == 1 {
+                    if let AK::Repl(cnt, inner) = &positional[0].k {
+                        let k = self.const_int(sc, cnt)? as usize;
+                        if k == n && inner.len() == 1 {
+                            for _ in 0..n {
+                                parts.push(self.assign_rhs_ty(sc, &et, &inner[0])?);
+                            }
+                            return Ok(Expr::new(EK::Concat(parts), t.w, false));
+                        }
+                    }
+                }
+                if positional.len() != n {
+                    return err(l, "assignment pattern has the wrong number of elements");
+                }
+                for e in positional {
+                    parts.push(self.assign_rhs_ty(sc, &et, e)?);
+                }
+            } else {
+                // index keys: left index first
+                let step: i64 = if lft >= rgt { -1 } else { 1 };
+                for k in 0..n as i64 {
+                    let ix = lft + step * k;
+                    let src = items
+                        .iter()
+                        .find_map(|i| if let PatItem::Named(nm, e) = i { if nm.parse::<i64>().ok() == Some(ix) { Some(e) } else { None } } else { None })
+                        .or(default);
+                    match src {
+                        Some(e) => parts.push(self.assign_rhs_ty(sc, &et, e)?),
+                        None => return err(l, "incomplete assignment pattern"),
+                    }
+                }
+            }
+            return Ok(Expr::new(EK::Concat(parts), t.w, false));
+        }
+        // scalar: '{default:x} or '{x}
+        match items.first() {
+            Some(PatItem::Default(e)) | Some(PatItem::Pos(e)) if items.len() == 1 => self.assign_rhs_ty(sc, t, e),
+            _ => err(l, "unsupported assignment pattern"),
+        }
+    }
+
+    /// assignment of an unpacked array pattern or array copy: expanded per element
+    fn array_assign(&mut self, sc: &ScopeRef, v: VarId, rhs: &ast::Expr, nb: bool) -> R<Option<Stmt>> {
+        let var = self.d.vars[v as usize].clone();
+        if !var.is_array() {
+            return Ok(None);
+        }
+        let t = self.var_ty[v as usize].clone();
+        let n = var.elems();
+        if n > 65536 {
+            return err(rhs.loc, "array too large for whole-array assignment");
+        }
+        let idxs = all_indices(&var.udims);
+        let mut stmts = Vec::new();
+        match &rhs.k {
+            AK::Pattern(items) => {
+                let flat = flatten_pattern(items);
+                let default = items.iter().find_map(|i| if let PatItem::Default(e) = i { Some(e.clone()) } else { None });
+                if !flat.is_empty() && flat.len() != n {
+                    return err(rhs.loc, format!("array pattern has {} elements, array has {}", flat.len(), n));
+                }
+                for (k, ix) in idxs.iter().enumerate() {
+                    let src = if !flat.is_empty() { flat[k].clone() } else { default.clone().ok_or_else(|| ElabError { loc: rhs.loc, msg: "bad array pattern".into() })? };
+                    let r = self.assign_rhs_ty(sc, &t, &src)?;
+                    let lv = LV::Elem(v, ix.iter().map(|i| Expr::int32(*i)).collect());
+                    stmts.push(if nb { Stmt::Nba(lv, r, None) } else { Stmt::Assign(lv, r) });
+                }
+            }
+            AK::Id(_) | AK::Member(..) | AK::Scoped(..) => {
+                let src = match &rhs.k {
+                    AK::Id(n) => lookup(sc, n),
+                    _ => None,
+                };
+                match src {
+                    Some(Sym::Var(s)) if self.d.vars[s as usize].elems() == n => {
+                        let sidx = all_indices(&self.d.vars[s as usize].udims.clone());
+                        for (ix, sx) in idxs.iter().zip(sidx.iter()) {
+                            let (mut e, _) = self.var_expr(s);
+                            e.k = EK::Elem(s, sx.iter().map(|i| Expr::int32(*i)).collect());
+                            let r = to_width(e, var.w);
+                            let lv = LV::Elem(v, ix.iter().map(|i| Expr::int32(*i)).collect());
+                            stmts.push(if nb { Stmt::Nba(lv, r, None) } else { Stmt::Assign(lv, r) });
+                        }
+                    }
+                    _ => return err(rhs.loc, "unsupported whole-array assignment"),
+                }
+            }
+            _ => return err(rhs.loc, "unsupported whole-array assignment"),
+        }
+        Ok(Some(Stmt::Block(None, stmts)))
+    }
+
+    // ------------------------------------------------------------ statements
+
+    fn new_block(&mut self) -> BlockId {
+        self.nblocks += 1;
+        self.nblocks
+    }
+
+    fn timing(&mut self, sc: &ScopeRef, t: &ast::Timing) -> R<Timing> {
+        Ok(match t {
+            ast::Timing::Delay(d) => Timing::Delay(self.delay_expr(sc, d)?),
+            ast::Timing::Event(ast::EventSpec::Star) => return err(Loc::default(), "@* is only allowed as a statement prefix"),
+            ast::Timing::Event(ast::EventSpec::Events(evs)) => Timing::Event(self.ev_terms(sc, evs)?),
+        })
+    }
+
+    fn delay_expr(&mut self, sc: &ScopeRef, d: &ast::Expr) -> R<Expr> {
+        let e = self.expr(sc, d)?;
+        Ok(if e.real { e } else { self_det(e) })
+    }
+
+    fn ev_terms(&mut self, sc: &ScopeRef, evs: &[(ast::Edge, ast::Expr, Option<ast::Expr>)]) -> R<Vec<EvTerm>> {
+        let mut out = Vec::new();
+        for (edge, x, iff) in evs {
+            let e = self_det(self.expr(sc, x)?);
+            let iff = match iff {
+                Some(c) => Some(self_det(self.expr(sc, c)?)),
+                None => None,
+            };
+            let edge = match edge {
+                ast::Edge::Any => Edge::Any,
+                ast::Edge::Pos => Edge::Pos,
+                ast::Edge::Neg => Edge::Neg,
+            };
+            out.push(EvTerm { edge, e, iff });
+        }
+        Ok(out)
+    }
+
+    pub fn stmt(&mut self, sc: &ScopeRef, st: &ast::Stmt) -> R<Stmt> {
+        let l = st.loc;
+        let s = match &st.s {
+            SK::Block(name, decls, body) => {
+                let path = match name {
+                    Some(n) => hname(sc, n),
+                    None => sc.borrow().path.clone(),
+                };
+                let bsc = new_scope(Some(sc), &path);
+                let bid = match name {
+                    Some(n) => {
+                        let b = self.new_block();
+                        bsc.borrow_mut().tbl.insert(n.clone(), Sym::Block(b));
+                        Some(b)
+                    }
+                    None => None,
+                };
+                let mut out = Vec::new();
+                for d in decls {
+                    let v = self.declare_local(&bsc, d)?;
+                    if let Some(e) = &d.init {
+                        let t = self.var_ty[v as usize].clone();
+                        if let Some(s) = self.array_assign(&bsc, v, e, false)? {
+                            out.push(s);
+                        } else {
+                            let r = self.assign_rhs(&bsc, &LV::Var(v), &t, e)?;
+                            out.push(Stmt::Line(d.loc, Box::new(Stmt::Assign(LV::Var(v), r))));
+                        }
+                    }
+                }
+                for s in body {
+                    out.push(self.stmt(&bsc, s)?);
+                }
+                Stmt::Block(bid, out)
+            }
+            SK::Assign(lhs, rhs, nb, delay) => {
+                if let AK::Id(n) = &lhs.k {
+                    if let Some(Sym::Var(v)) = lookup(sc, n) {
+                        if let Some(s) = self.array_assign(sc, v, rhs, *nb)? {
+                            return Ok(Stmt::Line(l, Box::new(s)));
+                        }
+                    }
+                }
+                let (lv, t) = self.lval(sc, lhs)?;
+                let r = self.assign_rhs(sc, &lv, &t, rhs)?;
+                if *nb {
+                    let d = match delay {
+                        Some(tm) => Some(self.timing(sc, tm)?),
+                        None => None,
+                    };
+                    Stmt::Nba(lv, r, d)
+                } else {
+                    match delay {
+                        None => Stmt::Assign(lv, r),
+                        Some(tm) => {
+                            // a = #d b  ->  tmp = b; #d a = tmp
+                            self.tmp_count += 1;
+                            let tt = Rc::new(Ty::bits(r.w, r.s, false));
+                            let tmp = self.make_var(sc, &format!("$tmp{}", self.tmp_count), &tt, vec![], false, l);
+                            let tm = self.timing(sc, tm)?;
+                            let (te, _) = self.var_expr(tmp);
+                            Stmt::Block(None, vec![Stmt::Assign(LV::Var(tmp), r), Stmt::Timed(tm, Box::new(Stmt::Assign(lv, te)))])
+                        }
+                    }
+                }
+            }
+            SK::IncDec(lhs, op) => {
+                let one = ast::mk(AK::Num(crate::parser::parse_number(l, "1").unwrap()), l);
+                let rhs = ast::mk(AK::Binop(if *op == "++" { "+" } else { "-" }, Box::new(lhs.clone()), Box::new(one)), l);
+                return self.stmt(sc, &ast::Stmt { s: SK::Assign(lhs.clone(), rhs, false, None), loc: l });
+            }
+            SK::If(c, t, e) => {
+                let c = self.expr(sc, c)?;
+                let c = if c.real { c } else { self_det(c) };
+                let t = self.stmt(sc, t)?;
+                let e = match e {
+                    Some(e) => self.stmt(sc, e)?,
+                    None => Stmt::Null,
+                };
+                Stmt::If(c, Box::new(t), Box::new(e))
+            }
+            SK::Case(kind, e, items) => {
+                let te = self.expr(sc, e)?;
+                let mut titems = Vec::new();
+                let mut w = te.w;
+                let mut s = te.s;
+                for (labels, body) in items {
+                    match labels {
+                        None => titems.push((None, body)),
+                        Some(ls) => {
+                            let mut v = Vec::new();
+                            for x in ls {
+                                match &x.k {
+                                    AK::ValRange(a, b) => {
+                                        let a = self.expr(sc, a)?;
+                                        let b = self.expr(sc, b)?;
+                                        w = w.max(a.w).max(b.w);
+                                        s = s && a.s && b.s;
+                                        v.push((a, Some(b)));
+                                    }
+                                    _ => {
+                                        let a = self.expr(sc, x)?;
+                                        w = w.max(a.w);
+                                        s = s && a.s;
+                                        v.push((a, None));
+                                    }
+                                }
+                            }
+                            titems.push((Some(v), body));
+                        }
+                    }
+                }
+                let k = match kind {
+                    ast::CaseKind::Case => CaseKind::Case,
+                    ast::CaseKind::Casez => CaseKind::Casez,
+                    ast::CaseKind::Casex => CaseKind::Casex,
+                    ast::CaseKind::Inside => CaseKind::Inside,
+                };
+                let mut default = Stmt::Null;
+                let mut its = Vec::new();
+                for (labels, body) in titems {
+                    let b = self.stmt(sc, body)?;
+                    match labels {
+                        None => default = b,
+                        Some(ls) => {
+                            let ls = ls
+                                .into_iter()
+                                .map(|(a, b)| match b {
+                                    Some(b) => InsideItem::Range(fin(a, w, s), fin(b, w, s)),
+                                    None => InsideItem::Val(fin(a, w, s)),
+                                })
+                                .collect();
+                            its.push((ls, b));
+                        }
+                    }
+                }
+                Stmt::Case(k, fin(te, w, s), its, Box::new(default))
+            }
+            SK::For(init, c, step, body) => {
+                let mut i = Vec::new();
+                for x in init {
+                    i.push(self.stmt(sc, x)?);
+                }
+                let c = match c {
+                    Some(c) => Some(self_det(self.expr(sc, c)?)),
+                    None => None,
+                };
+                let mut stp = Vec::new();
+                for x in step {
+                    stp.push(self.stmt(sc, x)?);
+                }
+                let b = self.stmt(sc, body)?;
+                Stmt::For(Box::new(Stmt::Block(None, i)), c, Box::new(Stmt::Block(None, stp)), Box::new(b))
+            }
+            SK::Foreach(arr, vars, body) => return self.foreach(sc, arr, vars, body, l),
+            SK::While(c, b) => Stmt::While(self_det(self.expr(sc, c)?), Box::new(self.stmt(sc, b)?)),
+            SK::DoWhile(b, c) => Stmt::DoWhile(Box::new(self.stmt(sc, b)?), self_det(self.expr(sc, c)?)),
+            SK::Repeat(c, b) => Stmt::Repeat(self_det(self.expr(sc, c)?), Box::new(self.stmt(sc, b)?)),
+            SK::Forever(b) => Stmt::Forever(Box::new(self.stmt(sc, b)?)),
+            SK::Timed(ast::Timing::Event(ast::EventSpec::Star), b) => {
+                let body = self.stmt(sc, b)?;
+                let mut reads = Vec::new();
+                stmt_reads(&body, &mut reads, &self.d.funcs);
+                let mut writes = Vec::new();
+                stmt_writes(&body, &mut writes, &self.d.funcs);
+                let reads = normalize_sens(reads);
+                let terms = reads
+                    .into_iter()
+                    .map(|s| {
+                        let (e, _) = self.var_expr(s.var);
+                        EvTerm { edge: Edge::Any, e, iff: None }
+                    })
+                    .collect();
+                Stmt::Timed(Timing::Event(terms), Box::new(body))
+            }
+            SK::Timed(t, b) => {
+                let t = self.timing(sc, t).map_err(|mut e| {
+                    e.loc = l;
+                    e
+                })?;
+                Stmt::Timed(t, Box::new(self.stmt(sc, b)?))
+            }
+            SK::Wait(c, b) => Stmt::Wait(self_det(self.expr(sc, c)?), Box::new(self.stmt(sc, b)?)),
+            SK::WaitFork => Stmt::WaitFork,
+            SK::SysTask(name, args) => self.systask(sc, name, args, l)?,
+            SK::Call(f, args) => {
+                // a void function or a task
+                let fe = match self.func_sym(sc, f) {
+                    Ok(fe) => fe,
+                    Err(e) => return Err(e),
+                };
+                let fid = self.func_ir(&fe)?;
+                let func = self.d.funcs[fid as usize].clone();
+                let (ins, outs) = self.bind_args(sc, &fe, &func, args, l)?;
+                if func.is_task || func.ret.is_none() || !outs.is_empty() {
+                    Stmt::Task(fid, ins, outs)
+                } else {
+                    // function result discarded
+                    let ret = func.ret.unwrap();
+                    let w = self.d.vars[ret as usize].w;
+                    self.tmp_count += 1;
+                    let tt = Rc::new(Ty::bits(w, false, false));
+                    let tmp = self.make_var(sc, &format!("$void{}", self.tmp_count), &tt, vec![], false, l);
+                    Stmt::Assign(LV::Var(tmp), Expr::new(EK::Call(fid, ins), w, false))
+                }
+            }
+            SK::MethodCall(obj, m, args) => {
+                if let Ok(Some(s)) = self.scope_of(sc, obj) {
+                    if let Some(Sym::Func(_)) = s.borrow().tbl.get(m.as_str()) {
+                        let f = ast::mk(AK::Member(Box::new(obj.clone()), m.clone()), l);
+                        let a: Vec<Option<ast::Expr>> = args.iter().cloned().map(Some).collect();
+                        return self.stmt(sc, &ast::Stmt { s: SK::Call(f, a), loc: l });
+                    }
+                }
+                // value method with discarded result
+                let e = self.method_call(sc, obj, m, args, l)?;
+                self.tmp_count += 1;
+                let tt = Rc::new(Ty::bits(e.w, false, false));
+                let tmp = self.make_var(sc, &format!("$void{}", self.tmp_count), &tt, vec![], false, l);
+                Stmt::Assign(LV::Var(tmp), e)
+            }
+            SK::Return(e) => match e {
+                None => Stmt::Return(None),
+                Some(x) => match lookup(sc, "$ret") {
+                    Some(Sym::Var(r)) => {
+                        let t = self.var_ty[r as usize].clone();
+                        let rhs = self.assign_rhs_ty(sc, &t, x)?;
+                        Stmt::Block(None, vec![Stmt::Assign(LV::Var(r), rhs), Stmt::Return(None)])
+                    }
+                    _ => return err(l, "return with a value outside a function"),
+                },
+            },
+            SK::Break => Stmt::Break,
+            SK::Continue => Stmt::Continue,
+            SK::Null => Stmt::Null,
+            SK::Fork(kind, name, decls, body) => {
+                let bsc = new_scope(Some(sc), &match name {
+                    Some(n) => hname(sc, n),
+                    None => sc.borrow().path.clone(),
+                });
+                let mut pre = Vec::new();
+                for d in decls {
+                    let v = self.declare_local(&bsc, d)?;
+                    if let Some(e) = &d.init {
+                        let t = self.var_ty[v as usize].clone();
+                        let r = self.assign_rhs(&bsc, &LV::Var(v), &t, e)?;
+                        pre.push(Stmt::Assign(LV::Var(v), r));
+                    }
+                }
+                let mut b = Vec::new();
+                for s in body {
+                    b.push(self.stmt(&bsc, s)?);
+                }
+                let k = match *kind {
+                    "join" => ForkKind::All,
+                    "join_any" => ForkKind::Any,
+                    _ => ForkKind::None,
+                };
+                let f = Stmt::Fork(k, b);
+                if pre.is_empty() {
+                    f
+                } else {
+                    pre.push(f);
+                    Stmt::Block(None, pre)
+                }
+            }
+            SK::Disable(n) => {
+                if n == "fork" {
+                    Stmt::DisableFork
+                } else {
+                    match lookup(sc, n) {
+                        Some(Sym::Block(b)) => Stmt::Disable(b),
+                        _ => {
+                            self.d.notes.push(format!("line {}: disable {} ignored (only enclosing named blocks are supported)", l.line, n));
+                            Stmt::Null
+                        }
+                    }
+                }
+            }
+            SK::Trigger(e) => {
+                let (lv, _) = self.lval(sc, e)?;
+                match lv {
+                    LV::Var(v) => Stmt::Trigger(v),
+                    _ => return err(l, "bad event trigger"),
+                }
+            }
+            SK::Assert(c, pass, fail, kind) => {
+                let c = self_det(self.expr(sc, c)?);
+                let pass = match pass {
+                    Some(p) => self.stmt(sc, p)?,
+                    None => Stmt::Null,
+                };
+                let fail = match fail {
+                    Some(f) => self.stmt(sc, f)?,
+                    None => {
+                        if *kind == "cover" {
+                            Stmt::Null
+                        } else {
+                            // default action: $error
+                            let path = sc.borrow().path.clone();
+                            let msg = Expr::konst(8, false, V::zero(8));
+                            let _ = msg;
+                            Stmt::Sys("$__assert_fail".into(), vec![], Rc::from(path.as_str()), l)
+                        }
+                    }
+                };
+                // cover: pass action only; assert/assume: if (c) pass else fail
+                let tc = Expr::new(EK::Bin(BOp::Eq, Box::new(c), Box::new(Expr::konst(1, false, V::N(1, 0)))), 1, false);
+                Stmt::If(tc, Box::new(pass), Box::new(fail))
+            }
+        };
+        Ok(Stmt::Line(l, Box::new(s)))
+    }
+
+    fn foreach(&mut self, sc: &ScopeRef, arr: &ast::Expr, vars: &[Option<String>], body: &ast::Stmt, l: Loc) -> R<Stmt> {
+        // dimensions: unpacked dims of an array var, then packed dims
+        let dims: Vec<(i64, i64)> = match self.array_base(sc, arr)? {
+            Some(v) => {
+                let mut d = self.d.vars[v as usize].udims.clone();
+                d.extend(packed_dims_all(&self.var_ty[v as usize].clone()));
+                d
+            }
+            None => {
+                let (_, t) = self.select(sc, arr)?;
+                packed_dims_all(&t)
+            }
+        };
+        let bsc = new_scope(Some(sc), &sc.borrow().path.clone());
+        let mut loop_vars = Vec::new();
+        for (k, v) in vars.iter().enumerate() {
+            if let Some(n) = v {
+                if k >= dims.len() {
+                    return err(l, "foreach has more loop variables than dimensions");
+                }
+                let t = Rc::new(Ty::bits(32, true, true));
+                let id = self.make_var(&bsc, n, &t, vec![], false, l);
+                self.declare(&bsc, n, Sym::Var(id), l)?;
+                loop_vars.push((id, dims[k]));
+            }
+        }
+        let mut s = self.stmt(&bsc, body)?;
+        for (id, (lft, rgt)) in loop_vars.into_iter().rev() {
+            let (ve, _) = self.var_expr(id);
+            let (op, step) = if lft <= rgt { (BOp::Le, BOp::Add) } else { (BOp::Ge, BOp::Sub) };
+            let cond = Expr::new(EK::Bin(op, Box::new(ve.clone()), Box::new(Expr::int32(rgt))), 1, false);
+            let inc = Expr::new(EK::Bin(step, Box::new(ve), Box::new(Expr::int32(1))), 32, true);
+            s = Stmt::For(
+                Box::new(Stmt::Assign(LV::Var(id), Expr::int32(lft))),
+                Some(cond),
+                Box::new(Stmt::Assign(LV::Var(id), inc)),
+                Box::new(s),
+            );
+        }
+        Ok(Stmt::Line(l, Box::new(s)))
+    }
+
+    fn systask(&mut self, sc: &ScopeRef, name: &str, args: &[Option<ast::Expr>], l: Loc) -> R<Stmt> {
+        let mut a = Vec::new();
+        for (k, x) in args.iter().enumerate() {
+            match x {
+                None => a.push(SysArg::Empty),
+                Some(x) => {
+                    // whole arrays ($readmemh, $writememh, $dumpvars)
+                    if let AK::Id(n) = &x.k {
+                        match lookup(sc, n) {
+                            Some(Sym::Var(v)) if self.d.vars[v as usize].is_array() => {
+                                a.push(SysArg::Arr(v));
+                                continue;
+                            }
+                            Some(Sym::Scope(s)) => {
+                                a.push(SysArg::Scope(s.borrow().path.clone()));
+                                continue;
+                            }
+                            None if self.tops.contains_key(n) || self.modules.contains_key(n) => {
+                                a.push(SysArg::Scope(n.clone()));
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if name.starts_with("$dump") {
+                        if let Ok(Some(s)) = self.scope_of(sc, x) {
+                            a.push(SysArg::Scope(s.borrow().path.clone()));
+                            continue;
+                        }
+                    }
+                    if name == "$fscanf" || name == "$sscanf" {
+                        if k >= 2 {
+                            let (lv, _) = self.lval(sc, x)?;
+                            a.push(SysArg::E(lv_as_expr(&lv)));
+                            continue;
+                        }
+                    }
+                    let e = self.expr(sc, x)?;
+                    a.push(SysArg::E(if e.real { e } else { self_det(e) }));
+                }
+            }
+        }
+        let path = sc.borrow().path.clone();
+        Ok(Stmt::Sys(name.to_string(), a, Rc::from(path.as_str()), l))
+    }
+
+    // ------------------------------------------------------------ module items
+
+    fn add_proc(&mut self, p: Proc) {
+        self.d.procs.push(p);
+    }
+
+    fn param_value(&mut self, sc: &ScopeRef, p: &ast::Param, ov: Option<&OverrideVal>) -> R<Sym> {
+        if p.is_type {
+            let t = match ov {
+                Some(OverrideVal::Type(t)) => t.clone(),
+                Some(OverrideVal::Val(..)) => return err(p.loc, format!("type parameter {} given a value", p.name)),
+                None => match &p.type_val {
+                    Some(dt) => self.resolve_type(sc, dt)?,
+                    None => return err(p.loc, format!("type parameter {} has no default", p.name)),
+                },
+            };
+            return Ok(Sym::Type(t));
+        }
+        let (v, vt) = match ov {
+            Some(OverrideVal::Val(e)) => (e.clone(), None),
+            Some(OverrideVal::Type(_)) => return err(p.loc, format!("value parameter {} given a type", p.name)),
+            None => match &p.val {
+                Some(e) => {
+                    // the declared type may give a pattern its shape
+                    match &p.dt {
+                        Some(dt) if matches!(e.k, AK::Pattern(_)) => {
+                            let t = self.resolve_type(sc, dt)?;
+                            (self.assign_rhs_ty(sc, &t, e)?, Some(t))
+                        }
+                        _ => {
+                            let x = self.expr(sc, e)?;
+                            (if x.real { x } else { self_det(x) }, None)
+                        }
+                    }
+                }
+                None => return err(p.loc, format!("parameter {} has no value", p.name)),
+            },
+        };
+        let explicit = match &p.dt {
+            Some(dt) if !(matches!(dt.kind, TypeKind::Implicit) && dt.packed.is_empty()) => Some(self.resolve_type(sc, dt)?),
+            _ => None,
+        };
+        let t = match (explicit, vt) {
+            (Some(t), _) | (None, Some(t)) => t,
+            (None, None) => {
+                if v.real {
+                    Rc::new(Ty { w: 64, s: true, two: true, kind: VKind::Real, dims: vec![], elem: None, strukt: None, enm: None })
+                } else {
+                    let s = match &p.dt {
+                        Some(dt) => dt.signed.unwrap_or(v.s),
+                        None => v.s,
+                    };
+                    let mut t = Ty::bits(v.w, s, false);
+                    if v.st {
+                        t.kind = VKind::Logic;
+                    }
+                    Rc::new(t)
+                }
+            }
+        };
+        let e = if t.kind == VKind::Real { to_real(v) } else if v.real { to_width(v, t.w) } else { to_width(v, t.w) };
+        let x = self.ceval(&e, p.loc)?;
+        Ok(Sym::Const(x, t))
+    }
+
+    fn elab_package(&mut self, m: &Module) -> R<()> {
+        let sc = new_scope(None, &if m.name == "$unit" { String::new() } else { m.name.clone() });
+        if m.name != "$unit" {
+            if let Some(u) = &self.unit {
+                sc.borrow_mut().imports.push(u.clone());
+            }
+        }
+        self.elab_items(&sc, &m.items, &HashMap::new(), &mut HashMap::new())?;
+        if m.name == "$unit" {
+            self.unit = Some(sc);
+        } else {
+            self.packages.insert(m.name.clone(), sc);
+        }
+        Ok(())
+    }
+
+    /// Elaborate a module instance into scope `sc`. Returns the port list: (name, dir, var or interface scope).
+    fn elab_module(&mut self, m: &Module, sc: &ScopeRef, overrides: &[(Option<String>, OverrideVal)], iface_ports: HashMap<String, ScopeRef>, loc: Loc) -> R<Vec<(String, &'static str, Option<VarId>)>> {
+        self.depth += 1;
+        if self.depth > 64 {
+            return err(loc, "instance hierarchy too deep (recursive instantiation?)");
+        }
+        if let Some(u) = &self.unit {
+            sc.borrow_mut().imports.push(u.clone());
+        }
+        // header imports
+        for it in &m.items {
+            if let Item::Import(p, n) = it {
+                self.import(sc, p, n.as_deref(), m.loc)?;
+            }
+        }
+        let all_params: Vec<&ast::Param> = m.params.iter().chain(m.items.iter().filter_map(|i| if let Item::Param(p) = i { Some(p) } else { None })).collect();
+        let overridable: Vec<&ast::Param> = if m.params.is_empty() {
+            all_params.iter().filter(|p| !p.local).copied().collect()
+        } else {
+            m.params.iter().filter(|p| !p.local).collect()
+        };
+        let mut ov: HashMap<String, OverrideVal> = HashMap::new();
+        let mut k = 0;
+        for (n, e) in overrides {
+            match n {
+                Some(n) => {
+                    if !all_params.iter().any(|p| p.name == *n && !p.local) {
+                        return err(loc, format!("unknown parameter {}", n));
+                    }
+                    ov.insert(n.clone(), e.clone());
+                }
+                None => {
+                    match overridable.get(k) {
+                        Some(p) => ov.insert(p.name.clone(), e.clone()),
+                        None => return err(loc, "too many parameter overrides"),
+                    };
+                    k += 1;
+                }
+            }
+        }
+        for p in &m.params {
+            let s = self.param_value(sc, p, ov.get(&p.name))?;
+            self.declare(sc, &p.name, s, p.loc)?;
+        }
+        // interface ports bound by the parent
+        for (n, s) in &iface_ports {
+            sc.borrow_mut().tbl.insert(n.clone(), Sym::Scope(s.clone()));
+        }
+        // port directions
+        let mut dirs: HashMap<String, ast::Port> = HashMap::new();
+        for p in &m.ports {
+            if p.dir.is_some() {
+                dirs.insert(p.name.clone(), p.clone());
+            }
+        }
+        for it in &m.items {
+            if let Item::Port(p) = it {
+                dirs.insert(p.name.clone(), p.clone());
+            }
+        }
+        let decl_names: Vec<String> = m.items.iter().filter_map(|i| if let Item::Decl(d) = i { Some(d.name.clone()) } else { None }).collect();
+        for p in &m.ports {
+            if p.dir.is_some() && p.iface.is_none() && !decl_names.contains(&p.name) {
+                self.declare_port(sc, p)?;
+            }
+        }
+        self.elab_items(sc, &m.items, &dirs, &mut ov)?;
+        let mut out = Vec::new();
+        for p in &m.ports {
+            if p.iface.is_some() {
+                out.push((p.name.clone(), "interface", None));
+                continue;
+            }
+            let d = match dirs.get(&p.name) {
+                Some(pp) => pp.dir.unwrap(),
+                None => return err(p.loc, format!("port {} has no direction", p.name)),
+            };
+            match lookup(sc, &p.name) {
+                Some(Sym::Var(v)) => out.push((p.name.clone(), d, Some(v))),
+                _ => return err(p.loc, format!("port {} is not declared", p.name)),
+            }
+        }
+        self.depth -= 1;
+        Ok(out)
+    }
+
+    fn declare_port(&mut self, sc: &ScopeRef, p: &ast::Port) -> R<()> {
+        let dt = p.dt.clone().unwrap_or(ast::DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: p.loc });
+        let t = self.resolve_type(sc, &dt)?;
+        let ud = self.udims(sc, &p.udims)?;
+        let is_net = p.kind == DKind::Net;
+        let v = self.make_var(sc, &p.name, &t, ud, is_net, p.loc);
+        self.declare(sc, &p.name, Sym::Var(v), p.loc)
+    }
+
+    fn import(&mut self, sc: &ScopeRef, p: &str, n: Option<&str>, loc: Loc) -> R<()> {
+        let ps = match self.packages.get(p) {
+            Some(ps) => ps.clone(),
+            None => return err(loc, format!("unknown package {}", p)),
+        };
+        match n {
+            None => {
+                let already = sc.borrow().imports.iter().any(|x| Rc::ptr_eq(x, &ps));
+                if !already {
+                    sc.borrow_mut().imports.push(ps);
+                }
+            }
+            Some(n) => {
+                let sym = ps.borrow().tbl.get(n).cloned();
+                match sym {
+                    Some(s) => {
+                        sc.borrow_mut().tbl.insert(n.to_string(), s);
+                    }
+                    None => return err(loc, format!("{}::{} not found", p, n)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn elab_items(&mut self, sc: &ScopeRef, items: &[Item], ports: &HashMap<String, ast::Port>, ov: &mut HashMap<String, OverrideVal>) -> R<()> {
+        // phase A: declarations
+        for it in items {
+            match it {
+                Item::Param(p) => {
+                    if !sc.borrow().tbl.contains_key(&p.name) {
+                        let s = self.param_value(sc, p, ov.get(&p.name))?;
+                        self.declare(sc, &p.name, s, p.loc)?;
+                    }
+                }
+                Item::Import(p, n) => self.import(sc, p, n.as_deref(), Loc::default())?,
+                Item::Typedef(n, dt) => {
+                    let t = self.resolve_type(sc, dt)?;
+                    let t = match &t.enm {
+                        Some(e) => {
+                            let mut info = (**e).clone();
+                            info.name = n.clone();
+                            Rc::new(Ty { enm: Some(Rc::new(info)), ..(*t).clone() })
+                        }
+                        None => t,
+                    };
+                    self.declare(sc, n, Sym::Type(t), dt.loc)?;
+                }
+                Item::Port(p) => {
+                    if !sc.borrow().tbl.contains_key(&p.name) {
+                        let decl_here = items.iter().any(|i| matches!(i, Item::Decl(d) if d.name == p.name));
+                        if !decl_here {
+                            self.declare_port(sc, p)?;
+                        }
+                    }
+                }
+                Item::Decl(d) => {
+                    // "output [7:0] q; reg q;": take packed dims from the port declaration
+                    let mut d = d.clone();
+                    if let Some(p) = ports.get(&d.name) {
+                        if d.dt.packed.is_empty() {
+                            if let Some(pd) = &p.dt {
+                                if !pd.packed.is_empty() {
+                                    d.dt.packed = pd.packed.clone();
+                                }
+                                if d.dt.signed.is_none() {
+                                    d.dt.signed = pd.signed;
+                                }
+                            }
+                        }
+                    }
+                    let v = self.declare_local(sc, &d)?;
+                    if let Some(e) = &d.init {
+                        if d.kind == DKind::Net {
+                            let t = self.var_ty[v as usize].clone();
+                            let r = self.assign_rhs(sc, &LV::Var(v), &t, e)?;
+                            self.cont_assign(sc, LV::Var(v), r, d.loc);
+                        } else if self.d.vars[v as usize].is_array() {
+                            // constant array initializer
+                            let s = self.array_assign(sc, v, e, false)?.unwrap();
+                            let mut vals = Vec::new();
+                            let mut ok = true;
+                            if let Stmt::Block(_, l) = &s {
+                                for x in l {
+                                    if let Stmt::Assign(_, r) = x {
+                                        match self.eval_const(r) {
+                                            Ok(c) => vals.push(c),
+                                            Err(_) => ok = false,
+                                        }
+                                    }
+                                }
+                            }
+                            if ok {
+                                self.d.vars[v as usize].arr_init = Some(vals);
+                            } else {
+                                let name = format!("{}.init", hname(sc, &d.name));
+                                self.add_proc(Proc { kind: PK::Initial, body: s, name, loc: d.loc, sens: None, run_at_start: true });
+                            }
+                        } else {
+                            let t = self.var_ty[v as usize].clone();
+                            let r = self.assign_rhs(sc, &LV::Var(v), &t, e)?;
+                            match self.eval_const(&r) {
+                                Ok(c) if pure(&r) => self.d.vars[v as usize].init = c,
+                                _ => {
+                                    // non-constant initializer: runs once at time 0 before initial blocks
+                                    if let Ok(c) = self.eval_const(&r) {
+                                        self.d.vars[v as usize].init = c;
+                                    }
+                                    let name = format!("{}.init", hname(sc, &d.name));
+                                    self.add_proc(Proc { kind: PK::Initial, body: Stmt::Assign(LV::Var(v), r), name, loc: d.loc, sens: None, run_at_start: true });
+                                }
+                            }
+                        }
+                    }
+                }
+                Item::Func(f) => {
+                    let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(f.clone()), scope: sc.clone(), id: None }));
+                    self.declare(sc, &f.name, Sym::Func(fe), f.loc)?;
+                }
+                _ => {}
+            }
+        }
+        // phase B: hierarchy (instances and generate)
+        for it in items {
+            match it {
+                Item::Inst(i) => self.instance(sc, i)?,
+                Item::GenFor(g) => self.gen_for(sc, g)?,
+                Item::GenIf(c, t, e) => {
+                    let cv = self.const_int(sc, c)?;
+                    if cv != 0 {
+                        self.gen_block(sc, t)?;
+                    } else {
+                        match e {
+                            Some(e) => self.gen_block(sc, e)?,
+                            None => sc.borrow_mut().gen_count += 1,
+                        }
+                    }
+                }
+                Item::GenCase(e, items) => {
+                    let v = self_det(self.expr(sc, e)?);
+                    let vv = self.ceval(&v, e.loc)?;
+                    let mut chosen = None;
+                    'outer: for (labels, b) in items {
+                        if let Some(ls) = labels {
+                            for x in ls {
+                                let xe = self_det(self.expr(sc, x)?);
+                                let xv = self.ceval(&xe, x.loc)?;
+                                let w = xe.w.max(v.w);
+                                if val::ceq(w, &val::ext(&vv, v.w, w, v.s), &val::ext(&xv, xe.w, w, xe.s)) {
+                                    chosen = Some(b);
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                    if chosen.is_none() {
+                        chosen = items.iter().find(|(l, _)| l.is_none()).map(|(_, b)| b);
+                    }
+                    match chosen {
+                        Some(b) => self.gen_block(sc, b)?,
+                        None => sc.borrow_mut().gen_count += 1,
+                    }
+                }
+                Item::GenBlock(b) => {
+                    if b.name.as_deref() == Some("") {
+                        // multiple instances in one statement
+                        for x in &b.items {
+                            if let Item::Inst(i) = x {
+                                self.instance(sc, i)?;
+                            }
+                        }
+                    } else {
+                        self.gen_block(sc, b)?
+                    }
+                }
+                _ => {}
+            }
+        }
+        // phase C: behaviour
+        for it in items {
+            match it {
+                Item::ContAssign(lhs, rhs, l) => {
+                    let (lv, t) = self.lval_implicit(sc, lhs, *l)?;
+                    let r = self.assign_rhs(sc, &lv, &t, rhs)?;
+                    self.cont_assign(sc, lv, r, *l);
+                }
+                Item::Always(kind, body) => self.always(sc, kind, body)?,
+                Item::Initial(body) => {
+                    let b = self.stmt(sc, body)?;
+                    let name = format!("{}.initial", sc.borrow().path);
+                    self.add_proc(Proc { kind: PK::Initial, body: b, name, loc: body.loc, sens: None, run_at_start: true });
+                }
+                Item::Final(body) => {
+                    let b = self.stmt(sc, body)?;
+                    let name = format!("{}.final", sc.borrow().path);
+                    self.add_proc(Proc { kind: PK::Final, body: b, name, loc: body.loc, sens: None, run_at_start: false });
+                }
+                Item::Ignored(what, l) => self.d.notes.push(format!("line {}: {} ignored", l.line, what)),
+                _ => {}
+            }
+        }
+        // register this scope for $dumpvars
+        let path = sc.borrow().path.clone();
+        let vars = sc.borrow().vars.clone();
+        if !self.d.scopes.iter().any(|(p, _)| *p == path) {
+            self.d.scopes.push((path, vars));
+        } else if let Some(e) = self.d.scopes.iter_mut().find(|(p, _)| *p == path) {
+            for v in vars {
+                if !e.1.contains(&v) {
+                    e.1.push(v);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn gen_block(&mut self, sc: &ScopeRef, b: &ast::GBlock) -> R<()> {
+        sc.borrow_mut().gen_count += 1;
+        let gc = sc.borrow().gen_count;
+        let name = b.name.clone().unwrap_or_else(|| format!("genblk{}", gc));
+        let bsc = new_scope(Some(sc), &hname(sc, &name));
+        sc.borrow_mut().tbl.insert(name, Sym::Scope(bsc.clone()));
+        self.elab_items(&bsc, &b.items, &HashMap::new(), &mut HashMap::new())
+    }
+
+    fn gen_for(&mut self, sc: &ScopeRef, g: &ast::GenFor) -> R<()> {
+        sc.borrow_mut().gen_count += 1;
+        let gc = sc.borrow().gen_count;
+        let name = g.name.clone().unwrap_or_else(|| format!("genblk{}", gc));
+        let mut cur = self.const_int(sc, &g.init)?;
+        let mut guard = 0;
+        loop {
+            let vsc = new_scope(Some(sc), &sc.borrow().path.clone());
+            vsc.borrow_mut().tbl.insert(g.var.clone(), Sym::Const(V::from_i64(32, cur), Rc::new(Ty::bits(32, true, false))));
+            if self.const_int(&vsc, &g.cond)? == 0 {
+                break;
+            }
+            guard += 1;
+            if guard > 100000 {
+                return err(g.loc, "generate loop does not terminate");
+            }
+            let key = format!("{}[{}]", name, cur);
+            let bsc = new_scope(Some(sc), &format!("{}[{}]", hname(sc, &name), cur));
+            bsc.borrow_mut().tbl.insert(g.var.clone(), Sym::Const(V::from_i64(32, cur), Rc::new(Ty::bits(32, true, false))));
+            sc.borrow_mut().tbl.insert(key, Sym::Scope(bsc.clone()));
+            self.elab_items(&bsc, &g.items, &HashMap::new(), &mut HashMap::new())?;
+            cur = self.const_int(&vsc, &g.step)?;
+        }
+        Ok(())
+    }
+
+    fn lval_implicit(&mut self, sc: &ScopeRef, lhs: &ast::Expr, l: Loc) -> R<(LV, Rc<Ty>)> {
+        if let AK::Id(n) = &lhs.k {
+            if lookup(sc, n).is_none() {
+                let t = Rc::new(Ty::bits(1, false, false));
+                let v = self.make_var(sc, n, &t, vec![], true, l);
+                self.declare(sc, n, Sym::Var(v), l)?;
+            }
+        }
+        self.lval(sc, lhs)
+    }
+
+    fn cont_assign(&mut self, sc: &ScopeRef, lv: LV, r: Expr, l: Loc) {
+        let mut reads = Vec::new();
+        expr_reads(&r, &mut reads, &self.d.funcs);
+        let body = Stmt::Assign(lv, r);
+        let mut lr = Vec::new();
+        stmt_reads(&body, &mut lr, &self.d.funcs);
+        let sens = normalize_sens(lr);
+        let name = format!("{}.assign", sc.borrow().path);
+        self.add_proc(Proc { kind: PK::Assign, body, name, loc: l, sens: Some(sens), run_at_start: true });
+    }
+
+    fn always(&mut self, sc: &ScopeRef, kind: &str, body: &ast::Stmt) -> R<()> {
+        let b = self.stmt(sc, body)?;
+        let name = format!("{}.{}", sc.borrow().path, kind);
+        let mut inner = &b;
+        while let Stmt::Line(_, s) = inner {
+            inner = s;
+        }
+        let timing = has_timing_f(&b, &self.d.funcs);
+        if (kind == "always_comb" || kind == "always_latch") && !timing {
+            let mut all = Vec::new();
+            stmt_reads(&b, &mut all, &self.d.funcs);
+            let all = normalize_sens(all);
+            let mut writes = Vec::new();
+            stmt_writes(&b, &mut writes, &self.d.funcs);
+            let sens: Vec<Sens> = all.iter().filter(|s| !writes.iter().any(|w| w.var == s.var)).cloned().collect();
+            let sens = if sens.is_empty() { all } else { sens };
+            self.add_proc(Proc { kind: if kind == "always_comb" { PK::Comb } else { PK::Latch }, body: b, name, loc: body.loc, sens: Some(sens), run_at_start: true });
+            return Ok(());
+        }
+        if let Stmt::Timed(Timing::Event(evs), ib) = inner {
+            let static_ok = !has_timing_f(ib, &self.d.funcs) && evs.iter().all(|t| matches!(t.e.k, EK::Var(_)) && t.iff.is_none());
+            if static_ok {
+                let sens: Vec<Sens> = evs
+                    .iter()
+                    .map(|t| match t.e.k {
+                        EK::Var(v) => Sens { var: v, edge: t.edge, elem: None },
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                let pk = if kind == "always_ff" { PK::Ff } else { PK::Always };
+                // @(*) with an empty read set: never triggers
+                self.add_proc(Proc { kind: pk, body: (**ib).clone(), name, loc: body.loc, sens: Some(normalize_sens_keep_edges(sens)), run_at_start: false });
+                return Ok(());
+            }
+        }
+        self.add_proc(Proc { kind: PK::Always, body: b, name, loc: body.loc, sens: None, run_at_start: true });
+        Ok(())
+    }
+
+    fn instance(&mut self, sc: &ScopeRef, i: &ast::Inst) -> R<()> {
+        if let Some((a, b)) = &i.range {
+            // instance array: expand into name[k]
+            let a = self.const_int(sc, a)?;
+            let b = self.const_int(sc, b)?;
+            let (lo, hi) = (a.min(b), a.max(b));
+            for k in lo..=hi {
+                let mut ii = i.clone();
+                ii.range = None;
+                ii.iname = format!("{}[{}]", i.iname, k);
+                // connections: a vector connected to an instance array is split per instance
+                ii.conns = i
+                    .conns
+                    .iter()
+                    .map(|c| match c {
+                        Conn::Named(n, Some(e)) => Conn::Named(n.clone(), Some(self.split_conn(sc, e, k - lo, hi - lo + 1, n))),
+                        Conn::Positional(e) => Conn::Positional(self.split_conn(sc, e, k - lo, hi - lo + 1, "")),
+                        c => c.clone(),
+                    })
+                    .collect();
+                self.instance(sc, &ii)?;
+            }
+            return Ok(());
+        }
+        let m = match self.modules.get(&i.mname) {
+            Some(m) => m.clone(),
+            None => return err(i.loc, format!("unknown module {}", i.mname)),
+        };
+        let mut overrides = Vec::new();
+        for (n, e) in &i.params {
+            let v = match &e.k {
+                AK::Type(dt) => OverrideVal::Type(self.resolve_type(sc, dt)?),
+                AK::Id(nm) if matches!(lookup(sc, nm), Some(Sym::Type(_))) => match lookup(sc, nm) {
+                    Some(Sym::Type(t)) => OverrideVal::Type(t),
+                    _ => unreachable!(),
+                },
+                _ => {
+                    let x = self.expr(sc, e)?;
+                    OverrideVal::Val(if x.real { x } else { self_det(x) })
+                }
+            };
+            overrides.push((n.clone(), v));
+        }
+        let csc = new_scope(None, &hname(sc, &i.iname));
+        sc.borrow_mut().tbl.insert(i.iname.clone(), Sym::Scope(csc.clone()));
+        // interface ports: resolve connections to interface scopes first
+        let mut ifp = HashMap::new();
+        let mut conns: Vec<(String, Option<ast::Expr>)> = Vec::new();
+        let mut pos = 0;
+        for c in &i.conns {
+            match c {
+                Conn::Named(n, e) => {
+                    if !m.ports.iter().any(|p| p.name == *n) {
+                        return err(i.loc, format!("module {} has no port {}", i.mname, n));
+                    }
+                    conns.push((n.clone(), e.clone()))
+                }
+                Conn::Positional(e) => {
+                    let p = m.ports.get(pos).ok_or_else(|| ElabError { loc: i.loc, msg: "too many port connections".into() })?;
+                    pos += 1;
+                    conns.push((p.name.clone(), Some(e.clone())));
+                }
+                Conn::Wild => {
+                    for p in &m.ports {
+                        if !conns.iter().any(|(n, _)| *n == p.name) && !i.conns.iter().any(|c| matches!(c, Conn::Named(n, _) if *n == p.name)) && lookup(sc, &p.name).is_some() {
+                            conns.push((p.name.clone(), Some(ast::mk(AK::Id(p.name.clone()), i.loc))));
+                        }
+                    }
+                }
+            }
+        }
+        for p in &m.ports {
+            if p.iface.is_some() {
+                let e = conns.iter().find(|(n, _)| *n == p.name).and_then(|(_, e)| e.clone());
+                let e = match e {
+                    Some(e) => e,
+                    None => return err(i.loc, format!("interface port {} is not connected", p.name)),
+                };
+                match self.scope_of(sc, &e)? {
+                    Some(s) => {
+                        ifp.insert(p.name.clone(), s);
+                    }
+                    None => return err(e.loc, format!("{} is not an interface instance", show_name(&e))),
+                }
+            }
+        }
+        let ports = self.elab_module(&m, &csc, &overrides, ifp, i.loc)?;
+        for (pname, e) in conns {
+            let e = match e {
+                Some(e) => e,
+                None => continue,
+            };
+            let (d, pv) = match ports.iter().find(|p| p.0 == pname) {
+                Some((_, d, pv)) => (*d, *pv),
+                None => return err(i.loc, format!("module {} has no port {}", i.mname, pname)),
+            };
+            let pv = match pv {
+                Some(v) => v,
+                None => continue, // interface
+            };
+            if self.d.vars[pv as usize].is_array() {
+                return err(i.loc, format!("unpacked array port {} is not supported", pname));
+            }
+            if d == "input" {
+                let t = self.var_ty[pv as usize].clone();
+                let r = self.assign_rhs(sc, &LV::Var(pv), &t, &e)?;
+                let name = format!("{}.{}", hname(sc, &i.iname), pname);
+                let _ = name;
+                self.cont_assign(&csc, LV::Var(pv), r, i.loc);
+            } else {
+                let (lv, t) = self.lval_implicit(sc, &e, i.loc)?;
+                let (pe, _) = self.var_expr(pv);
+                let r = to_width(pe, t.w);
+                self.cont_assign(sc, lv, r, i.loc);
+            }
+        }
+        // default values of unconnected input ports
+        for p in &m.ports {
+            if let Some(def) = &p.default {
+                if !i.conns.iter().any(|c| matches!(c, Conn::Named(n, Some(_)) if *n == p.name)) && !matches!(i.conns.first(), Some(Conn::Positional(_))) {
+                    if let Some(Sym::Var(v)) = lookup(&csc, &p.name) {
+                        let t = self.var_ty[v as usize].clone();
+                        let r = self.assign_rhs(&csc, &LV::Var(v), &t, def)?;
+                        self.cont_assign(&csc, LV::Var(v), r, i.loc);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn split_conn(&mut self, sc: &ScopeRef, e: &ast::Expr, k: i64, n: i64, _port: &str) -> ast::Expr {
+        // if e is wider than one port, select its k-th slice (LSB-first); widths are checked later
+        let w = match self.expr(sc, e) {
+            Ok(x) => x.w as i64,
+            Err(_) => return e.clone(),
+        };
+        if w % n != 0 || w == n && n == 1 {
+            return e.clone();
+        }
+        let pw = w / n;
+        if pw * n != w || n == 1 {
+            return e.clone();
+        }
+        let l = e.loc;
+        let num = |x: i64| ast::mk(AK::Num(crate::parser::parse_number(l, &x.to_string()).unwrap()), l);
+        ast::mk(AK::Range(Box::new(e.clone()), Box::new(num((k + 1) * pw - 1)), Box::new(num(k * pw))), l)
+    }
+
+    // ------------------------------------------------------------ top level
+
+    pub fn elaborate(&mut self, mods: Vec<Module>, top: Option<&str>, files: Vec<String>) -> R<()> {
+        self.d.files = files;
+        for m in &mods {
+            if m.kind != UnitKind::Package {
+                self.modules.insert(m.name.clone(), Rc::new(m.clone()));
+            }
+        }
+        // packages first, in source order ($unit is first)
+        for m in &mods {
+            if m.kind == UnitKind::Package {
+                self.elab_package(m)?;
+            }
+        }
+        let mut instantiated = std::collections::HashSet::new();
+        fn scan(items: &[Item], out: &mut std::collections::HashSet<String>) {
+            for it in items {
+                match it {
+                    Item::Inst(i) => {
+                        out.insert(i.mname.clone());
+                    }
+                    Item::GenFor(g) => scan(&g.items, out),
+                    Item::GenIf(_, a, b) => {
+                        scan(&a.items, out);
+                        if let Some(b) = b {
+                            scan(&b.items, out);
+                        }
+                    }
+                    Item::GenCase(_, l) => {
+                        for (_, b) in l {
+                            scan(&b.items, out)
+                        }
+                    }
+                    Item::GenBlock(b) => scan(&b.items, out),
+                    _ => {}
+                }
+            }
+        }
+        for m in &mods {
+            scan(&m.items, &mut instantiated);
+        }
+        let tops: Vec<Rc<Module>> = match top {
+            Some(t) => {
+                let names: Vec<&str> = t.split(',').collect();
+                let mut v = Vec::new();
+                for n in names {
+                    match self.modules.get(n) {
+                        Some(m) => v.push(m.clone()),
+                        None => return err(Loc::default(), format!("no module {}", n)),
+                    }
+                }
+                v
+            }
+            None => mods.iter().filter(|m| m.kind == UnitKind::Module && !instantiated.contains(&m.name)).map(|m| self.modules[&m.name].clone()).collect(),
+        };
+        if tops.is_empty() {
+            return err(Loc::default(), "no top-level module");
+        }
+        // create the top scopes first so that cross-top hierarchical references resolve
+        let mut scs = Vec::new();
+        for m in &tops {
+            let sc = new_scope(None, &m.name);
+            self.tops.insert(m.name.clone(), sc.clone());
+            scs.push(sc);
+        }
+        for (m, sc) in tops.iter().zip(scs.iter()) {
+            let ports = self.elab_module(m, sc, &[], HashMap::new(), m.loc)?;
+            let _ = ports;
+        }
+        self.d.top = tops.iter().map(|m| m.name.clone()).collect::<Vec<_>>().join(",");
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum OverrideVal {
+    Val(Expr),
+    Type(Rc<Ty>),
+}
+
+fn normalize_sens_keep_edges(l: Vec<Sens>) -> Vec<Sens> {
+    let mut out: Vec<Sens> = Vec::new();
+    for s in l {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn show_name(e: &ast::Expr) -> String {
+    match &e.k {
+        AK::Id(n) => n.clone(),
+        AK::Scoped(p, n) => format!("{}::{}", p, n),
+        AK::Member(b, n) => format!("{}.{}", show_name(b), n),
+        AK::Index(b, _) => format!("{}[]", show_name(b)),
+        _ => "<expr>".into(),
+    }
+}
+
+fn count_index_depth(e: &ast::Expr) -> usize {
+    match &e.k {
+        AK::Index(b, _) => 1 + count_index_depth(b),
+        _ => 0,
+    }
+}
+
+/// all packed dims of a type including element dims (outermost first)
+fn packed_dims_all(t: &Ty) -> Vec<(i64, i64)> {
+    let mut d = t.dims.clone();
+    if let Some(e) = &t.elem {
+        d.extend(packed_dims_all(e));
+    } else if d.is_empty() && t.w > 1 {
+        d.push(((t.w - 1) as i64, 0));
+    }
+    d
+}
+
+/// geometry of a single index into a packed type: (mul, c, elem width, elem type)
+fn index_geom(t: &Rc<Ty>, l: Loc) -> R<(i64, i64, u32, Rc<Ty>)> {
+    let (dims, elem): (Vec<(i64, i64)>, Option<Rc<Ty>>) = if t.dims.is_empty() {
+        if t.w >= 1 && t.strukt.is_none() || t.strukt.is_some() {
+            (vec![((t.w as i64) - 1, 0)], None)
+        } else {
+            return err(l, "too many indices");
+        }
+    } else {
+        (t.dims.clone(), t.elem.clone())
+    };
+    let (dl, dr) = dims[0];
+    let rest = &dims[1..];
+    let ew: u32 = if !rest.is_empty() {
+        t.w / dim_len((dl, dr)) as u32
+    } else {
+        match &elem {
+            Some(e) => e.w,
+            None => 1,
+        }
+    };
+    let (mul, c) = if dl >= dr { (ew as i64, -dr * ew as i64) } else { (-(ew as i64), dr * ew as i64) };
+    let rt = if !rest.is_empty() {
+        Rc::new(Ty { w: ew, s: false, two: t.two, kind: VKind::Logic, dims: rest.to_vec(), elem, strukt: None, enm: None })
+    } else {
+        match elem {
+            Some(e) => e,
+            None => Rc::new(Ty::bits(1, false, t.two)),
+        }
+    };
+    Ok((mul, c, ew, rt))
+}
+
+fn elem_w(t: &Ty) -> (i64, Vec<(i64, i64)>) {
+    let dims: Vec<(i64, i64)> = if t.dims.is_empty() { vec![((t.w as i64) - 1, 0)] } else { t.dims.clone() };
+    let rest = &dims[1..];
+    let ew = if !rest.is_empty() {
+        t.w as i64 / dim_len(dims[0])
+    } else {
+        match &t.elem {
+            Some(e) => e.w as i64,
+            None => 1,
+        }
+    };
+    (ew, dims)
+}
+
+fn range_geom(t: &Rc<Ty>, m: i64, ls: i64, _l: Loc) -> R<(i64, u32, Rc<Ty>)> {
+    let (ew, dims) = elem_w(t);
+    let (dl, dr) = dims[0];
+    let n = (m - ls).abs() + 1;
+    let off = if dl >= dr { (m.min(ls) - dr) * ew } else { (dr - m.max(ls)) * ew };
+    let mut nd = vec![if dl >= dr { (n - 1, 0) } else { (0, n - 1) }];
+    nd.extend_from_slice(&dims[1..]);
+    let rt = Rc::new(Ty { w: (n * ew) as u32, s: false, two: t.two, kind: VKind::Logic, dims: nd, elem: if t.dims.is_empty() { None } else { t.elem.clone() }, strukt: None, enm: None });
+    Ok((off, n as u32, rt))
+}
+
+fn idxrange_geom(t: &Rc<Ty>, w: i64, plus: bool, _l: Loc) -> R<(i64, i64, Rc<Ty>)> {
+    let (ew, dims) = elem_w(t);
+    let (dl, dr) = dims[0];
+    let (mul, c) = match (dl >= dr, plus) {
+        (true, true) => (ew, -dr * ew),
+        (true, false) => (ew, (-w + 1 - dr) * ew),
+        (false, true) => (-ew, (dr - w + 1) * ew),
+        (false, false) => (-ew, dr * ew),
+    };
+    let mut nd = vec![if dl >= dr { (w - 1, 0) } else { (0, w - 1) }];
+    nd.extend_from_slice(&dims[1..]);
+    let rt = Rc::new(Ty { w: (w * ew) as u32, s: false, two: t.two, kind: VKind::Logic, dims: nd, elem: if t.dims.is_empty() { None } else { t.elem.clone() }, strukt: None, enm: None });
+    Ok((mul, c, rt))
+}
+
+fn mk_slice(be: Expr, ie: Expr, mul: i64, c: i64, w: u32, s: bool) -> Expr {
+    if let EK::Const(v) = &ie.k {
+        if !v.has_xz() {
+            if let Some(k) = eval::to_i64(v, ie.w, ie.s) {
+                return Expr::new(EK::Slice { base: Box::new(be), idx: None, mul: 0, c: mul * k + c }, w, s);
+            }
+        }
+    }
+    Expr::new(EK::Slice { base: Box::new(be), idx: Some(Box::new(ie)), mul, c }, w, s)
+}
+
+fn lslice(bl: LV, ie: Expr, mul: i64, c: i64, w: u32, bw: u32) -> LV {
+    if let EK::Const(v) = &ie.k {
+        if !v.has_xz() {
+            if let Some(k) = eval::to_i64(v, ie.w, ie.s) {
+                return LV::Slice { base: Box::new(bl), idx: None, mul: 0, c: mul * k + c, w, bw };
+            }
+        }
+    }
+    LV::Slice { base: Box::new(bl), idx: Some(ie), mul, c, w, bw }
+}
+
+/// an lvalue passed where an expression is expected ($fscanf outputs): encode as Sys("$__lv")
+fn lv_as_expr(lv: &LV) -> Expr {
+    match lv {
+        LV::Var(v) => Expr::new(EK::Var(*v), 0, false),
+        LV::Elem(v, i) => Expr::new(EK::Elem(*v, i.clone()), 0, false),
+        _ => Expr::new(EK::Sys("$__badlv".into(), vec![]), 0, false),
+    }
+}
+
+fn all_indices(dims: &[(i64, i64)]) -> Vec<Vec<i64>> {
+    let mut out = vec![vec![]];
+    for (l, r) in dims {
+        let step = if l <= r { 1 } else { -1 };
+        let mut next = Vec::new();
+        for prefix in &out {
+            let mut i = *l;
+            loop {
+                let mut p = prefix.clone();
+                p.push(i);
+                next.push(p);
+                if i == *r {
+                    break;
+                }
+                i += step;
+            }
+        }
+        out = next;
+    }
+    out
+}
+
+fn flatten_pattern(items: &[PatItem]) -> Vec<ast::Expr> {
+    let mut out = Vec::new();
+    for it in items {
+        match it {
+            PatItem::Pos(e) => match &e.k {
+                AK::Pattern(inner) => out.extend(flatten_pattern(inner)),
+                AK::Repl(n, inner) => {
+                    if let AK::Num(num) = &n.k {
+                        let k = num.a.iter_u64_digits().next().unwrap_or(0);
+                        for _ in 0..k {
+                            for x in inner {
+                                out.push(x.clone());
+                            }
+                        }
+                    } else {
+                        out.push(e.clone());
+                    }
+                }
+                _ => out.push(e.clone()),
+            },
+            _ => {}
+        }
+    }
+    out
+}
