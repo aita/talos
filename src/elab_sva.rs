@@ -95,7 +95,7 @@ fn not_e(e: &ast::Expr) -> ast::Expr {
 
 /// Rewrite an expression bottom-up: `f` returns a replacement for a node
 /// (whose children are already rewritten) or None to keep it.
-fn map_ast(e: &ast::Expr, f: &mut dyn FnMut(&ast::Expr) -> R<Option<ast::Expr>>) -> R<ast::Expr> {
+pub(super) fn map_ast(e: &ast::Expr, f: &mut dyn FnMut(&ast::Expr) -> R<Option<ast::Expr>>) -> R<ast::Expr> {
     if let Some(r) = f(e)? {
         return Ok(r);
     }

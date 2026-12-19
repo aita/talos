@@ -1845,22 +1845,47 @@ impl Elab {
             AK::Member(..) => true,
             _ => false,
         };
-        if let (Some(op), true, None, true, [(a, b)], Some(et)) = (op, in_obj, with, args.is_empty(), t.dims.as_slice(), &t.elem) {
+        // the iterator of a with clause: `item`, or the name given as argument
+        let iter = match (with, args) {
+            (None, []) => Some(None),
+            (Some(_), []) => Some(Some("item")),
+            (Some(_), [ast::Expr { k: AK::Id(n), .. }]) => Some(Some(n.as_str())),
+            _ => None,
+        };
+        if let (Some(op), true, Some(iter), [(a, b)], Some(et)) = (op, in_obj, iter, t.dims.as_slice(), &t.elem) {
             if et.kind == VKind::Logic && et.cont.is_none() {
                 let idxs: Vec<i64> = if a <= b { (*a..=*b).collect() } else { (*b..=*a).rev().collect() };
                 let mut acc: Option<Expr> = None;
+                let (mut rw, mut rs) = (et.w, et.s);
                 for i in idxs {
                     let num = ast::mk(AK::Num(crate::parser::parse_number(l, &i.to_string()).unwrap()), l);
-                    let ix = ast::mk(AK::Index(Box::new(obj.clone()), Box::new(num)), l);
-                    let e = self.expr(sc, &ix)?;
-                    let e = Expr::new(EK::Ext(Box::new(e)), et.w, et.s);
+                    let ix = ast::mk(AK::Index(Box::new(obj.clone()), Box::new(num.clone())), l);
+                    let e = match (with, iter) {
+                        // with clause: the expression for this element, its
+                        // type is the type of the result (IEEE 1800-2017 7.12.3)
+                        (Some(w), Some(it)) => {
+                            let x = elab_sva::map_ast(w, &mut |n: &ast::Expr| {
+                                Ok(match &n.k {
+                                    AK::Id(id) if id == it => Some(ix.clone()),
+                                    AK::MethodCall(o, mm, ma) if mm == "index" && ma.is_empty() && matches!(&o.k, AK::Id(id) if id == it) => Some(num.clone()),
+                                    AK::Member(o, mm) if mm == "index" && matches!(&o.k, AK::Id(id) if id == it) => Some(num.clone()),
+                                    _ => None,
+                                })
+                            })?;
+                            let e = self.expr(sc, &x)?;
+                            (rw, rs) = (e.w, e.s);
+                            e
+                        }
+                        _ => self.expr(sc, &ix)?,
+                    };
+                    let e = Expr::new(EK::Ext(Box::new(e)), rw, rs);
                     acc = Some(match acc {
                         None => e,
-                        Some(a) => Expr::new(EK::Bin(op, Box::new(a), Box::new(e)), et.w, et.s),
+                        Some(a) => Expr::new(EK::Bin(op, Box::new(a), Box::new(e)), rw, rs),
                     });
                 }
                 // self-determined: an extension node keeps the context width out
-                return Ok(Expr::new(EK::Ext(Box::new(acc.unwrap())), et.w, et.s));
+                return Ok(Expr::new(EK::Ext(Box::new(acc.unwrap())), rw, rs));
             }
         }
         if with.is_some() {
@@ -2569,6 +2594,13 @@ impl Elab {
                 }
                 if (bt.enm.is_some() && matches!(f.as_str(), "name" | "next" | "prev" | "first" | "last" | "num")) || (bt.kind == VKind::Str && f == "len") {
                     // a method called without parentheses
+                    let ex = self.method_call(sc, b, f, &[], l)?;
+                    let t = self.expr_ty(&ex);
+                    return Ok((ex, t));
+                }
+                if bt.strukt.is_none() && bt.elem.is_some() && bt.dims.len() == 1 && matches!(f.as_str(), "sum" | "product" | "and" | "or" | "xor") {
+                    // a reduction method, without parentheses, of a fixed-size
+                    // array held in a class property or struct member
                     let ex = self.method_call(sc, b, f, &[], l)?;
                     let t = self.expr_ty(&ex);
                     return Ok((ex, t));
