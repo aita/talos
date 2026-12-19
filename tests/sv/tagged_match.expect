@@ -1,0 +1,26 @@
+rf[3]=30 pc=0
+rf[0]=0 pc=0
+pc=7
+pc=7
+pc=99
+no-op
+rf[6]=90
+pc=100
+pc=50
+c=2 a=50
+j=tagged JmpC '{cc:2, addr:50} c=2 a=50
+not a jump
+pc=2
+pc=2
+inner v=5
+outer v=1000
+small 5
+default, v=1000
+invalid / valid 12
+a=3, b=9
+casez 2
+casex 2
+unique a6
+priority invalid
+&&& alone
+pc=0

@@ -1,0 +1,1 @@
+tests/sv/err_tagged_void_read.sv:6: tagged union member Invalid is void and has no value

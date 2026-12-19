@@ -1,0 +1,1 @@
+tests/sv/err_tagged_pattern_count.sv:5: the structure pattern has 2 members, the struct struct{int a;int b;int c;} has 3

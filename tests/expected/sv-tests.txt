@@ -9,14 +9,6 @@ chapter-11/11.12--let_construct.sv  # let construct (IEEE 1800 11.12) not implem
 chapter-11/11.4.14.4--dynamic_array_stream-sim.sv  # streaming into several targets including a dynamic array/queue (11.4.14)
 chapter-11/11.4.14.4--dynamic_array_stream.sv  # streaming into several targets including a dynamic array/queue (11.4.14)
 chapter-11/11.4.14.4--dynamic_array_stream_with.sv  # streaming concatenation `with` array range (11.4.14.4)
-chapter-11/11.9--tagged_union.sv  # tagged unions (void members, tagged expressions) not implemented (11.9)
-chapter-11/11.9--tagged_union_member_access-sim.sv  # tagged unions (void members, tagged expressions) not implemented (11.9)
-chapter-11/11.9--tagged_union_member_access.sv  # tagged unions (void members, tagged expressions) not implemented (11.9)
-chapter-12/12.6.1--case_pattern.sv  # pattern matching (`matches`, tagged patterns) in case/if/?: not implemented (12.6, 11.4.11)
-chapter-12/12.6.1--casex_pattern.sv  # pattern matching (`matches`, tagged patterns) in case/if/?: not implemented (12.6, 11.4.11)
-chapter-12/12.6.1--casez_pattern.sv  # pattern matching (`matches`, tagged patterns) in case/if/?: not implemented (12.6, 11.4.11)
-chapter-12/12.6.2--if_pattern.sv  # pattern matching (`matches`, tagged patterns) in case/if/?: not implemented (12.6, 11.4.11)
-chapter-12/12.6.3--conditional_pattern.sv  # pattern matching (`matches`, tagged patterns) in case/if/?: not implemented (12.6, 11.4.11)
 chapter-16/16.10--property-local-var-uvm.sv  # local variables in sequences/properties (16.10) not implemented
 chapter-16/16.10--property-local-var.sv  # local variables in sequences/properties (16.10) not implemented
 chapter-16/16.10--sequence-local-var-uvm.sv  # local variables in sequences/properties (16.10) not implemented
@@ -35,8 +27,6 @@ chapter-6/6.6.7--nettype_resolution_fn.sv  # user-defined nettypes (6.6.7) not i
 chapter-6/6.6.8--interconnect.sv  # interconnect nets (6.6.8) not implemented
 chapter-7/arrays/associative/other.sv  # associative arrays inside structs (7.2)
 chapter-7/structures/unpacked/default-value.sv  # default member values in unpacked struct declarations (7.2.2)
-chapter-7/unions/tagged/basic.sv  # tagged unions (7.3.2) not implemented
-chapter-7/unions/tagged/packed.sv  # tagged unions (7.3.2) not implemented
 chapter-8/8.8--typed_constructor.sv  # typed constructor call (`new` with class type, class_type::new) (8.8)
 chapter-8/8.8--typed_constructor_param.sv  # typed constructor call (`new` with class type, class_type::new) (8.8)
 chapter-9/9.7--process_cls_suspend_resume.sv  # process class suspend()/resume() (9.7)

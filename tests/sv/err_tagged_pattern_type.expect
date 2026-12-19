@@ -1,0 +1,1 @@
+tests/sv/err_tagged_pattern_type.sv:4: a structure pattern does not match the type of its value (int), which is not a struct

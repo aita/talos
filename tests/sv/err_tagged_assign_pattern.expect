@@ -1,0 +1,1 @@
+tests/sv/err_tagged_assign_pattern.sv:5: an assignment pattern cannot be assigned to the tagged union type top.U: use a tagged expression

@@ -1,0 +1,15 @@
+'{a:tagged Valid 3, b:12}
+'{tagged Invalid, tagged Valid 1, tagged Valid 2}
+99
+1
+2
+5 tagged Valid 5 tagged Valid 9
+-1
+'{tagged Valid 8, tagged Valid 9}
+0 1
+y=0000dead cnt=-7
+y=0000002a cnt=21
+tagged Valid 22
+tagged Invalid
+struct{union tagged{void Invalid;int Valid;}pk::VInt a;bit[3:0] b;}top.S
+3

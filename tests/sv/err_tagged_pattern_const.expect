@@ -1,0 +1,1 @@
+tests/sv/err_tagged_pattern_const.sv:6: a constant pattern does not match a value of the tagged union type top.VInt: use a tagged pattern

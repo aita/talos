@@ -1,0 +1,2 @@
+c=42
+error at time 3: top.initial: tagged union member Valid read while the tag is Invalid (tests/sv/tagged_err_read.sv:15)

@@ -1,0 +1,22 @@
+57 180 -5
+tagged Invalid | tagged Valid 180
+16 16 6 6 8
+10001010
+01010101
+0000010001000011 tagged Add '{reg1:1, reg2:2, regd:3}
+1000000101010101 tagged Jmp tagged JmpU 341
+1001100001010011 tagged Jmp tagged JmpC '{cc:2, addr:83}
+2 83
+001111
+010010
+100000 tagged C
+101010 42 tagged Only 42
+-300 tagged S -300
+200 tagged U 200
+1 1 1
+1 0
+tagged Valid 8
+tagged Jmp tagged JmpC '{cc:2, addr:5}
+tagged Valid 1 tagged Invalid
+union tagged{void Invalid;int Valid;}top.VInt
+union tagged packed{bit[3:0] A;bit[1:0] B;void C;}top.U3

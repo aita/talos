@@ -1,0 +1,1 @@
+tests/sv/err_tagged_pattern_member.sv:7: Other is not a member of the tagged union type top.VInt

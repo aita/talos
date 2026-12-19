@@ -1,0 +1,17 @@
+t=1 add 0 2 0
+i=0 pc=0 acc=0 vv=ff
+i=1 pc=3 acc=0 vv=ff
+i=2 pc=102 acc=0 vv=ff
+i=3 pc=103 acc=0 vv=ff
+t=9 add 1 1 0
+i=4 pc=103 acc=0 vv=04
+t=11 add 5 2 5
+i=5 pc=103 acc=12 vv=05
+i=6 pc=121 acc=12 vv=ff
+i=7 pc=107 acc=12 vv=07
+i=8 pc=108 acc=12 vv=08
+t=19 add 1 1 0
+i=9 pc=108 acc=0 vv=ff
+t=21 add 10 2 10
+i=10 pc=108 acc=22 vv=0a
+i=11 pc=141 acc=22 vv=0b

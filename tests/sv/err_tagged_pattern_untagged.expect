@@ -1,0 +1,1 @@
+tests/sv/err_tagged_pattern_untagged.sv:6: pattern `tagged a` does not match the type of its value (top.S), which is not a tagged union

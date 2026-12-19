@@ -118,8 +118,8 @@ talos run +incdir+$UVM_HOME/src -DUVM_NO_DPI \
 ## Features
 
 - IEEE 1800 SystemVerilog design and verification subset: modules,
-  interfaces, packages, programs, generate, parameters, structs, unions,
-  enums, typedefs, dynamic/associative arrays, queues, strings, classes
+  interfaces, packages, programs, generate, parameters, structs, unions
+  (tagged unions and pattern matching included), enums, typedefs, dynamic/associative arrays, queues, strings, classes
   (inheritance, virtual methods, parameterized classes, nested classes),
   mailbox/semaphore/process, `fork`/`join` variants, events, clocking and
   virtual interfaces, constrained randomization (`rand`/`randc`, `randomize

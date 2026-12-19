@@ -1,0 +1,1 @@
+tests/sv/err_tagged_member.sv:5: Vaild is not a member of the tagged union type top.VInt
