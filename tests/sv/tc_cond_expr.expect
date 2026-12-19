@@ -1,0 +1,3 @@
+tests/sv/tc_cond_expr.sv:11: Timing violation in top.u: $setup at 10ns: interval 1ns < limit 3ns
+tests/sv/tc_cond_expr.sv:11: Timing violation in top.u: $setup at 30ns: interval 1ns < limit 3ns
+done n=1

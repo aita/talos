@@ -297,10 +297,11 @@ impl Parser {
     }
 }
 
-/// IEEE 1800-2017 31.4 / 1364-2005 15.1: a comparison in a timing check
-/// condition (scalar_timing_check_condition) compares an expression with a
+/// IEEE 1800-2017 31.4 / A.7.5.3 (1364-2005 15.1): a comparison of a timing
+/// check condition with a constant (scalar_timing_check_condition) uses a
 /// scalar_constant: 1'b0, 1'b1, 'b0, 'b1, 0 or 1 (no x / z, no wider or
-/// signed sized constants, and the constant on the right).
+/// signed sized constants). Any other expression, such as a comparison of
+/// two signals, is the plain `expression` form of the condition.
 fn tc_cond_check(c: &Expr) -> R<()> {
     if let ExprKind::Binop(op @ ("==" | "===" | "!=" | "!=="), _, r) = &c.k {
         let ok = match &r.k {
@@ -313,7 +314,7 @@ fn tc_cond_check(c: &Expr) -> R<()> {
                         Some(w) => w == 1 && !n.signed,
                     }
             }
-            _ => false,
+            _ => true,
         };
         if !ok {
             return Err(ParseError {
