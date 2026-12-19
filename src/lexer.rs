@@ -1226,6 +1226,8 @@ fn substitute(body: &str, params: &[(String, Option<String>)], vals: &[String]) 
     let b = body.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut q = 0;
+    // inside a `" ... `" string
+    let mut quoted = false;
     while q < b.len() {
         let c = b[q];
         if is_id_start(c) {
@@ -1235,6 +1237,9 @@ fn substitute(body: &str, params: &[(String, Option<String>)], vals: &[String]) 
             }
             let id = &body[q..e];
             match params.iter().position(|(n, _)| n == id) {
+                // the line breaks of an argument written on several lines
+                // are white space in the string made from it
+                Some(ix) if quoted => out.extend(vals[ix].bytes().map(|c| if c == b'\n' || c == b'\r' { b' ' } else { c })),
                 Some(ix) => out.extend_from_slice(vals[ix].as_bytes()),
                 None => out.extend_from_slice(id.as_bytes()),
             }
@@ -1243,6 +1248,7 @@ fn substitute(body: &str, params: &[(String, Option<String>)], vals: &[String]) 
             q += 2;
         } else if c == b'`' && b.get(q + 1) == Some(&b'"') {
             out.push(b'"');
+            quoted = !quoted;
             q += 2;
         } else if c == b'`' && b.get(q + 1) == Some(&b'\\') && b.get(q + 2) == Some(&b'`') && b.get(q + 3) == Some(&b'"') {
             out.extend_from_slice(b"\\\"");
