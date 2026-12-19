@@ -248,6 +248,10 @@ All notable changes to Talos are documented here. The format follows
   the active region is empty. Inputs written by a cocotb test together
   with a clock edge now reach `always @*` logic and continuous assignments
   before the edge, as in iverilog (verilog-axis tests read `z` / `x`).
+- With `--relaxed-declaration-order`, the type of a port may name a
+  localparam declared later in the module body (`input [AW-1:0] a` with
+  `localparam AW = ...` in the body, as in ZipCPU); without it the error
+  says that the name is used before its declaration.
 
 ## [0.1.0] - 2026-12-17
 

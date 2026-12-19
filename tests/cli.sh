@@ -410,6 +410,11 @@ expect "use before declaration" 1 'v is used before its declaration' $TALOS run 
 expect "--relaxed-declaration-order" 0 '^v=1$' $TALOS run --relaxed-declaration-order order.sv
 expect "-gno-strict-declaration" 0 '^v=1$' $TALOS run -gno-strict-declaration order.sv
 expect "-gno-strict-net-var-declaration" 0 '^ok:' $TALOS check -gno-strict-net-var-declaration order.sv
+# an ANSI port whose type names a localparam of the module body
+printf 'module m #(parameter A = 6) (input wire [W-1:0] a, output wire [W-1:0] y);\n  localparam W = A - 2;\n  assign y = a;\nendmodule\nmodule t;\n  wire [3:0] y;\n  m u(.a(4%sd9), .y(y));\n  initial #1 $display("y=%%0d w=%%0d", y, $bits(u.a));\nendmodule\n' "'" > portorder.v
+expect "port type before a localparam" 1 'portorder.v:1: W is used before its declaration' $TALOS run portorder.v
+expect "port type before a localparam, relaxed" 0 '^y=9 w=4$' $TALOS run --relaxed-declaration-order portorder.v
+expect "port type before a localparam, relaxed, --no-jit" 0 '^y=9 w=4$' $TALOS run --no-jit -gno-strict-declaration portorder.v
 
 # language versions (22.14): SystemVerilog syntax under a 1364 keyword set
 printf 'module m;\n  integer x;\n  initial begin\n    x = 1;\n    x++;\n    $display("x=%%0d", x);\n  end\nendmodule\n' > std.v

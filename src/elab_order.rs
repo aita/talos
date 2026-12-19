@@ -131,6 +131,24 @@ impl Elab {
 }
 
 impl Elab {
+    /// a port declaration naming a parameter of the module declared later
+    /// (a localparam of the body in the type of an ANSI port, say): with
+    /// the strict declaration order this is a use before the declaration
+    /// (IEEE 1800-2017 6.18, 23.9), which --relaxed-declaration-order allows
+    /// (as iverilog and Verilator do)
+    pub(super) fn port_order_err(&self, items: &[Item], e: ElabError) -> ElabError {
+        for it in items {
+            if let Item::Param(p) = it {
+                if e.msg == format!("undeclared identifier {}", p.name) {
+                    return ElabError { loc: e.loc, msg: format!("{} is used before its declaration (--relaxed-declaration-order allows it)", p.name) };
+                }
+            }
+        }
+        e
+    }
+}
+
+impl Elab {
     /// the item index of the declaration of `n` in scope `sc`: references in
     /// earlier items do not see it (IEEE 1800-2017 23.9), unless the
     /// declaration order is relaxed

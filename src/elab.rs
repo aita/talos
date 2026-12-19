@@ -684,6 +684,9 @@ pub struct Elab {
     /// `--relaxed-declaration-order`: `.*` also connects names declared
     /// after the instance
     pub relaxed_order: bool,
+    /// ANSI ports whose type names a later declaration of the body
+    /// (declared after the body's parameters; relaxed declaration order)
+    late_header_ports: Vec<ast::Port>,
     /// switch primitives other than plain `tran` between whole nets:
     /// kind, terminals (net, lsb, width), control
     switches: Vec<(crate::switch::SwKind, (VarId, u32), (VarId, u32), u32, Option<Expr>)>,
@@ -926,6 +929,7 @@ impl Elab {
             block_autos: Default::default(),
             in_fork: 0,
             relaxed_order: false,
+            late_header_ports: Vec::new(),
             vif_used: HashMap::new(),
             packages: HashMap::new(),
             let_depth: 0,
@@ -6384,7 +6388,11 @@ impl Elab {
         let decl_names: Vec<String> = m.items.iter().filter_map(|i| if let Item::Decl(d) = i { Some(d.name.clone()) } else { None }).collect();
         for p in &m.ports {
             if p.dir.is_some() && p.iface.is_none() && !decl_names.contains(&p.name) {
-                self.declare_port(sc, p)?;
+                match self.declare_port(sc, p) {
+                    Ok(()) => {}
+                    Err(_) if self.relaxed_order => self.late_header_ports.push(p.clone()),
+                    Err(e) => return Err(self.port_order_err(&m.items, e)),
+                }
             }
         }
         let p0 = self.d.procs.len();
@@ -6617,6 +6625,7 @@ impl Elab {
         }
         // phase A: declarations
         let mut late_params = Vec::new();
+        let mut late_ports = Vec::new();
         for (pos, it) in items.iter().enumerate() {
             match it {
                 Item::Param(p) if !p.udims.is_empty() && !p.is_type => {
@@ -6649,7 +6658,13 @@ impl Elab {
                     if !sc.borrow().tbl.contains_key(&p.name) {
                         let decl_here = items.iter().any(|i| matches!(i, Item::Decl(d) if d.name == p.name));
                         if !decl_here {
-                            self.declare_port(sc, p)?;
+                            match self.declare_port(sc, p) {
+                                Ok(()) => {}
+                                // its type may name a later declaration (a
+                                // localparam of the body, say)
+                                Err(_) if self.relaxed_order => late_ports.push(p),
+                                Err(e) => return Err(self.port_order_err(items, e)),
+                            }
                         }
                     }
                 }
@@ -6741,6 +6756,12 @@ impl Elab {
             }
         }
         self.late_params(sc, late_params, ov)?;
+        for p in late_ports {
+            self.declare_port(sc, p)?;
+        }
+        for p in std::mem::take(&mut self.late_header_ports) {
+            self.declare_port(sc, &p)?;
+        }
         // defparams of this scope apply to the instances elaborated below
         for it in items {
             if let Item::Defparam(lhs, rhs, l) = it {
