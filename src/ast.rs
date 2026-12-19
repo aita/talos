@@ -76,6 +76,49 @@ pub enum ExprKind {
     New(Box<Expr>, Option<Box<Expr>>),
     /// array method call with a `with (...)` clause
     With(Box<Expr>, Box<Expr>),
+    /// class instance creation `new` / `new(args)`
+    ClassNew(Vec<Option<Expr>>),
+    /// shallow copy `new h`
+    NewCopy(Box<Expr>),
+    /// `randomize(...) with [(ids)] { constraints }`: the call and the inline constraints
+    RandWith(Box<Expr>, Option<Vec<String>>, Vec<Cons>),
+}
+
+/// a constraint item (IEEE 1800-2017 18.5)
+#[derive(Debug, Clone)]
+pub enum Cons {
+    Expr(Expr),
+    Soft(Expr),
+    /// expression, items: value or range, weight, `:/` (per range)
+    Dist(Expr, Vec<(Expr, Option<Expr>, bool)>),
+    Impl(Expr, Vec<Cons>),
+    If(Expr, Vec<Cons>, Vec<Cons>),
+    Foreach(Expr, Vec<Option<String>>, Vec<Cons>),
+    Before(Vec<Expr>, Vec<Expr>),
+    Unique(Vec<Expr>),
+}
+
+#[derive(Debug, Clone)]
+pub struct ClassDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    /// base class type (possibly parameterized) and constructor arguments of `extends B(args)`
+    pub extends: Option<DataType>,
+    pub is_virtual: bool,
+    pub items: Vec<ClassItem>,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone)]
+pub enum ClassItem {
+    /// property: declaration, static, rand (0 none, 1 rand, 2 randc)
+    Prop(Decl, bool, u8),
+    /// method: definition (body empty for prototypes), virtual, pure, static, extern
+    Method(Func, bool, bool, bool, bool),
+    /// constraint block: name, items, static
+    Constraint(String, Vec<Cons>, bool),
+    Typedef(String, DataType, Vec<UDim>),
+    Param(Param),
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +149,8 @@ pub enum TypeKind {
     Base(&'static str),
     /// a typedef name, optionally package-qualified
     Named(Option<String>, String),
+    /// a parameterized class specialization `C #(args)`: package, name, (param name, type or value)
+    ClassSpec(Option<String>, String, Vec<(Option<String>, ParamArg)>),
     Enum(Option<Box<DataType>>, Vec<(String, Option<Expr>)>),
     Struct { packed: bool, union: bool, fields: Vec<StructField> },
     String,
@@ -113,6 +158,12 @@ pub enum TypeKind {
     Event,
     /// implicit type: only signing / packed dims given
     Implicit,
+}
+
+#[derive(Debug, Clone)]
+pub enum ParamArg {
+    Type(DataType),
+    Val(Expr),
 }
 
 #[derive(Debug, Clone)]
@@ -281,6 +332,8 @@ pub struct Func {
     pub is_task: bool,
     pub automatic: bool,
     pub loc: Loc,
+    /// out-of-class method body `function C::m`: the class name
+    pub cls: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -349,6 +402,7 @@ pub enum Item {
     TimeUnit(Option<i32>, Option<i32>),
     /// covergroup declaration
     Covergroup(std::rc::Rc<Covergroup>),
+    Class(std::rc::Rc<ClassDecl>),
 }
 
 // ------------------------------------------------------------------ assertions (IEEE 1800-2017 §16)

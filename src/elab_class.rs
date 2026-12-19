@@ -1,0 +1,1402 @@
+//! Elaboration of classes (IEEE 1800-2017 clause 8): declarations and
+//! specializations of parameterized classes, properties, methods, virtual
+//! dispatch, constructors, the built-in classes mailbox / semaphore / process,
+//! `$cast`, constraint blocks and `randomize()` calls.
+//!
+//! Object model: a class handle is a 64-bit two-state value naming a heap
+//! object (0 = null).  Properties are numbered, inherited ones first, so that
+//! a property has the same index in every derived class.  Methods are
+//! functions whose first argument is the handle `this`; virtual methods get a
+//! vtable slot and are called through `EK::VCall` / `Stmt::VTask`.
+
+use super::*;
+
+/// the type of a handle of class `c`
+pub fn handle_ty(c: u32) -> Ty {
+    Ty { w: 64, s: false, two: true, kind: VKind::Handle, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: Some(c) }
+}
+
+/// property `idx` (of type `t`) of the object `base`
+pub(super) fn prop_expr(base: Expr, idx: u32, t: &Rc<Ty>) -> Expr {
+    let mut e = Expr::new(EK::Prop(Box::new(base), idx), t.w, t.s);
+    e.real = t.kind == VKind::Real;
+    e.st = t.kind == VKind::Str;
+    e.ct = t.cont.as_ref().map(|c| c.ct.clone());
+    e.cls = t.cls;
+    e
+}
+
+/// result of elaborating a method invocation
+pub(super) enum Inv {
+    E(Expr),
+    S(Stmt),
+}
+
+/// a parameterized class declaration and its specializations
+pub(super) struct GenEntry {
+    pub(super) decl: Rc<ast::ClassDecl>,
+    pub(super) scope: ScopeRef,
+    /// (parameter key, class id)
+    pub(super) specs: RefCell<Vec<(String, u32)>>,
+}
+
+/// a class (or a specialization of a parameterized class) during elaboration
+pub(super) struct ClassEl {
+    pub(super) name: String,
+    pub(super) decl: Option<Rc<ast::ClassDecl>>,
+    pub(super) gen: Option<Rc<GenEntry>>,
+    /// class scope: parameters, typedefs, members (inherited ones copied in)
+    pub(super) scope: ScopeRef,
+    /// 0: declared, 1: members being elaborated, 2: members done
+    pub(super) state: u8,
+    pub(super) parent: Option<u32>,
+    /// all properties: name, type, rand (0 / 1 rand / 2 randc)
+    pub(super) fields: Vec<(String, Rc<Ty>, u8)>,
+    /// methods by name (inherited ones included; "new" is the constructor)
+    pub(super) methods: HashMap<String, Rc<RefCell<FEntry>>>,
+    /// virtual methods by vtable slot
+    pub(super) vslots: Vec<Rc<RefCell<FEntry>>>,
+    /// constraint blocks: name, items, declaring class
+    pub(super) cons: Vec<(String, Rc<Vec<ast::Cons>>, u32)>,
+    pub(super) is_virtual: bool,
+    /// handle variable used by this class's constraint blocks
+    pub(super) this_var: Option<VarId>,
+    pub(super) builtin: Option<Builtin>,
+    /// element type of a parameterized mailbox
+    pub(super) elem: Option<Rc<Ty>>,
+    pub(super) ty: Rc<Ty>,
+}
+
+/// a key identifying a type for specialization
+fn ty_key(t: &Ty) -> String {
+    format!(
+        "{}/{}/{}/{:?}/{:?}/{:?}/{:?}/{:?}/{:?}/{:?}",
+        t.w,
+        t.s,
+        t.two,
+        t.kind,
+        t.cls,
+        t.dims,
+        t.enm.as_ref().map(|e| Rc::as_ptr(e) as usize),
+        t.strukt.as_ref().map(|e| Rc::as_ptr(e) as usize),
+        t.cont.as_ref().map(|e| Rc::as_ptr(e) as usize),
+        t.elem.as_ref().map(|e| ty_key(e)),
+    )
+}
+
+fn is_super_new(s: &ast::Stmt) -> bool {
+    match &s.s {
+        SK::MethodCall(o, m, _) => m == "new" && matches!(&o.k, AK::Id(n) if n == "super"),
+        SK::Call(f, _) => matches!(&f.k, AK::Member(o, m) if m == "new" && matches!(&o.k, AK::Id(n) if n == "super")),
+        _ => false,
+    }
+}
+
+fn sys(n: &str, a: Vec<Expr>, w: u32, s: bool) -> Expr {
+    Expr::new(EK::Sys(n.into(), a), w, s)
+}
+
+/// `while (!c) wait (c);`
+fn wait_until(c: Expr) -> Stmt {
+    let nc = Expr::new(EK::Un(UOp::LNot, Box::new(c.clone())), 1, false);
+    Stmt::While(nc, Box::new(Stmt::Wait(c, Box::new(Stmt::Null))))
+}
+
+pub(super) fn process_state_enum() -> Rc<EnumInfo> {
+    let items = ["FINISHED", "RUNNING", "WAITING", "SUSPENDED", "KILLED"].iter().enumerate().map(|(i, n)| (n.to_string(), V::from_u64(32, i as u64))).collect();
+    Rc::new(EnumInfo { name: "state".into(), w: 32, items })
+}
+
+impl Elab {
+    // ------------------------------------------------------------ declarations
+
+    /// register the classes and out-of-class method bodies of a scope
+    /// (before anything else, so that classes can be used before their declaration)
+    pub(super) fn declare_classes(&mut self, sc: &ScopeRef, items: &[Item]) -> R<()> {
+        for it in items {
+            match it {
+                Item::Class(cd) => {
+                    if let Some(Sym::Class(_) | Sym::ClassGen(_)) = sc.borrow().tbl.get(&cd.name) {
+                        // the same scope elaborated again (e.g. $unit seen by several modules)
+                        continue;
+                    }
+                    let sym = if cd.params.is_empty() {
+                        Sym::Class(self.new_class(cd.clone(), sc, &[], None, &cd.name)?)
+                    } else {
+                        Sym::ClassGen(Rc::new(GenEntry { decl: cd.clone(), scope: sc.clone(), specs: RefCell::new(Vec::new()) }))
+                    };
+                    self.declare(sc, &cd.name, sym, cd.loc)?;
+                }
+                Item::Func(f) => {
+                    if let Some(c) = &f.cls {
+                        self.extern_bodies.insert((c.clone(), f.name.clone()), Rc::new(f.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// create a class shell (members are elaborated on first use)
+    fn new_class(&mut self, decl: Rc<ast::ClassDecl>, dscope: &ScopeRef, ovs: &[Option<OverrideVal>], gen: Option<Rc<GenEntry>>, name: &str) -> R<u32> {
+        let id = self.classes.len() as u32;
+        let scope = new_scope(Some(dscope), &hname(dscope, name));
+        scope.borrow_mut().tbl.insert(decl.name.clone(), Sym::Class(id));
+        self.classes.push(ClassEl {
+            name: name.to_string(),
+            decl: Some(decl.clone()),
+            gen,
+            scope: scope.clone(),
+            state: 0,
+            parent: None,
+            fields: vec![],
+            methods: HashMap::new(),
+            vslots: vec![],
+            cons: vec![],
+            is_virtual: decl.is_virtual,
+            this_var: None,
+            builtin: None,
+            elem: None,
+            ty: Rc::new(handle_ty(id)),
+        });
+        let saved = self.auto_locals.take();
+        let r = (|| -> R<()> {
+            for (k, p) in decl.params.iter().enumerate() {
+                let s = self.param_value(&scope, p, ovs.get(k).and_then(|x| x.as_ref()))?;
+                scope.borrow_mut().tbl.insert(p.name.clone(), s);
+            }
+            Ok(())
+        })();
+        self.auto_locals = saved;
+        r?;
+        Ok(id)
+    }
+
+    /// a built-in class (mailbox, semaphore, process); `elem`: mailbox element type
+    pub(super) fn builtin_class(&mut self, n: &str, elem: Option<Rc<Ty>>) -> u32 {
+        let key = match &elem {
+            Some(t) => format!("{}#{}", n, ty_key(t)),
+            None => n.to_string(),
+        };
+        if let Some(c) = self.builtins.get(&key) {
+            return *c;
+        }
+        let id = self.classes.len() as u32;
+        let b = match n {
+            "mailbox" => Builtin::Mailbox,
+            "semaphore" => Builtin::Semaphore,
+            _ => Builtin::Process,
+        };
+        self.classes.push(ClassEl {
+            name: n.to_string(),
+            decl: None,
+            gen: None,
+            scope: new_scope(None, n),
+            state: 2,
+            parent: None,
+            fields: vec![],
+            methods: HashMap::new(),
+            vslots: vec![],
+            cons: vec![],
+            is_virtual: false,
+            this_var: None,
+            builtin: Some(b),
+            elem,
+            ty: Rc::new(handle_ty(id)),
+        });
+        self.builtins.insert(key, id);
+        id
+    }
+
+    pub(super) fn class_ty(&self, c: u32) -> Rc<Ty> {
+        self.classes[c as usize].ty.clone()
+    }
+
+    /// is class `c` class `d` or derived from it
+    fn derives(&self, mut c: u32, d: u32) -> bool {
+        loop {
+            if c == d {
+                return true;
+            }
+            match self.classes[c as usize].parent {
+                Some(p) => c = p,
+                None => return false,
+            }
+        }
+    }
+
+    /// specialize a parameterized class
+    fn specialize(&mut self, sc: &ScopeRef, g: &Rc<GenEntry>, args: &[(Option<String>, ast::ParamArg)], loc: Loc) -> R<u32> {
+        let decl = g.decl.clone();
+        let overridable: Vec<usize> = decl.params.iter().enumerate().filter(|(_, p)| !p.local).map(|(i, _)| i).collect();
+        let mut ovs: Vec<Option<OverrideVal>> = vec![None; decl.params.len()];
+        for (k, (name, a)) in args.iter().enumerate() {
+            let pi = match name {
+                Some(n) => decl.params.iter().position(|p| p.name == *n),
+                None => overridable.get(k).copied(),
+            };
+            let pi = match pi {
+                Some(i) => i,
+                None => return err(loc, format!("too many or unknown parameters for class {}", decl.name)),
+            };
+            let p = &decl.params[pi];
+            ovs[pi] = Some(match a {
+                ast::ParamArg::Type(dt) => OverrideVal::Type(self.resolve_type(sc, dt)?),
+                ast::ParamArg::Val(e) if p.is_type => {
+                    // a type name parsed as a value
+                    let n = match &e.k {
+                        AK::Id(n) => n.clone(),
+                        _ => return err(e.loc, format!("type parameter {} needs a type", p.name)),
+                    };
+                    let dt = ast::DataType { kind: TypeKind::Named(None, n), signed: None, packed: vec![], loc: e.loc };
+                    OverrideVal::Type(self.resolve_type(sc, &dt)?)
+                }
+                ast::ParamArg::Val(e) => {
+                    let x = self.expr(sc, e)?;
+                    OverrideVal::Val(if x.real { x } else { self_det(x) })
+                }
+            });
+        }
+        let mut key = String::new();
+        for o in &ovs {
+            match o {
+                None => key.push_str("-;"),
+                Some(OverrideVal::Type(t)) => key.push_str(&format!("T{};", ty_key(t))),
+                Some(OverrideVal::Val(e)) => {
+                    let v = self.ceval(e, loc)?;
+                    key.push_str(&format!("V{}:{:?};", e.w, v));
+                }
+            }
+        }
+        if let Some((_, c)) = g.specs.borrow().iter().find(|(k, _)| *k == key) {
+            return Ok(*c);
+        }
+        let n = g.specs.borrow().len();
+        let name = if n == 0 { decl.name.clone() } else { format!("{}#{}", decl.name, n) };
+        let c = self.new_class(decl, &g.scope.clone(), &ovs, Some(g.clone()), &name)?;
+        g.specs.borrow_mut().push((key, c));
+        Ok(c)
+    }
+
+    /// `C #(args)` as a type
+    pub(super) fn class_spec_type(&mut self, sc: &ScopeRef, pkg: Option<&str>, n: &str, args: &[(Option<String>, ast::ParamArg)], loc: Loc) -> R<Rc<Ty>> {
+        let sym = match pkg {
+            Some(p) => self.scoped_lookup(sc, p, n, loc)?,
+            None => lookup(sc, n),
+        };
+        let g = match &sym {
+            Some(Sym::ClassGen(g)) => Some(g.clone()),
+            Some(Sym::Class(c)) => self.classes[*c as usize].gen.clone(),
+            _ => None,
+        };
+        if let Some(g) = g {
+            let c = self.specialize(sc, &g, args, loc)?;
+            return Ok(self.class_ty(c));
+        }
+        let builtin = match &sym {
+            None => matches!(pkg, None | Some("std")),
+            Some(Sym::Class(c)) => self.classes[*c as usize].builtin.is_some(),
+            _ => false,
+        };
+        if builtin && n == "mailbox" {
+            let et = match args.first() {
+                Some((_, ast::ParamArg::Type(dt))) => self.resolve_type(sc, dt)?,
+                Some((_, ast::ParamArg::Val(e))) => match &e.k {
+                    AK::Id(tn) => {
+                        let dt = ast::DataType { kind: TypeKind::Named(None, tn.clone()), signed: None, packed: vec![], loc: e.loc };
+                        self.resolve_type(sc, &dt)?
+                    }
+                    _ => return err(loc, "mailbox parameter must be a type"),
+                },
+                None => {
+                    let c = self.builtin_class("mailbox", None);
+                    return Ok(self.class_ty(c));
+                }
+            };
+            let c = self.builtin_class("mailbox", Some(et));
+            return Ok(self.class_ty(c));
+        }
+        err(loc, format!("{} is not a parameterized class", n))
+    }
+
+    /// the class type named by a symbol (or a built-in class name)
+    pub(super) fn class_type_of(&mut self, sc: &ScopeRef, sym: Option<&Sym>, pkg: Option<&str>, n: &str, loc: Loc) -> R<Option<Rc<Ty>>> {
+        match sym {
+            Some(Sym::Class(c)) => Ok(Some(self.class_ty(*c))),
+            Some(Sym::ClassGen(g)) => {
+                let g = g.clone();
+                let c = self.specialize(sc, &g, &[], loc)?;
+                Ok(Some(self.class_ty(c)))
+            }
+            None if matches!(pkg, None | Some("std")) && matches!(n, "mailbox" | "semaphore" | "process") => {
+                let c = self.builtin_class(n, None);
+                Ok(Some(self.class_ty(c)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `p::n`: a class scope (static members, typedefs, parameters), `std::`, or a package
+    pub(super) fn scoped_lookup(&mut self, sc: &ScopeRef, p: &str, n: &str, loc: Loc) -> R<Option<Sym>> {
+        if p == "std" {
+            if matches!(n, "mailbox" | "semaphore" | "process") {
+                return Ok(Some(Sym::Class(self.builtin_class(n, None))));
+            }
+            return Ok(None);
+        }
+        let cls = match lookup(sc, p) {
+            Some(Sym::Class(c)) => Some(c),
+            Some(Sym::ClassGen(g)) => Some(self.specialize(sc, &g, &[], loc)?),
+            None if p == "process" && !self.packages.contains_key(p) => Some(self.builtin_class("process", None)),
+            _ => None,
+        };
+        if let Some(c) = cls {
+            if self.classes[c as usize].builtin == Some(Builtin::Process) {
+                let info = process_state_enum();
+                if let Some((_, v)) = info.items.iter().find(|(x, _)| x == n) {
+                    let t = Rc::new(Ty { enm: Some(info.clone()), ..Ty::bits(32, false, true) });
+                    return Ok(Some(Sym::Const(v.clone(), t)));
+                }
+                return Ok(None);
+            }
+            self.class_members(c, loc)?;
+            return Ok(self.classes[c as usize].scope.borrow().tbl.get(n).cloned());
+        }
+        self.pkg_lookup(p, n, loc)
+    }
+
+    // ------------------------------------------------------------ members
+
+    /// elaborate the members of class `c` (once)
+    pub(super) fn class_members(&mut self, c: u32, loc: Loc) -> R<()> {
+        if self.classes[c as usize].state != 0 {
+            return Ok(());
+        }
+        self.classes[c as usize].state = 1;
+        let saved = self.auto_locals.take();
+        let saved_dollar = std::mem::take(&mut self.dollar);
+        let r = self.class_members_inner(c, loc);
+        self.auto_locals = saved;
+        self.dollar = saved_dollar;
+        r?;
+        self.classes[c as usize].state = 2;
+        Ok(())
+    }
+
+    fn class_members_inner(&mut self, c: u32, _loc: Loc) -> R<()> {
+        let decl = self.classes[c as usize].decl.clone().unwrap();
+        let scope = self.classes[c as usize].scope.clone();
+        let mut fields = Vec::new();
+        let mut methods: HashMap<String, Rc<RefCell<FEntry>>> = HashMap::new();
+        let mut vslots = Vec::new();
+        let mut cons = Vec::new();
+        let mut parent = None;
+        if let Some(ext) = &decl.extends {
+            let pt = self.resolve_type(&scope, ext)?;
+            let p = match pt.cls {
+                Some(p) => p,
+                None => return err(ext.loc, format!("class {} extends a non-class type", decl.name)),
+            };
+            if self.classes[p as usize].builtin.is_some() {
+                return err(ext.loc, "extending a built-in class is not supported");
+            }
+            if self.classes[p as usize].state == 1 {
+                return err(ext.loc, format!("circular inheritance of class {}", decl.name));
+            }
+            self.class_members(p, ext.loc)?;
+            let pc = &self.classes[p as usize];
+            fields = pc.fields.clone();
+            methods = pc.methods.clone();
+            methods.remove("new");
+            vslots = pc.vslots.clone();
+            cons = pc.cons.clone();
+            let ptbl: Vec<(String, Sym)> = pc.scope.borrow().tbl.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let mut s = scope.borrow_mut();
+            for (k, v) in ptbl {
+                if !s.tbl.contains_key(&k) {
+                    s.tbl.insert(k, v);
+                }
+            }
+            parent = Some(p);
+        }
+        self.classes[c as usize].parent = parent;
+        // parameters and typedefs first: property types may use them
+        for it in &decl.items {
+            match it {
+                ast::ClassItem::Typedef(n, dt, ud) => {
+                    scope.borrow_mut().tbl.remove(n);
+                    self.elab_items(&scope, &[Item::Typedef(n.clone(), dt.clone(), ud.clone())], &HashMap::new(), &mut HashMap::new())?;
+                }
+                ast::ClassItem::Param(p) => {
+                    scope.borrow_mut().tbl.remove(&p.name);
+                    let s = self.param_value(&scope, p, None)?;
+                    scope.borrow_mut().tbl.insert(p.name.clone(), s);
+                }
+                _ => {}
+            }
+        }
+        let mut inits: Vec<(String, ast::Expr, Loc)> = Vec::new();
+        let mut ctor_def: Option<ast::Func> = None;
+        for it in &decl.items {
+            match it {
+                ast::ClassItem::Prop(d, true, _) => {
+                    scope.borrow_mut().tbl.remove(&d.name);
+                    self.elab_items(&scope, &[Item::Decl(d.clone())], &HashMap::new(), &mut HashMap::new())?;
+                }
+                ast::ClassItem::Prop(d, false, rand) => {
+                    let (b, tun) = self.resolve_type_un(&scope, &d.dt)?;
+                    let mut all = self.uds(&scope, &d.udims)?;
+                    all.extend(tun);
+                    let mut init = d.init.clone();
+                    // a fixed-size array of non-integral elements becomes a dynamic array of that size
+                    if let [UD::Fixed(a, b2)] = all.as_slice() {
+                        if b.kind != VKind::Logic || b.cont.is_some() {
+                            if *a.min(b2) != 0 {
+                                return err(d.loc, "fixed-size arrays of class handles, strings or reals in classes must be declared [N] or [0:N-1]");
+                            }
+                            let n = dim_len((*a, *b2));
+                            all = vec![UD::Dyn];
+                            if init.is_none() {
+                                let num = ast::mk(AK::Num(crate::parser::parse_number(d.loc, &n.to_string()).unwrap()), d.loc);
+                                init = Some(ast::mk(AK::New(Box::new(num), None), d.loc));
+                            }
+                        }
+                    }
+                    let t = self.fold(b, &all, d.loc)?;
+                    let idx = fields.len() as u32;
+                    fields.push((d.name.clone(), t.clone(), *rand));
+                    scope.borrow_mut().tbl.insert(d.name.clone(), Sym::Prop(idx, t));
+                    if let Some(e) = init {
+                        inits.push((d.name.clone(), e, d.loc));
+                    }
+                }
+                ast::ClassItem::Method(f, virt, pure_, stat, ext) => {
+                    let mut def = if *ext {
+                        match self.extern_bodies.get(&(decl.name.clone(), f.name.clone())) {
+                            Some(b) => {
+                                let mut b = (**b).clone();
+                                for (k, a) in b.args.iter_mut().enumerate() {
+                                    if a.default.is_none() {
+                                        a.default = f.args.get(k).and_then(|x| x.default.clone());
+                                    }
+                                }
+                                b
+                            }
+                            None => return err(f.loc, format!("no body for extern method {}::{}", decl.name, f.name)),
+                        }
+                    } else {
+                        f.clone()
+                    };
+                    def.automatic = true;
+                    def.cls = None;
+                    if f.name == "new" {
+                        ctor_def = Some(def);
+                        continue;
+                    }
+                    let inherited_slot = methods.get(&f.name).and_then(|m| m.borrow().slot);
+                    let slot = match inherited_slot {
+                        Some(s) => Some(s),
+                        None if *virt || *pure_ => Some(vslots.len() as u32),
+                        None => None,
+                    };
+                    let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(def), scope: scope.clone(), id: None, cls: Some(c), is_static: *stat, slot, pure_: *pure_ }));
+                    if let Some(s) = slot {
+                        if s as usize == vslots.len() {
+                            vslots.push(fe.clone());
+                        } else {
+                            vslots[s as usize] = fe.clone();
+                        }
+                    }
+                    methods.insert(f.name.clone(), fe.clone());
+                    scope.borrow_mut().tbl.insert(f.name.clone(), Sym::Func(fe));
+                }
+                ast::ClassItem::Constraint(n, items, _) => {
+                    cons.retain(|x: &(String, Rc<Vec<ast::Cons>>, u32)| x.0 != *n);
+                    cons.push((n.clone(), Rc::new(items.clone()), c));
+                    scope.borrow_mut().tbl.insert(n.clone(), Sym::Cons(n.clone()));
+                }
+                _ => {}
+            }
+        }
+        // constructor: super.new(...), property initializers, then the body
+        let parent_ctor = parent.and_then(|p| self.classes[p as usize].methods.get("new").cloned());
+        if ctor_def.is_some() || !inits.is_empty() || parent_ctor.is_some() {
+            let mut def = ctor_def.unwrap_or(ast::Func { name: "new".into(), rtype: None, args: vec![], decls: vec![], body: vec![], is_task: false, automatic: true, loc: decl.loc, cls: None });
+            let mut rest = std::mem::take(&mut def.body);
+            let mut body = Vec::new();
+            if rest.first().map(is_super_new).unwrap_or(false) {
+                body.push(rest.remove(0));
+            } else if parent_ctor.is_some() {
+                let sup = ast::mk(AK::Id("super".into()), def.loc);
+                body.push(ast::Stmt { s: SK::MethodCall(sup, "new".into(), vec![]), loc: def.loc });
+            }
+            for (n, e, l) in inits {
+                let this = ast::mk(AK::Id("this".into()), l);
+                let lhs = ast::mk(AK::Member(Box::new(this), n), l);
+                body.push(ast::Stmt { s: SK::Assign(lhs, e, false, None), loc: l });
+            }
+            body.extend(rest);
+            def.body = body;
+            let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(def), scope: scope.clone(), id: None, cls: Some(c), is_static: false, slot: None, pure_: false }));
+            methods.insert("new".into(), fe);
+        }
+        let this_var = {
+            let t = self.class_ty(c);
+            self.make_var(&scope, "this$", &t, vec![], false, decl.loc)
+        };
+        let ce = &mut self.classes[c as usize];
+        ce.fields = fields;
+        ce.methods = methods;
+        ce.vslots = vslots;
+        ce.cons = cons;
+        ce.this_var = Some(this_var);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ objects and members
+
+    /// the variable `this` visible for a member named `name` found by lookup from `sc`
+    pub(super) fn this_for(&mut self, sc: &ScopeRef, name: &str, l: Loc) -> R<Expr> {
+        let mut cur = Some(sc.clone());
+        let mut this_v = None;
+        while let Some(s) = cur {
+            let b = s.borrow();
+            if let Some(Sym::Var(v)) = b.tbl.get("this") {
+                this_v = Some(*v);
+            }
+            if b.tbl.contains_key(name) {
+                break;
+            }
+            cur = b.parent.clone();
+        }
+        match this_v {
+            Some(v) => Ok(self.var_expr(v).0),
+            None => err(l, format!("non-static member {} used without an object", name)),
+        }
+    }
+
+    /// if `e` denotes a class object: its handle expression, its class and whether it is `super`
+    pub(super) fn class_obj(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<Option<(Expr, u32, bool)>> {
+        let l = e.loc;
+        Ok(match &e.k {
+            AK::Id(n) if n == "super" => {
+                let v = match lookup(sc, "this") {
+                    Some(Sym::Var(v)) => v,
+                    _ => return err(l, "super used outside a method"),
+                };
+                let c = self.var_ty[v as usize].cls.unwrap_or(0);
+                let p = match self.classes[c as usize].parent {
+                    Some(p) => p,
+                    None => return err(l, format!("class {} has no base class", self.classes[c as usize].name)),
+                };
+                let mut x = self.var_expr(v).0;
+                x.cls = Some(p);
+                Some((x, p, true))
+            }
+            AK::Id(n) => match lookup(sc, n) {
+                Some(Sym::Var(v)) => match self.var_ty[v as usize].cls {
+                    Some(c) if !self.d.vars[v as usize].is_array() => Some((self.var_expr(v).0, c, false)),
+                    _ => None,
+                },
+                Some(Sym::Prop(idx, t)) => match t.cls {
+                    Some(c) => {
+                        let th = self.this_for(sc, n, l)?;
+                        Some((prop_expr(th, idx, &t), c, false))
+                    }
+                    None => None,
+                },
+                _ => None,
+            },
+            AK::Scoped(p, n) => match self.scoped_lookup(sc, p, n, l)? {
+                Some(Sym::Var(v)) => self.var_ty[v as usize].cls.map(|c| (self.var_expr(v).0, c, false)),
+                _ => None,
+            },
+            AK::Member(b, f) => {
+                if let Some((be, c, _)) = self.class_obj(sc, b)? {
+                    self.class_members(c, l)?;
+                    let sym = self.classes[c as usize].scope.borrow().tbl.get(f).cloned();
+                    match sym {
+                        Some(Sym::Prop(idx, t)) => t.cls.map(|c2| (prop_expr(be, idx, &t), c2, false)),
+                        Some(Sym::Var(v)) => self.var_ty[v as usize].cls.map(|c2| (self.var_expr(v).0, c2, false)),
+                        Some(Sym::Func(_)) => {
+                            let x = self.select(sc, e)?.0;
+                            x.cls.map(|c2| (x, c2, false))
+                        }
+                        _ => None,
+                    }
+                } else if let Some(s) = self.scope_of(sc, b)? {
+                    let sym = s.borrow().tbl.get(f).cloned();
+                    match sym {
+                        Some(Sym::Var(v)) if !self.d.vars[v as usize].is_array() => self.var_ty[v as usize].cls.map(|c2| (self.var_expr(v).0, c2, false)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            AK::Index(..) | AK::Call(..) | AK::MethodCall(..) => {
+                // an element of a generate-block array or instance array is a scope
+                if matches!(e.k, AK::Index(..)) && matches!(self.scope_of(sc, e), Ok(Some(_))) {
+                    return Ok(None);
+                }
+                if let AK::MethodCall(o, _, _) = &e.k {
+                    // a hierarchical function call
+                    if let Ok(Some(_)) = self.scope_of(sc, o) {
+                        let x = self.select_or_expr(sc, e)?.0;
+                        return Ok(x.cls.map(|c| (x, c, false)));
+                    }
+                }
+                let x = self.select_or_expr(sc, e)?.0;
+                x.cls.map(|c| (x, c, false))
+            }
+            AK::Cast(_, _) => {
+                let x = self.expr(sc, e)?;
+                x.cls.map(|c| (x, c, false))
+            }
+            _ => None,
+        })
+    }
+
+    /// `b.f` where `b` is a class object
+    pub(super) fn class_member_sel(&mut self, sc: &ScopeRef, b: &ast::Expr, f: &str, l: Loc) -> R<Option<(Expr, Rc<Ty>)>> {
+        let (be, c, is_super) = match self.class_obj(sc, b)? {
+            Some(x) => x,
+            None => return Ok(None),
+        };
+        self.class_members(c, l)?;
+        if self.classes[c as usize].builtin.is_some() {
+            return match self.class_method_call(sc, b, f, &[], false, l)? {
+                Some(Inv::E(e)) => {
+                    let t = self.expr_ty(&e);
+                    Ok(Some((e, t)))
+                }
+                _ => err(l, format!("task {} used as a value", f)),
+            };
+        }
+        let sym = self.classes[c as usize].scope.borrow().tbl.get(f).cloned();
+        match sym {
+            Some(Sym::Prop(idx, t)) => Ok(Some((prop_expr(be, idx, &t), t))),
+            Some(Sym::Func(fe)) => match self.invoke(sc, &fe, Some(be), !is_super, &[], false, l)? {
+                Inv::E(e) => {
+                    let t = self.expr_ty(&e);
+                    Ok(Some((e, t)))
+                }
+                Inv::S(_) => err(l, format!("task {} used as a value", f)),
+            },
+            Some(sym) => Ok(Some(self.sym_value(sym, f, l)?)),
+            None => err(l, format!("class {} has no member {}", self.classes[c as usize].name, f)),
+        }
+    }
+
+    /// `b.f` as an assignment target where `b` is a class object
+    pub(super) fn class_member_lv(&mut self, sc: &ScopeRef, b: &ast::Expr, f: &str, l: Loc) -> R<Option<(LV, Rc<Ty>)>> {
+        let (be, c, _) = match self.class_obj(sc, b)? {
+            Some(x) => x,
+            None => return Ok(None),
+        };
+        self.class_members(c, l)?;
+        let sym = self.classes[c as usize].scope.borrow().tbl.get(f).cloned();
+        match sym {
+            Some(Sym::Prop(idx, t)) => Ok(Some((LV::Prop(Box::new(be), idx), t))),
+            Some(Sym::Var(v)) => Ok(Some((LV::Var(v), self.var_ty[v as usize].clone()))),
+            Some(_) => err(l, format!("{} is not assignable", f)),
+            None => err(l, format!("class {} has no member {}", self.classes[c as usize].name, f)),
+        }
+    }
+
+    // ------------------------------------------------------------ method calls
+
+    /// a function value as a statement (result discarded)
+    pub(super) fn discard(&mut self, sc: &ScopeRef, e: Expr, l: Loc) -> Stmt {
+        self.tmp_count += 1;
+        let tt = Rc::new(Ty::bits(e.w.max(1), false, false));
+        let tmp = self.make_var(sc, &format!("$void{}", self.tmp_count), &tt, vec![], false, l);
+        let mut e = e;
+        if e.real {
+            e = to_width(e, tt.w);
+        }
+        Stmt::Assign(LV::Var(tmp), e)
+    }
+
+    fn inv(&mut self, sc: &ScopeRef, e: Expr, stmt: bool, l: Loc) -> Inv {
+        if stmt {
+            Inv::S(self.discard(sc, e, l))
+        } else {
+            Inv::E(e)
+        }
+    }
+
+    /// call method `fe` on object `this`; `virt`: dispatch virtual methods dynamically
+    pub(super) fn invoke(&mut self, sc: &ScopeRef, fe: &Rc<RefCell<FEntry>>, this: Option<Expr>, virt: bool, args: &[Option<ast::Expr>], stmt: bool, l: Loc) -> R<Inv> {
+        let (is_static, slot, pure_) = {
+            let f = fe.borrow();
+            (f.is_static, f.slot, f.pure_)
+        };
+        if pure_ && !virt {
+            return err(l, format!("call of pure virtual method {}", fe.borrow().def.name));
+        }
+        let fid = self.func_ir(fe)?;
+        let func = self.d.funcs[fid as usize].clone();
+        let skip = if is_static { 0 } else { 1 };
+        let (mut ins, outs) = self.bind_args(sc, fe, &func, args, skip, l)?;
+        if !is_static {
+            let t = match this {
+                Some(t) => t,
+                None => return err(l, format!("method {} called without an object", fe.borrow().def.name)),
+            };
+            ins.insert(0, t);
+        }
+        let vs = if virt && !is_static { slot } else { None };
+        if !stmt {
+            let ret = match func.ret {
+                Some(r) if !func.is_task => r,
+                _ => return err(l, format!("void function or task {} used in an expression", fe.borrow().def.name)),
+            };
+            if !outs.is_empty() {
+                return err(l, format!("function {} with output arguments used in an expression", fe.borrow().def.name));
+            }
+            let k = match vs {
+                Some(s) => EK::VCall(fid, s, ins),
+                None => EK::Call(fid, ins),
+            };
+            return Ok(Inv::E(self.ret_expr(k, ret)));
+        }
+        if func.is_task || func.ret.is_none() || !outs.is_empty() || vs.is_some() {
+            return Ok(Inv::S(match vs {
+                Some(s) => Stmt::VTask(fid, s, ins, outs),
+                None => Stmt::Task(fid, ins, outs),
+            }));
+        }
+        let e = self.ret_expr(EK::Call(fid, ins), func.ret.unwrap());
+        Ok(Inv::S(self.discard(sc, e, l)))
+    }
+
+    /// a method called by name (`m(...)`, `C::m(...)`) from inside a class
+    pub(super) fn method_by_name_inv(&mut self, sc: &ScopeRef, fe: &Rc<RefCell<FEntry>>, f: &ast::Expr, args: &[Option<ast::Expr>], stmt: bool, l: Loc) -> R<Inv> {
+        let is_static = fe.borrow().is_static;
+        let (this, virt) = match &f.k {
+            _ if is_static => (None, false),
+            AK::Id(n) => (Some(self.this_for(sc, n, l)?), true),
+            AK::Scoped(_, n) => (Some(self.this_for(sc, n, l)?), false),
+            _ => (None, false),
+        };
+        self.invoke(sc, fe, this, virt, args, stmt, l)
+    }
+
+    pub(super) fn method_by_name(&mut self, sc: &ScopeRef, fe: &Rc<RefCell<FEntry>>, f: &ast::Expr, args: &[Option<ast::Expr>], l: Loc) -> R<Expr> {
+        match self.method_by_name_inv(sc, fe, f, args, false, l)? {
+            Inv::E(e) => Ok(e),
+            Inv::S(_) => err(l, "task used in an expression"),
+        }
+    }
+
+    /// `obj.m(args)` where `obj` is a class object (None if it is not)
+    pub(super) fn class_method_call(&mut self, sc: &ScopeRef, obj: &ast::Expr, m: &str, args: &[ast::Expr], stmt: bool, l: Loc) -> R<Option<Inv>> {
+        if m == "rand_mode" || m == "constraint_mode" {
+            if let Some(r) = self.member_mode_call(sc, obj, m, args, stmt, l)? {
+                return Ok(Some(r));
+            }
+        }
+        let (be, c, is_super) = match self.class_obj(sc, obj)? {
+            Some(x) => x,
+            None => return Ok(None),
+        };
+        self.class_members(c, l)?;
+        if let Some(b) = self.classes[c as usize].builtin {
+            return self.builtin_method(sc, be, c, b, m, args, stmt, l).map(Some);
+        }
+        let a: Vec<Option<ast::Expr>> = args.iter().cloned().map(Some).collect();
+        if !self.classes[c as usize].methods.contains_key(m) || m == "new" {
+            match m {
+                "randomize" => {
+                    let e = self.randomize_obj(sc, be, c, args, None, l)?;
+                    return Ok(Some(self.inv(sc, e, stmt, l)));
+                }
+                "rand_mode" | "constraint_mode" => {
+                    let (on, query) = match args.first() {
+                        Some(x) => (to_width(self.expr(sc, x)?, 1), false),
+                        None => (Expr::konst(1, false, V::zero(1)), true),
+                    };
+                    if query {
+                        return err(l, format!("{}() query needs a property or constraint", m));
+                    }
+                    let e = if m == "rand_mode" {
+                        sys("$__h_randmode", vec![be, Expr::int32(-1), on], 32, true)
+                    } else {
+                        let (w, v) = val::from_str("");
+                        let mut ne = Expr::konst(w.max(8), false, if w == 0 { V::zero(8) } else { v });
+                        ne.st = true;
+                        sys("$__h_consmode", vec![be, ne, on], 32, true)
+                    };
+                    return Ok(Some(self.inv(sc, e, true, l)));
+                }
+                "new" if is_super => {
+                    return match self.classes[c as usize].methods.get("new").cloned() {
+                        Some(fe) => Ok(Some(self.invoke(sc, &fe, Some(be), false, &a, stmt, l)?)),
+                        None => Ok(Some(Inv::S(Stmt::Null))),
+                    };
+                }
+                "srandom" => {
+                    let x = match args.first() {
+                        Some(x) => to_width(self.expr(sc, x)?, 64),
+                        None => return err(l, "srandom needs a seed"),
+                    };
+                    let e = sys("$__h_srandom", vec![be, x], 32, true);
+                    return Ok(Some(self.inv(sc, e, true, l)));
+                }
+                _ => return err(l, format!("class {} has no method {}", self.classes[c as usize].name, m)),
+            }
+        }
+        let fe = self.classes[c as usize].methods.get(m).cloned().unwrap();
+        Ok(Some(self.invoke(sc, &fe, Some(be), !is_super, &a, stmt, l)?))
+    }
+
+    /// `obj.x.rand_mode(on)`, `obj.c.constraint_mode(on)` (and the query forms)
+    fn member_mode_call(&mut self, sc: &ScopeRef, obj: &ast::Expr, m: &str, args: &[ast::Expr], stmt: bool, l: Loc) -> R<Option<Inv>> {
+        let (be, c, name) = match &obj.k {
+            AK::Member(b, f) => match self.class_obj(sc, b)? {
+                Some((be, c, _)) => (be, c, f.clone()),
+                None => return Ok(None),
+            },
+            AK::Id(f) => match lookup(sc, f) {
+                Some(Sym::Prop(..)) | Some(Sym::Cons(_)) => {
+                    let th = self.this_for(sc, f, l)?;
+                    let c = th.cls.unwrap_or(0);
+                    (th, c, f.clone())
+                }
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        self.class_members(c, l)?;
+        let sym = self.classes[c as usize].scope.borrow().tbl.get(&name).cloned();
+        let on = match args.first() {
+            Some(x) => Some(to_width(self_det(self.expr(sc, x)?), 1)),
+            None => None,
+        };
+        let key = match (&sym, m) {
+            (Some(Sym::Prop(idx, _)), "rand_mode") => Expr::int32(*idx as i64),
+            (Some(Sym::Cons(n)), "constraint_mode") => {
+                let (w, v) = val::from_str(n);
+                let mut e = Expr::konst(w, false, v);
+                e.st = true;
+                e
+            }
+            (Some(Sym::Prop(..)), _) | (Some(Sym::Cons(_)), _) => return err(l, format!("{} on {}", m, name)),
+            _ => return Ok(None),
+        };
+        let n = if m == "rand_mode" { "$__h_randmode" } else { "$__h_consmode" };
+        Ok(Some(match on {
+            Some(on) => {
+                let e = sys(n, vec![be, key, on], 32, true);
+                self.inv(sc, e, true, l)
+            }
+            None => {
+                let e = sys(&format!("{}_q", n), vec![be, key], 32, true);
+                self.inv(sc, e, stmt, l)
+            }
+        }))
+    }
+
+    /// methods of mailbox, semaphore and process
+    #[allow(clippy::too_many_arguments)]
+    fn builtin_method(&mut self, sc: &ScopeRef, h: Expr, c: u32, b: Builtin, m: &str, args: &[ast::Expr], stmt: bool, l: Loc) -> R<Inv> {
+        let arg = |k: usize| -> R<&ast::Expr> { args.get(k).ok_or_else(|| ElabError { loc: l, msg: format!("{} needs an argument", m) }) };
+        let count = |el: &mut Elab| -> R<Expr> {
+            Ok(match args.first() {
+                Some(x) => to_width(self_det(el.expr(sc, x)?), 32),
+                None => Expr::int32(1),
+            })
+        };
+        let e = match (b, m) {
+            (Builtin::Mailbox, "num") => sys("$__h_mb_num", vec![h], 32, true),
+            (Builtin::Mailbox, "put") => {
+                let x = self.mb_value(sc, c, arg(0)?)?;
+                let can = sys("$__h_mb_canput", vec![h.clone()], 1, false);
+                let push = sys("$__h_mb_push", vec![h, x], 1, false);
+                let d = self.discard(sc, push, l);
+                return Ok(Inv::S(Stmt::Block(None, vec![wait_until(can), d])));
+            }
+            (Builtin::Mailbox, "try_put") => {
+                let x = self.mb_value(sc, c, arg(0)?)?;
+                sys("$__h_mb_tryput", vec![h, x], 32, true)
+            }
+            (Builtin::Mailbox, "get" | "peek") => {
+                let (lv, t) = self.lval(sc, arg(0)?)?;
+                let mut x = sys(if m == "get" { "$__h_mb_pop" } else { "$__h_mb_peekv" }, vec![h.clone()], t.w, t.s);
+                x.cls = t.cls;
+                let can = sys("$__h_mb_canget", vec![h], 1, false);
+                return Ok(Inv::S(Stmt::Block(None, vec![wait_until(can), Stmt::Assign(lv, x)])));
+            }
+            (Builtin::Mailbox, "try_get" | "try_peek") => {
+                let (lv, t) = self.lval(sc, arg(0)?)?;
+                let x = sys(if m == "try_get" { "$__h_mb_pop" } else { "$__h_mb_peekv" }, vec![h.clone()], t.w, t.s);
+                let ae = Expr::new(EK::AssignE(Box::new(lv), Box::new(x), None), t.w, t.s);
+                sys(if m == "try_get" { "$__h_mb_tryget" } else { "$__h_mb_trypeek" }, vec![h, ae], 32, true)
+            }
+            (Builtin::Semaphore, "get") => {
+                let n = count(self)?;
+                let can = sys("$__h_sem_canget", vec![h.clone(), n.clone()], 1, false);
+                let take = sys("$__h_sem_take", vec![h, n], 1, false);
+                let d = self.discard(sc, take, l);
+                return Ok(Inv::S(Stmt::Block(None, vec![wait_until(can), d])));
+            }
+            (Builtin::Semaphore, "put") => {
+                let n = count(self)?;
+                let e = sys("$__h_sem_put", vec![h, n], 1, false);
+                return Ok(Inv::S(self.discard(sc, e, l)));
+            }
+            (Builtin::Semaphore, "try_get") => {
+                let n = count(self)?;
+                sys("$__h_sem_tryget", vec![h, n], 32, true)
+            }
+            (Builtin::Process, "status") => sys("$__h_proc_status", vec![h], 32, false),
+            (Builtin::Process, "kill") => {
+                let e = sys("$__h_proc_kill", vec![h], 1, false);
+                return Ok(Inv::S(self.discard(sc, e, l)));
+            }
+            (Builtin::Process, "await") => {
+                let done = sys("$__h_proc_done", vec![h], 1, false);
+                return Ok(Inv::S(wait_until(done)));
+            }
+            (Builtin::Process, "srandom") => return Ok(Inv::S(Stmt::Null)),
+            _ => return err(l, format!("unsupported method {} of the built-in class {}", m, self.classes[c as usize].name)),
+        };
+        Ok(self.inv(sc, e, stmt, l))
+    }
+
+    /// a value put into a mailbox
+    fn mb_value(&mut self, sc: &ScopeRef, c: u32, x: &ast::Expr) -> R<Expr> {
+        match self.classes[c as usize].elem.clone() {
+            Some(t) => self.assign_rhs_ty(sc, &t, x),
+            None => {
+                let e = self.expr(sc, x)?;
+                if e.ct.is_some() {
+                    return err(x.loc, "a container put into a mailbox is not supported");
+                }
+                Ok(if e.real { e } else { self_det(e) })
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ construction, copies, casts
+
+    /// right-hand side for a target of class type `t`
+    pub(super) fn class_rhs(&mut self, sc: &ScopeRef, t: &Rc<Ty>, rhs: &ast::Expr) -> R<Expr> {
+        let c = t.cls.unwrap();
+        let l = rhs.loc;
+        let mut e = match &rhs.k {
+            AK::ClassNew(args) => self.new_expr(sc, c, args, l)?,
+            AK::Null => Expr::konst(64, false, V::zero(64)),
+            _ => {
+                let e = self.expr(sc, rhs)?;
+                if e.ct.is_some() || e.real || e.st {
+                    return err(l, "incompatible value assigned to a class handle");
+                }
+                if let Some(ec) = e.cls {
+                    let bi = self.classes[c as usize].builtin.is_some() || self.classes[ec as usize].builtin.is_some();
+                    if !bi && !self.derives(ec, c) {
+                        return err(l, format!("a handle of class {} cannot be assigned to a handle of class {} (use $cast)", self.classes[ec as usize].name, self.classes[c as usize].name));
+                    }
+                }
+                to_width(e, 64)
+            }
+        };
+        e.cls = Some(c);
+        Ok(e)
+    }
+
+    /// `new(args)` for class `c`
+    pub(super) fn new_expr(&mut self, sc: &ScopeRef, c: u32, args: &[Option<ast::Expr>], l: Loc) -> R<Expr> {
+        self.class_members(c, l)?;
+        let mut e = match self.classes[c as usize].builtin {
+            Some(Builtin::Mailbox) => {
+                let b = match args.first().cloned().flatten() {
+                    Some(x) => to_width(self_det(self.expr(sc, &x)?), 32),
+                    None => Expr::int32(0),
+                };
+                sys("$__h_mb_new", vec![b], 64, false)
+            }
+            Some(Builtin::Semaphore) => {
+                let b = match args.first().cloned().flatten() {
+                    Some(x) => to_width(self_det(self.expr(sc, &x)?), 32),
+                    None => Expr::int32(0),
+                };
+                sys("$__h_sem_new", vec![b], 64, false)
+            }
+            Some(Builtin::Process) => return err(l, "process objects cannot be created with new"),
+            None => {
+                if self.classes[c as usize].is_virtual {
+                    return err(l, format!("cannot create an object of the virtual class {}", self.classes[c as usize].name));
+                }
+                match self.classes[c as usize].methods.get("new").cloned() {
+                    Some(fe) => {
+                        let fid = self.func_ir(&fe)?;
+                        let func = self.d.funcs[fid as usize].clone();
+                        let (ins, _) = self.bind_args(sc, &fe, &func, args, 1, l)?;
+                        Expr::new(EK::New(c, Some(fid), ins), 64, false)
+                    }
+                    None => {
+                        if args.iter().any(|a| a.is_some()) {
+                            return err(l, format!("class {} has no constructor with arguments", self.classes[c as usize].name));
+                        }
+                        Expr::new(EK::New(c, None, vec![]), 64, false)
+                    }
+                }
+            }
+        };
+        e.cls = Some(c);
+        Ok(e)
+    }
+
+    /// `new h`: a shallow copy
+    pub(super) fn new_copy(&mut self, sc: &ScopeRef, src: &ast::Expr, l: Loc) -> R<Expr> {
+        let e = self.expr(sc, src)?;
+        let c = match e.cls {
+            Some(c) if self.classes[c as usize].builtin.is_none() => c,
+            _ => return err(l, "new h needs a class object"),
+        };
+        let mut x = sys("$__h_copy", vec![e], 64, false);
+        x.cls = Some(c);
+        Ok(x)
+    }
+
+    /// `$cast(dest, src)`: value 1 if the cast succeeded
+    pub(super) fn dyncast_expr(&mut self, sc: &ScopeRef, args: &[Option<ast::Expr>], l: Loc) -> R<Expr> {
+        let (d, s) = match args {
+            [Some(d), Some(s)] => (d, s),
+            _ => return err(l, "$cast needs two arguments"),
+        };
+        let (lv, t) = self.lval(sc, d)?;
+        let src = self.expr(sc, s)?;
+        if src.ct.is_some() || t.cont.is_some() {
+            return err(l, "$cast of containers is not supported");
+        }
+        let (to, src) = if let Some(c) = t.cls {
+            (CastTo::Class(c), to_width(src, 64))
+        } else if let Some(e) = &t.enm {
+            (CastTo::Enum(e.clone()), if src.real { to_width(src, t.w) } else { self_det(src) })
+        } else if t.kind == VKind::Real {
+            (CastTo::Any, to_real(src))
+        } else {
+            (CastTo::Any, to_width(src, t.w))
+        };
+        Ok(Expr::new(EK::DynCast(Box::new(lv), Box::new(src), to), 32, true))
+    }
+
+    // ------------------------------------------------------------ randomization
+
+    /// special function calls: `randomize(...)`, `std::randomize(...)`, `process::self()`
+    pub(super) fn special_call(&mut self, sc: &ScopeRef, f: &ast::Expr, args: &[Option<ast::Expr>], with: Option<(Option<&[String]>, &[ast::Cons])>, l: Loc) -> R<Option<Expr>> {
+        let flat = |a: &[Option<ast::Expr>]| -> Vec<ast::Expr> { a.iter().flatten().cloned().collect() };
+        match &f.k {
+            AK::Id(n) if n == "randomize" && lookup_func(sc, "randomize").is_none() => {
+                if let Some(Sym::Var(v)) = lookup(sc, "this") {
+                    let th = self.var_expr(v).0;
+                    let c = th.cls.unwrap_or(0);
+                    return Ok(Some(self.randomize_obj(sc, th, c, &flat(args), with, l)?));
+                }
+                Ok(Some(self.randomize_std(sc, &flat(args), with, l)?))
+            }
+            AK::Scoped(p, n) if p == "std" && n == "randomize" => Ok(Some(self.randomize_std(sc, &flat(args), with, l)?)),
+            AK::Scoped(p, n) if p == "process" && n == "self" && !matches!(lookup(sc, "process"), Some(Sym::Class(_) | Sym::ClassGen(_))) => {
+                let c = self.builtin_class("process", None);
+                let mut e = sys("$__h_proc_self", vec![], 64, false);
+                e.cls = Some(c);
+                Ok(Some(e))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `randomize(...) with {...}`
+    pub(super) fn rand_with(&mut self, sc: &ScopeRef, call: &ast::Expr, ids: Option<&[String]>, items: &[ast::Cons], l: Loc) -> R<Expr> {
+        match &call.k {
+            AK::MethodCall(o, _, args) => match self.class_obj(sc, o)? {
+                Some((be, c, _)) => self.randomize_obj(sc, be, c, args, Some((ids, items)), l),
+                None => err(l, "randomize() with on a non-class object"),
+            },
+            AK::Call(f, args) => match self.special_call(sc, f, args, Some((ids, items)), l)? {
+                Some(e) => Ok(e),
+                None => err(l, "randomize() with on a user function"),
+            },
+            _ => err(l, "bad randomize() with call"),
+        }
+    }
+
+    /// `obj.randomize(vars) [with {...}]`
+    fn randomize_obj(&mut self, sc: &ScopeRef, be: Expr, c: u32, args: &[ast::Expr], with: Option<(Option<&[String]>, &[ast::Cons])>, l: Loc) -> R<Expr> {
+        self.class_members(c, l)?;
+        if self.classes[c as usize].builtin.is_some() {
+            return err(l, "randomize() of a built-in class");
+        }
+        // inline constraints see the object's members first, then the caller's scope
+        let ws = new_scope(Some(sc), &sc.borrow().path.clone());
+        self.tmp_count += 1;
+        let t = self.class_ty(c);
+        let wv = self.make_var(&ws, &format!("$wthis{}", self.tmp_count), &t, vec![], false, l);
+        {
+            let ctbl: Vec<(String, Sym)> = self.classes[c as usize].scope.borrow().tbl.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let mut w = ws.borrow_mut();
+            for (k, v) in ctbl {
+                let keep = matches!(v, Sym::Prop(..) | Sym::Var(_) | Sym::Func(_) | Sym::Const(..) | Sym::Cons(_));
+                let listed = match with.and_then(|w| w.0) {
+                    Some(ids) => ids.contains(&k),
+                    None => true,
+                };
+                if keep && listed {
+                    w.tbl.insert(k, v);
+                }
+            }
+            w.tbl.insert("this".into(), Sym::Var(wv));
+        }
+        let mut vars = Vec::new();
+        for a in args {
+            let (x, _) = self.select(&ws, a)?;
+            vars.push(x);
+        }
+        let items = match with {
+            Some((_, items)) => self.cons_items(&ws, items)?,
+            None => vec![],
+        };
+        let rc = RandCall { obj: Some(to_width(be, 64)), with_this: Some(wv), with: items, vars };
+        Ok(Expr::new(EK::Randomize(Box::new(rc)), 32, true))
+    }
+
+    /// `std::randomize(vars) [with {...}]`
+    fn randomize_std(&mut self, sc: &ScopeRef, args: &[ast::Expr], with: Option<(Option<&[String]>, &[ast::Cons])>, l: Loc) -> R<Expr> {
+        let mut vars = Vec::new();
+        for a in args {
+            if let Some(v) = self.whole_array(sc, a)? {
+                // a fixed-size array: every element
+                let var = &self.d.vars[v as usize];
+                if var.ct.is_some() || var.kind != VKind::Logic {
+                    return err(a.loc, "std::randomize of this array type is not supported");
+                }
+                let dims = var.udims.clone();
+                let mut idx: Vec<Vec<i64>> = vec![vec![]];
+                for (l, r) in dims {
+                    let (lo, hi) = (l.min(r), l.max(r));
+                    idx = idx.into_iter().flat_map(|p| (lo..=hi).map(move |k| { let mut q = p.clone(); q.push(k); q })).collect();
+                }
+                let (w, s) = (var.w, var.signed);
+                for ix in idx {
+                    let ie = ix.iter().map(|k| Expr::new(EK::Const(V::from_i64(64, *k)), 64, true)).collect();
+                    vars.push(Expr::new(EK::Elem(v, ie), w, s));
+                }
+                continue;
+            }
+            let (x, _) = self.select(sc, a)?;
+            if x.real || x.st {
+                return err(a.loc, "std::randomize of a real or string variable");
+            }
+            vars.push(x);
+        }
+        let _ = l;
+        let items = match with {
+            Some((_, items)) => self.cons_items(sc, items)?,
+            None => vec![],
+        };
+        let rc = RandCall { obj: None, with_this: None, with: items, vars };
+        Ok(Expr::new(EK::Randomize(Box::new(rc)), 32, true))
+    }
+
+    fn cons_bool(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<Expr> {
+        let x = self.expr(sc, e)?;
+        if x.ct.is_some() {
+            return err(e.loc, "a container used as a constraint");
+        }
+        Ok(if x.real { Expr::new(EK::Bin(BOp::Ne, Box::new(x), Box::new(to_real(Expr::int32(0)))), 1, false) } else { self_det(x) })
+    }
+
+    fn cons_val(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<Expr> {
+        let x = self.expr(sc, e)?;
+        if x.real {
+            return err(e.loc, "real values in constraints are not supported");
+        }
+        Ok(if x.ct.is_some() { x } else { self_det(x) })
+    }
+
+    /// elaborate constraint items
+    pub(super) fn cons_items(&mut self, sc: &ScopeRef, items: &[ast::Cons]) -> R<Vec<RC>> {
+        let mut out = Vec::new();
+        for it in items {
+            out.push(match it {
+                ast::Cons::Expr(e) => RC::Expr(self.cons_bool(sc, e)?, false),
+                ast::Cons::Soft(e) => RC::Expr(self.cons_bool(sc, e)?, true),
+                ast::Cons::Dist(e, ds) => {
+                    let x = self.cons_val(sc, e)?;
+                    let mut v = Vec::new();
+                    for (it, w, per) in ds {
+                        let (lo, hi) = match &it.k {
+                            AK::ValRange(a, b) => (self.cons_val(sc, a)?, Some(self.cons_val(sc, b)?)),
+                            _ => (self.cons_val(sc, it)?, None),
+                        };
+                        let we = match w {
+                            Some(w) => self.cons_val(sc, w)?,
+                            None => Expr::int32(1),
+                        };
+                        v.push((lo, hi, we, *per));
+                    }
+                    RC::Dist(x, v)
+                }
+                ast::Cons::Impl(c, b) => RC::Impl(self.cons_bool(sc, c)?, self.cons_items(sc, b)?),
+                ast::Cons::If(c, t, e) => RC::If(self.cons_bool(sc, c)?, self.cons_items(sc, t)?, self.cons_items(sc, e)?),
+                ast::Cons::Foreach(arr, vars, body) => self.cons_foreach(sc, arr, vars, body)?,
+                ast::Cons::Before(a, b) => {
+                    let mut xa = Vec::new();
+                    for x in a {
+                        xa.push(self.cons_val(sc, x)?);
+                    }
+                    let mut xb = Vec::new();
+                    for x in b {
+                        xb.push(self.cons_val(sc, x)?);
+                    }
+                    RC::Before(xa, xb)
+                }
+                ast::Cons::Unique(xs) => {
+                    let mut v = Vec::new();
+                    for x in xs {
+                        let e = match self.cont_arg(sc, x)? {
+                            Some((e, _)) => e,
+                            None => self.cons_val(sc, x)?,
+                        };
+                        v.push(e);
+                    }
+                    RC::Unique(v)
+                }
+            });
+        }
+        Ok(out)
+    }
+
+    fn cons_foreach(&mut self, sc: &ScopeRef, arr: &ast::Expr, vars: &[Option<String>], body: &[ast::Cons]) -> R<RC> {
+        let l = arr.loc;
+        if vars.len() > 1 && vars[1..].iter().any(|v| v.is_some()) {
+            return err(l, "foreach constraints with more than one loop variable are not supported");
+        }
+        let bsc = new_scope(Some(sc), &sc.borrow().path.clone());
+        self.tmp_count += 1;
+        let name = vars.first().cloned().flatten().unwrap_or_else(|| format!("$cf{}", self.tmp_count));
+        let it = Rc::new(Ty::bits(32, true, true));
+        let saved = self.auto_locals.take();
+        let iv = self.make_var(&bsc, &name, &it, vec![], false, l);
+        self.auto_locals = saved;
+        self.declare(&bsc, &name, Sym::Var(iv), l)?;
+        if let Some(v) = self.array_base(sc, arr)? {
+            let (a, b) = self.d.vars[v as usize].udims[0];
+            let items = self.cons_items(&bsc, body)?;
+            return Ok(RC::ForRange(iv, a, b, items));
+        }
+        let (x, t) = self.select(sc, arr)?;
+        let items = self.cons_items(&bsc, body)?;
+        if x.ct.is_some() {
+            return Ok(RC::Foreach(x, iv, items));
+        }
+        match packed_dims_all(&t).first() {
+            Some((a, b)) => Ok(RC::ForRange(iv, *a, *b, items)),
+            None => err(l, "foreach over a scalar"),
+        }
+    }
+
+    /// constraint block `name` declared in class `owner`
+    fn cons_rt(&mut self, owner: u32, name: &str, items: &Rc<Vec<ast::Cons>>) -> R<Rc<Vec<RC>>> {
+        if let Some(x) = self.cons_cache.get(&(owner, name.to_string())) {
+            return Ok(x.clone());
+        }
+        let scope = self.classes[owner as usize].scope.clone();
+        let cs = new_scope(Some(&scope), &scope.borrow().path.clone());
+        let tv = self.classes[owner as usize].this_var.unwrap();
+        cs.borrow_mut().tbl.insert("this".into(), Sym::Var(tv));
+        let saved = self.auto_locals.take();
+        let r = self.cons_items(&cs, items);
+        self.auto_locals = saved;
+        let r = Rc::new(r?);
+        self.cons_cache.insert((owner, name.to_string()), r.clone());
+        Ok(r)
+    }
+
+    // ------------------------------------------------------------ finalization
+
+    /// elaborate all classes, their virtual methods, constructors and constraints,
+    /// and build the run-time class table
+    pub(super) fn finalize_classes(&mut self) -> R<()> {
+        loop {
+            let n = self.classes.len();
+            for c in 0..n as u32 {
+                let loc = self.classes[c as usize].decl.as_ref().map(|d| d.loc).unwrap_or_default();
+                self.class_members(c, loc)?;
+                let vs = self.classes[c as usize].vslots.clone();
+                for fe in vs {
+                    if !fe.borrow().pure_ {
+                        self.func_ir(&fe)?;
+                    }
+                }
+                let ms: Vec<Rc<RefCell<FEntry>>> = ["new", "pre_randomize", "post_randomize"].iter().filter_map(|m| self.classes[c as usize].methods.get(*m).cloned()).collect();
+                for fe in ms {
+                    self.func_ir(&fe)?;
+                }
+                let cons = self.classes[c as usize].cons.clone();
+                for (name, items, owner) in cons {
+                    self.cons_rt(owner, &name, &items)?;
+                }
+            }
+            if self.classes.len() == n {
+                break;
+            }
+        }
+        let mut out = Vec::new();
+        for ce in &self.classes {
+            let fields = ce
+                .fields
+                .iter()
+                .map(|(name, t, rand)| {
+                    let init = if t.cont.is_some() || t.cls.is_some() || t.two || t.kind == VKind::Str {
+                        V::zero(t.w)
+                    } else if t.kind == VKind::Real {
+                        V::N(0f64.to_bits(), 0)
+                    } else {
+                        V::xall(t.w)
+                    };
+                    let desc = Rc::new(CTy {
+                        kind: CKind::Dyn,
+                        ew: t.w,
+                        es: t.s,
+                        ereal: t.kind == VKind::Real,
+                        est: t.kind == VKind::Str,
+                        einit: init.clone(),
+                        econt: t.cont.as_ref().map(|c| c.ct.clone()),
+                        ecls: t.cls,
+                        eenm: t.enm.clone(),
+                    });
+                    let elem = match (&t.elem, t.dims.as_slice()) {
+                        (Some(e), [d]) if t.cont.is_none() && t.strukt.is_none() && e.w * dim_len(*d) as u32 == t.w => Some((e.w, dim_len(*d) as u32, e.s, e.enm.clone())),
+                        _ => None,
+                    };
+                    FieldRt { name: name.clone(), w: t.w, s: t.s, kind: t.kind, ct: t.cont.as_ref().map(|c| c.ct.clone()), cls: t.cls, enm: t.enm.clone(), init, rand: *rand, elem, desc }
+                })
+                .collect();
+            let vtable = ce.vslots.iter().map(|fe| if fe.borrow().pure_ { u32::MAX } else { fe.borrow().id.unwrap_or(u32::MAX) }).collect();
+            let cons = ce
+                .cons
+                .iter()
+                .map(|(name, _, owner)| ConsRt { name: name.clone(), items: (*self.cons_cache[&(*owner, name.clone())]).clone(), owner: *owner })
+                .collect();
+            let fid = |m: &str| ce.methods.get(m).and_then(|fe| fe.borrow().id);
+            out.push(ClassRt {
+                name: ce.name.clone(),
+                parent: ce.parent,
+                fields,
+                vtable,
+                cons,
+                this_var: ce.this_var.unwrap_or(0),
+                pre_rand: fid("pre_randomize"),
+                post_rand: fid("post_randomize"),
+                builtin: ce.builtin,
+            });
+        }
+        self.d.classes = out;
+        Ok(())
+    }
+}

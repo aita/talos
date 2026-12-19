@@ -1,0 +1,13 @@
+a=(3,4) sum=7 b=(0,0)
+count=2 2
+a after move via c: 4 5 same=1
+copy: a.x=4 c.x=100 same=0 tag=pt
+P(5,4)
+M(5,4)
+n is null
+30:4 20:3 10:2 0:1 total=68
+0 2 6 
+arr[2].x=42 map.size=2
+dyn0=4 dyn1null=1
+'{x:4, y:5, tag:"pt"}
+count=7

@@ -1,0 +1,14 @@
+rex says woof / animal
+(puppy) bit says small woof / animal
+cat says meow / animal
+made=3 secret=7 tricks=3
+cast puppy->dog ok=1 small woof
+cast cat->dog ok=0
+task cast dog
+enum cast ok=1 col=GREEN
+enum cast bad ok=0 col=GREEN
+111100 depth=4 pop=-106 limit=8
+ss: 0 world hello
+si: -5 depth=4
+t=1 base run r=1
+t=3 derived run r=21 b.v=1 dv.v=2

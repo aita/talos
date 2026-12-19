@@ -75,6 +75,18 @@ pub trait Env {
     fn heap(&mut self) -> &mut crate::heap::Heap;
     /// the contents of the container held by `v` changed
     fn touch(&mut self, _v: VarId) {}
+    /// classes of the design
+    fn classes(&self) -> &[ClassRt] {
+        &[]
+    }
+    /// the pseudo variable standing for the heap (see Design::heap_var)
+    fn heap_var(&self) -> Option<VarId> {
+        None
+    }
+    /// a warning at run time
+    fn warn(&mut self, msg: &str) {
+        eprintln!("Warning: {}", msg);
+    }
 }
 
 pub type R<T> = Result<T, String>;
@@ -329,6 +341,17 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
             },
             EK::CSlice(..) | EK::CLit(_) | EK::CNew(..) => return Err("container expression used as a value".into()),
+            EK::Prop(b, idx) => {
+                let h = self.eval(b)?.lo();
+                self.prop_get(h, *idx)?
+            }
+            EK::New(c, ctor, args) => V::from_u64(64, self.new_obj(*c, *ctor, args)?),
+            EK::VCall(f, slot, args) => match self.vcall_av(*f, *slot, args, false)? {
+                crate::cont::AV::V(x) => x,
+                crate::cont::AV::O(o) => V::N(self.env.heap().alloc(o), 0),
+            },
+            EK::DynCast(lv, src, to) => self.dyncast(lv, src, to)?,
+            EK::Randomize(rc) => self.randomize(rc)?,
             EK::AssignE(lv, rhs, old) => {
                 let o = match old {
                     Some(o) => Some(self.eval(o)?),
@@ -433,6 +456,11 @@ impl<'a, E: Env> Ev<'a, E> {
         for a in args {
             vals.push(self.eval_arg(a)?);
         }
+        self.call_vals(f, vals, cont)
+    }
+
+    /// call a function with evaluated arguments
+    pub fn call_vals(&mut self, f: FuncId, vals: Vec<crate::cont::AV>, cont: bool) -> R<crate::cont::AV> {
         let func = self.env.func(f).clone();
         {
             let d = self.env.call_depth();
@@ -691,11 +719,68 @@ impl<'a, E: Env> Ev<'a, E> {
                 let (sw, sv) = val::from_str(&s);
                 val::ext(&sv, sw, w, false)
             }
+            "$__in_cont" => {
+                // is a value among the elements of a container
+                let x = self.eval(&args[0])?;
+                let (xw, xs) = (args[0].w, args[0].s);
+                let ct = args[1].ct.clone().ok_or("inside: not a container")?;
+                let obj = match &args[1].k {
+                    EK::Var(_) | EK::Elem(..) | EK::Prop(..) | EK::CIdx(..) => {
+                        let h = self.handle_of(&args[1])?;
+                        self.env.heap().get(h).cloned()
+                    }
+                    _ => Some(self.eval_cont(&args[1])?),
+                };
+                let cw = xw.max(ct.ew);
+                let sg = xs && ct.es;
+                let xv = val::ext(&x, xw, cw, xs);
+                let mut found = false;
+                let mut unknown = false;
+                let vals: Vec<V> = match &obj {
+                    Some(crate::heap::Obj::Seq(q)) => q.iter().cloned().collect(),
+                    Some(crate::heap::Obj::Map(m, _)) => m.values().cloned().collect(),
+                    _ => vec![],
+                };
+                for e in vals {
+                    let ev = val::ext(&e, ct.ew, cw, ct.es);
+                    match val::eq(cw, &xv, &ev) {
+                        Some(true) => {
+                            found = true;
+                            break;
+                        }
+                        None => unknown = true,
+                        _ => {}
+                    }
+                }
+                let _ = sg;
+                if found {
+                    V::from_u64(1, 1)
+                } else if unknown {
+                    V::x1()
+                } else {
+                    V::from_u64(1, 0)
+                }
+            }
+            "$__strcat" => {
+                // concatenation of string values (byte-wise, without the NUL padding)
+                let mut out = String::new();
+                for a in args {
+                    let x = self.eval(a)?;
+                    out.push_str(&val::to_str(a.w, &x));
+                }
+                let (sw, sv) = val::from_str(&out);
+                if sw > w {
+                    val::get_bits(&sv, sw, 0, w)
+                } else {
+                    val::ext(&sv, sw, w, false)
+                }
+            }
             "$strlen" => {
                 let a = arg(0)?;
                 let x = self.eval(a)?;
                 V::from_u64(w, val::to_str(a.w, &x).len() as u64)
             }
+            n if n.starts_with("$__h_") && !n.starts_with("$__h_proc") => return self.builtin_sys(e, n, args),
             _ => return self.env.sysfunc(name, args, w),
         })
     }
@@ -796,6 +881,10 @@ impl<'a, E: Env> Ev<'a, E> {
                                         continue;
                                     }
                                     let v = self.eval(x)?;
+                                    if (conv == 'p' || conv == 'P') && x.cls.is_some() {
+                                        out.push_str(&self.fmt_class(v.lo(), 0));
+                                        continue;
+                                    }
                                     if conv == 'p' || conv == 'P' {
                                         out.push_str(&crate::cont::fmt_p(&v, x.w, x.s, x.st, x.real));
                                         continue;
@@ -905,6 +994,10 @@ impl<'a, E: Env> Ev<'a, E> {
             }
             LV::CElem(b, i) => {
                 let t = self.cont_target(b, i)?;
+                out.push(t);
+            }
+            LV::Prop(b, idx) => {
+                let t = self.prop_target(b, *idx)?;
                 out.push(t);
             }
         }
@@ -1082,6 +1175,7 @@ impl<'a, E: Env> Ev<'a, E> {
             },
             Stmt::Sys(name, args, scope, loc) => self.env.systask(name, args, scope, *loc),
             Stmt::Task(f, ins, outs) => self.task(*f, ins, outs),
+            Stmt::VTask(f, slot, ins, outs) => self.vtask(*f, *slot, ins, outs),
             Stmt::Return(e) => {
                 if let Some(e) = e {
                     // the elaborator rewrites `return e` into an assignment to the return var
@@ -1108,6 +1202,11 @@ impl<'a, E: Env> Ev<'a, E> {
         for a in ins {
             vals.push(self.eval_arg(a)?);
         }
+        self.task_vals(f, vals, outs)
+    }
+
+    /// call a task with evaluated inputs
+    pub fn task_vals(&mut self, f: FuncId, vals: Vec<crate::cont::AV>, outs: &[(LV, VarId)]) -> R<Flow> {
         let func = self.env.func(f).clone();
         let saved = if func.automatic { Some(self.save_frame(&func)) } else { None };
         if func.automatic {

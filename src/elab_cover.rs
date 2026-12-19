@@ -37,6 +37,7 @@ fn is_new(e: &ast::Expr) -> Option<Vec<Option<ast::Expr>>> {
     match &e.k {
         AK::Id(n) if n == "new" => Some(vec![]),
         AK::Call(f, a) if matches!(&f.k, AK::Id(n) if n == "new") => Some(a.clone()),
+        AK::ClassNew(a) => Some(a.clone()),
         _ => None,
     }
 }
@@ -60,7 +61,7 @@ impl Elab {
     fn cg_type_of(&mut self, sc: &ScopeRef, dt: &ast::DataType) -> R<Option<usize>> {
         let sym = match &dt.kind {
             TypeKind::Named(None, n) => lookup(sc, n),
-            TypeKind::Named(Some(p), n) => self.pkg_lookup(p, n, dt.loc)?,
+            TypeKind::Named(Some(p), n) => self.pkg_lookup(p, n, dt.loc).ok().flatten(),
             _ => None,
         };
         Ok(match sym {

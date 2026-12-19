@@ -1,0 +1,14 @@
+base pre=200 post=200 der pre=200 post=200 bad=0
+with bad=0
+arr bad=0 sizes_all_seen=1
+soft v=42 w=7
+soft overridden v!=42:1 w=7
+order flag1_ok=1 bad=0
+dist ok=1 1 1
+dist2 ok=1 1
+rand_mode y=5 mode=0 cmode=0
+all off x=7
+Warning: Base.randomize(): the constraints cannot be satisfied; variables unchanged
+unsat r=0
+std bad=0 q_ok=1 r=1
+checksum 150 414 201 1 255

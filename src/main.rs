@@ -11,6 +11,8 @@ mod heap;
 mod ir;
 mod jit;
 mod lexer;
+mod obj;
+mod rand;
 mod parser;
 mod scan;
 mod sim;
@@ -39,6 +41,7 @@ options:
                       +libext+EXT...)
   -v FILE, -l FILE    library file
   +ARG                plusarg visible to $test$plusargs / $value$plusargs
+  --seed N            random seed (same as +ntb_random_seed=N)
   --stats             print kernel statistics and an assertion summary to stderr
   --jit               compile static processes to native code (same 4-state
                       results as the interpreter)
@@ -158,6 +161,9 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             o.coverage_file = Some(next()?);
         } else if a == "--two-state" {
             o.two_state = true;
+        } else if a == "--seed" {
+            let v: u64 = next()?.parse().map_err(|_| "bad --seed")?;
+            o.plusargs.push(format!("ntb_random_seed={}", v));
         } else if a == "--stats" {
             o.stats = true;
         } else if a == "-f" || a == "-c" || a == "-F" {

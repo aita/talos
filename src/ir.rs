@@ -52,6 +52,10 @@ pub struct CTy {
     /// value of a new element / of a read out of range
     pub einit: V,
     pub econt: Option<Rc<CTy>>,
+    /// elements are handles of objects of this class
+    pub ecls: Option<u32>,
+    /// elements are of this enum type
+    pub eenm: Option<Rc<EnumInfo>>,
 }
 
 impl CTy {
@@ -64,6 +68,7 @@ impl CTy {
         e.real = self.ereal;
         e.st = self.est;
         e.ct = self.econt.clone();
+        e.cls = self.ecls;
         e
     }
 }
@@ -227,6 +232,8 @@ pub struct Expr {
     pub st: bool,
     /// container-typed: evaluated with `Ev::eval_cont`, never as a plain value
     pub ct: Option<Rc<CTy>>,
+    /// a class handle of this (static) class
+    pub cls: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -272,11 +279,134 @@ pub enum EK {
     /// assignment inside an expression (++/--): target, new value, and the
     /// old value read before the assignment (post-increment) if it is the result
     AssignE(Box<LV>, Box<Expr>, Option<Box<Expr>>),
+    /// property `idx` of the object whose handle `base` evaluates to
+    Prop(Box<Expr>, u32),
+    /// a new object of a class, then its constructor (if any) called with the
+    /// handle followed by the arguments; the value is the handle
+    New(u32, Option<FuncId>, Vec<Expr>),
+    /// virtual method call: statically bound method (for the formals), vtable
+    /// slot, arguments (the first one is the object handle)
+    VCall(FuncId, u32, Vec<Expr>),
+    /// `$cast(target, src)`: assigns when the cast succeeds; value 1/0
+    DynCast(Box<LV>, Box<Expr>, CastTo),
+    /// `randomize()` call
+    Randomize(Box<RandCall>),
+}
+
+/// target of a dynamic cast
+#[derive(Debug, Clone)]
+pub enum CastTo {
+    /// a class handle of this class (or a derived one)
+    Class(u32),
+    Enum(Rc<EnumInfo>),
+    /// any value (plain conversion)
+    Any,
+}
+
+/// a constraint item (elaborated)
+#[derive(Debug, Clone)]
+pub enum RC {
+    /// boolean constraint, soft
+    Expr(Expr, bool),
+    Impl(Expr, Vec<RC>),
+    If(Expr, Vec<RC>, Vec<RC>),
+    /// foreach over a container: container (storage expression), index variable
+    Foreach(Expr, VarId, Vec<RC>),
+    /// foreach over a fixed range: index variable, left, right
+    ForRange(VarId, i64, i64, Vec<RC>),
+    /// distribution: expression, items (low, high, weight, per range)
+    Dist(Expr, Vec<(Expr, Option<Expr>, Expr, bool)>),
+    Unique(Vec<Expr>),
+    Before(Vec<Expr>, Vec<Expr>),
+}
+
+/// a `randomize()` call
+#[derive(Debug, Clone)]
+pub struct RandCall {
+    /// the object (None: std::randomize)
+    pub obj: Option<Expr>,
+    /// variable bound to the object handle while inline constraints are evaluated
+    pub with_this: Option<VarId>,
+    pub with: Vec<RC>,
+    /// explicit random variables: randomize(a, b) / std::randomize(a, b)
+    pub vars: Vec<Expr>,
+}
+
+/// a class property at run time
+#[derive(Debug, Clone)]
+pub struct FieldRt {
+    pub name: String,
+    pub w: u32,
+    pub s: bool,
+    pub kind: VKind,
+    /// container property: the element storage descriptor
+    pub ct: Option<Rc<CTy>>,
+    /// a class handle (of this class)
+    pub cls: Option<u32>,
+    pub enm: Option<Rc<EnumInfo>>,
+    /// initial value of a new object
+    pub init: V,
+    /// 0 none, 1 rand, 2 randc
+    pub rand: u8,
+    /// a fixed-size array laid out in the property: element width, count,
+    /// signedness, enum type
+    pub elem: Option<(u32, u32, bool, Option<Rc<EnumInfo>>)>,
+    /// descriptor used for writes (element width, init)
+    pub desc: Rc<CTy>,
+}
+
+/// a constraint block at run time
+#[derive(Debug, Clone)]
+pub struct ConsRt {
+    pub name: String,
+    pub items: Vec<RC>,
+    /// the class it was declared in (whose `this` variable it uses)
+    pub owner: u32,
+}
+
+/// built-in classes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Builtin {
+    Mailbox,
+    Semaphore,
+    Process,
+}
+
+/// a class at run time
+#[derive(Debug, Clone, Default)]
+pub struct ClassRt {
+    pub name: String,
+    pub parent: Option<u32>,
+    pub fields: Vec<FieldRt>,
+    /// virtual methods by slot (u32::MAX: pure virtual)
+    pub vtable: Vec<FuncId>,
+    /// constraint blocks (inherited ones first, overridden by name)
+    pub cons: Vec<ConsRt>,
+    /// the variable holding the object handle in this class's constraints
+    pub this_var: VarId,
+    pub pre_rand: Option<FuncId>,
+    pub post_rand: Option<FuncId>,
+    pub builtin: Option<Builtin>,
+}
+
+impl ClassRt {
+    /// is class `c` this class `d` or derived from it
+    pub fn derives(classes: &[ClassRt], mut c: u32, d: u32) -> bool {
+        loop {
+            if c == d {
+                return true;
+            }
+            match classes.get(c as usize).and_then(|x| x.parent) {
+                Some(p) => c = p,
+                None => return false,
+            }
+        }
+    }
 }
 
 impl Expr {
     pub fn new(k: EK, w: u32, s: bool) -> Expr {
-        Expr { k, w, s, real: false, st: false, ct: None }
+        Expr { k, w, s, real: false, st: false, ct: None, cls: None }
     }
     pub fn konst(w: u32, s: bool, v: V) -> Expr {
         Expr::new(EK::Const(v), w, s)
@@ -299,6 +429,8 @@ pub enum LV {
     Concat(Vec<(LV, u32)>),
     /// element of a container: the container (a storage expression), index or key
     CElem(Box<Expr>, Box<Expr>),
+    /// property of an object: handle expression, property index
+    Prop(Box<Expr>, u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,6 +499,9 @@ pub enum Stmt {
     Sys(String, Vec<SysArg>, std::rc::Rc<str>, Loc),
     /// task call: callee, input values, (output lvalue, formal var)
     Task(FuncId, Vec<Expr>, Vec<(LV, VarId)>),
+    /// virtual task (or void function) call: statically bound method, vtable slot,
+    /// inputs (the first one is the object handle), outputs (formals of the static method)
+    VTask(FuncId, u32, Vec<Expr>, Vec<(LV, VarId)>),
     Return(Option<Expr>),
     Break,
     Continue,
@@ -448,6 +583,11 @@ pub struct Design {
     pub four_state: Vec<VarId>,
     /// covergroups
     pub cover: crate::cover::CoverDesign,
+    /// classes (index = class id)
+    pub classes: Vec<ClassRt>,
+    /// a pseudo variable touched whenever an object in the heap changes
+    /// (wakes up waits on class properties, mailboxes, semaphores)
+    pub heap_var: Option<VarId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,18 +628,24 @@ pub fn has_timing(s: &Stmt) -> bool {
         Stmt::While(_, b) | Stmt::Repeat(_, b) | Stmt::Forever(b) | Stmt::DoWhile(b, _) => has_timing(b),
         Stmt::Line(_, s) => has_timing(s),
         // task calls may contain timing; resolved by the caller using task_timing
-        Stmt::Task(..) => true,
+        Stmt::Task(..) | Stmt::VTask(..) => true,
         _ => false,
     }
 }
 
 /// like has_timing, but task calls count only if the task body has timing
 pub fn has_timing_f(s: &Stmt, funcs: &[Func]) -> bool {
+    let _t = Trav::new();
     fn go(s: &Stmt, funcs: &[Func], depth: u32) -> bool {
         match s {
             Stmt::Task(f, ..) => {
+                if !first_visit(2, *f) {
+                    return false;
+                }
                 depth < 32 && funcs.get(*f as usize).map(|f| go(&f.body, funcs, depth + 1)).unwrap_or(true)
             }
+            // a virtual task may be overridden by one with timing
+            Stmt::VTask(f, ..) => funcs.get(*f as usize).map(|f| f.is_task).unwrap_or(true),
             Stmt::Timed(..) | Stmt::Wait(..) | Stmt::Fork(..) | Stmt::WaitFork => true,
             Stmt::Block(_, l) => l.iter().any(|s| go(s, funcs, depth)),
             Stmt::If(_, a, b) => go(a, funcs, depth) || go(b, funcs, depth),
@@ -532,6 +678,7 @@ pub fn const_elem(des: &Design, v: VarId, idx: &[Expr]) -> Option<u32> {
 }
 
 pub fn expr_reads(e: &Expr, out: &mut Vec<Sens>, des: &Design) {
+    let _t = Trav::new();
     match &e.k {
         EK::Const(_) => {}
         EK::Var(v) => out.push(Sens { var: *v, edge: Edge::Any, elem: None }),
@@ -561,12 +708,43 @@ pub fn expr_reads(e: &Expr, out: &mut Vec<Sens>, des: &Design) {
             for x in l {
                 expr_reads(x, out, des);
             }
+            if let EK::Sys(n, _) = &e.k {
+                // heap-dependent built-ins (mailboxes, semaphores, processes)
+                if n.starts_with("$__h") {
+                    heap_reads(out, des);
+                }
+            }
         }
-        EK::Call(f, args) => {
+        EK::Prop(b, _) => {
+            expr_reads(b, out, des);
+            heap_reads(out, des);
+        }
+        EK::New(_, _, args) => {
+            for x in args {
+                expr_reads(x, out, des);
+            }
+        }
+        EK::DynCast(l, a, _) => {
+            lv_reads(l, out, des);
+            expr_reads(a, out, des);
+        }
+        EK::Randomize(rc) => {
+            if let Some(o) = &rc.obj {
+                expr_reads(o, out, des);
+            }
+            for x in &rc.vars {
+                expr_reads(x, out, des);
+            }
+            heap_reads(out, des);
+        }
+        EK::VCall(f, _, args) | EK::Call(f, args) => {
             for x in args {
                 expr_reads(x, out, des);
             }
             // a function reads globals referenced in its body
+            if !first_visit(0, *f) {
+                return;
+            }
             if let Some(func) = des.funcs.get(*f as usize) {
                 let mut inner = Vec::new();
                 stmt_reads_depth(&func.body, &mut inner, des, 1);
@@ -666,11 +844,51 @@ fn lv_reads(lv: &LV, out: &mut Vec<Sens>, des: &Design) {
             expr_reads(b, out, des);
             expr_reads(i, out, des);
         }
+        LV::Prop(b, _) => expr_reads(b, out, des),
+    }
+}
+
+/// the heap pseudo variable is read
+fn heap_reads(out: &mut Vec<Sens>, des: &Design) {
+    if let Some(h) = des.heap_var {
+        out.push(Sens { var: h, edge: Edge::Any, elem: None });
     }
 }
 
 pub fn stmt_reads(s: &Stmt, out: &mut Vec<Sens>, des: &Design) {
+    let _t = Trav::new();
     stmt_reads_depth(s, out, des, 0)
+}
+
+// Function bodies are visited once per traversal (reads, writes, timing):
+// recursive methods would otherwise make the walks exponential or endless.
+thread_local! {
+    static SEEN: std::cell::RefCell<(u32, std::collections::HashSet<(u8, FuncId)>)> = Default::default();
+}
+
+/// a traversal in progress (the set of visited functions is reset when the outermost one starts)
+struct Trav;
+impl Trav {
+    fn new() -> Trav {
+        SEEN.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.0 == 0 {
+                s.1.clear();
+            }
+            s.0 += 1;
+        });
+        Trav
+    }
+}
+impl Drop for Trav {
+    fn drop(&mut self) {
+        SEEN.with(|s| s.borrow_mut().0 -= 1);
+    }
+}
+
+/// first visit of function `f` in the current traversal of this kind
+fn first_visit(kind: u8, f: FuncId) -> bool {
+    SEEN.with(|s| s.borrow_mut().1.insert((kind, f)))
 }
 
 fn stmt_reads_depth(s: &Stmt, out: &mut Vec<Sens>, des: &Design, depth: u32) {
@@ -729,12 +947,15 @@ fn stmt_reads_depth(s: &Stmt, out: &mut Vec<Sens>, des: &Design, depth: u32) {
                 }
             }
         }
-        Stmt::Task(f, ins, outs) => {
+        Stmt::VTask(f, _, ins, outs) | Stmt::Task(f, ins, outs) => {
             for e in ins {
                 r(e, out);
             }
             for (lv, _) in outs {
                 lv_reads(lv, out, des);
+            }
+            if !first_visit(0, *f) {
+                return;
             }
             if let Some(func) = des.funcs.get(*f as usize) {
                 let mut inner = Vec::new();
@@ -770,6 +991,11 @@ pub fn stmt_writes(s: &Stmt, out: &mut Vec<Sens>, des: &Design) {
                     out.push(Sens { var: v, edge: Edge::Any, elem: None })
                 }
             }
+            LV::Prop(..) => {
+                if let Some(h) = des.heap_var {
+                    out.push(Sens { var: h, edge: Edge::Any, elem: None })
+                }
+            }
         }
     }
     fn go(s: &Stmt, out: &mut Vec<Sens>, des: &Design, depth: u32) {
@@ -798,11 +1024,11 @@ pub fn stmt_writes(s: &Stmt, out: &mut Vec<Sens>, des: &Design) {
             Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Repeat(_, b) | Stmt::Forever(b) | Stmt::Line(_, b) | Stmt::Timed(_, b) | Stmt::Wait(_, b) => {
                 go(b, out, des, depth)
             }
-            Stmt::Task(f, _, outs) => {
+            Stmt::VTask(f, _, _, outs) | Stmt::Task(f, _, outs) => {
                 for (lv, _) in outs {
                     lv_w(lv, out, des)
                 }
-                if depth < 16 {
+                if depth < 16 && first_visit(1, *f) {
                     if let Some(func) = des.funcs.get(*f as usize) {
                         go(&func.body, out, des, depth + 1)
                     }
@@ -812,6 +1038,7 @@ pub fn stmt_writes(s: &Stmt, out: &mut Vec<Sens>, des: &Design) {
             _ => {}
         }
     }
+    let _t = Trav::new();
     go(s, out, des, 0)
 }
 

@@ -285,7 +285,7 @@ impl<'a> Check<'a> {
                 }
                 parts.iter().try_for_each(|(p, _)| self.lv(p, nba))
             }
-            LV::CElem(..) => Err("container element target".into()),
+            LV::CElem(..) | LV::Prop(..) => Err("container element target".into()),
         }
     }
 
@@ -1719,7 +1719,7 @@ impl<'a, 'b> Cg<'a, 'b> {
             LV::Var(v) | LV::Elem(v, _) => self.d.vars[*v as usize].w,
             LV::Slice { w, .. } => *w,
             LV::Concat(p) => p.iter().map(|x| x.1).sum(),
-            LV::CElem(..) => unreachable!("container element in compiled code"),
+            LV::CElem(..) | LV::Prop(..) => unreachable!("container element in compiled code"),
         }
     }
 
@@ -1806,7 +1806,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                 let w = self.lv_width(l);
                 self.store(l, v, w, nba)
             }
-            LV::CElem(..) => unreachable!("container element in compiled code"),
+            LV::CElem(..) | LV::Prop(..) => unreachable!("container element in compiled code"),
         }
     }
 
@@ -2897,6 +2897,7 @@ fn nba_targets(s: &Stmt, out: &mut Vec<VarId>) {
             LV::Slice { base, .. } => lv(base, out),
             LV::Concat(p) => p.iter().for_each(|(x, _)| lv(x, out)),
             LV::CElem(b, _) => out.extend(crate::ir::root_var(b)),
+            LV::Prop(..) => {}
         }
     }
     match s {
@@ -3016,6 +3017,7 @@ fn stmt_refs(d: &Design, st: &Stmt) -> Vec<VarId> {
                     self.e(b);
                     self.e(i)
                 }
+                LV::Prop(b, _) => self.e(b),
             }
         }
         fn timing(&mut self, t: &Timing) {

@@ -24,6 +24,26 @@ pub enum Obj {
     Seq(VecDeque<V>),
     /// associative array with an optional default value for missing keys
     Map(BTreeMap<Key, V>, Option<V>),
+    /// class object: class id, properties (containers in properties are owned
+    /// by the object), rand_mode / constraint_mode state
+    Class(u32, Vec<V>, Option<Box<Modes>>),
+    /// mailbox: messages (value, width, signed), bound (0 = unbounded)
+    Mailbox(VecDeque<(V, u32, bool)>, u32),
+    /// semaphore: available keys
+    Sem(i64),
+    /// process: thread id and its serial number
+    Process(u32, u64),
+}
+
+/// per-object randomization switches
+#[derive(Debug, Clone, Default)]
+pub struct Modes {
+    /// properties with rand_mode(0)
+    pub rand_off: Vec<u32>,
+    /// constraint blocks with constraint_mode(0)
+    pub cons_off: Vec<String>,
+    /// state of the object's own random generator (set by srandom)
+    pub rng: Option<u64>,
 }
 
 impl Obj {
@@ -37,6 +57,9 @@ impl Obj {
         match self {
             Obj::Seq(q) => q.len(),
             Obj::Map(m, _) => m.len(),
+            Obj::Class(_, f, _) => f.len(),
+            Obj::Mailbox(q, _) => q.len(),
+            Obj::Sem(_) | Obj::Process(..) => 0,
         }
     }
 }
@@ -45,6 +68,10 @@ impl Obj {
 pub struct Heap {
     objs: Vec<Option<Obj>>,
     free: Vec<usize>,
+    /// randc permutation state: (object handle, property, element) -> values not yet used
+    pub randc: std::collections::HashMap<(u64, u32, i64), Vec<u64>>,
+    /// class objects allocated since the last garbage collection
+    pub since_gc: usize,
 }
 
 impl Heap {
@@ -123,6 +150,7 @@ impl Heap {
         match &mut c {
             Obj::Seq(q) => q.iter_mut().for_each(|x| copy(self, x)),
             Obj::Map(m, _) => m.values_mut().for_each(|x| copy(self, x)),
+            _ => {}
         }
         c
     }
@@ -150,5 +178,6 @@ fn handles(o: &Obj) -> Vec<u64> {
     match o {
         Obj::Seq(q) => q.iter().map(|x| x.lo()).filter(|h| *h != 0).collect(),
         Obj::Map(m, _) => m.values().map(|x| x.lo()).filter(|h| *h != 0).collect(),
+        _ => Vec::new(),
     }
 }

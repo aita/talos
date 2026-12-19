@@ -1,0 +1,24 @@
+t=2 put 0 (num=1)
+t=4 put 1 (num=2)
+t=9 got id=0 data=0
+t=9 put 2 (num=2)
+t=10 got id=1 data=3
+t=11 put 3 (num=2)
+t=11 got id=2 data=6
+t=12 got id=3 data=9
+t=13 put 4 (num=1)
+t=13 got id=4 data=12
+try_get r=1 x=17 num=1
+try_peek r=1 y=-3 num=1
+empty try_get r=0
+try_put r=1
+full try_put r=0 num=2
+t=14 worker 1 has the key
+t=19 worker 2 has the key
+t=22 worker 3 has the key
+t=23 try_get=0
+t=31 got 2 keys
+t=37 flag seen hits=5
+status running=1
+status killed=1
+t=38 done

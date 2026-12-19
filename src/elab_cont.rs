@@ -56,6 +56,7 @@ impl Elab {
         match &x.k {
             AK::Id(n) => match lookup(sc, n) {
                 Some(Sym::Var(v)) if self.d.vars[v as usize].ct.is_some() && !self.d.vars[v as usize].is_array() => Ok(Some(self.var_expr(v))),
+                Some(Sym::Prop(_, t)) if t.cont.is_some() => Ok(Some(self.select(sc, x)?)),
                 _ => Ok(None),
             },
             AK::Index(..) | AK::Member(..) | AK::Range(..) | AK::MethodCall(..) | AK::With(..) | AK::Call(..) => match self.select_or_expr(sc, x) {
@@ -620,12 +621,17 @@ impl Elab {
 
 /// an elaboration type for a container expression known only by its runtime type
 pub(super) fn ty_from_ct(ct: &Rc<CTy>) -> Rc<Ty> {
-    let str_ty = || Ty { w: STR_W, s: false, two: true, kind: VKind::Str, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![] };
+    let str_ty = || Ty { w: STR_W, s: false, two: true, kind: VKind::Str, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: None };
     let elem = match &ct.econt {
         Some(c) => ty_from_ct(c),
+        None if ct.ecls.is_some() => Rc::new(elab_class::handle_ty(ct.ecls.unwrap())),
         None if ct.est => Rc::new(str_ty()),
-        None if ct.ereal => Rc::new(Ty { w: 64, s: true, two: true, kind: VKind::Real, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![] }),
-        None => Rc::new(Ty::bits(ct.ew, ct.es, !ct.einit.has_xz())),
+        None if ct.ereal => Rc::new(Ty { w: 64, s: true, two: true, kind: VKind::Real, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: None }),
+        None => {
+            let mut t = Ty::bits(ct.ew, ct.es, !ct.einit.has_xz());
+            t.enm = ct.eenm.clone();
+            Rc::new(t)
+        }
     };
     let key = match &ct.kind {
         CKind::Assoc(AKey::Int { w, s }) => Some(Rc::new(Ty::bits(*w, *s, true))),
@@ -633,7 +639,7 @@ pub(super) fn ty_from_ct(ct: &Rc<CTy>) -> Rc<Ty> {
         _ => None,
     };
     let info = CInfo { ct: ct.clone(), elem, key };
-    Rc::new(Ty { w: 64, s: false, two: true, kind: VKind::Handle, dims: vec![], elem: None, strukt: None, enm: None, cont: Some(Rc::new(info)), un: vec![] })
+    Rc::new(Ty { w: 64, s: false, two: true, kind: VKind::Handle, dims: vec![], elem: None, strukt: None, enm: None, cont: Some(Rc::new(info)), un: vec![], cls: None })
 }
 
 /// the leftmost `w` bits of `e` (padded with zeros on the right if narrower)

@@ -40,6 +40,8 @@ pub enum Op {
     PopCounter,
     /// call a task containing timing: entry pc, inputs, outputs
     Call(FuncId, usize, Rc<Vec<Expr>>, Rc<Vec<(LV, VarId)>>),
+    /// call a virtual task: statically bound method, vtable slot, inputs, outputs
+    VCall(FuncId, u32, Rc<Vec<Expr>>, Rc<Vec<(LV, VarId)>>),
     Ret,
     /// end of a thread (or a fork branch)
     End,
@@ -255,6 +257,10 @@ impl<'a> Lower<'a> {
                 };
                 self.emit(Op::Call(*f, entry, Rc::new(ins.clone()), Rc::new(outs.clone())));
             }
+            Stmt::VTask(f, slot, ins, outs) => {
+                // every implementation of the slot is lowered (see lower_program)
+                self.emit(Op::VCall(*f, *slot, Rc::new(ins.clone()), Rc::new(outs.clone())));
+            }
             _ => {
                 let t = Self::targets(ctx);
                 self.emit(Op::Exec(Rc::new(s.clone()), t));
@@ -336,7 +342,7 @@ fn case_cond(kind: CaseKind, sel: &Expr, labels: &[InsideItem]) -> Expr {
     Expr::new(EK::Sys(k.into(), args), 1, false)
 }
 
-pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>) {
+pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>, HashMap<FuncId, usize>) {
     LABELS.with(|l| l.borrow_mut().clear());
     let mut lw = Lower { d, code: Vec::new(), funcs: &d.funcs, task_entry: HashMap::new(), pending_tasks: Vec::new() };
     let mut fix = Vec::new();
@@ -354,6 +360,14 @@ pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>) {
         }
         lw.emit(Op::End);
         entries.push(Some(e));
+    }
+    // virtual task implementations may be called through any slot
+    for c in &d.classes {
+        for &f in &c.vtable {
+            if f != u32::MAX && d.funcs[f as usize].is_task {
+                lw.pending_tasks.push(f);
+            }
+        }
     }
     // tasks with timing
     while let Some(f) = lw.pending_tasks.pop() {
@@ -392,7 +406,7 @@ pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>) {
         }
     }
     let _ = fix;
-    (code, entries)
+    (code, entries, entries_map)
 }
 
 // ------------------------------------------------------------------ kernel state
@@ -496,6 +510,14 @@ pub struct Kernel {
     pub slab: Vec<u64>,
     code: Rc<Vec<Op>>,
     entries: Vec<Option<usize>>,
+    /// entry points of tasks with timing
+    task_entry: HashMap<FuncId, usize>,
+    /// threads that ended (or were killed) since the last process status check
+    pub thread_serial: Vec<u64>,
+    next_serial: u64,
+    /// process objects exist: thread ends notify the heap pseudo variable
+    pub procs_used: bool,
+    killed: std::collections::HashSet<u64>,
     threads: Vec<Thread>,
     free_threads: Vec<ThreadId>,
     pub static_waiters: Vec<Vec<StaticWaiter>>,
@@ -622,7 +644,7 @@ impl Kernel {
                 }
             }
         }
-        let (code, entries) = lower_program(&d);
+        let (code, entries, task_entry) = lower_program(&d);
         let comb_level = crate::ir::comb_levels(&d);
         let nvars = d.vars.len();
         let nprocs = d.procs.len();
@@ -631,6 +653,11 @@ impl Kernel {
             slab,
             code: Rc::new(code),
             entries,
+            task_entry,
+            thread_serial: Vec::new(),
+            next_serial: 1,
+            procs_used: false,
+            killed: Default::default(),
             threads: Vec::new(),
             free_threads: Vec::new(),
             static_waiters: vec![Vec::new(); nvars],
@@ -691,6 +718,13 @@ impl Kernel {
         }
         k.sva = crate::sva::Sva::new(&mut k);
         k.cover = crate::cover::Cover::new(&k);
+        // +ntb_random_seed=N: seed of $urandom / $random / randomize()
+        let seed = k.plusargs.iter().find_map(|p| p.strip_prefix("ntb_random_seed=").and_then(|x| x.trim().parse::<u64>().ok()));
+        if let Some(sd) = seed {
+            let mut x = sd.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5851_F42D_4C95_7F2D;
+            x ^= x >> 29;
+            k.rng = (x as u32) | 1;
+        }
         k
     }
 
@@ -780,7 +814,7 @@ impl Kernel {
             wait_cond: None,
             name,
         };
-        match self.free_threads.pop() {
+        let id = match self.free_threads.pop() {
             Some(id) => {
                 let g = self.threads[id as usize].gen;
                 self.threads[id as usize] = t;
@@ -791,6 +825,42 @@ impl Kernel {
                 self.threads.push(t);
                 (self.threads.len() - 1) as ThreadId
             }
+        };
+        if self.thread_serial.len() <= id as usize {
+            self.thread_serial.resize(id as usize + 1, 0);
+        }
+        self.thread_serial[id as usize] = self.next_serial;
+        self.next_serial += 1;
+        id
+    }
+
+    /// a thread ended or was killed: wake up processes awaiting it
+    fn proc_ended(&mut self) {
+        if self.procs_used {
+            if let Some(h) = self.d.heap_var {
+                self.touch(h);
+            }
+        }
+    }
+
+    /// state of the process object `h` (std::process::state)
+    fn proc_status(&self, h: u64) -> u64 {
+        match self.heap.get(h) {
+            Some(crate::heap::Obj::Process(tid, serial)) => {
+                let (tid, serial) = (*tid as usize, *serial);
+                if self.thread_serial.get(tid) == Some(&serial) && self.threads[tid].alive {
+                    if self.cur_thread == Some(tid as ThreadId) && self.running {
+                        1
+                    } else {
+                        2
+                    }
+                } else if self.killed.contains(&serial) {
+                    4
+                } else {
+                    0
+                }
+            }
+            _ => 0,
         }
     }
 
@@ -903,7 +973,15 @@ impl Kernel {
 
     /// re-evaluate complex waits after a process step
     fn check_waits(&mut self) {
-        while let Some(tid) = self.to_check.pop() {
+        // in the order the waits were registered (first come, first served)
+        let mut list = std::mem::take(&mut self.to_check);
+        list.reverse();
+        while let Some(tid) = list.pop().or_else(|| {
+            let mut more = std::mem::take(&mut self.to_check);
+            more.reverse();
+            list = more;
+            list.pop()
+        }) {
             let t = &self.threads[tid as usize];
             if !t.alive {
                 continue;
@@ -1191,6 +1269,7 @@ impl Kernel {
     }
 
     fn end_thread(&mut self, tid: ThreadId) {
+        self.proc_ended();
         let parent = self.threads[tid as usize].parent;
         self.threads[tid as usize].alive = false;
         self.threads[tid as usize].gen = self.threads[tid as usize].gen.wrapping_add(1);
@@ -1343,6 +1422,10 @@ impl Kernel {
                         Ok(f) => f,
                         Err(e) => return Err(format!("{}: {}", self.threads[tid as usize].name, e)),
                     };
+                    if !self.threads[tid as usize].alive {
+                        // the thread killed itself (process::kill / disable fork of an ancestor)
+                        return Ok(());
+                    }
                     match fl {
                         Flow::Normal => pc += 1,
                         Flow::Finish => {
@@ -1542,7 +1625,38 @@ impl Kernel {
                     self.threads[tid as usize].counters.pop();
                     pc += 1;
                 }
-                Op::Call(f, entry, ins, outs) => {
+                Op::Call(..) | Op::VCall(..) => {
+                    let (f, entry, ins, outs) = match &code[pc] {
+                        Op::Call(f, entry, ins, outs) => (*f, *entry, ins.clone(), outs.clone()),
+                        Op::VCall(f, slot, ins, outs) => {
+                            // the target is resolved from the object (the first input)
+                            let mut ev = Ev::new(self);
+                            let h = match ins.first() {
+                                Some(e) => ev.eval(e)?.lo(),
+                                None => 0,
+                            };
+                            let t = ev.resolve_virtual(*f, *slot, h)?;
+                            let outs = Rc::new(ev.remap_outs(*f, t, outs));
+                            let entry = match self.task_entry.get(&t) {
+                                Some(e) => *e,
+                                None => {
+                                    // a timing-free implementation: run it in place
+                                    let mut ev = Ev::new(self);
+                                    let fl = ev.task(t, ins, &outs)?;
+                                    if fl == Flow::Finish {
+                                        self.finished = true;
+                                        self.threads[tid as usize].pc = pc + 1;
+                                        return Ok(());
+                                    }
+                                    pc += 1;
+                                    continue;
+                                }
+                            };
+                            (t, entry, ins.clone(), outs)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let (f, entry) = (&f, &entry);
                     let func = &self.d.funcs[*f as usize];
                     let args: Vec<(&'static str, VarId)> = func.args.clone();
                     let automatic = func.automatic;
@@ -1645,6 +1759,10 @@ impl Kernel {
             self.threads[tid as usize].gen = self.threads[tid as usize].gen.wrapping_add(1);
             self.threads[tid as usize].parent = None;
             self.free_threads.push(tid);
+            if self.procs_used {
+                self.killed.insert(self.thread_serial[tid as usize]);
+            }
+            self.proc_ended();
         }
     }
 
@@ -2698,6 +2816,52 @@ impl Env for Kernel {
             }
             n if n.starts_with("$__sva_") => crate::sva::sysfunc(self, n, args, w),
             n if n.starts_with("$__cg_") => crate::cover::sysfunc(self, n, args, w),
+            "$__h_proc_self" => {
+                self.procs_used = true;
+                let tid = self.cur_thread.unwrap_or(0);
+                let serial = self.thread_serial.get(tid as usize).copied().unwrap_or(0);
+                Ok(V::from_u64(64, self.heap.alloc(crate::heap::Obj::Process(tid, serial))))
+            }
+            "$__h_proc_status" | "$__h_proc_done" | "$__h_proc_kill" => {
+                let mut ev = Ev::new(self);
+                let h = ev.eval(&args[0])?.lo();
+                if self.heap.get(h).is_none() {
+                    return Err("null process handle".into());
+                }
+                let st = self.proc_status(h);
+                Ok(match name {
+                    "$__h_proc_status" => V::from_u64(w, st),
+                    "$__h_proc_done" => V::bool1(st == 0 || st == 4),
+                    _ => {
+                        if let Some(crate::heap::Obj::Process(tid, serial)) = self.heap.get(h) {
+                            let (tid, serial) = (*tid, *serial);
+                            if self.thread_serial.get(tid as usize) == Some(&serial) && self.threads[tid as usize].alive {
+                                self.killed.insert(serial);
+                                // detach from the parent's join
+                                if let Some(p) = self.threads[tid as usize].parent {
+                                    self.threads[p as usize].children.retain(|c| *c != tid);
+                                }
+                                let parent = self.threads[tid as usize].parent;
+                                self.kill_tree(tid);
+                                if let Some(p) = parent {
+                                    let pt = &mut self.threads[p as usize];
+                                    let resume = match pt.join {
+                                        Some(ForkKind::All) => pt.children.is_empty(),
+                                        Some(ForkKind::Any) => true,
+                                        _ => false,
+                                    } || (pt.waiting_fork && pt.children.is_empty());
+                                    if resume && pt.alive && Some(p) != self.cur_thread {
+                                        pt.join = None;
+                                        pt.waiting_fork = false;
+                                        self.active.push_back(Item::Thread(p));
+                                    }
+                                }
+                            }
+                        }
+                        V::zero(w)
+                    }
+                })
+            }
             _ => Err(format!("unsupported system function {}", name)),
         }
     }
@@ -2744,6 +2908,15 @@ impl Env for Kernel {
         let (u, _) = self.scope_ts(scope);
         let (tu, tp, suf, tw) = self.timeformat.clone();
         Some((u, tu, tp, suf, tw))
+    }
+    fn classes(&self) -> &[ClassRt] {
+        &self.d.classes
+    }
+    fn heap_var(&self) -> Option<VarId> {
+        self.d.heap_var
+    }
+    fn warn(&mut self, msg: &str) {
+        let _ = writeln!(self.out, "Warning: {}", msg);
     }
 }
 
@@ -2811,5 +2984,6 @@ fn lv_var(lv: &LV) -> VarId {
         LV::Slice { base, .. } => lv_var(base),
         LV::Concat(l) => lv_var(&l[0].0),
         LV::CElem(b, _) => crate::ir::root_var(b).unwrap_or(0),
+        LV::Prop(..) => 0,
     }
 }

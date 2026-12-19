@@ -19,6 +19,8 @@ pub enum Slot {
     El(VarId, u64, Key),
     /// a temporary object outside any variable
     Tmp(u64),
+    /// property `idx` of the class object `h`
+    Prop(u64, u32),
 }
 
 /// a container operand: an object in the heap or a temporary value
@@ -123,6 +125,10 @@ impl<'a, E: Env> Ev<'a, E> {
                     None => 0,
                 }
             }
+            EK::Prop(b, idx) => {
+                let h = self.eval(b)?.lo();
+                self.prop_get(h, *idx)?.lo()
+            }
             EK::CIdx(b, i) => {
                 let bct = ctx(b)?;
                 let h = self.handle_of(b)?;
@@ -147,6 +153,11 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
                 elem_offset(self.env.var(*v), &iv, idx).map(|o| Slot::Var(*v, o))
             }
+            EK::Prop(b, idx) => {
+                let h = self.eval(b)?.lo();
+                self.prop_get(h, *idx)?;
+                Some(Slot::Prop(h, *idx))
+            }
             EK::CIdx(b, i) => {
                 let bct = ctx(b)?;
                 let bs = match self.slot(b)? {
@@ -156,7 +167,7 @@ impl<'a, E: Env> Ev<'a, E> {
                 let h = self.slot_ensure(&bs, &bct);
                 let kv = self.eval(i)?;
                 match key_of(&bct, &kv, i) {
-                    Some(k) if h != 0 => Some(Slot::El(slot_root(&bs).unwrap_or(0), h, k)),
+                    Some(k) if h != 0 => Some(Slot::El(self.root_of(&bs), h, k)),
                     _ => None,
                 }
             }
@@ -169,6 +180,18 @@ impl<'a, E: Env> Ev<'a, E> {
             Slot::Var(v, o) => self.env.get(*v, *o).lo(),
             Slot::El(_, h, k) => self.env.heap().get(*h).and_then(|o| elem_at(o, k)).map(|x| x.lo()).unwrap_or(0),
             Slot::Tmp(h) => *h,
+            Slot::Prop(h, i) => match self.env.heap().get(*h) {
+                Some(Obj::Class(_, f, _)) => f.get(*i as usize).map(|x| x.lo()).unwrap_or(0),
+                _ => 0,
+            },
+        }
+    }
+
+    /// the variable to notify when the contents of a place change
+    pub fn root_of(&self, s: &Slot) -> VarId {
+        match slot_root(s) {
+            Some(v) => v,
+            None => self.env.heap_var().unwrap_or(0),
         }
     }
 
@@ -191,6 +214,13 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
             }
             Slot::Tmp(_) => {}
+            Slot::Prop(h, i) => {
+                if let Some(Obj::Class(_, f, _)) = self.env.heap().get_mut(*h) {
+                    if let Some(y) = f.get_mut(*i as usize) {
+                        *y = x;
+                    }
+                }
+            }
         }
     }
 
@@ -227,9 +257,8 @@ impl<'a, E: Env> Ev<'a, E> {
         } else {
             self.env.heap().replace(h, o, ct);
         }
-        if let Some(v) = slot_root(s) {
-            self.env.touch(v);
-        }
+        let v = self.root_of(s);
+        self.env.touch(v);
     }
 
     /// the place of a container lvalue
@@ -244,6 +273,11 @@ impl<'a, E: Env> Ev<'a, E> {
                 elem_offset(self.env.var(*v), &iv, idx).map(|o| Slot::Var(*v, o))
             }
             LV::CElem(b, i) => self.slot(&Expr { k: EK::CIdx(b.clone(), i.clone()), ..(**b).clone() })?,
+            LV::Prop(b, idx) => {
+                let h = self.eval(b)?.lo();
+                self.prop_get(h, *idx)?;
+                Some(Slot::Prop(h, *idx))
+            }
             _ => return Err("invalid container assignment target".into()),
         })
     }
@@ -263,7 +297,7 @@ impl<'a, E: Env> Ev<'a, E> {
         let s = self.slot(b)?;
         let mut t = crate::eval::Target { var: 0, off: 0, lo: 0, n: bct.ew, full: true, valid: false, cel: None };
         if let Some(s) = s {
-            t.var = slot_root(&s).unwrap_or(0);
+            t.var = self.root_of(&s);
             let h = self.slot_ensure(&s, &bct);
             let kv = self.eval(i)?;
             if let (Some(k), true) = (key_of(&bct, &kv, i), h != 0) {
@@ -275,7 +309,7 @@ impl<'a, E: Env> Ev<'a, E> {
                         _ => false,
                     },
                     Some(Obj::Map(..)) => true,
-                    None => false,
+                    _ => false,
                 };
                 if exists {
                     t.valid = true;
@@ -301,6 +335,7 @@ impl<'a, E: Env> Ev<'a, E> {
                     let init = d.clone().or(einit).unwrap_or_else(|| V::zero(ew));
                     Some(m.entry(k.clone()).or_insert(init))
                 }
+                (Obj::Class(_, f, _), Key::Int(i)) => f.get_mut(*i as usize),
                 _ => None,
             };
             if let Some(c) = cur {
@@ -321,7 +356,7 @@ impl<'a, E: Env> Ev<'a, E> {
 
     pub fn cref(&mut self, e: &Expr) -> R<CRef> {
         match &e.k {
-            EK::Var(_) | EK::Elem(..) | EK::CIdx(..) => Ok(CRef::H(self.handle_of(e)?)),
+            EK::Var(_) | EK::Elem(..) | EK::CIdx(..) | EK::Prop(..) => Ok(CRef::H(self.handle_of(e)?)),
             _ => Ok(CRef::O(self.eval_cont(e)?)),
         }
     }
@@ -341,7 +376,7 @@ impl<'a, E: Env> Ev<'a, E> {
         self.with_obj(r, |o| match o {
             Some(Obj::Seq(q)) => q.iter().enumerate().map(|(i, x)| (Key::Int(i as i128), x.clone())).collect(),
             Some(Obj::Map(m, _)) => m.iter().map(|(k, x)| (k.clone(), x.clone())).collect(),
-            None => Vec::new(),
+            _ => Vec::new(),
         })
     }
 
@@ -349,10 +384,14 @@ impl<'a, E: Env> Ev<'a, E> {
     pub fn eval_cont(&mut self, e: &Expr) -> R<Obj> {
         let ct = ctx(e)?;
         Ok(match &e.k {
-            EK::Var(_) | EK::Elem(..) | EK::CIdx(..) => {
+            EK::Var(_) | EK::Elem(..) | EK::CIdx(..) | EK::Prop(..) => {
                 let h = self.handle_of(e)?;
                 self.env.heap().copy_of(h, &ct)
             }
+            EK::VCall(f, slot, args) => match self.vcall_av(*f, *slot, args, true)? {
+                AV::O(o) => o,
+                AV::V(_) => Obj::empty(&ct),
+            },
             EK::CLit(items) => self.clit(&ct, items)?,
             EK::CNew(n, src) => {
                 let nv = self.eval(n)?;
@@ -569,7 +608,7 @@ impl<'a, E: Env> Ev<'a, E> {
                     Some(k) => self.with_obj(&r, |o| match o {
                         Some(Obj::Map(m, _)) => m.contains_key(&k),
                         Some(Obj::Seq(q)) => matches!(k, Key::Int(i) if (i as usize) < q.len()),
-                        None => false,
+                        _ => false,
                     }),
                     None => false,
                 };
@@ -766,9 +805,8 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
             }
         }
-        if let Some(v) = slot_root(&s) {
-            self.env.touch(v);
-        }
+        let v = self.root_of(&s);
+        self.env.touch(v);
         if e.ct.is_some() {
             // pop of a nested container: the popped object becomes the value
             let o = self.env.heap().take(result.lo()).unwrap_or_else(|| Obj::empty(e.ct.as_ref().unwrap()));
@@ -922,13 +960,14 @@ impl<'a, E: Env> Ev<'a, E> {
         Ok(s)
     }
 
-    fn fmt_obj(&mut self, r: &CRef, ct: &CTy) -> String {
+    pub fn fmt_obj(&mut self, r: &CRef, ct: &CTy) -> String {
         let items = self.elems(r);
         let is_map = matches!(self.with_obj(r, |o| o.map(|o| matches!(o, Obj::Map(..)))), Some(true)) || ct.is_assoc();
         let mut parts = Vec::with_capacity(items.len());
         for (k, x) in items {
             let v = match &ct.econt {
                 Some(et) => self.fmt_obj(&CRef::H(x.lo()), et),
+                None if ct.ecls.is_some() => self.fmt_class(x.lo(), 1),
                 None => fmt_p(&x, ct.ew, ct.es, ct.est, ct.ereal),
             };
             if is_map {
@@ -968,6 +1007,6 @@ fn kv_width(ct: &CTy) -> u32 {
 pub fn slot_root(s: &Slot) -> Option<VarId> {
     match s {
         Slot::Var(v, _) | Slot::El(v, _, _) => Some(*v),
-        Slot::Tmp(_) => None,
+        Slot::Tmp(_) | Slot::Prop(..) => None,
     }
 }

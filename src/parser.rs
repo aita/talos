@@ -183,8 +183,8 @@ impl Parser {
         Parser {
             toks,
             i: 0,
-            typedefs: HashSet::new(),
-            packages: HashSet::new(),
+            typedefs: ["mailbox", "semaphore", "process"].iter().map(|s| s.to_string()).collect(),
+            packages: ["std".to_string()].into_iter().collect(),
             interfaces: HashSet::new(),
             type_params: HashSet::new(),
             ts_marks: Vec::new(),
@@ -279,7 +279,8 @@ impl Parser {
     /// at `pkg::Type` where pkg is a known package
     fn at_scoped_type(&self, k: usize) -> bool {
         match (self.peek(k), self.peek(k + 2)) {
-            (Tok::Id(p), Tok::Id(_)) => self.packages.contains(p) && self.at_k(k + 1, "::"),
+            (Tok::Id(p), Tok::Id(n)) if p == "std" => self.at_k(k + 1, "::") && matches!(n.as_str(), "mailbox" | "semaphore" | "process"),
+            (Tok::Id(p), Tok::Id(n)) => (self.packages.contains(p) || self.typedefs.contains(p) && self.typedefs.contains(n)) && self.at_k(k + 1, "::"),
             _ => false,
         }
     }
@@ -475,6 +476,18 @@ impl Parser {
                 self.adv();
                 mk(ExprKind::Dollar, l)
             }
+            Tok::Id(ref n) if n == "new" && !self.at_k(1, "[") => {
+                self.adv();
+                if self.accept("(") {
+                    let args = self.call_args()?;
+                    return Ok(mk(ExprKind::ClassNew(args), l));
+                }
+                if self.is_id(0) {
+                    let src = self.expr()?;
+                    return Ok(mk(ExprKind::NewCopy(Box::new(src)), l));
+                }
+                return Ok(mk(ExprKind::ClassNew(vec![]), l));
+            }
             Tok::Id(ref n) if n == "new" && self.at_k(1, "[") => {
                 self.i += 2;
                 let size = self.expr()?;
@@ -650,6 +663,9 @@ impl Parser {
 
     /// `with (expr)` after an array method call
     fn with_clause(&mut self, e: Expr) -> R<Expr> {
+        if is_randomize_call(&e) {
+            return self.rand_with(e);
+        }
         if matches!(self.tok(), Tok::Id(w) if w == "with") && self.at_k(1, "(") {
             let l = self.loc();
             self.i += 2;
@@ -702,6 +718,10 @@ impl Parser {
                     let args = self.call_args()?;
                     let args = args.into_iter().flatten().collect();
                     e = mk(ExprKind::MethodCall(Box::new(e), n, args), l);
+                    e = self.rand_with(e)?;
+                } else if n == "randomize" {
+                    e = mk(ExprKind::MethodCall(Box::new(e), n, vec![]), l);
+                    e = self.rand_with(e)?;
                 } else {
                     e = mk(ExprKind::Member(Box::new(e), n), l);
                 }
@@ -709,6 +729,10 @@ impl Parser {
                 self.adv();
                 let args = self.call_args()?;
                 e = mk(ExprKind::Call(Box::new(e), args), l);
+                e = self.rand_with(e)?;
+            } else if matches!(&e.k, ExprKind::Id(n) if n == "randomize") && self.word_k(0, "with") {
+                e = mk(ExprKind::Call(Box::new(e), vec![]), l);
+                e = self.rand_with(e)?;
             } else {
                 return Ok(e);
             }
@@ -811,6 +835,11 @@ impl Parser {
             Tok::Kw("type") if self.at_k(1, "(") => {
                 self.err("type(expr) is not supported")
             }
+            Tok::Id(s) if self.is_type_name(&s) && self.at_k(1, "#") => {
+                self.adv();
+                let args = self.class_param_args()?;
+                Ok(Some(mkdt(TypeKind::ClassSpec(None, s, args), None, vec![])))
+            }
             Tok::Id(s) if self.is_type_name(&s) => {
                 self.adv();
                 let signed = if self.accept("signed") { Some(true) } else if self.accept("unsigned") { Some(false) } else { None };
@@ -903,6 +932,13 @@ impl Parser {
 
     fn typedef(&mut self) -> R<Item> {
         self.expect("typedef")?;
+        if self.word_k(0, "class") && self.is_id(1) && self.at_k(2, ";") {
+            self.adv();
+            let n = self.ident()?;
+            self.expect(";")?;
+            self.typedefs.insert(n);
+            return Ok(Item::Ignored("forward class typedef", self.loc()));
+        }
         // forward typedef: typedef [enum|struct] name;
         if (self.is_id(0) && self.at_k(1, ";")) || ((self.at("enum") || self.at("struct")) && self.is_id(1) && self.at_k(2, ";")) {
             if !self.is_id(0) {
@@ -928,7 +964,7 @@ impl Parser {
                 | "static" | "var" | "enum" | "struct" | "union" | "string" | "const" | "real" | "realtime"
                 | "shortreal" | "event",
             ) => true,
-            Tok::Id(s) if self.is_type_name(s) => self.is_id(1) || self.at_k(1, "[") || self.at_k(1, "signed") || self.at_k(1, "unsigned"),
+            Tok::Id(s) if self.is_type_name(s) => self.is_id(1) || self.at_k(1, "[") || self.at_k(1, "signed") || self.at_k(1, "unsigned") || self.at_k(1, "#"),
             Tok::Id(_) if self.at_scoped_type(0) => true,
             _ => false,
         }
@@ -1615,6 +1651,7 @@ impl Parser {
                             ExprKind::Call(f, a) => mks(StmtKind::Call(*f, a)),
                             ExprKind::MethodCall(o, m, a) => mks(StmtKind::MethodCall(*o, m, a)),
                             ExprKind::With(c, w) => mks(StmtKind::ExprStmt(mk(ExprKind::With(c, w), l))),
+                            ExprKind::RandWith(c, ids, w) => mks(StmtKind::ExprStmt(mk(ExprKind::RandWith(c, ids, w), l))),
                             other => mks(StmtKind::Call(mk(other, l), vec![])),
                         });
                     }
@@ -1696,9 +1733,9 @@ impl Parser {
         if self.at("(") {
             self.adv();
             let args = self.call_args()?;
-            return Ok(mk(ExprKind::Call(Box::new(e), args), l));
+            return self.rand_with(mk(ExprKind::Call(Box::new(e), args), l));
         }
-        Ok(mk(ExprKind::Call(Box::new(e), vec![]), l))
+        self.rand_with(mk(ExprKind::Call(Box::new(e), vec![]), l))
     }
 
     // ---------------------------------------------------------------- module items
@@ -1795,6 +1832,7 @@ impl Parser {
                 Ok(vec![Item::Final(self.stmt()?)])
             }
             Tok::Kw("function" | "task") => Ok(vec![Item::Func(self.func()?)]),
+            Tok::Id(ref s) if s == "class" || (s == "virtual" && self.word_k(1, "class")) => Ok(vec![Item::Class(std::rc::Rc::new(self.class_decl()?))]),
             Tok::Kw("generate") => {
                 self.adv();
                 let mut items = Vec::new();
@@ -2086,6 +2124,11 @@ impl Parser {
     }
 
     fn func(&mut self) -> R<Func> {
+        self.func_p(false)
+    }
+
+    /// a function or task; `proto`: a prototype only (pure virtual / extern)
+    fn func_p(&mut self, proto: bool) -> R<Func> {
         let l = self.loc();
         let is_task = self.at("task");
         self.adv();
@@ -2093,17 +2136,20 @@ impl Parser {
         let _ = self.accept("static");
         let rtype = if is_task || self.accept("void") {
             None
-        } else if (self.is_id(0) && (self.at_k(1, "(") || self.at_k(1, ";"))) && !self.is_type_name(self.id_at(0).unwrap()) {
+        } else if (self.is_id(0) && (self.at_k(1, "(") || self.at_k(1, ";") || self.at_k(1, "::"))) && !self.is_type_name(self.id_at(0).unwrap()) {
             // implicit 1-bit return type
             Some(DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: l })
         } else {
             self.opt_dtype(true)?
         };
         let mut name = self.ident()?;
-        // class-scoped / package-scoped definitions are not supported, but allow `pkg::f` no-op
+        let mut cls = None;
+        // out-of-class method body `function C::m`
         if self.accept("::") {
+            cls = Some(name);
             name = self.ident()?;
         }
+        let rtype = if name == "new" { None } else { rtype };
         let mut args = Vec::new();
         let mut decls = Vec::new();
         let default_dt = DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: l };
@@ -2144,6 +2190,9 @@ impl Parser {
         }
         self.expect(";")?;
         let mut stmts = Vec::new();
+        if proto {
+            return Ok(Func { name, rtype, args, decls, body: stmts, is_task, automatic: true, loc: l, cls });
+        }
         let endkw = if is_task { "endtask" } else { "endfunction" };
         while !self.at(endkw) {
             match self.tok().clone() {
@@ -2172,7 +2221,7 @@ impl Parser {
         }
         self.expect(endkw)?;
         self.end_label();
-        Ok(Func { name, rtype, args, decls, body: stmts, is_task, automatic, loc: l })
+        Ok(Func { name, rtype, args, decls, body: stmts, is_task, automatic, loc: l, cls })
     }
 
     fn gen_items(&mut self) -> R<GBlock> {
@@ -2562,8 +2611,6 @@ impl Parser {
                 mods.push(self.primitive()?);
             } else if self.at("program") {
                 return self.err("program blocks are not supported");
-            } else if self.at("class") {
-                return self.err("classes are not supported");
             } else {
                 unit_items.extend(self.module_item()?);
             }
@@ -2575,5 +2622,370 @@ impl Parser {
             );
         }
         Ok(mods)
+    }
+}
+
+/// a call of `randomize` (method, scope or std::)
+fn is_randomize_call(e: &Expr) -> bool {
+    match &e.k {
+        ExprKind::MethodCall(_, m, _) => m == "randomize",
+        ExprKind::Call(f, _) => matches!(&f.k, ExprKind::Id(n) if n == "randomize") || matches!(&f.k, ExprKind::Scoped(p, n) if p == "std" && n == "randomize"),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------- classes and constraints
+impl Parser {
+    /// `#(args)` of a class specialization
+    fn class_param_args(&mut self) -> R<Vec<(Option<String>, ParamArg)>> {
+        self.expect("#")?;
+        self.expect("(")?;
+        let mut out = Vec::new();
+        if self.accept(")") {
+            return Ok(out);
+        }
+        loop {
+            let mut name = None;
+            let named = self.at(".") && self.is_id(1);
+            if named {
+                self.adv();
+                name = Some(self.ident()?);
+                self.expect("(")?;
+            }
+            let a = if self.at_type_start() && !self.is_value_id() || self.kw_in(&["string", "real", "event"]) {
+                ParamArg::Type(self.data_type()?)
+            } else {
+                ParamArg::Val(self.expr()?)
+            };
+            if named {
+                self.expect(")")?;
+            }
+            out.push((name, a));
+            if !self.accept(",") {
+                break;
+            }
+        }
+        self.expect(")")?;
+        Ok(out)
+    }
+
+    /// `[virtual] class name [#(params)] [extends base [#(...)]]; items endclass`
+    fn class_decl(&mut self) -> R<ClassDecl> {
+        let l = self.loc();
+        let is_virtual = self.word_k(0, "virtual");
+        if is_virtual {
+            self.adv();
+        }
+        self.adv(); // class
+        let name = self.ident()?;
+        self.typedefs.insert(name.clone());
+        let mut params = Vec::new();
+        if self.accept("#") {
+            self.expect("(")?;
+            let mut is_type = false;
+            let mut dt: Option<DataType> = None;
+            let mut local = false;
+            while !self.at(")") {
+                if self.at("localparam") || self.at("parameter") {
+                    local = self.at("localparam");
+                    self.adv();
+                    is_type = self.accept("type");
+                    dt = if is_type { None } else { self.opt_dtype(false)? };
+                } else if self.accept("type") {
+                    is_type = true;
+                    dt = None;
+                } else if !(self.is_id(0) && (self.at_k(1, "=") || self.at_k(1, ",") || self.at_k(1, ")"))) {
+                    is_type = false;
+                    dt = self.opt_dtype(false)?;
+                }
+                params.push(self.param_assign(dt.clone(), local, is_type)?);
+                if !self.accept(",") {
+                    break;
+                }
+            }
+            self.expect(")")?;
+        }
+        let extends = if self.word_k(0, "extends") {
+            self.adv();
+            let dt = self.data_type()?;
+            if self.at("(") {
+                return self.err("constructor arguments in an extends clause are not supported");
+            }
+            Some(dt)
+        } else {
+            None
+        };
+        if self.word_k(0, "implements") {
+            return self.err("interface classes are not supported");
+        }
+        self.expect(";")?;
+        let mut items = Vec::new();
+        while !self.word_k(0, "endclass") {
+            if matches!(self.tok(), Tok::Eof) {
+                return self.err("missing endclass");
+            }
+            items.extend(self.class_item()?);
+        }
+        self.adv();
+        self.end_label();
+        Ok(ClassDecl { name, params, extends, is_virtual, items, loc: l })
+    }
+
+    fn class_item(&mut self) -> R<Vec<ClassItem>> {
+        if self.accept(";") {
+            return Ok(vec![]);
+        }
+        if self.at("typedef") {
+            return match self.typedef()? {
+                Item::Typedef(n, dt, ud) => Ok(vec![ClassItem::Typedef(n, dt, ud)]),
+                _ => Ok(vec![]),
+            };
+        }
+        if self.at("parameter") || self.at("localparam") {
+            let local = self.at("localparam");
+            self.adv();
+            let is_type = self.accept("type");
+            let dt = if is_type { None } else { self.opt_dtype(false)? };
+            let mut out = vec![ClassItem::Param(self.param_assign(dt.clone(), local, is_type)?)];
+            while self.accept(",") {
+                out.push(ClassItem::Param(self.param_assign(dt.clone(), local, is_type)?));
+            }
+            self.expect(";")?;
+            return Ok(out);
+        }
+        if self.word_k(0, "covergroup") {
+            while !self.word_k(0, "endgroup") && !matches!(self.tok(), Tok::Eof) {
+                self.adv();
+            }
+            self.adv();
+            self.end_label();
+            return Ok(vec![]);
+        }
+        if self.word_k(0, "class") {
+            return self.err("nested classes are not supported");
+        }
+        // qualifiers
+        let (mut is_static, mut is_virtual, mut is_pure, mut is_extern, mut rand) = (false, false, false, false, 0u8);
+        loop {
+            if self.accept("static") {
+                is_static = true;
+            } else if self.word_k(0, "virtual") {
+                self.adv();
+                is_virtual = true;
+            } else if self.word_k(0, "pure") {
+                self.adv();
+                is_pure = true;
+            } else if self.word_k(0, "extern") {
+                self.adv();
+                is_extern = true;
+            } else if self.word_k(0, "local") || self.word_k(0, "protected") {
+                self.adv();
+            } else if self.word_k(0, "rand") {
+                self.adv();
+                rand = 1;
+            } else if self.word_k(0, "randc") {
+                self.adv();
+                rand = 2;
+            } else {
+                break;
+            }
+        }
+        if self.word_k(0, "constraint") {
+            self.adv();
+            let name = self.ident()?;
+            if self.accept(";") {
+                return Ok(vec![]);
+            }
+            let items = self.cons_block()?;
+            return Ok(vec![ClassItem::Constraint(name, items, is_static)]);
+        }
+        if self.at("function") || self.at("task") {
+            let proto = is_pure || is_extern;
+            let f = self.func_p(proto)?;
+            return Ok(vec![ClassItem::Method(f, is_virtual, is_pure, is_static, is_extern)]);
+        }
+        let ds = self.decl()?;
+        Ok(ds.into_iter().map(|d| ClassItem::Prop(d, is_static, rand)).collect())
+    }
+
+    /// `{ constraint items }`
+    fn cons_block(&mut self) -> R<Vec<Cons>> {
+        self.expect("{")?;
+        let mut out = Vec::new();
+        while !self.accept("}") {
+            if matches!(self.tok(), Tok::Eof) {
+                return self.err("unterminated constraint block");
+            }
+            out.extend(self.cons_item()?);
+        }
+        Ok(out)
+    }
+
+    /// a constraint item or a constraint set `{...}`
+    fn cons_set(&mut self) -> R<Vec<Cons>> {
+        if self.at("{") {
+            self.cons_block()
+        } else {
+            self.cons_item()
+        }
+    }
+
+    fn cons_item(&mut self) -> R<Vec<Cons>> {
+        if self.accept(";") {
+            return Ok(vec![]);
+        }
+        if self.at("if") {
+            self.adv();
+            self.expect("(")?;
+            let c = self.expr()?;
+            self.expect(")")?;
+            let t = self.cons_set()?;
+            let e = if self.accept("else") { self.cons_set()? } else { vec![] };
+            return Ok(vec![Cons::If(c, t, e)]);
+        }
+        if self.at("foreach") {
+            self.adv();
+            self.expect("(")?;
+            let al = self.loc();
+            let mut arr = if self.word_k(0, "this") && self.at_k(1, ".") {
+                self.adv();
+                mk(ExprKind::Id("this".into()), al)
+            } else {
+                let n = self.ident()?;
+                mk(ExprKind::Id(n), al)
+            };
+            if matches!(&arr.k, ExprKind::Id(n) if n == "this") {
+                self.expect(".")?;
+                let m = self.ident()?;
+                arr = mk(ExprKind::Member(Box::new(arr), m), al);
+            }
+            while self.at(".") && self.is_id(1) {
+                self.adv();
+                let m = self.ident()?;
+                arr = mk(ExprKind::Member(Box::new(arr), m), al);
+            }
+            self.expect("[")?;
+            let mut vars = Vec::new();
+            loop {
+                if self.at(",") || self.at("]") {
+                    vars.push(None);
+                } else {
+                    vars.push(Some(self.ident()?));
+                }
+                if !self.accept(",") {
+                    break;
+                }
+            }
+            self.expect("]")?;
+            self.expect(")")?;
+            let body = self.cons_set()?;
+            return Ok(vec![Cons::Foreach(arr, vars, body)]);
+        }
+        if self.word_k(0, "solve") {
+            self.adv();
+            let mut a = vec![self.binary(1)?];
+            while self.accept(",") {
+                a.push(self.binary(1)?);
+            }
+            if !self.word_k(0, "before") {
+                return self.err("expected 'before'");
+            }
+            self.adv();
+            let mut b = vec![self.binary(1)?];
+            while self.accept(",") {
+                b.push(self.binary(1)?);
+            }
+            self.expect(";")?;
+            return Ok(vec![Cons::Before(a, b)]);
+        }
+        if self.word_k(0, "soft") {
+            self.adv();
+            let e = self.binary(1)?;
+            if self.word_k(0, "dist") {
+                // a soft distribution is treated as a hard one
+                let items = self.dist_items()?;
+                self.expect(";")?;
+                return Ok(vec![Cons::Dist(e, items)]);
+            }
+            self.expect(";")?;
+            return Ok(vec![Cons::Soft(e)]);
+        }
+        if self.at("unique") && self.at_k(1, "{") {
+            self.adv();
+            self.expect("{")?;
+            let mut items = vec![self.expr()?];
+            while self.accept(",") {
+                items.push(self.expr()?);
+            }
+            self.expect("}")?;
+            self.expect(";")?;
+            return Ok(vec![Cons::Unique(items)]);
+        }
+        if self.word_k(0, "disable") || self.at("disable") {
+            // disable soft x;
+            self.skip_to_semi()?;
+            return Ok(vec![]);
+        }
+        let e = self.binary(1)?;
+        if self.word_k(0, "dist") {
+            let items = self.dist_items()?;
+            self.expect(";")?;
+            return Ok(vec![Cons::Dist(e, items)]);
+        }
+        if self.accept("->") {
+            let body = self.cons_set()?;
+            return Ok(vec![Cons::Impl(e, body)]);
+        }
+        self.expect(";")?;
+        Ok(vec![Cons::Expr(e)])
+    }
+
+    /// `dist { item [:= w | :/ w], ... }`
+    fn dist_items(&mut self) -> R<Vec<(Expr, Option<Expr>, bool)>> {
+        self.adv(); // dist
+        self.expect("{")?;
+        let mut out = Vec::new();
+        loop {
+            let v = self.range_or_expr()?;
+            let (w, per_range) = if self.at(":") && self.at_k(1, "=") {
+                self.i += 2;
+                (Some(self.expr()?), false)
+            } else if self.at(":") && self.at_k(1, "/") {
+                self.i += 2;
+                (Some(self.expr()?), true)
+            } else {
+                (None, false)
+            };
+            out.push((v, w, per_range));
+            if !self.accept(",") {
+                break;
+            }
+        }
+        self.expect("}")?;
+        Ok(out)
+    }
+
+    /// `with [(ids)] { constraints }` after a randomize call
+    fn rand_with(&mut self, e: Expr) -> R<Expr> {
+        if !is_randomize_call(&e) || !self.word_k(0, "with") {
+            return Ok(e);
+        }
+        let l = self.loc();
+        self.adv();
+        let ids = if self.accept("(") {
+            let mut v = Vec::new();
+            while !self.at(")") {
+                v.push(self.ident()?);
+                if !self.accept(",") {
+                    break;
+                }
+            }
+            self.expect(")")?;
+            Some(v)
+        } else {
+            None
+        };
+        let items = self.cons_block()?;
+        Ok(mk(ExprKind::RandWith(Box::new(e), ids, items), l))
     }
 }

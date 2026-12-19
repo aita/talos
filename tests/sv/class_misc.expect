@@ -1,0 +1,8 @@
+area=15 sum=50 g=99 color=0a631e total=1 1
+count=8 inorder='{20, 30, 35, 40, 50, 60, 70, 80} min=20 max=80
+deep: 35 60
+found 4: 0 1 2
+first id4 prio=96
+5 4 3 1 0 2 
+chain 1234 7
+make().id=9
