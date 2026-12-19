@@ -1758,6 +1758,40 @@ impl Elab {
         if t.cont.is_some() {
             return self.cont_method(sc, x, &t, m, args, with, l);
         }
+        // reduction methods of a fixed-size unpacked array held in a class
+        // property or struct member (stored like a packed array): folded
+        // over the elements, so that constraints see the element variables
+        let op = match m {
+            "sum" => Some(BOp::Add),
+            "product" => Some(BOp::Mul),
+            "and" => Some(BOp::And),
+            "or" => Some(BOp::Or),
+            "xor" => Some(BOp::Xor),
+            _ => None,
+        };
+        let in_obj = match &obj.k {
+            AK::Id(n) => matches!(lookup(sc, n), Some(Sym::Prop(..))),
+            AK::Member(..) => true,
+            _ => false,
+        };
+        if let (Some(op), true, None, true, [(a, b)], Some(et)) = (op, in_obj, with, args.is_empty(), t.dims.as_slice(), &t.elem) {
+            if et.kind == VKind::Logic && et.cont.is_none() {
+                let idxs: Vec<i64> = if a <= b { (*a..=*b).collect() } else { (*b..=*a).rev().collect() };
+                let mut acc: Option<Expr> = None;
+                for i in idxs {
+                    let num = ast::mk(AK::Num(crate::parser::parse_number(l, &i.to_string()).unwrap()), l);
+                    let ix = ast::mk(AK::Index(Box::new(obj.clone()), Box::new(num)), l);
+                    let e = self.expr(sc, &ix)?;
+                    let e = Expr::new(EK::Ext(Box::new(e)), et.w, et.s);
+                    acc = Some(match acc {
+                        None => e,
+                        Some(a) => Expr::new(EK::Bin(op, Box::new(a), Box::new(e)), et.w, et.s),
+                    });
+                }
+                // self-determined: an extension node keeps the context width out
+                return Ok(Expr::new(EK::Ext(Box::new(acc.unwrap())), et.w, et.s));
+            }
+        }
         if with.is_some() {
             return err(l, format!("with clause on method {} of a non-array", m));
         }
