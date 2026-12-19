@@ -445,6 +445,9 @@ pub struct Elab {
     /// input ports of the module being elaborated that are connected to a
     /// whole variable: bound to that variable when the types match
     port_alias: HashMap<String, VarId>,
+    /// the element of an instance array being elaborated: (slice, number of
+    /// instances); a connection n times as wide as its port is split
+    inst_split: Option<(i64, i64)>,
     /// concurrent assertion state (declarations, clocks, sampled functions)
     sva: elab_sva::SvaCtx,
     /// covergroup types and handles
@@ -719,6 +722,7 @@ impl Elab {
             unbounded: Default::default(),
             depth: 0,
             port_alias: HashMap::new(),
+            inst_split: None,
             sva: elab_sva::SvaCtx::default(),
             cover: elab_cover::CoverCtx::default(),
             auto_locals: None,
@@ -5511,25 +5515,31 @@ impl Elab {
                 let mut ii = i.clone();
                 ii.range = None;
                 ii.iname = format!("{}[{}]", i.iname, k);
-                // connections: a vector connected to an instance array is split per instance
-                ii.conns = i
-                    .conns
-                    .iter()
-                    .map(|c| match c {
-                        Conn::Named(n, Some(e)) => Conn::Named(n.clone(), Some(self.split_conn(sc, e, k - lo, hi - lo + 1, n))),
-                        Conn::Positional(e) => Conn::Positional(self.split_conn(sc, e, k - lo, hi - lo + 1, "")),
-                        c => c.clone(),
-                    })
-                    .collect();
+                // a connection as wide as the port goes to every instance; one n
+                // times as wide is split, the left index taking the most
+                // significant bits (IEEE 1800-2017 23.3.3.5, 28.3.6)
+                self.inst_split = Some((if a >= b { k - b } else { b - k }, hi - lo + 1));
                 self.instance(sc, &ii)?;
             }
             return Ok(());
         }
+        let split = self.inst_split.take();
         let m = match self.modules.get(&i.mname) {
             Some(m) => m.clone(),
             None => return err(i.loc, format!("unknown module {}", i.mname)),
         };
         if let Some(u) = &m.udp {
+            if let Some((k, n)) = split {
+                // the ports of a UDP are single bits
+                let mut ii = i.clone();
+                for c in ii.conns.iter_mut() {
+                    match c {
+                        Conn::Named(_, Some(e)) | Conn::Positional(e) => *e = self.split_conn(sc, e, k, n, 1),
+                        _ => {}
+                    }
+                }
+                return self.udp_instance(sc, u, &ii);
+            }
             return self.udp_instance(sc, u, i);
         }
         let mut overrides = Vec::new();
@@ -5618,6 +5628,10 @@ impl Elab {
             if self.d.vars[pv as usize].is_array() {
                 return err(i.loc, format!("unpacked array port {} is not supported", pname));
             }
+            let e = match split {
+                Some((k, n)) => self.split_conn(sc, &e, k, n, self.d.vars[pv as usize].w as i64),
+                None => e,
+            };
             if d == "input" {
                 if self.whole_var(sc, &e) == Some(pv) {
                     continue; // aliased
@@ -5665,26 +5679,82 @@ impl Elab {
         }
     }
 
-    fn split_conn(&mut self, sc: &ScopeRef, e: &ast::Expr, k: i64, n: i64, _port: &str) -> ast::Expr {
-        // if e is wider than one port, select its k-th slice (LSB-first); widths are checked later
+    /// the k-th of n slices (counted from the least significant bit) of a
+    /// connection to an instance array, if it is n times as wide as the port
+    fn split_conn(&mut self, sc: &ScopeRef, e: &ast::Expr, k: i64, n: i64, pw: i64) -> ast::Expr {
         let w = match self.expr(sc, e) {
             Ok(x) => x.w as i64,
             Err(_) => return e.clone(),
         };
-        if w % n != 0 || w == n && n == 1 {
+        if n == 1 || w != n * pw {
             return e.clone();
         }
-        let pw = w / n;
-        if pw * n != w || n == 1 {
-            return e.clone();
+        match self.conn_slice(sc, e, k * pw, (k + 1) * pw - 1) {
+            Some(x) => x,
+            None => {
+                // not a vector variable, part-select or concatenation of them
+                let l = e.loc;
+                let num = |x: i64| ast::mk(AK::Num(crate::parser::parse_number(l, &x.to_string()).unwrap()), l);
+                ast::mk(AK::Range(Box::new(e.clone()), Box::new(num((k + 1) * pw - 1)), Box::new(num(k * pw))), l)
+            }
         }
+    }
+
+    /// bits lo..=hi (positions from the least significant bit) of a connection
+    /// expression, as a part-select of the variables it names
+    fn conn_slice(&mut self, sc: &ScopeRef, e: &ast::Expr, lo: i64, hi: i64) -> Option<ast::Expr> {
         let l = e.loc;
         let num = |x: i64| ast::mk(AK::Num(crate::parser::parse_number(l, &x.to_string()).unwrap()), l);
-        // the bounds in the direction of the declared range
-        let asc = matches!(self.select(sc, e), Ok((_, t)) if t.dims.first().is_some_and(|d| d.0 < d.1));
-        let (hi, lo) = ((k + 1) * pw - 1, k * pw);
-        let (a, b) = if asc { (lo, hi) } else { (hi, lo) };
-        ast::mk(AK::Range(Box::new(e.clone()), Box::new(num(a)), Box::new(num(b))), l)
+        // index of bit position p in a range [left:right]
+        let at = |left: i64, right: i64, p: i64| if left >= right { right + p } else { right - p };
+        let w = self.expr(sc, e).ok()?.w as i64;
+        if lo == 0 && hi == w - 1 {
+            return Some(e.clone());
+        }
+        match &e.k {
+            AK::Concat(items) => {
+                let mut ws = Vec::new();
+                for x in items {
+                    ws.push(self.expr(sc, x).ok()?.w as i64);
+                }
+                let mut top = ws.iter().sum::<i64>();
+                let mut parts = Vec::new();
+                for (x, iw) in items.iter().zip(ws) {
+                    let base = top - iw;
+                    let (a, b) = (lo.max(base), hi.min(top - 1));
+                    if a <= b {
+                        parts.push(self.conn_slice(sc, x, a - base, b - base)?);
+                    }
+                    top = base;
+                }
+                Some(if parts.len() == 1 { parts.pop()? } else { ast::mk(AK::Concat(parts), l) })
+            }
+            AK::Range(b, x, y) => {
+                let (x, y) = (self.const_int(sc, x).ok()?, self.const_int(sc, y).ok()?);
+                Some(ast::mk(AK::Range(b.clone(), Box::new(num(at(x, y, hi))), Box::new(num(at(x, y, lo)))), l))
+            }
+            _ => {
+                let (x, t) = self.select(sc, e).ok()?;
+                match t.dims.as_slice() {
+                    [(left, right)] if (left - right).abs() + 1 == x.w as i64 => {
+                        let (left, right) = (*left, *right);
+                        Some(ast::mk(AK::Range(Box::new(e.clone()), Box::new(num(at(left, right, hi))), Box::new(num(at(left, right, lo)))), l))
+                    }
+                    // a multidimensional packed array: the slices of its elements
+                    [(left, right), ..] if t.un.is_empty() && x.w as i64 % ((left - right).abs() + 1) == 0 => {
+                        let (left, right) = (*left, *right);
+                        let ew = x.w as i64 / ((left - right).abs() + 1);
+                        let mut parts = Vec::new();
+                        for j in (lo / ew..=hi / ew).rev() {
+                            let el = ast::mk(AK::Index(Box::new(e.clone()), Box::new(num(at(left, right, j)))), l);
+                            parts.push(self.conn_slice(sc, &el, lo.max(j * ew) - j * ew, hi.min(j * ew + ew - 1) - j * ew)?);
+                        }
+                        Some(if parts.len() == 1 { parts.pop()? } else { ast::mk(AK::Concat(parts), l) })
+                    }
+                    _ => None,
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------ top level
