@@ -131,20 +131,17 @@ br_gh1574b  # whole unpacked array copy/argument passing with opposite dimension
 br_gh1591a  # %t with huge $timeformat precision (hundreds of digits) / values wider than 64 bits not formatted
 br_gh1591b  # %t with huge $timeformat precision (hundreds of digits) / values wider than 64 bits not formatted
 br_gh1591c  # %t with huge $timeformat precision (hundreds of digits) / values wider than 64 bits not formatted
-br_gh1639  # out-of-range constant select of an inner packed dimension / struct member must read x and ignore writes (IEEE 1800 11.5.1); Talos aliases into neighbouring bits
 br_gh1793e  # output argument of an automatic task bound to a string/dynamic-array/queue element with constant index is not written back
 br_gh1898g  # waiting on an event through a null class handle must be a diagnosed run-time error that does not stop the simulation (iverilog continues); Talos terminates with an error
 br_gh1981b  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
-br_gh1983  # out-of-range constant select of an inner packed dimension / struct member must read x and ignore writes (IEEE 1800 11.5.1); Talos aliases into neighbouring bits
 br_gh1993  # non-blocking assignment of a whole unpacked array: both RHS must be sampled before either array updates (IEEE 1800 10.4.2)
 inout_static_part  # bidirectional connection of a part-select inout port: neighbouring bits and release behaviour differ (z resolved as strong)
 module_ordered_list1  # omitted trailing ordered port connection must use the port default value (IEEE 1800 23.3.2.2)
 monitor4  # $monitor called again must cancel the previous $monitor at once (monitor output continues one time step late)
-packed_array_lval_oob  # out-of-range constant select of an inner packed dimension / struct member must read x and ignore writes (IEEE 1800 11.5.1); Talos aliases into neighbouring bits
 param-width  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
 param_test3  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
-partsel_outside_const  # out-of-range part-select with a huge unsigned index must read x (IEEE 1800 11.5.1), Talos gives z
-partsel_outside_expr  # out-of-range part-select with a huge unsigned index must read x (IEEE 1800 11.5.1), Talos gives z
+partsel_outside_const  # the select already reads xx; the test reads a net in an initial block at time 0, before its continuous assignment ran: initial-vs-continuous-assignment order at time 0 is nondeterministic (IEEE 1800 4.7)
+partsel_outside_expr  # the select already reads xx; the test reads a net in an initial block at time 0, before its continuous assignment ran: initial-vs-continuous-assignment order at time 0 is nondeterministic (IEEE 1800 4.7)
 plusargs_dec_underscore  # system-task edge cases: %u/%s with very wide values, partial top byte, $value$plusargs %d of only underscores, negative $timeformat width
 pr1388974  # delay value wider than 32 bits (64-bit #delay) is truncated
 queue_bounded_function  # bounded queue as function output argument does not truncate to the destination bound (IEEE 1800 7.10.5)

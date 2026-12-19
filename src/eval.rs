@@ -1417,6 +1417,13 @@ impl<'a, E: Env> Ev<'a, E> {
                     }
                 };
                 match off {
+                    // wholly outside the base (an inner packed dimension or a
+                    // struct member): the write is dropped (IEEE 1800-2017 11.5.1)
+                    Some(o) if o >= t.n as i64 || o + *w as i64 <= 0 => {
+                        t.valid = false;
+                        t.n = *w;
+                        t.full = false;
+                    }
                     Some(o) => {
                         t.lo += o;
                         t.n = *w;
