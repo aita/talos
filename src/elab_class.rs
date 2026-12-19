@@ -80,6 +80,9 @@ pub(super) struct ClassEl {
     pub(super) vis: HashMap<String, (u8, u32)>,
     /// handle variable used by this class's constraint blocks
     pub(super) this_var: Option<VarId>,
+    /// static random properties (inherited ones included): variable and
+    /// the variable holding its rand_mode (shared by all instances)
+    pub(super) static_rand: Vec<(VarId, VarId)>,
     pub(super) builtin: Option<Builtin>,
     /// element type of a parameterized mailbox
     pub(super) elem: Option<Rc<Ty>>,
@@ -206,6 +209,7 @@ impl Elab {
             imap: vec![],
             vis: HashMap::new(),
             this_var: None,
+            static_rand: vec![],
             builtin: None,
             elem: None,
             ty: Rc::new(handle_ty(id)),
@@ -255,6 +259,7 @@ impl Elab {
             imap: vec![],
             vis: HashMap::new(),
             this_var: None,
+            static_rand: vec![],
             builtin: Some(b),
             elem,
             ty: Rc::new(handle_ty(id)),
@@ -488,6 +493,7 @@ impl Elab {
         let mut methods: HashMap<String, Rc<RefCell<FEntry>>> = HashMap::new();
         let mut vslots = Vec::new();
         let mut cons = Vec::new();
+        let mut static_rand = Vec::new();
         let mut parent = None;
         let mut ifaces: Vec<u32> = Vec::new();
         let mut vis: HashMap<String, (u8, u32)> = HashMap::new();
@@ -513,6 +519,7 @@ impl Elab {
             methods.remove("new");
             vslots = pc.vslots.clone();
             cons = pc.cons.clone();
+            static_rand = pc.static_rand.clone();
             ifaces = pc.ifaces.clone();
             vis = pc.vis.clone();
             let ptbl: Vec<(String, Sym)> = pc.scope.borrow().tbl.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -600,11 +607,11 @@ impl Elab {
                     };
                     return err(l, format!("interface class {} may only declare pure virtual methods, parameters and types", decl.name));
                 }
-                ast::ClassItem::Prop(d, true, _, v) => {
+                ast::ClassItem::Prop(d, true, rand, v) => {
                     // declared once the methods are known: the initializer may call them
                     scope.borrow_mut().tbl.remove(&d.name);
                     set_vis(&mut vis, &d.name, *v);
-                    statics.push(d.clone());
+                    statics.push((d.clone(), *rand));
                 }
                 ast::ClassItem::Prop(d, false, rand, v) => {
                     let (b, tun) = self.resolve_type_un(&scope, &d.dt)?;
@@ -767,9 +774,24 @@ impl Elab {
         ce.ifaces = ifaces;
         ce.vis = vis;
         ce.this_var = Some(this_var);
-        for d in statics {
+        for (d, rand) in statics {
+            let (name, l) = (d.name.clone(), d.loc);
             self.elab_items(&scope, &[Item::Decl(d)], &HashMap::new(), &mut HashMap::new())?;
+            if rand != 0 {
+                let sym = scope.borrow().tbl.get(&name).cloned();
+                if let Some(Sym::Var(v)) = sym {
+                    if self.d.vars[v as usize].ct.is_some() || self.d.vars[v as usize].kind != VKind::Logic {
+                        return err(l, format!("static random property {} must be integral", name));
+                    }
+                    let mt = Rc::new(Ty::bits(1, false, true));
+                    let mv = self.make_var(&scope, &format!("{}$rand_mode", name), &mt, vec![], false, l);
+                    self.d.vars[mv as usize].init = V::from_u64(1, 1);
+                    static_rand.retain(|x: &(VarId, VarId)| x.0 != v);
+                    static_rand.push((v, mv));
+                }
+            }
         }
+        self.classes[c as usize].static_rand = static_rand;
         // embedded covergroups: their bodies see every member
         for cg in cgs {
             self.cover_body(&scope, &cg)?;
@@ -1187,6 +1209,21 @@ impl Elab {
             Some(x) => Some(to_width(self_det(self.expr(sc, x)?), 1)),
             None => None,
         };
+        // a static random property: its mode is shared by all instances
+        if let (Some(Sym::Var(v)), "rand_mode") = (&sym, m) {
+            let mv = match self.classes[c as usize].static_rand.iter().find(|x| x.0 == *v) {
+                Some(x) => x.1,
+                None => return err(l, format!("{} is not a random property", name)),
+            };
+            let _ = be;
+            return Ok(Some(match on {
+                Some(on) => Inv::S(Stmt::Assign(LV::Var(mv), on)),
+                None => {
+                    let e = to_width(self.var_expr(mv).0, 32);
+                    self.inv(sc, e, stmt, l)
+                }
+            }));
+        }
         let key = match (&sym, m) {
             (Some(Sym::Prop(idx, _)), "rand_mode") => Expr::int32(*idx as i64),
             (Some(Sym::Cons(n)), "constraint_mode") => {
@@ -1762,6 +1799,7 @@ impl Elab {
                 vtable,
                 cons,
                 this_var: ce.this_var.unwrap_or(0),
+                static_rand: ce.static_rand.clone(),
                 ifaces: ce.ifaces.clone(),
                 imap: ce.imap.clone(),
                 pre_rand: fid("pre_randomize"),

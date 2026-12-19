@@ -407,6 +407,8 @@ pub struct ClassRt {
     pub cons: Vec<ConsRt>,
     /// the variable holding the object handle in this class's constraints
     pub this_var: VarId,
+    /// static random properties: variable, variable holding its rand_mode
+    pub static_rand: Vec<(VarId, VarId)>,
     pub pre_rand: Option<FuncId>,
     pub post_rand: Option<FuncId>,
     pub builtin: Option<Builtin>,

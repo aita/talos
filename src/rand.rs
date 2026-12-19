@@ -507,6 +507,19 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
             }
         }
+        // static random properties of the objects' classes (enabled ones, once)
+        for &o in &objs {
+            if Some(o) == root && !rc.vars.is_empty() {
+                continue;
+            }
+            let c = self.class_of(o).unwrap();
+            for (v, mv) in self.env.classes()[c as usize].static_rand.clone() {
+                if self.env.get(mv, 0).lo() != 0 && !p.statics.contains_key(&(v, 0)) {
+                    let var = self.env.var(v).clone();
+                    self.add_listed_var(&mut p, &Expr::new(EK::Var(v), var.w, var.signed))?;
+                }
+            }
+        }
         for x in &rc.vars {
             self.add_listed_var(&mut p, x)?;
         }
