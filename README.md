@@ -97,9 +97,11 @@ talos run -sv_liblist libs.txt design.sv         # libraries listed in a file
 talos run --dpi-header dpi.h design.sv           # write C prototypes of the imports/exports
 ```
 
-DPI imports work with a plain shared library (`cc -shared -fPIC`). Design
-**exports** are generated as C stubs at run time and compiled with the system
-C compiler, so `cc` must be available when a design uses `export "DPI-C"`.
+DPI imports work with a plain shared library (`cc -shared -fPIC`). The C
+stubs of design **exports** are generated at run time as a small shared object
+on x86-64 Linux, so no C compiler is needed; on other platforms (or with
+`TALOS_DPI_EXPORT_CC=1`) they are compiled with the system C compiler, `cc` or
+`$CC`.
 The C-side API header is [contrib/dpi/svdpi.h](contrib/dpi/svdpi.h) (include
 it with `-Icontrib/dpi`).
 

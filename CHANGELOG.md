@@ -59,9 +59,11 @@ First release. Platform: Linux x86_64.
 ### Interfaces and tools
 - VPI (IEEE 1800 clauses 36-38) with `-M`/`-m`/`--vpi`: callbacks, object
   model, value access, strengths, ports, named events, tasks and
-  functions, force/release callbacks; cocotb integration (`contrib/cocotb`).
-- DPI-C: imports, exports, context scopes, open arrays, time-consuming
-  tasks, disable protocol, `svdpi.h` API (`contrib/dpi`),
+  functions, force/release callbacks, class objects, `vpiStrengthVal` writes,
+  value arrays; cocotb integration (`contrib/cocotb`).
+- DPI-C: imports, exports (no C compiler needed on x86-64 Linux), context
+  scopes, open arrays, time-consuming tasks (also with sized array
+  arguments), disable protocol, `svdpi.h` API (`contrib/dpi`),
   `-sv_lib`/`--sv-lib`/`-sv_root`/`-sv_liblist`, `--dpi-header`.
 - VCD and FST (`--fst`) waveform output.
 - MIPS CPU example with UART test bench (`examples/mips`).

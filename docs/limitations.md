@@ -12,9 +12,14 @@ with a `note:`).
   `x`, and x/z written by compiled code become 0, as in Verilator. Tests that
   depend on x/z propagation behave differently (the E1/E2 suites record these
   as expected differences). `--two-state` cannot be combined with `--no-jit`.
-- **Processes calling DPI run interpreted under the JIT.** A process that
-  calls a DPI import (or is reached from an exported task) is not compiled;
-  it runs in the interpreter inside an otherwise compiled design.
+- **DPI calls from compiled code go through the interpreter.** A process
+  that calls a DPI import *function* is compiled; the call itself marshals
+  its arguments in the kernel, so it costs about as much as in the
+  interpreter, but the surrounding code runs compiled (a clocked process
+  calling `c_add` 2 million times runs in about 60% of the interpreted
+  time). Processes that call DPI import *tasks*, or functions with output
+  or array arguments, or that are reached from an exported task, still run
+  in the interpreter.
 
 ## Language
 
@@ -45,6 +50,12 @@ with a `note:`).
   of unpacked array, class, container or event type, sampled value functions
   (`$past`, `$rose`, ...) of local variables, and a local variable passed to
   a sequence whose `.triggered` / `.matched` is used are not supported.
+  A thread's local variables are a vector of scalar values that is copied
+  when a thread forks. Arrays and containers would need deep copies per
+  thread, class and event handles would need to be roots of the garbage
+  collector, and a sampled value function of a local needs the value of the
+  local one clock tick earlier in the same thread: none of this is
+  implemented, and these declarations are rejected at elaboration.
   Match items cannot be attached to a sequence that can match empty.
   Subroutine calls attached to a sequence run at every match of every
   attempt, but two threads of one attempt that reach the same match with
@@ -96,26 +107,50 @@ which removes the regular-expression and backdoor helpers.
 
 ## DPI-C
 
-- The disable notification of an import task (IEEE 1800 section 35.9) is
-  delivered only when the task is disabled by `disable fork` or by
-  `process::kill`; other forms of `disable` do not reach the C side.
-- Exported *tasks* with array arguments are not supported (exported
-  functions are).
-- Design exports are compiled with the system C compiler at run time, so `cc`
-  (or `$CC`) must be installed when a design uses `export "DPI-C"`.
+- Exported *tasks* take sized unpacked array arguments (`int a[4]`) but not
+  open arrays (`int a[]`): an open-array handle exists only while the import
+  that created it runs.
+- Design exports are written as a small ELF shared object (no C compiler
+  needed) on x86-64 Linux. On other platforms, and with
+  `TALOS_DPI_EXPORT_CC=1`, they are compiled with the system C compiler at
+  run time, so `cc` (or `$CC`) must be installed there.
 
 ## VPI
 
-- Class objects are not exposed as VPI objects.
-- `vpi_put_value` ignores strength (`vpiStrengthVal` writes).
-- `cbStmt` and similar statement-level callbacks are accepted but never
-  called; `cbValueChange` reports the value at the end of each process step,
-  so a glitch inside a single process step is not reported.
-- Forcing individual elements of unpacked arrays through VPI is not
-  supported.
-- `vpiShortIntVal`, `vpiLongIntVal` and `vpiRawTwoStateVal` formats are not
-  implemented. `compiletf` runs at the first call of a system task.
-- `vpiReset` is refused by `vpi_control`.
+- Class objects are exposed as `vpiClassVar` (variables of class type),
+  `vpiClassObj` (`vpi_handle(vpiClassObj, var)`), their properties
+  (`vpi_iterate(vpiVariables, obj)`) and `vpiClassDefn` (name). Properties
+  are `vpiReg`, `vpiRealVar`, `vpiStringVar` or `vpiClassVar`; every integral
+  property is reported as `vpiReg`, properties that are containers or
+  fixed-size arrays are not listed, and methods and constraints are not
+  exposed. A handle of an object stays valid only while the object lives.
+- `vpi_put_value` with `vpiStrengthVal` writes the logic value and, for a
+  net with strength, its strength; a variable is always strong. A write is
+  overwritten by the net's drivers at their next change, as for any write.
+- Statement-level callbacks (`cbStmt`) need statement handles, which are not
+  exposed: `vpi_register_cb` refuses them (and `cbError`,
+  `cbUnresolvedSystf` and unknown reasons) with an error and returns NULL.
+  `cbValueChange` reports the value at the end of each process step, so a
+  glitch inside a single process step is not reported.
+- `vpiShortIntVal`, `vpiLongIntVal`, `vpiShortRealVal`, `vpiRawTwoStateVal`
+  and `vpiRawFourStateVal` are accepted by `vpi_get_value` / `vpi_put_value`
+  as an extension: IEEE 1800 defines them only for `vpi_get_value_array` /
+  `vpi_put_value_array`, whose `s_vpi_value` union has no member for them.
+  A short integer is in `integer`, a long integer or a short real in the
+  first bytes of the union, a raw value behind `misc` as `ceil(w/8)` bytes
+  (least significant first; the four-state format has the a plane followed
+  by the b plane, with x = a 1, b 1 and z = a 0, b 1). The standard does not
+  fix the raw layout; this one is used also in the value arrays.
+  `vpi_get_value_array` / `vpi_put_value_array` read and write consecutive
+  elements of an array of variables. `compiletf` runs at the first call of a
+  system task.
+- `vpi_control(vpiReset)` returns 0 and reports a warning: resetting would
+  have to restore the whole simulation (compiled code, DPI libraries and VPI
+  modules with their own state, the heap and the initial blocks), which the
+  standard leaves to the simulator (`$reset` is not part of IEEE 1800).
+- Forced elements of unpacked arrays keep the forced bits against writes
+  until released; like other variables they keep their value after a
+  release until the next write (nets of an array: the last driven value).
 
 ## Platform
 

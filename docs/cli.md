@@ -221,7 +221,9 @@ Exit status: 0 success, 1 a database cannot be read or OUT written,
 ```
 General:
   CC                  C compiler used to build the stubs of DPI-C exports
-                      (default cc)
+                      where they are not generated directly (default cc)
+  TALOS_DPI_EXPORT_CC=1  compile the stubs of DPI-C exports with the C compiler
+                      instead of writing them directly (x86-64 Linux)
   $(VAR), ${VAR}      expanded in command files (-f FILE)
 
 Debugging aids:
