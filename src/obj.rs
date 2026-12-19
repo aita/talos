@@ -349,7 +349,7 @@ impl<'a, E: Env> Ev<'a, E> {
     /// built-in operations on heap objects (`$__h_*`)
     pub fn builtin_sys(&mut self, e: &Expr, name: &str, args: &[Expr]) -> R<V> {
         let w = e.w;
-        let mut av = |ev: &mut Self, i: usize| -> R<V> {
+        let av = |ev: &mut Self, i: usize| -> R<V> {
             match args.get(i) {
                 Some(a) => ev.eval(a),
                 None => Err(format!("{} needs more arguments", name)),

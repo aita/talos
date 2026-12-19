@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Talos: a SystemVerilog simulator with an event-driven 4-state kernel and a Cranelift JIT"
 license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["systemverilog", "verilog", "simulator", "jit", "eda"]
+categories = ["simulation", "command-line-utilities"]
+rust-version = "1.97"
 
 [[bin]]
 name = "talos"
@@ -23,3 +27,11 @@ fst-writer = "0.3"
 [profile.release]
 debug = 1
 panic = "unwind"
+
+# smaller, stripped binary for distribution: cargo build --profile dist
+[profile.dist]
+inherits = "release"
+debug = 0
+strip = true
+lto = "thin"
+codegen-units = 1

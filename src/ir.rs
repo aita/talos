@@ -729,22 +729,6 @@ impl Design {
 
 // ------------------------------------------------------------------ analysis helpers
 
-pub fn has_timing(s: &Stmt) -> bool {
-    match s {
-        Stmt::Timed(..) | Stmt::Wait(..) | Stmt::Fork(..) | Stmt::WaitFork => true,
-        Stmt::Nba(_, _, Some(_)) => false,
-        Stmt::Block(_, l) => l.iter().any(has_timing),
-        Stmt::If(_, a, b) => has_timing(a) || has_timing(b),
-        Stmt::Case(_, _, items, d) => items.iter().any(|(_, s)| has_timing(s)) || has_timing(d),
-        Stmt::For(a, _, b, c) => has_timing(a) || has_timing(b) || has_timing(c),
-        Stmt::While(_, b) | Stmt::Repeat(_, b) | Stmt::Forever(b) | Stmt::DoWhile(b, _) => has_timing(b),
-        Stmt::Line(_, s) => has_timing(s),
-        // task calls may contain timing; resolved by the caller using task_timing
-        Stmt::Task(..) | Stmt::VTask(..) => true,
-        _ => false,
-    }
-}
-
 /// like has_timing, but task calls count only if the task body has timing
 pub fn has_timing_f(s: &Stmt, funcs: &[Func]) -> bool {
     let _t = Trav::new();
@@ -1025,7 +1009,7 @@ fn stmt_reads_depth(s: &Stmt, out: &mut Vec<Sens>, des: &Design, depth: u32) {
     if depth > 16 {
         return;
     }
-    let mut r = |e: &Expr, out: &mut Vec<Sens>| expr_reads(e, out, des);
+    let r = |e: &Expr, out: &mut Vec<Sens>| expr_reads(e, out, des);
     match s {
         Stmt::Block(_, l) => {
             for x in l {

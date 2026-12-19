@@ -214,7 +214,7 @@ impl Heap {
             None => return o.clone(),
         };
         let mut c = o.clone();
-        let mut copy = |heap: &mut Heap, x: &mut V| {
+        let copy = |heap: &mut Heap, x: &mut V| {
             let h = x.lo();
             if h != 0 {
                 let inner = heap.get(h).cloned();

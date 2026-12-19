@@ -194,7 +194,7 @@ struct FEntry {
 
 type ScopeRef = Rc<RefCell<Scope>>;
 
-struct Scope {
+pub(crate) struct Scope {
     tbl: HashMap<String, Sym>,
     parent: Option<ScopeRef>,
     path: String,
@@ -1582,7 +1582,7 @@ impl Elab {
             return Ok(e);
         }
         let args_e: Vec<&ast::Expr> = args.iter().flatten().collect();
-        let mut a = |el: &mut Elab| -> R<Vec<Expr>> {
+        let a = |el: &mut Elab| -> R<Vec<Expr>> {
             let mut out = Vec::new();
             for x in &args_e {
                 let e = el.expr(sc, x)?;

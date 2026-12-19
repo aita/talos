@@ -1,0 +1,172 @@
+# Talos
+
+Talos is a SystemVerilog simulator written in Rust. It has an event-driven
+4-state simulation kernel (an interpreter) and an optional Cranelift-based JIT
+that compiles processes to native x86-64 code. It is a single self-contained
+binary: no separate compile step, no generated C++, no external toolchain
+needed for ordinary simulations.
+
+Version 0.1.0. Supported platform: **Linux x86_64 only**.
+
+## Build and install
+
+Requirements: a recent stable Rust toolchain (see `rust-version` in
+`Cargo.toml`) and a C compiler (`cc`) for the build (the VPI/DPI glue is small
+C code compiled by `build.rs`).
+
+```
+cargo build --release          # produces target/release/talos
+cargo install --path .         # installs talos into ~/.cargo/bin
+```
+
+`cargo build --profile dist` builds a smaller binary (stripped, thin LTO).
+
+## Quick start
+
+```
+talos run design.sv                  # interpreter, 4-state
+talos run --jit -s top a.sv b.sv     # compile processes to native code, choose the top module
+talos run --jit --two-state d.sv     # 2-state JIT (fastest; x/z become 0, like Verilator)
+talos check design.sv                # parse and elaborate only
+talos cov report all.db              # report of a coverage database
+```
+
+See `talos help` for all options.
+
+### Waveforms
+
+`$dumpfile`/`$dumpvars` write a VCD file (default name `dump.vcd`). With
+`--fst` the waveform is written in the FST format instead (also chosen by a
+`.fst` file name).
+
+### Functional coverage
+
+```
+talos run --coverage design.sv                  # report at the end of the run
+talos run --coverage-db run1.db design.sv       # save the coverage database
+talos run --coverage-report cov.txt design.sv   # write the report to a file
+talos cov merge -o all.db run1.db run2.db       # merge databases
+talos cov report all.db                         # report of a (merged) database
+```
+
+`$set_coverage_db_name`, `$load_coverage_db`, `$coverage_save` and
+`$coverage_merge` are supported inside the design.
+
+### Specify blocks and SDF
+
+`--specify` (or `-gspecify`) enables module path delays, timing checks
+(`$setup`, `$hold`, `$recovery`, `$removal`, `$width`, `$period`, `$nochange`,
+`$skew`, `$timeskew`, `$fullskew`, ...) and `$sdf_annotate`. Without it
+specify blocks are ignored, as in iverilog.
+
+### VPI and cocotb
+
+```
+talos run -M DIR -m mymodule design.sv     # load DIR/mymodule.vpi (or .so), like vvp
+talos run --vpi path/lib.so[:entry] d.sv   # load a VPI module by path
+```
+
+The binary exports the `vpi_*` API, so ordinary VPI modules work, and so does
+cocotb through its Icarus VPI library. See [contrib/cocotb](contrib/cocotb/README.md)
+for the makefile and Python runner integration (`SIM=talos`).
+
+### DPI-C
+
+```
+talos run -sv_lib mylib -sv_root DIR design.sv   # load DIR/libmylib.so (also mylib, mylib.so)
+talos run --sv-lib path/to/lib.so design.sv      # load a shared library by path
+talos run -sv_liblist libs.txt design.sv         # libraries listed in a file
+talos run --dpi-header dpi.h design.sv           # write C prototypes of the imports/exports
+```
+
+DPI imports work with a plain shared library (`cc -shared -fPIC`). Design
+**exports** are generated as C stubs at run time and compiled with the system
+C compiler, so `cc` must be available when a design uses `export "DPI-C"`.
+The C-side API header is [contrib/dpi/svdpi.h](contrib/dpi/svdpi.h) (include
+it with `-Icontrib/dpi`).
+
+### UVM
+
+Talos can elaborate and run the Accellera UVM library (tested with
+uvm-core 2020.3.1). The UVM DPI code (regular-expression and backdoor
+helpers) is not needed for typical testbenches; disable it with
+`-DUVM_NO_DPI`:
+
+```
+talos run [--jit] +incdir+$UVM_HOME/src -DUVM_NO_DPI \
+    $UVM_HOME/src/uvm_pkg.sv tb.sv +UVM_TESTNAME=my_test
+```
+
+## Features
+
+- IEEE 1800 SystemVerilog design and verification subset: modules,
+  interfaces, packages, programs, generate, parameters, structs, unions,
+  enums, typedefs, dynamic/associative arrays, queues, strings, classes
+  (inheritance, virtual methods, parameterized classes, nested classes),
+  mailbox/semaphore/process, `fork`/`join` variants, events, clocking and
+  virtual interfaces, constrained randomization (`rand`/`randc`, `randomize
+  with`, `inside`, `dist`, `solve before`), functional coverage, concurrent
+  assertions (SVA sequences and properties), `$display`-family formatting,
+  file I/O and `$fscanf`/`$sscanf`.
+- Verilog gate/switch-level modeling: gate primitives, UDPs, drive strengths,
+  net resolution (`wire`, `tri`, `wand`, `wor`, ...), `tran` and MOS
+  switches, `force`/`release`, `defparam`, `specify` blocks and SDF.
+- A C preprocessor compatible with the usual SystemVerilog `` ` `` directives
+  (macros with arguments and defaults, token pasting, `` `ifdef ``,
+  `` `include ``, `` `timescale ``).
+- Garbage-collected class objects, per-process random number generators
+  (IEEE 1800-2017 18.14), `$random`/`$urandom` results compatible with
+  iverilog.
+- Cranelift JIT (`--jit`) with 4-state code by default and a `--two-state`
+  fast mode.
+- VPI (including cocotb), DPI-C, VCD and FST waveforms, functional coverage
+  databases.
+
+An example design (a MIPS CPU with UART, tested against a golden model and
+against iverilog/Verilator) is in [examples/mips](examples/mips).
+
+## Compared with other simulators
+
+- **iverilog** (Icarus Verilog): Talos follows iverilog behavior closely for
+  Verilog-2005 constructs (command line, `$random` sequences, scheduling
+  details) and the test suite compares against it directly. Talos adds much
+  more SystemVerilog (classes, randomization, coverage, SVA, UVM, DPI) and a
+  JIT. iverilog supports more platforms and has a mature VVP ecosystem.
+- **Verilator**: Verilator translates a (mostly 2-state, synthesizable-style)
+  design to C++ and is generally faster on large synthesizable designs.
+  Talos is an event-driven 4-state simulator: it handles x/z, delays,
+  gate/switch models, classes and testbench code without a C++ compile step.
+  `--jit --two-state` gives Verilator-like 2-state semantics.
+- Both comparisons are about design intent, not benchmarks; see
+  [docs/limitations.md](docs/limitations.md) for what Talos does not (fully)
+  support.
+
+## Tests
+
+All test scripts are in `tests/` and are run from anywhere; they use
+`target/release/talos` (override with `TALOS=...`) and write their artifacts
+to `$OUT` (a directory below `/tmp` by default).
+
+```
+cargo test --release            # integration tests (tests/cli.rs), no external tools
+bash tests/run_e1.sh            # Verilog tests vs iverilog (or .expect files)
+bash tests/run_e2.sh            # more iverilog-compat tests
+bash tests/run_sv.sh            # SystemVerilog feature tests, interpreter and --jit
+bash tests/run_dpi.sh           # DPI-C tests (needs cc)
+bash tests/run_vpi.sh           # VPI C module and cocotb tests
+bash tests/run_fst.sh           # FST vs VCD comparison (needs fst2vcd, python3)
+bash tests/run_cov_db.sh        # coverage database flow
+UVM_HOME=/path/to/uvm-core bash tests/run_uvm.sh
+```
+
+`FLAGS="--jit"` or `FLAGS="--jit --two-state"` runs the E1/E2/DPI suites in
+those modes (some tests that rely on x/z initial values are expected to
+differ under `--two-state`). Required tools: iverilog 12 (E1, E2, SV
+suites), a C compiler; optional: Verilator 5.020 (`VERILATOR=1` in
+`run_dpi.sh`, `examples/mips`), cocotb (VPI test), and a checkout of
+[uvm-core](https://github.com/accellera-official/uvm-core) for `UVM_HOME`.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at
+your option.

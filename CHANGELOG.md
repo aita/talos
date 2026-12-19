@@ -1,0 +1,63 @@
+# Changelog
+
+All notable changes to Talos are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [0.1.0] - 2026-12-17
+
+First release. Platform: Linux x86_64.
+
+### Simulation core
+- Event-driven 4-state kernel with active/inactive/NBA/observed regions,
+  per-thread automatic frames, timescales and per-module time units.
+- Cranelift JIT (`--jit`): native code for static processes with 4-state
+  semantics identical to the interpreter; `--two-state` for a faster 2-state
+  mode; `--jit-report` shows what was compiled and why not.
+- iverilog-compatible command line (`-s`, `-f`/`-c`, `-y`/`-Y`/`-v`,
+  `+incdir+`, `+define+`, `+libext+`, plusargs), `-P` parameter overrides,
+  `--timescale`, `--seed`, `--max-time`, `--stats`, `talos check`.
+- Preprocessor with macro arguments and defaults, token pasting and `` `" ``
+  escapes.
+
+### Verilog
+- Nets and net resolution, drive strengths, gate primitives, UDPs, switch
+  primitives (`tran`, MOS, `tranif`, `rtran`) with strength reduction,
+  delayed continuous assignments, `defparam`, `force`/`release`, procedural
+  `assign`/`deassign`, `%v` strength display.
+- Specify blocks with path delays and timing checks (including negative
+  limits and delayed signals), `$sdf_annotate` (`--specify`).
+- File I/O (`$fscanf`, `$sscanf`, `$fgets`, `$fread`, ...), `$system`,
+  `$random` and `$dist_*` compatible with iverilog.
+
+### SystemVerilog
+- Packed/unpacked arrays, dynamic arrays, queues, associative arrays,
+  streaming operators, strings, structs, enums, packages, interfaces,
+  program blocks, virtual interfaces.
+- Classes: inheritance, virtual methods, parameterized and nested classes,
+  extern methods, interface classes, garbage collection of objects,
+  mailbox, semaphore, `process`, events as shareable handles.
+- Constrained randomization (`rand`, `randc`, `randomize with`, `inside`,
+  `dist`, `solve before`, `std::randomize`), per-process random number
+  generators, `--seed`.
+- Functional coverage: covergroups, coverpoints, crosses, bins from arrays,
+  `with`/`matches`, object-dependent sampling events; text report,
+  coverage database save/merge/load and `talos cov merge|report`.
+- Concurrent assertions (SVA): sequences, properties, sampled-value
+  functions, derivative-based runtime.
+- Enough language coverage to elaborate and run the Accellera UVM library
+  (uvm-core 2020.3.1).
+
+### Interfaces and tools
+- VPI (IEEE 1800 clauses 36-38) with `-M`/`-m`/`--vpi`: callbacks, object
+  model, value access, strengths, ports, named events, tasks and
+  functions, force/release callbacks; cocotb integration (`contrib/cocotb`).
+- DPI-C: imports, exports, context scopes, open arrays, time-consuming
+  tasks, disable protocol, `svdpi.h` API (`contrib/dpi`),
+  `-sv_lib`/`--sv-lib`/`-sv_root`/`-sv_liblist`, `--dpi-header`.
+- VCD and FST (`--fst`) waveform output.
+- MIPS CPU example with UART test bench (`examples/mips`).
+- Test suites in `tests/` (iverilog/Verilator comparison, SV features, DPI,
+  VPI/cocotb, FST, coverage database, UVM) and a differential JIT fuzzer
+  (`tests/fuzz_jit.py`); `cargo test` runs end-to-end CLI tests.
+
+See `docs/limitations.md` for known limitations.

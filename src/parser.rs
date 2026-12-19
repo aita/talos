@@ -703,7 +703,7 @@ impl Parser {
                 }
                 base
             }
-            Tok::Num(_) | Tok::Kw(_) | Tok::Op(_) | Tok::Eof => {
+            Tok::Kw(_) | Tok::Op(_) | Tok::Eof => {
                 // sized cast: number'(expr) handled here when number is followed by '
                 return self.err(format!("unexpected '{}' in expression", tok_text(&t)));
             }
@@ -2174,15 +2174,6 @@ impl Parser {
             }
             t => self.err(format!("expected a time literal, got '{}'", tok_text(&t))),
         }
-    }
-
-    fn is_concurrent_assertion(&self) -> bool {
-        // [label:] assert property ...
-        let mut k = 0;
-        if self.is_id(0) && self.at_k(1, ":") {
-            k = 2;
-        }
-        matches!(self.peek(k), Tok::Kw("assert" | "assume" | "cover")) && self.at_k(k + 1, "property")
     }
 
     fn skip_to_semi(&mut self) -> R<()> {

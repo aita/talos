@@ -36,7 +36,6 @@ pub enum Op {
     /// refer to (shared with the parent or, for fork-block locals, per activation)
     Fork(ForkKind, Vec<usize>, Rc<Vec<VarId>>),
     WaitFork,
-    DisableFork,
     RepeatInit(Expr),
     /// if the counter is exhausted jump (to a PopCounter), else decrement
     RepeatTest(usize),
@@ -1176,10 +1175,6 @@ impl Kernel {
         }
     }
 
-    pub fn design(&self) -> &Design {
-        &self.d
-    }
-
     pub fn var_base(&self, v: VarId) -> (usize, usize, usize) {
         let m = &self.meta[v as usize];
         (m.base, m.nw, m.stride)
@@ -2249,13 +2244,6 @@ impl Kernel {
                     t.waiting_fork = true;
                     t.pc = pc + 1;
                     return Ok(());
-                }
-                Op::DisableFork => {
-                    let kids = std::mem::take(&mut self.threads[tid as usize].children);
-                    for c in kids {
-                        self.kill_tree(c);
-                    }
-                    pc += 1;
                 }
                 Op::RepeatInit(e) => {
                     let mut ev = Ev::new(self);

@@ -1,4 +1,8 @@
 //! Abstract syntax of the supported SystemVerilog subset.
+//!
+//! Some syntax fields are kept for completeness and diagnostics although the
+//! elaborator does not read them yet.
+#![allow(dead_code)]
 
 use num_bigint::BigUint;
 

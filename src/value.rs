@@ -134,12 +134,6 @@ impl V {
             V::W(a, _) => BigUint::from_slice(&to_u32s(a)),
         }
     }
-    pub fn b_big(&self) -> BigUint {
-        match self {
-            V::N(_, b) => BigUint::from(*b),
-            V::W(_, b) => BigUint::from_slice(&to_u32s(b)),
-        }
-    }
     #[inline]
     pub fn has_xz(&self) -> bool {
         match self {

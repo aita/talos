@@ -134,6 +134,7 @@ pub struct AssertDef {
     /// full hierarchical name
     pub name: String,
     pub loc: Loc,
+    #[allow(dead_code)]
     pub scope: Rc<str>,
     pub clock: u32,
     /// disable iff condition (current, not sampled, values)
@@ -802,9 +803,6 @@ impl Sva {
         self.any_tick || self.watch_disable
     }
 
-    pub fn counts(&self) -> Vec<Counts> {
-        self.rts.iter().map(|r| r.counts.clone()).collect()
-    }
 }
 
 impl Snapshot {
@@ -1091,7 +1089,7 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
             }
             let has_pass = def.pass.is_some();
             let is_cover = def.kind == AKind::Cover;
-            let mut outcome = |rt: &mut ARt, actions: &mut Vec<Action>, r: PR, start: u64| match r {
+            let outcome = |rt: &mut ARt, actions: &mut Vec<Action>, r: PR, start: u64| match r {
                 PR::T(nv) => {
                     if nv {
                         rt.counts.pass += 1;

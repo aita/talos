@@ -548,7 +548,6 @@ fn check(k: &mut Kernel, id: usize) -> Result<(), String> {
             TcKind::TimeSkew | TcKind::FullSkew => {
                 let full = c.kind == TcKind::FullSkew;
                 let (l1, l2) = (lim(0), if full { lim(1) } else { 0 });
-                let timer = !c.event_based;
                 let woke = match c.timer {
                     Some(tv) => {
                         let x = k.get(tv, 0).lo();

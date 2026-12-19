@@ -60,17 +60,18 @@ from Icarus Verilog (`iverilog-vpi --cflags`) or the IEEE header works.
 
 ### Known gaps
 
-- Ports (`vpiPort`), named events, named `begin` blocks, tasks/functions,
-  packages, interfaces' contents beyond variables and class objects are not
+See also `docs/limitations.md`.
+
+- Class objects, packages and interfaces' contents beyond variables are not
   exposed as VPI objects.
 - Forcing individual elements of unpacked arrays is not supported.
 - Under `--jit`, a VPI force of a variable that compiled code writes can be
   overwritten by the next write of the compiled process.
 - `cbValueChange` reports the value at the end of each process step, so a
   glitch inside one process step is not reported.
-- `vpiStrengthVal`, `vpiShortIntVal`, `vpiLongIntVal`, `vpiRawTwoStateVal`
-  formats and `cbStmt`/`cbForce`/`cbRelease`-style callbacks (accepted, never
-  called) are not implemented. `compiletf` runs at the first call of the task.
+- `vpi_put_value` ignores strength, the `vpiShortIntVal`, `vpiLongIntVal`
+  and `vpiRawTwoStateVal` formats are not implemented, and `cbStmt` is
+  accepted but never called. `compiletf` runs at the first call of the task.
 
 ## cocotb
 
