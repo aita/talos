@@ -69,11 +69,12 @@ type TsMarks = Vec<(usize, Option<(i32, i32)>)>;
 fn lex_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<lexer::Token>, Vec<String>, TsMarks), String> {
     let mut lx = lexer::Lexer::new();
     lx.incdirs = o.incdirs.clone();
+    lx.set_std(o.std.as_deref(), o.std_v.as_deref())?;
     for (n, v) in &o.defines {
         lx.define(n, v);
     }
     for f in files {
-        lx.lex_file(f).map_err(|e| format!("{}:{}: {}", e.file, e.line, e.msg))?;
+        lx.lex_top_file(f).map_err(|e| format!("{}:{}: {}", e.file, e.line, e.msg))?;
     }
     let ts_marks = std::mem::take(&mut lx.ts_marks);
     let (toks, names) = lx.finish();
@@ -214,7 +215,9 @@ fn preprocess(o: &Opts) -> Result<String, String> {
             lexer::Tok::Str(s) => out.push_str(&sv_string(s)),
             lexer::Tok::Id(s) => {
                 let simple = s.chars().next().map_or(false, |c| c.is_ascii_alphabetic() || c == '_') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-                if simple {
+                // `plain`: a keyword of 1800-2017 used as an identifier under
+                // an older keyword set; escape it so the output reads the same
+                if simple && !t.plain {
                     out.push_str(s);
                 } else {
                     out.push_str(&format!("\\{} ", s));

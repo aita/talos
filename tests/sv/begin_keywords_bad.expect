@@ -1,0 +1,1 @@
+tests/sv/begin_keywords_bad.sv:2: unknown `begin_keywords version specifier "1364-2003"

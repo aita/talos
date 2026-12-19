@@ -21,6 +21,10 @@ pub struct Token {
     pub t: Tok,
     pub line: u32,
     pub file: u16,
+    /// an identifier that is never a keyword: an escaped identifier, or a
+    /// keyword of a later standard that the active `begin_keywords set
+    /// does not reserve (the parser must not take it as a contextual keyword)
+    pub plain: bool,
 }
 
 #[derive(Debug)]
@@ -44,6 +48,104 @@ pub const KEYWORDS: &[&str] = &[
     "shortreal", "disable", "type", "event", "iff", "matches", "tagged", "wand", "wor", "uwire",
     "triand", "trior", "tri0", "tri1", "ref", "null", "timeunit", "timeprecision", "trireg", "scalared", "vectored", "defparam", "primitive", "endprimitive", "table", "endtable", "specify", "endspecify", "program", "endprogram", "force", "release", "deassign", "chandle",
 ];
+
+/// A language version: the keyword set of IEEE 1800-2017 Annex B / 22.14.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Std {
+    V1995,
+    V2001,
+    V2001Noconfig,
+    V2005,
+    Sv2005,
+    Sv2009,
+    Sv2012,
+    Sv2017,
+}
+
+impl Std {
+    /// a `begin_keywords version specifier
+    pub fn from_specifier(s: &str) -> Option<Std> {
+        Some(match s {
+            "1364-1995" => Std::V1995,
+            "1364-2001" => Std::V2001,
+            "1364-2001-noconfig" => Std::V2001Noconfig,
+            "1364-2005" => Std::V2005,
+            "1800-2005" => Std::Sv2005,
+            "1800-2009" => Std::Sv2009,
+            "1800-2012" => Std::Sv2012,
+            "1800-2017" | "1800-2023" => Std::Sv2017,
+            _ => return None,
+        })
+    }
+
+    /// a --std value: a version specifier or a short form
+    pub fn parse(s: &str) -> Option<Std> {
+        if let Some(v) = Std::from_specifier(s) {
+            return Some(v);
+        }
+        Some(match s {
+            "1995" => Std::V1995,
+            "2001" => Std::V2001,
+            "2001-noconfig" => Std::V2001Noconfig,
+            "2005" => Std::V2005,
+            "sv2005" | "2005-sv" => Std::Sv2005,
+            "sv2009" | "2009" => Std::Sv2009,
+            "sv2012" | "2012" => Std::Sv2012,
+            "sv2017" | "2017" | "sv2023" | "2023" | "sv" => Std::Sv2017,
+            _ => return None,
+        })
+    }
+}
+
+const KW_1995: &[&str] = &[
+    "always", "and", "assign", "begin", "buf", "bufif0", "bufif1", "case", "casex", "casez", "cmos", "deassign",
+    "default", "defparam", "disable", "edge", "else", "end", "endcase", "endfunction", "endmodule", "endprimitive",
+    "endspecify", "endtable", "endtask", "event", "for", "force", "forever", "fork", "function", "highz0", "highz1",
+    "if", "ifnone", "initial", "inout", "input", "integer", "join", "large", "macromodule", "medium", "module",
+    "nand", "negedge", "nmos", "nor", "not", "notif0", "notif1", "or", "output", "parameter", "pmos", "posedge",
+    "primitive", "pull0", "pull1", "pulldown", "pullup", "rcmos", "real", "realtime", "reg", "release", "repeat",
+    "rnmos", "rpmos", "rtran", "rtranif0", "rtranif1", "scalared", "small", "specify", "specparam", "strong0",
+    "strong1", "supply0", "supply1", "table", "task", "time", "tran", "tranif0", "tranif1", "tri", "tri0", "tri1",
+    "triand", "trior", "trireg", "vectored", "wait", "wand", "weak0", "weak1", "while", "wire", "wor", "xnor", "xor",
+];
+const KW_2001: &[&str] = &[
+    "automatic", "endgenerate", "generate", "genvar", "localparam", "noshowcancelled", "pulsestyle_ondetect",
+    "pulsestyle_onevent", "showcancelled", "signed", "unsigned",
+];
+/// the configuration keywords of 1364-2001 (absent from "1364-2001-noconfig")
+const KW_2001_CONFIG: &[&str] =
+    &["cell", "config", "design", "endconfig", "incdir", "include", "instance", "liblist", "library", "use"];
+const KW_2005: &[&str] = &["uwire"];
+const KW_SV2005: &[&str] = &[
+    "alias", "always_comb", "always_ff", "always_latch", "assert", "assume", "before", "bind", "bins", "binsof",
+    "bit", "break", "byte", "chandle", "class", "clocking", "const", "constraint", "context", "continue", "cover",
+    "covergroup", "coverpoint", "cross", "dist", "do", "endclass", "endclocking", "endgroup", "endinterface",
+    "endpackage", "endprogram", "endproperty", "endsequence", "enum", "expect", "export", "extends", "extern",
+    "final", "first_match", "foreach", "forkjoin", "iff", "ignore_bins", "illegal_bins", "import", "inside", "int",
+    "interface", "intersect", "join_any", "join_none", "local", "logic", "longint", "matches", "modport", "new",
+    "null", "package", "packed", "priority", "program", "property", "protected", "pure", "rand", "randc",
+    "randcase", "randsequence", "ref", "return", "sequence", "shortint", "shortreal", "solve", "static", "string",
+    "struct", "super", "tagged", "this", "throughout", "timeprecision", "timeunit", "type", "typedef", "union",
+    "unique", "var", "virtual", "void", "wait_order", "wildcard", "with", "within",
+];
+const KW_SV2009: &[&str] = &[
+    "accept_on", "checker", "endchecker", "eventually", "global", "implies", "let", "nexttime", "reject_on",
+    "restrict", "s_always", "s_eventually", "s_nexttime", "s_until", "s_until_with", "strong", "sync_accept_on",
+    "sync_reject_on", "unique0", "until", "until_with", "untyped", "weak",
+];
+const KW_SV2012: &[&str] = &["implements", "interconnect", "nettype", "soft"];
+
+/// whether `w` is a reserved keyword of version `std`
+pub fn is_keyword_of(std: Std, w: &str) -> bool {
+    let has = |l: &[&str]| l.contains(&w);
+    has(KW_1995)
+        || std >= Std::V2001 && has(KW_2001)
+        || (std == Std::V2001 || std >= Std::V2005) && has(KW_2001_CONFIG)
+        || std >= Std::V2005 && has(KW_2005)
+        || std >= Std::Sv2005 && has(KW_SV2005)
+        || std >= Std::Sv2009 && has(KW_SV2009)
+        || std >= Std::Sv2012 && has(KW_SV2012)
+}
 
 fn kw(s: &str) -> Option<&'static str> {
     KEYWORDS.iter().find(|k| **k == s).copied()
@@ -83,6 +185,13 @@ pub struct Lexer {
     /// `timescale changes: (index of the next token, (unit, precision) as
     /// powers of ten of a second); None = `resetall
     pub ts_marks: Vec<(usize, Option<(i32, i32)>)>,
+    /// default language version (--std) and the one of .v files (--std-v)
+    pub std: Std,
+    pub std_v: Option<Std>,
+    /// the default version of the current top-level file
+    file_std: Std,
+    /// `begin_keywords versions in effect, innermost last
+    kw_stack: Vec<Std>,
 }
 
 /// parse a time literal like "1ns" / "100 ps" into a power of ten of a second
@@ -110,7 +219,17 @@ pub fn time_exp(s: &str) -> Option<i32> {
 
 impl Lexer {
     pub fn new() -> Self {
-        Lexer { files: Vec::new(), defines: HashMap::new(), incdirs: Vec::new(), toks: Vec::new(), ts_marks: Vec::new() }
+        Lexer {
+            files: Vec::new(),
+            defines: HashMap::new(),
+            incdirs: Vec::new(),
+            toks: Vec::new(),
+            ts_marks: Vec::new(),
+            std: Std::Sv2017,
+            std_v: None,
+            file_std: Std::Sv2017,
+            kw_stack: Vec::new(),
+        }
     }
 
     pub fn define(&mut self, name: &str, val: &str) {
@@ -140,7 +259,7 @@ impl Lexer {
     pub fn finish(mut self) -> (Vec<Token>, Vec<String>) {
         let line = self.toks.last().map(|t| t.line).unwrap_or(1);
         let file = self.toks.last().map(|t| t.file).unwrap_or(0);
-        self.toks.push(Token { t: Tok::Eof, line, file });
+        self.toks.push(Token { t: Tok::Eof, line, file, plain: false });
         (self.toks, self.files)
     }
 
@@ -161,8 +280,44 @@ impl Lexer {
                     }
                 }
             }
-            self.toks.push(Token { t, line: st.fixed_line.unwrap_or(st.line), file: st.fid });
+            self.toks.push(Token { t, line: st.fixed_line.unwrap_or(st.line), file: st.fid, plain: false });
         }
+    }
+
+    /// push an identifier that cannot be a keyword
+    fn push_plain(&mut self, st: &Scan, s: String) {
+        if st.active() {
+            self.toks.push(Token { t: Tok::Id(s), line: st.fixed_line.unwrap_or(st.line), file: st.fid, plain: true });
+        }
+    }
+
+    /// the keyword set in effect: the innermost `begin_keywords, else the
+    /// default version of the file being read
+    pub fn keywords(&self) -> Std {
+        self.kw_stack.last().copied().unwrap_or(self.file_std)
+    }
+
+    /// set the default versions from the --std / --std-v options
+    pub fn set_std(&mut self, std: Option<&str>, std_v: Option<&str>) -> Result<(), String> {
+        if let Some(s) = std {
+            self.std = Std::parse(s).ok_or_else(|| format!("unknown language version '{}' (--std)", s))?;
+        }
+        self.std_v = match std_v {
+            Some(s) => Some(Std::parse(s).ok_or_else(|| format!("unknown language version '{}' (--std-v)", s))?),
+            None => None,
+        };
+        Ok(())
+    }
+
+    /// read a source file given on the command line or as a library: its
+    /// default keyword set follows its extension (--std-v for .v/.vh/.vlib)
+    pub fn lex_top_file(&mut self, path: &Path) -> Result<(), LexError> {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        self.file_std = match (ext, self.std_v) {
+            ("v" | "vh" | "vlib", Some(v)) => v,
+            _ => self.std,
+        };
+        self.lex_file(path)
     }
 
     fn scan(&mut self, st: &mut Scan) -> Result<(), LexError> {
@@ -319,6 +474,12 @@ impl Lexer {
                 let j = st.ident_end(st.i);
                 let s = st.text(st.i, j);
                 st.i = j;
+                let std = self.keywords();
+                if std != Std::Sv2017 && is_keyword_of(Std::Sv2017, &s) && !is_keyword_of(std, &s) {
+                    // a keyword of a later standard: an ordinary identifier here
+                    self.push_plain(st, s);
+                    continue;
+                }
                 let t = match kw(&s) {
                     Some(k) => Tok::Kw(k),
                     None => Tok::Id(s),
@@ -331,7 +492,7 @@ impl Lexer {
                 }
                 let s = st.text(st.i + 1, j);
                 st.i = j;
-                self.push(st, Tok::Id(s));
+                self.push_plain(st, s);
             } else {
                 match OPERATORS.iter().find(|op| st.starts(op)) {
                     Some(op) => {
@@ -493,9 +654,28 @@ impl Lexer {
                 self.ts_marks.push((self.toks.len(), None));
             }
             "default_nettype" | "celldefine" | "endcelldefine" | "pragma"
-            | "line" | "unconnected_drive" | "nounconnected_drive" | "begin_keywords" | "end_keywords" => {
+            | "line" | "unconnected_drive" | "nounconnected_drive" => {
                 while st.i < st.src.len() && st.src[st.i] != b'\n' {
                     st.i += 1;
+                }
+            }
+            "begin_keywords" => {
+                // `begin_keywords "version_specifier" (IEEE 1800-2017 22.14)
+                let k = st.skip_ws(st.i);
+                if st.src.get(k) != Some(&b'"') {
+                    return Err(self.err(st, "`begin_keywords needs a quoted version specifier"));
+                }
+                let e = skip_string(&st.src, k);
+                let v = st.text(k + 1, e.saturating_sub(1).max(k + 1));
+                st.i = e;
+                match Std::from_specifier(&v) {
+                    Some(sv) => self.kw_stack.push(sv),
+                    None => return Err(self.err(st, format!("unknown `begin_keywords version specifier \"{}\"", v))),
+                }
+            }
+            "end_keywords" => {
+                if self.kw_stack.pop().is_none() {
+                    return Err(self.err(st, "`end_keywords without `begin_keywords"));
                 }
             }
             "__LINE__" => {

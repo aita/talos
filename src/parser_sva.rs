@@ -17,7 +17,7 @@ impl Parser {
     /// identifier or keyword `s` at offset k
     pub(super) fn word_k(&self, k: usize, s: &str) -> bool {
         match self.peek(k) {
-            Tok::Id(x) => x == s,
+            Tok::Id(x) => x == s && !self.plain(k),
             Tok::Kw(x) | Tok::Op(x) => *x == s,
             _ => false,
         }

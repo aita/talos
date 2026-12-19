@@ -508,8 +508,12 @@ fn apply(o: &mut Opts, act: Act, opt: &str, v: String) -> Result<(), CliErr> {
             _ => return Err(format!("'{}' needs NAME=VALUE, got '{}'", opt, v).into()),
         },
         Act::Timescale => o.timescale = Some(parse_timescale(&v)?),
-        Act::Std => o.std = Some(v),
-        Act::StdV => o.std_v = Some(v),
+        Act::Std | Act::StdV => {
+            if crate::lexer::Std::parse(&v).is_none() {
+                return Err(format!("invalid value '{}' for '{}' (expected 1364-1995, 1364-2001, 1364-2005, 1800-2005 ... 1800-2023, or a short form such as 2005, sv2017)", v, opt).into());
+            }
+            if matches!(act, Act::Std) { o.std = Some(v) } else { o.std_v = Some(v) }
+        }
         Act::MaxTime => o.max_time = Some(number(opt, &v)?),
         Act::Seed => {
             let n = number(opt, &v)?;

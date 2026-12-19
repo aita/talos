@@ -245,6 +245,15 @@ impl Parser {
             t => self.err(format!("expected identifier, got '{}'", tok_text(&t))),
         }
     }
+    /// the token at offset k is an identifier that is never a keyword
+    /// (escaped, or not reserved by the active `begin_keywords set)
+    pub(crate) fn plain(&self, k: usize) -> bool {
+        self.toks[std::cmp::min(self.i + k, self.toks.len() - 1)].plain
+    }
+    /// the identifier `s` used as a contextual keyword at offset k
+    fn id_kw(&self, k: usize, s: &str) -> bool {
+        matches!(self.peek(k), Tok::Id(x) if x == s) && !self.plain(k)
+    }
     fn is_id(&self, k: usize) -> bool {
         matches!(self.peek(k), Tok::Id(_))
     }
@@ -593,7 +602,7 @@ impl Parser {
                 self.adv();
                 mk(ExprKind::Dollar, l)
             }
-            Tok::Id(ref n) if n == "new" && !self.at_k(1, "[") => {
+            Tok::Id(ref n) if n == "new" && !self.plain(0) && !self.at_k(1, "[") => {
                 self.adv();
                 if self.accept("(") {
                     let args = self.call_args()?;
@@ -605,7 +614,7 @@ impl Parser {
                 }
                 return Ok(mk(ExprKind::ClassNew(vec![]), l));
             }
-            Tok::Id(ref n) if n == "new" && self.at_k(1, "[") => {
+            Tok::Id(ref n) if n == "new" && !self.plain(0) && self.at_k(1, "[") => {
                 self.i += 2;
                 let size = self.expr()?;
                 self.expect("]")?;
@@ -776,7 +785,7 @@ impl Parser {
         if is_randomize_call(&e) {
             return self.rand_with(e);
         }
-        if matches!(self.tok(), Tok::Id(w) if w == "with") && self.at_k(1, "(") {
+        if self.id_kw(0, "with") && self.at_k(1, "(") {
             let l = self.loc();
             self.i += 2;
             let w = self.expr()?;
@@ -799,7 +808,7 @@ impl Parser {
                 e = mk(ExprKind::IncDec(Box::new(e), o, false), l);
                 continue;
             }
-            if matches!(self.tok(), Tok::Id(w) if w == "with") && self.at_k(1, "(") && matches!(e.k, ExprKind::MethodCall(..) | ExprKind::Member(..)) {
+            if self.id_kw(0, "with") && self.at_k(1, "(") && matches!(e.k, ExprKind::MethodCall(..) | ExprKind::Member(..)) {
                 e = self.with_clause(e)?;
                 continue;
             }
@@ -1920,7 +1929,7 @@ impl Parser {
                     return self.with_clause(e);
                 }
                 e = mk(ExprKind::Member(Box::new(e), m), l);
-                if matches!(self.tok(), Tok::Id(w) if w == "with") {
+                if self.id_kw(0, "with") {
                     return self.with_clause(e);
                 }
             } else {
@@ -2031,7 +2040,7 @@ impl Parser {
                 Ok(vec![Item::Final(self.stmt()?)])
             }
             Tok::Kw("function" | "task") => Ok(vec![Item::Func(self.func()?)]),
-            Tok::Id(ref s) if s == "class" || (s == "virtual" && self.word_k(1, "class")) => Ok(vec![Item::Class(std::rc::Rc::new(self.class_decl()?))]),
+            Tok::Id(_) if self.id_kw(0, "class") || (self.id_kw(0, "virtual") && self.word_k(1, "class")) => Ok(vec![Item::Class(std::rc::Rc::new(self.class_decl()?))]),
             Tok::Kw("interface") if self.word_k(1, "class") => Ok(vec![Item::Class(std::rc::Rc::new(self.class_decl()?))]),
             Tok::Kw("generate") => {
                 self.adv();
@@ -2081,10 +2090,10 @@ impl Parser {
                 Ok(vec![Item::Modport(String::new())])
             }
             Tok::Kw("assert" | "assume" | "cover") | Tok::Id(_) if self.sva_is_assertion() => Ok(self.sva_assertion()?.into_iter().collect()),
-            Tok::Id(ref s) if s == "property" || s == "sequence" => Ok(vec![self.sva_decl()?]),
-            Tok::Id(ref s) if s == "clocking" => Ok(vec![self.sva_clocking()?]),
+            Tok::Id(_) if self.id_kw(0, "property") || self.id_kw(0, "sequence") => Ok(vec![self.sva_decl()?]),
+            Tok::Id(_) if self.id_kw(0, "clocking") => Ok(vec![self.sva_clocking()?]),
             Tok::Kw("default") if self.word_k(1, "clocking") || self.at_k(1, "disable") => Ok(vec![self.sva_clocking()?]),
-            Tok::Id(ref s) if s == "covergroup" => Ok(vec![self.covergroup()?]),
+            Tok::Id(_) if self.id_kw(0, "covergroup") => Ok(vec![self.covergroup()?]),
             Tok::Op(";") => {
                 self.adv();
                 Ok(vec![])

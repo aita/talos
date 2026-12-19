@@ -11,7 +11,7 @@ use std::rc::Rc;
 impl Parser {
     fn cv_word(&self, k: usize, s: &str) -> bool {
         match self.peek(k) {
-            Tok::Id(x) => x == s,
+            Tok::Id(x) => x == s && !self.plain(k),
             Tok::Kw(x) | Tok::Op(x) => *x == s,
             _ => false,
         }

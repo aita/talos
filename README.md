@@ -29,9 +29,25 @@ talos run --jit -s top a.sv b.sv     # compile processes to native code, choose 
 talos run --jit --two-state d.sv     # 2-state JIT (fastest; x/z become 0, like Verilator)
 talos check design.sv                # parse and elaborate only
 talos cov report all.db              # report of a coverage database
+talos preprocess -o out.sv design.sv # preprocessed source
+talos run --std-v 1364-2005 a.v b.sv # Verilog keyword set for .v files
+talos design.sv                      # same as 'talos run design.sv'
 ```
 
-See `talos help` for all options.
+See `talos help` (or `talos help COMMAND`, `talos help env`) for all options,
+and [docs/cli.md](docs/cli.md) for the full reference. Exit codes: 0 ok,
+1 error (including `$fatal`), 2 usage error.
+
+### Language versions
+
+The default keyword set is IEEE 1800-2017 (1800-2023 has the same keywords).
+`--std VERSION` selects another one for all files and `--std-v VERSION` one
+for `.v`/`.vh`/`.vlib` files; versions are 1364-1995, 1364-2001,
+1364-2001-noconfig, 1364-2005, 1800-2005, 1800-2009, 1800-2012, 1800-2017
+(short forms 1995, 2001, 2005, sv2005 ... sv2017; iverilog's `-g2005` etc.).
+`` `begin_keywords "VERSION" `` / `` `end_keywords `` select a keyword set
+for a region of source, across included files. Under an older set, newer
+keywords such as `logic` or `bit` are ordinary identifiers.
 
 ### Waveforms
 
