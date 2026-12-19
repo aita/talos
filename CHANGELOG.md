@@ -3,6 +3,25 @@
 All notable changes to Talos are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- Compile-time checks required by IEEE 1800-2017 that were missing: name
+  resolution order (use before declaration, names hidden by later local
+  declarations, gate and module instance names), zero-time rules for
+  functions and final procedures, interface ports and modport directions,
+  timing-check arguments, specparams, `null` operands, virtual interface
+  restrictions, real casts, assignment-pattern keys, class constants,
+  parameterized class scope resolution and interface class inheritance
+  conflicts.
+- `--relaxed-declaration-order` (iverilog `-gno-strict-declaration`) accepts
+  a net, variable or parameter used before its declaration.
+
+### Fixed
+- An `output` port declared without a data type is a net (IEEE 1800-2017
+  23.2.2.3), so procedural assignments to it are rejected.
+- `@(edge x)` waits for a posedge or a negedge (IEEE 1800-2017 9.4.2).
+
 ## [0.1.0] - 2026-12-17
 
 First release. Platform: Linux x86_64.
