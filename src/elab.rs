@@ -34,6 +34,8 @@ mod elab_class;
 mod elab_dpi;
 #[path = "elab_tagged.rs"]
 mod elab_tagged;
+#[path = "elab_clocking.rs"]
+mod elab_clocking;
 use elab_class::prop_expr;
 
 #[derive(Debug)]
@@ -487,6 +489,15 @@ pub struct Elab {
     inst_split: Option<(i64, i64)>,
     /// concurrent assertion state (declarations, clocks, sampled functions)
     sva: elab_sva::SvaCtx,
+    /// clocking blocks
+    clk: elab_clocking::ClkCtx,
+    /// user-defined nettypes (by the address of their type): resolution function
+    nettypes: HashMap<usize, Option<(ScopeRef, ast::Expr)>>,
+    /// nets of a user-defined nettype: its resolution function
+    nettype_nets: Vec<(VarId, Option<(ScopeRef, ast::Expr)>)>,
+    /// initializers of virtual interface variables, elaborated after the
+    /// instances of their scope: (scope, variable, value)
+    vif_inits: Vec<(ScopeRef, VarId, ast::Expr, Loc)>,
     /// covergroup types and handles
     cover: elab_cover::CoverCtx,
     /// while elaborating the body of an automatic function or task: the
@@ -766,6 +777,10 @@ impl Elab {
             port_alias: HashMap::new(),
             inst_split: None,
             sva: elab_sva::SvaCtx::default(),
+            clk: elab_clocking::ClkCtx::default(),
+            vif_inits: Vec::new(),
+            nettypes: HashMap::new(),
+            nettype_nets: Vec::new(),
             cover: elab_cover::CoverCtx::default(),
             auto_locals: None,
             static_autos: None,
@@ -2685,7 +2700,14 @@ impl Elab {
         let insts = self.vif_targets(n, l)?;
         let mut out: Option<(Expr, Rc<Ty>)> = None;
         for (k, isc) in insts.iter().enumerate().rev() {
-            let sym = isc.borrow().tbl.get(f).cloned();
+            let sym = match f.split_once('.') {
+                // a clockvar `cb.a`
+                Some((cb, m)) => match isc.borrow().tbl.get(cb) {
+                    Some(Sym::Scope(s)) => s.borrow().tbl.get(m).cloned(),
+                    _ => None,
+                },
+                None => isc.borrow().tbl.get(f).cloned(),
+            };
             let (e, t) = match sym {
                 Some(sym @ (Sym::Var(_) | Sym::Const(..))) => self.sym_value(sym, f, l)?,
                 _ => return err(l, format!("{} is not a signal or parameter of interface {}", f, n)),
@@ -2873,6 +2895,12 @@ impl Elab {
                     let t = Rc::new(Ty::bits(ex.w, ex.s, false));
                     return Ok((ex, t));
                 }
+                if let AK::Member(bb, cbn) = &b.k {
+                    // `vif.cb.a`: a clockvar of a clocking block of the interface
+                    if let Some((ve, n)) = self.vif_clocking(sc, bb, cbn) {
+                        return self.vif_member(ve, &n, &format!("{}.{}", cbn, f), l);
+                    }
+                }
                 let (be, bt) = self.select(sc, b)?;
                 if let Some(n) = bt.vif.clone() {
                     return self.vif_member(be, &n, f, l);
@@ -2923,6 +2951,13 @@ impl Elab {
                 // array element
                 if let Some(v) = self.array_base(sc, b)? {
                     return self.array_index(sc, v, b, i, l);
+                }
+                if matches!(b.k, AK::Id(_) | AK::Member(..)) && !self.vif_of_path.is_empty() {
+                    // an element of an array of interface instances (the
+                    // value of a virtual interface)
+                    if let Ok(Some(s)) = self.scope_of(sc, e) {
+                        return self.sym_value(Sym::Scope(s), &show_name(e), l);
+                    }
                 }
                 let (be, bt) = self.select(sc, b)?;
                 if bt.cont.is_some() {
@@ -3026,7 +3061,16 @@ impl Elab {
             AK::TScoped(t, n) => self.tscoped_lookup(sc, t, n, b.loc)?,
             AK::Member(bb, n) => match self.scope_of(sc, bb)? {
                 Some(s) => s.borrow().tbl.get(n).cloned(),
-                None => None,
+                // a static array property through an object: o.a[i]
+                None => match self.class_obj(sc, bb) {
+                    Ok(Some((_, c, _))) => {
+                        self.class_members(c, b.loc)?;
+                        self.check_access(sc, c, n, b.loc)?;
+                        let s = self.classes[c as usize].scope.borrow().tbl.get(n).cloned();
+                        s.filter(|s| matches!(s, Sym::Var(_)))
+                    }
+                    _ => None,
+                },
             },
             AK::Index(bb, _) => {
                 // multi-dimensional: a[i][j]
@@ -4119,6 +4163,7 @@ impl Elab {
                 let n = if n.real { n } else { self_det(n) };
                 Timing::Repeat(n, self.ev_terms(sc, evs)?)
             }
+            ast::Timing::Cycle(n) => return err(n.loc, "a cycle delay ##n is only allowed as a statement or in a synchronous drive"),
         })
     }
 
@@ -4142,20 +4187,39 @@ impl Elab {
     fn ev_terms(&mut self, sc: &ScopeRef, evs: &[(ast::Edge, ast::Expr, Option<ast::Expr>)]) -> R<Vec<EvTerm>> {
         let mut out = Vec::new();
         for (edge, x, iff) in evs {
+            // @(cb): the clocking block event (IEEE 1800-2017 14.13)
+            let cb = match self.clocking_of(sc, x) {
+                Some(k) => Some(self.clocking_term(k)),
+                None => self.vif_clocking_term(sc, x)?,
+            };
+            if let Some(t) = cb {
+                if *edge != ast::Edge::Any || iff.is_some() {
+                    return err(x.loc, format!("posedge / negedge / iff of the clocking block {}", show_name(x)));
+                }
+                out.push(t);
+                continue;
+            }
             if let Some(t) = self.sva_seq_event(sc, x)? {
                 // @seq: the end point of a named sequence (9.4.2.4)
                 out.push(t);
                 continue;
             }
-            let e = match self.event_expr(sc, x) {
-                // an event: wait for a trigger of the event object it refers to
-                Some(h) => {
+            let vife = self.vif_event_term(sc, x)?;
+            let e = match vife.map_or_else(|| self.event_expr(sc, x).ok_or(()), Ok) {
+                // a member selected by a virtual interface
+                Ok(e) if matches!(&e.k, EK::Sys(n, _) if n == "$__vifsel") => {
+                    if *edge != ast::Edge::Any && (e.real || e.st || matches!(&e.k, EK::Sys(_, a) if a[1..].iter().any(|x| x.real || x.st || matches!(&x.k, EK::Sys(n, _) if n == "$__ev_state")))) {
+                        return err(x.loc, format!("posedge / negedge of {}, which is not integral", show_name(x)));
+                    }
+                    e
+                }
+                Ok(h) => {
                     if *edge != ast::Edge::Any {
                         return err(x.loc, format!("posedge / negedge of the named event {}", show_name(x)));
                     }
                     Expr::new(EK::Sys("$__ev_state".into(), vec![h]), 64, false)
                 }
-                None => {
+                Err(()) => {
                     let e = self.expr(sc, x)?;
                     if *edge != ast::Edge::Any && (e.real || e.st) {
                         return err(x.loc, format!("posedge / negedge of {}, which is not integral", show_name(x)));
@@ -4267,6 +4331,9 @@ impl Elab {
                 Stmt::Block(bid, out)
             }
             SK::Assign(lhs, rhs, nb, delay) => {
+                if let Some(s) = self.clocking_drive(sc, lhs, rhs, *nb, delay, l)? {
+                    return Ok(s);
+                }
                 if let Some((vif, node, n)) = self.vif_root(sc, lhs)? {
                     // assignment to a member of a virtual interface
                     let name = ast::mk(AK::Id("$vifm".into()), node.loc);
@@ -4554,6 +4621,10 @@ impl Elab {
                     })
                     .collect();
                 Stmt::Timed(Timing::Event(terms), Box::new(body))
+            }
+            SK::Timed(ast::Timing::Cycle(n), b) => {
+                let w = self.cycle_delay(sc, n, l)?;
+                Stmt::Block(None, vec![w, self.stmt(sc, b)?])
             }
             SK::Timed(t, b) => {
                 let t = self.timing(sc, t).map_err(|mut e| {
@@ -5116,6 +5187,43 @@ impl Elab {
         Ok(())
     }
 
+    /// a member of a virtual interface cannot be used in a continuous
+    /// assignment (IEEE 1800-2017 25.9)
+    fn no_vif_member(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<()> {
+        if self.vif_of_path.is_empty() {
+            return Ok(());
+        }
+        let mut bad = None;
+        elab_sva::map_ast(x, &mut |e| {
+            if bad.is_none() && matches!(e.k, AK::Member(..)) && self.vif_root(sc, e)?.is_some() {
+                bad = Some(e.clone());
+            }
+            Ok(None)
+        })?;
+        match bad {
+            Some(e) => err(e.loc, format!("{}: a member of a virtual interface cannot be used in a continuous assignment", show_name(&e))),
+            None => Ok(()),
+        }
+    }
+
+    /// the deferred initializers of virtual interfaces of scope `sc` (all: None)
+    fn vif_inits_of(&mut self, sc: Option<&ScopeRef>) -> R<()> {
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.vif_inits).into_iter().partition(|x| sc.map_or(true, |s| Rc::ptr_eq(s, &x.0)));
+        self.vif_inits = rest;
+        for (sc, v, e, l) in mine {
+            let t = self.var_ty[v as usize].clone();
+            let r = self.assign_rhs(&sc, &LV::Var(v), &t, &e)?;
+            if let Some(c) = if pure(&r) { self.eval_const(&r).ok() } else { None } {
+                self.d.vars[v as usize].init = c;
+                continue;
+            }
+            let name = format!("{}.init", self.d.vars[v as usize].name);
+            self.d.static_init.push(self.d.procs.len() as u32);
+            self.add_proc(Proc { kind: PK::Initial, body: Stmt::Assign(LV::Var(v), r), name, loc: l, sens: None, run_at_start: true });
+        }
+        Ok(())
+    }
+
     fn add_proc(&mut self, p: Proc) {
         self.d.procs.push(p);
     }
@@ -5579,6 +5687,7 @@ impl Elab {
                 }
                 Item::Import(p, n) => self.import(sc, p, n.as_deref(), Loc::default(), Some(pos))?,
                 Item::Typedef(n, dt, ud) => self.typedef(sc, n, dt, ud)?,
+                Item::Nettype(n, dt, with, l) => self.nettype_decl(sc, n, dt, with.as_ref(), *l)?,
                 Item::Port(p) => {
                     if !sc.borrow().tbl.contains_key(&p.name) {
                         let decl_here = items.iter().any(|i| matches!(i, Item::Decl(d) if d.name == p.name));
@@ -5608,6 +5717,13 @@ impl Elab {
                     }
                     let v = self.declare_local(sc, &d)?;
                     self.note_net_kind(v, &d.dt);
+                    self.note_nettype_net(sc, v, &d.dt);
+                    if let (Some(e), true) = (&d.init, self.var_ty[v as usize].vif.is_some() && !self.d.vars[v as usize].is_array() && d.kind != DKind::Net) {
+                        // a virtual interface initialized with an interface
+                        // instance: elaborated after the instances (phase C)
+                        self.vif_inits.push((sc.clone(), v, e.clone(), d.loc));
+                        continue;
+                    }
                     if let Some(e) = &d.init {
                         if d.kind == DKind::Net && self.d.vars[v as usize].is_array() {
                             self.array_cont_assign(sc, v, e, d.loc, &d.drive)?;
@@ -5663,7 +5779,7 @@ impl Elab {
                 }
                 Item::DpiImport(di) => self.dpi_import_decl(sc, di)?,
                 Item::PropDecl(pd) => self.sva_decl(sc, pd),
-                Item::Clocking { name, ev, default, loc } => self.sva_clocking(sc, name, ev, *default, *loc)?,
+                Item::Clocking { name, ev, default, loc, .. } => self.sva_clocking(sc, name, ev, *default, *loc)?,
                 Item::DefaultDisable(e, _) => self.sva_default_disable(sc, e),
                 _ => {}
             }
@@ -5767,11 +5883,20 @@ impl Elab {
                 _ => {}
             }
         }
-        // phase C: behaviour
+        // initializers of virtual interfaces (see phase A)
+        if !self.vif_inits.is_empty() {
+            self.vif_inits_of(Some(sc))?;
+        }
+        // phase C: behaviour (clocking blocks first: processes refer to them)
+        if items.iter().any(|it| matches!(it, Item::Clocking { body: Some(_), .. } | Item::Clocking { default: true, ev: None, .. })) {
+            self.clocking_blocks(sc, items)?;
+        }
         for (pos, it) in items.iter().enumerate() {
             set_cut(Some(pos));
             match it {
                 Item::ContAssign(lhs, rhs, l, drive) => {
+                    self.no_vif_member(sc, lhs)?;
+                    self.no_vif_member(sc, rhs)?;
                     if let AK::Id(n) = &lhs.k {
                         if let Some(Sym::Var(v)) = lookup(sc, n) {
                             if self.d.vars[v as usize].is_array() {
@@ -5946,6 +6071,17 @@ impl Elab {
         for (v, rg) in rs {
             if !self.d.vars[v as usize].is_net || self.uwires.contains(&v) {
                 self.drivers.entry(v).or_default().push((true, rg, l));
+            }
+        }
+        // a constant driving a variable: the variable holds the value from
+        // the start, so processes reading it at time zero see it whatever
+        // the scheduling order (the driver process still runs)
+        if let LV::Var(v) = &lv {
+            let var = &self.d.vars[*v as usize];
+            if !var.is_net && !var.is_array() && pure(&r) {
+                if let Ok(c) = self.eval_const(&r) {
+                    self.d.vars[*v as usize].init = c;
+                }
             }
         }
         let mut reads = Vec::new();
@@ -6422,6 +6558,7 @@ impl Elab {
             let l = self.defparam_locs.get(&k).copied().unwrap_or_default();
             return err(l, format!("defparam {}: a local parameter cannot be overridden", k));
         }
+        self.vif_inits_of(None)?;
         self.check_drivers()?;
         self.resolve_nets()?;
         self.dpi_finalize()?;
@@ -7089,6 +7226,7 @@ impl Elab {
                 }
             }
         }
+        self.resolve_nettype_nets(&mut drivers)?;
         // a net whose data type is not 4-state integral (wire real, wire bit:
         // an extension of IEEE 1800-2017 6.7.1) has no resolution function,
         // so like an unresolved user-defined nettype (6.6.7) it takes at

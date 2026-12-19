@@ -241,8 +241,8 @@ impl Parser {
     }
 
     /// `[default] clocking [name] @(ev); ... endclocking`, `default clocking name;`,
-    /// `default disable iff (e);`
-    pub(super) fn sva_clocking(&mut self) -> R<Item> {
+    /// `default disable iff (e);` (`global` already taken)
+    pub(super) fn sva_clocking(&mut self, global: bool) -> R<Item> {
         let l = self.loc();
         let default = self.accept("default");
         if self.accept("disable") {
@@ -256,21 +256,79 @@ impl Parser {
         self.expect_word("clocking")?;
         let name = if self.is_id(0) { Some(self.ident()?) } else { None };
         if default && self.accept(";") {
-            return Ok(Item::Clocking { name, ev: None, default, loc: l });
+            return Ok(Item::Clocking { name, ev: None, default, body: None, loc: l });
         }
         self.expect("@")?;
         let ev = self.event_expr()?;
         self.expect(";")?;
-        // clocking items (input/output skews, signals) are skipped
+        let mut body = ClockingBody { global, ..Default::default() };
         while !self.word("endclocking") {
             if matches!(self.tok(), Tok::Eof) {
                 return self.err("missing endclocking");
             }
-            self.adv();
+            self.clocking_item(&mut body)?;
         }
         self.adv();
         self.end_label();
-        Ok(Item::Clocking { name, ev: Some(ev), default, loc: l })
+        Ok(Item::Clocking { name, ev: Some(ev), default, body: Some(std::rc::Rc::new(body)), loc: l })
+    }
+
+    /// `#1step`, `#d`, `#(d)` (edge skews are not supported)
+    fn clocking_skew(&mut self) -> R<Option<Skew>> {
+        if self.at("posedge") || self.at("negedge") || self.at("edge") {
+            return self.err("edge clocking skews are not supported");
+        }
+        if !self.accept("#") {
+            return Ok(None);
+        }
+        if matches!(self.tok(), Tok::Num(n) if n == "1") && matches!(self.peek(1), Tok::Id(s) if s == "step") {
+            self.adv();
+            self.adv();
+            return Ok(Some(Skew::Step));
+        }
+        Ok(Some(Skew::Delay(self.delay_value()?)))
+    }
+
+    fn clocking_item(&mut self, body: &mut ClockingBody) -> R<()> {
+        if self.accept("default") {
+            // default input skew / output skew
+            loop {
+                if self.accept("input") {
+                    body.def_in = self.clocking_skew()?;
+                } else if self.accept("output") {
+                    body.def_out = self.clocking_skew()?;
+                } else {
+                    break;
+                }
+            }
+            return self.expect(";");
+        }
+        let (dir, in_skew, out_skew) = if self.accept("inout") {
+            (ClkDir::InOut, None, None)
+        } else if self.accept("input") {
+            let s = self.clocking_skew()?;
+            if self.accept("output") {
+                (ClkDir::InOut, s, self.clocking_skew()?)
+            } else {
+                (ClkDir::In, s, None)
+            }
+        } else if self.accept("output") {
+            (ClkDir::Out, None, self.clocking_skew()?)
+        } else if self.id_kw(0, "property") || self.id_kw(0, "sequence") || self.at("let") {
+            return self.err("declarations in clocking blocks are not supported");
+        } else {
+            return self.err("expected a clocking item");
+        };
+        loop {
+            let loc = self.loc();
+            let name = self.ident()?;
+            let expr = if self.accept("=") { Some(self.expr()?) } else { None };
+            body.vars.push(ClockVar { dir, in_skew: in_skew.clone(), out_skew: out_skew.clone(), name, expr, loc });
+            if !self.accept(",") {
+                break;
+            }
+        }
+        self.expect(";")
     }
 
     /// `@(event)` as an argument of $past/$rose/...: encoded as

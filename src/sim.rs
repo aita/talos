@@ -247,6 +247,10 @@ impl<'a> Lower<'a> {
                         let w = Stmt::Repeat(n.clone(), Box::new(Stmt::Timed(Timing::Event(ev.clone()), Box::new(Stmt::Null))));
                         self.stmt(&w, ctx, fix);
                     }
+                    // (only the timing of a non-blocking assignment)
+                    Timing::Drive(dr) => {
+                        self.emit(Op::Event(Rc::new(dr.ev.clone())));
+                    }
                 }
                 self.stmt(body, ctx, fix);
             }
@@ -338,6 +342,14 @@ impl<'a> Lower<'a> {
 fn timing_reads(s: &Stmt, out: &mut Vec<Sens>, d: &Design) {
     let t = |tm: &Timing, out: &mut Vec<Sens>| match tm {
         Timing::Delay(e) => expr_reads(e, out, d),
+        Timing::Drive(dr) => {
+            for e in [&dr.n, &dr.skew, &dr.fired] {
+                expr_reads(e, out, d);
+            }
+            for x in &dr.ev {
+                expr_reads(&x.e, out, d);
+            }
+        }
         Timing::Event(terms) | Timing::Repeat(_, terms) => {
             if let Timing::Repeat(n, _) = tm {
                 expr_reads(n, out, d);
@@ -688,6 +700,15 @@ fn ev_term(t: &EvTerm) -> Option<&Expr> {
     }
 }
 
+/// the arguments of an event expression selected by a virtual interface
+/// (`$__vifsel(k, e1, ..., en)`)
+fn vif_term(t: &EvTerm) -> Option<&[Expr]> {
+    match &t.e.k {
+        EK::Sys(n, a) if n == "$__vifsel" => Some(a),
+        _ => None,
+    }
+}
+
 /// an entry of the NBA region
 pub enum Nba {
     W(Target, V),
@@ -737,7 +758,10 @@ pub struct Kernel {
     /// assignments, and their state: (event, occurrences still to wait
     /// for, the update)
     ev_nba_pc: usize,
-    ev_nbas: HashMap<ThreadId, (Rc<Vec<EvTerm>>, u64, Vec<(Target, V)>)>,
+    ev_nbas: HashMap<ThreadId, (Rc<Vec<EvTerm>>, u64, Vec<(Target, V)>, u64)>,
+    /// threads waiting for the Observed region of the current time step
+    /// (clocking blocks: `$__observed`)
+    observed_q: Vec<(ThreadId, u32)>,
     /// see lower_program
     fn_forks: Vec<FnFork>,
     /// automatic variables of threads forked by functions still running
@@ -991,6 +1015,7 @@ impl Kernel {
             code: Rc::new(code),
             ev_nba_pc,
             ev_nbas: HashMap::new(),
+            observed_q: Vec::new(),
             entries,
             task_entry,
             fn_forks,
@@ -1889,6 +1914,21 @@ impl Kernel {
                     continue;
                 }
             }
+            // clocking blocks sample their inputs and trigger their events
+            if !self.observed_q.is_empty() {
+                for (t, g) in std::mem::take(&mut self.observed_q) {
+                    if self.threads[t as usize].alive && self.threads[t as usize].gen == g {
+                        self.run_thread(t)?;
+                    }
+                    if !self.to_check.is_empty() {
+                        self.check_waits();
+                    }
+                    if self.finished {
+                        return self.postponed();
+                    }
+                }
+                continue;
+            }
             // observed deferred assertions mature: their action blocks run (16.4.1)
             if self.deferred_q.iter().any(|x| !x.1) {
                 self.run_deferred(false)?;
@@ -2357,9 +2397,18 @@ impl Kernel {
         // a wait on an event waits on the event object the event
         // expression refers to now (IEEE 1800-2017 15.5.5.1:
         // assigning the variable later does not affect the wait)
-        let terms: Rc<Vec<EvTerm>> = if terms.iter().any(|t| ev_term(t).is_some()) {
+        let terms: Rc<Vec<EvTerm>> = if terms.iter().any(|t| ev_term(t).is_some() || vif_term(t).is_some()) {
             let mut v: Vec<EvTerm> = terms.as_ref().clone();
             for t in v.iter_mut() {
+                if let Some(a) = vif_term(t) {
+                    // a member selected by a virtual interface: the instance
+                    // it refers to when the wait starts
+                    let k = self.eval_quiet(&a[0]).to_u64().unwrap_or(0) as usize;
+                    t.e = match a.get(k) {
+                        Some(x) if k > 0 => x.clone(),
+                        _ => Expr::konst(t.e.w, false, V::xall(t.e.w)),
+                    };
+                }
                 if let Some(x) = ev_term(t) {
                     let h = self.eval_quiet(x).lo();
                     t.e = Expr::new(EK::Sys("$__ev_state".into(), vec![Expr::konst(64, false, V::from_u64(64, h))]), 64, false);
@@ -2400,9 +2449,9 @@ impl Kernel {
     /// A non-blocking assignment `a <= repeat (count) @(e) b` (count 1 for
     /// `a <= @(e) b`): the update is made in the NBA region after `count`
     /// occurrences of the event. A detached thread waits for them.
-    fn nba_ev_start(&mut self, targets: Vec<(Target, V)>, terms: &[EvTerm], count: u64) -> Result<(), String> {
+    fn nba_ev_start(&mut self, targets: Vec<(Target, V)>, terms: &[EvTerm], count: u64, skew: u64) -> Result<(), String> {
         if count == 0 {
-            return self.nba(targets, None);
+            return self.nba(targets, if skew > 0 { Some(skew) } else { None });
         }
         let (name, prog) = match (self.running, self.cur_thread) {
             (true, Some(t)) => (self.threads[t as usize].name.clone(), self.threads[t as usize].prog),
@@ -2412,7 +2461,7 @@ impl Kernel {
         let tid = self.spawn(pc, None, name);
         self.threads[tid as usize].prog = prog;
         let terms = Rc::new(terms.to_vec());
-        self.ev_nbas.insert(tid, (terms.clone(), count - 1, targets));
+        self.ev_nbas.insert(tid, (terms.clone(), count - 1, targets, skew));
         self.wait_event(tid, &terms, pc);
         Ok(())
     }
@@ -2490,6 +2539,14 @@ impl Kernel {
                         pc = *t
                     }
                 }
+                Op::Delay(e) if matches!(&e.k, EK::Sys(n, _) if n == "$__observed") => {
+                    // continue in the Observed region of this time step
+                    self.threads[tid as usize].pc = pc + 1;
+                    let g = self.threads[tid as usize].gen;
+                    self.observed_q.push((tid, g));
+                    self.stats.thread_steps += steps;
+                    return Ok(());
+                }
                 Op::Delay(e) => {
                     let mut ev = Ev::new(self);
                     let v = ev.eval(e)?;
@@ -2512,15 +2569,15 @@ impl Kernel {
                 }
                 Op::EvNba => {
                     self.stats.thread_steps += steps;
-                    let Some((terms, left, parts)) = self.ev_nbas.remove(&tid) else {
+                    let Some((terms, left, parts, skew)) = self.ev_nbas.remove(&tid) else {
                         self.end_thread(tid);
                         return Ok(());
                     };
                     if left == 0 {
-                        self.nba(parts, None)?;
+                        self.nba(parts, if skew > 0 { Some(skew) } else { None })?;
                         self.end_thread(tid);
                     } else {
-                        self.ev_nbas.insert(tid, (terms.clone(), left - 1, parts));
+                        self.ev_nbas.insert(tid, (terms.clone(), left - 1, parts, skew));
                         self.wait_event(tid, &terms, pc);
                     }
                     return Ok(());
@@ -4205,7 +4262,10 @@ impl Env for Kernel {
         };
     }
     fn nba_ev(&mut self, targets: Vec<(Target, V)>, terms: &[EvTerm], count: u64) -> Result<(), String> {
-        self.nba_ev_start(targets, terms, count)
+        self.nba_ev_start(targets, terms, count, 0)
+    }
+    fn nba_ev_skew(&mut self, targets: Vec<(Target, V)>, terms: &[EvTerm], count: u64, skew: u64) -> Result<(), String> {
+        self.nba_ev_start(targets, terms, count, skew)
     }
     fn var(&self, v: VarId) -> &Var {
         &self.d.vars[v as usize]

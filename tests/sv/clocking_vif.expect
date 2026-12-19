@@ -1,0 +1,14 @@
+5: drv data=0 ack=x
+6: req -> 64
+15: drv data=1 ack=x
+16: req -> 65
+25: drv data=2 ack=0
+26: req -> 6f
+37: req=6f
+45: io=6f
+55: req=6f io=6f
+56: req -> 55
+65: req=55 io=55
+75: req=55 io=55
+85: b1.req=07 b0.req=55
+86: b1.req=07 b0.req=55

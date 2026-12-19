@@ -4822,6 +4822,14 @@ fn stmt_refs(d: &Design, st: &Stmt) -> Vec<VarId> {
         fn timing(&mut self, t: &Timing) {
             match t {
                 Timing::Delay(e) => self.e(e),
+                Timing::Drive(dr) => {
+                    for e in [&dr.n, &dr.skew, &dr.fired] {
+                        self.e(e);
+                    }
+                    for t in &dr.ev {
+                        self.e(&t.e);
+                    }
+                }
                 Timing::Event(terms) | Timing::Repeat(_, terms) => {
                     if let Timing::Repeat(n, _) = t {
                         self.e(n)

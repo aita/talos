@@ -353,6 +353,44 @@ pub enum Timing {
     Event(EventSpec),
     /// intra-assignment `repeat (count) @(event)`
     Repeat(Box<Expr>, EventSpec),
+    /// cycle delay `##n` (IEEE 1800-2017 14.11), also of a synchronous drive
+    Cycle(Box<Expr>),
+}
+
+/// clocking skew (IEEE 1800-2017 14.4)
+#[derive(Debug, Clone)]
+pub enum Skew {
+    /// `#1step`
+    Step,
+    Delay(Expr),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClkDir {
+    In,
+    Out,
+    InOut,
+}
+
+/// a clockvar of a clocking block: `input #2 a = expr;`
+#[derive(Debug, Clone)]
+pub struct ClockVar {
+    pub dir: ClkDir,
+    pub in_skew: Option<Skew>,
+    pub out_skew: Option<Skew>,
+    pub name: String,
+    /// the signal (default: the signal of the same name)
+    pub expr: Option<Expr>,
+    pub loc: Loc,
+}
+
+/// the items of a clocking block (IEEE 1800-2017 14.3)
+#[derive(Debug, Clone, Default)]
+pub struct ClockingBody {
+    pub global: bool,
+    pub def_in: Option<Skew>,
+    pub def_out: Option<Skew>,
+    pub vars: Vec<ClockVar>,
 }
 
 #[derive(Debug, Clone)]
@@ -483,6 +521,8 @@ pub enum Item {
     GenBlock(GBlock),
     /// typedef name, type, unpacked dimensions
     Typedef(String, DataType, Vec<UDim>),
+    /// `nettype data_type name [with resolution_function];` (6.6.7)
+    Nettype(String, DataType, Option<Expr>, Loc),
     Genvar(Vec<String>),
     /// import pkg::name / pkg::*
     Import(String, Option<String>),
@@ -493,8 +533,8 @@ pub enum Item {
     Assertion(Box<ConcAssert>),
     /// property / sequence declaration
     PropDecl(std::rc::Rc<PropDecl>),
-    /// clocking block (only its event is used) or `default clocking name;`
-    Clocking { name: Option<String>, ev: Option<EventSpec>, default: bool, loc: Loc },
+    /// clocking block or `default clocking name;` (`body` None)
+    Clocking { name: Option<String>, ev: Option<EventSpec>, default: bool, body: Option<std::rc::Rc<ClockingBody>>, loc: Loc },
     /// default disable iff (expr);
     DefaultDisable(Expr, Loc),
     /// timeunit / timeprecision declaration (powers of ten of a second)

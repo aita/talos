@@ -1,0 +1,1 @@
+tests/sv/err_clocking_input.sv:7: cb.a is an input clockvar: it cannot be written

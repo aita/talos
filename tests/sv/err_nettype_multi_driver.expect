@@ -1,0 +1,1 @@
+tests/sv/err_nettype_multi_driver.sv:4: net top.q of a nettype without a resolution function has more than one driver

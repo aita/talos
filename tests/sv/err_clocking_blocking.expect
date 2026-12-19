@@ -1,0 +1,1 @@
+tests/sv/err_clocking_blocking.sv:8: clockvar cb.o can only be driven with a nonblocking assignment (synchronous drive)

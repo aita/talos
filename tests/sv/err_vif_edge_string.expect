@@ -1,0 +1,1 @@
+tests/sv/err_vif_edge_string.sv:10: posedge / negedge of v.s, which is not integral

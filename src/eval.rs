@@ -74,6 +74,10 @@ pub trait Env {
     fn nba_ev(&mut self, _targets: Vec<(Target, V)>, _terms: &[EvTerm], _count: u64) -> Result<(), String> {
         Err("non-blocking assignment not allowed here".into())
     }
+    /// `nba_ev`, the update made `skew` ticks after the last occurrence
+    fn nba_ev_skew(&mut self, _targets: Vec<(Target, V)>, _terms: &[EvTerm], _count: u64, _skew: u64) -> Result<(), String> {
+        Err("synchronous drive not allowed here".into())
+    }
     /// event object `h` was triggered (its state is updated): wake up its
     /// waiters
     fn ev_fired(&mut self, _h: u64) -> Result<(), String> {
@@ -1128,6 +1132,22 @@ impl<'a, E: Env> Ev<'a, E> {
                 val::ext(&sv, sw, w, false)
             }
             "$__new_events" => self.new_events(w),
+            "$__vifsel" => {
+                // (k, e1, ..., en): ek (a member of the interface instance
+                // selected by a virtual interface; x for null)
+                let k = self.eval(&args[0])?.to_u64().unwrap_or(0) as usize;
+                match args.get(k) {
+                    Some(x) if k > 0 => {
+                        let v = self.eval(x)?;
+                        if x.real {
+                            v
+                        } else {
+                            val::ext(&v, x.w, w, x.s)
+                        }
+                    }
+                    _ => V::xall(w),
+                }
+            }
             "$__ev_state" => {
                 // the trigger count of an event object (0 for null)
                 let h = self.eval(&args[0])?.lo();
@@ -1734,6 +1754,21 @@ impl<'a, E: Env> Ev<'a, E> {
                         let n = repeat_count(ne, &nv);
                         let parts = Self::split(ts, v, e.w);
                         self.env.nba_ev(parts, terms, n)?;
+                        return Ok(Flow::Normal);
+                    }
+                    Some(Timing::Drive(dr)) => {
+                        // synchronous drive (IEEE 1800-2017 14.16)
+                        let nv = self.eval(&dr.n)?;
+                        let n = repeat_count(&dr.n, &nv);
+                        let sv = self.eval(&dr.skew)?;
+                        let skew = delay_ticks(&dr.skew, &sv);
+                        let fired = self.truth(&dr.fired)? == Some(true);
+                        let parts = Self::split(ts, v, e.w);
+                        if n == 0 && fired {
+                            self.env.nba(parts, if skew > 0 { Some(skew) } else { None })?;
+                        } else {
+                            self.env.nba_ev_skew(parts, &dr.ev, n.max(1), skew)?;
+                        }
                         return Ok(Flow::Normal);
                     }
                 };

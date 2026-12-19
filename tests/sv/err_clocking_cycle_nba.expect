@@ -1,0 +1,1 @@
+tests/sv/err_clocking_cycle_nba.sv:7: a cycle delay ##n in an assignment to a variable that is not a clockvar

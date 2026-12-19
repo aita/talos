@@ -1016,6 +1016,9 @@ impl Parser {
                 } else if n == "randomize" {
                     e = mk(ExprKind::MethodCall(Box::new(e), n, vec![]), l);
                     e = self.rand_with(e)?;
+                } else if n == "super" && matches!(&e.k, ExprKind::Id(t) if t == "this") {
+                    // `this.super` is `super` (IEEE 1800-2017 8.15)
+                    e = mk(ExprKind::Id(n), l);
                 } else {
                     e = mk(ExprKind::Member(Box::new(e), n), l);
                 }
@@ -1584,7 +1587,7 @@ impl Parser {
             } else if self.at(".") && self.is_member(1) {
                 self.adv();
                 let n = self.member_name()?;
-                e = mk(ExprKind::Member(Box::new(e), n), l);
+                e = if n == "super" && matches!(&e.k, ExprKind::Id(t) if t == "this") { mk(ExprKind::Id(n), l) } else { mk(ExprKind::Member(Box::new(e), n), l) };
             } else {
                 return Ok(e);
             }
@@ -1682,6 +1685,12 @@ impl Parser {
     }
 
     fn timing(&mut self) -> R<Option<Timing>> {
+        if self.at("#") && self.at_k(1, "#") {
+            // cycle delay ##n (IEEE 1800-2017 14.11)
+            self.adv();
+            self.adv();
+            return Ok(Some(Timing::Cycle(Box::new(self.delay_value()?))));
+        }
         if self.accept("#") {
             return Ok(Some(Timing::Delay(self.delay_value()?)));
         }
@@ -2309,7 +2318,8 @@ impl Parser {
                     e = mk(ExprKind::MethodCall(Box::new(e), m, args), l);
                     return self.with_clause(e);
                 }
-                e = mk(ExprKind::Member(Box::new(e), m), l);
+                // `this.super` is `super` (IEEE 1800-2017 8.15)
+                e = if m == "super" && matches!(&e.k, ExprKind::Id(t) if t == "this") { mk(ExprKind::Id(m), l) } else { mk(ExprKind::Member(Box::new(e), m), l) };
                 if self.id_kw(0, "with") {
                     return self.with_clause(e);
                 }
@@ -2379,6 +2389,29 @@ impl Parser {
                 Ok(out)
             }
             Tok::Kw("typedef") => Ok(vec![self.typedef()?]),
+            Tok::Kw("nettype") | Tok::Id(_) if self.at("nettype") || self.id_kw(0, "nettype") => {
+                // user-defined nettype (IEEE 1800-2017 6.6.7)
+                self.adv();
+                let dt = self.data_type()?;
+                let name = self.ident()?;
+                let with = if self.accept("with") || self.id_kw(0, "with") {
+                    if self.id_kw(0, "with") {
+                        self.adv();
+                    }
+                    Some(self.scoped_name()?)
+                } else {
+                    None
+                };
+                self.expect(";")?;
+                self.defined_types.insert(name.clone());
+                self.typedefs.insert(name.clone());
+                Ok(vec![Item::Nettype(name, dt, with, l)])
+            }
+            Tok::Kw("interconnect") | Tok::Id(_) if self.at("interconnect") || self.id_kw(0, "interconnect") => {
+                // a generic interconnect net (6.6.8): elaborated as a wire
+                self.toks[self.i].t = Tok::Kw("wire");
+                self.module_item()
+            }
             Tok::Kw(k @ ("timeunit" | "timeprecision")) => {
                 self.adv();
                 let a = self.time_lit()?;
@@ -2476,13 +2509,13 @@ impl Parser {
             // always_comb procedure (IEEE 1800-2017 16.4.3)
             Tok::Kw("assert" | "assume" | "cover") | Tok::Id(_) if self.is_deferred_assertion_item() => Ok(vec![Item::Always("always_comb", self.stmt()?)]),
             Tok::Id(_) if self.id_kw(0, "property") || self.id_kw(0, "sequence") => Ok(vec![self.sva_decl()?]),
-            Tok::Id(_) if self.id_kw(0, "clocking") => Ok(vec![self.sva_clocking()?]),
+            Tok::Id(_) if self.id_kw(0, "clocking") => Ok(vec![self.sva_clocking(false)?]),
             // global clocking (IEEE 1800-2017 14.14): a named clocking block
             Tok::Kw("global") | Tok::Id(_) if (self.at("global") || self.id_kw(0, "global")) && (self.at_k(1, "clocking") || self.id_kw(1, "clocking")) => {
                 self.adv();
-                Ok(vec![self.sva_clocking()?])
+                Ok(vec![self.sva_clocking(true)?])
             }
-            Tok::Kw("default") if self.word_k(1, "clocking") || self.at_k(1, "disable") => Ok(vec![self.sva_clocking()?]),
+            Tok::Kw("default") if self.word_k(1, "clocking") || self.at_k(1, "disable") => Ok(vec![self.sva_clocking(false)?]),
             Tok::Id(_) if self.id_kw(0, "covergroup") => Ok(vec![self.covergroup()?]),
             Tok::Op(";") => {
                 self.adv();

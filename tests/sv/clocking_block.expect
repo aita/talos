@@ -1,0 +1,22 @@
+5: cb.a=0 a=1 cb.d=1 d=1 cb.z=3 z=3 cb.sum=0
+15: cb.a=1 a=2 cb.d=4 d=5 cb.z=6 z=6 cb.sum=4
+25: cb.a=2 a=3 cb.d=7 d=8 cb.z=9 z=9 cb.sum=8
+35: cb.a=3 a=4 cb.d=11 d=11 cb.z=12 z=12 cb.sum=12
+35: o1=11
+37: o2=22
+45: posedge o1=11
+45: #0 o1=11
+45: o1=33
+50: cbn.a=5 a=5
+55: ##0 waited
+55: ##0 no wait
+65: ##1
+75: #1 ##1
+76: n=3
+85: o1=02
+95: o1=01
+105: after ##3
+105: o1=0c
+106: n=2
+115: o1=ac
+145: ##(k)

@@ -496,6 +496,22 @@ pub enum Timing {
     Event(Vec<EvTerm>),
     /// intra-assignment `repeat (count) @(event)` (non-blocking assignments only)
     Repeat(Expr, Vec<EvTerm>),
+    /// synchronous drive of a clocking block output (IEEE 1800-2017 14.16)
+    Drive(Box<ClkDrive>),
+}
+
+/// timing of a synchronous drive `cb.out <= ##n v`: the update is made `n`
+/// clocking events later (with n = 0: at the clocking event of the current
+/// time step if it already occurred, else at the next one), plus the
+/// output skew
+#[derive(Debug, Clone)]
+pub struct ClkDrive {
+    pub n: Expr,
+    /// the clocking block event
+    pub ev: Vec<EvTerm>,
+    pub skew: Expr,
+    /// the clocking event occurred in the current time step
+    pub fired: Expr,
 }
 
 #[derive(Debug, Clone)]
