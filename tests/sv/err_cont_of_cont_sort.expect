@@ -1,0 +1,1 @@
+tests/sv/err_cont_of_cont_sort.sv:5: method sort on an array of containers needs a with clause

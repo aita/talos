@@ -55,16 +55,14 @@ with a `note:`).
   `output`, `inout` or `ref` argument is copied in and out, so writes
   through the formal are not seen by other processes until the call
   returns.
-- **Arrays of containers**: the array methods that compare elements
-  (`sort`, `rsort`, and `min`, `max`, `unique` and the reductions without a
-  `with` clause) are rejected on arrays whose elements are dynamic arrays,
-  queues or associative arrays; array methods on multi-dimensional
-  fixed-size arrays are not supported.
-- **Containers inside unpacked structs** are copy-on-write values: every
-  change through a struct member (`s.q.push_back(x)`, `s.q[i] = x`) makes a
-  new copy of that container, so building a large container element by
-  element through a struct member takes quadratic time (build it in a
-  variable and assign it). Streaming such a struct is rejected.
+- **Array methods on multi-dimensional fixed-size arrays** are not
+  supported. (On arrays whose elements are containers, the methods that
+  compare elements need a `with` clause, as 7.12 requires: containers have
+  no relational operators.)
+- **Streaming of containers of structs holding containers**: a queue,
+  dynamic array or associative array whose elements are structs holding
+  containers cannot be streamed (a struct holding containers can, member
+  by member).
 - **Concurrent assertions**: these SVA features are skipped with a note
   (`concurrent assertion ignored: ...`) rather than checked: multiply-clocked
   sequences and properties (16.13: a clocking event inside a sequence or

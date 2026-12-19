@@ -22,7 +22,7 @@ pub enum Slot {
     /// property `idx` of the class object `h`
     Prop(u64, u32),
     /// a container member of a struct (64 bits of a place, see sdyn.rs):
-    /// its container is replaced, never changed in place
+    /// changed in place only while the place is its only holder
     Bits(crate::eval::Target),
 }
 
@@ -149,8 +149,8 @@ impl<'a, E: Env> Ev<'a, E> {
                 let h = self.eval(b)?.lo();
                 self.prop_get(h, *idx)?.lo()
             }
-            // a container member of a struct value
-            EK::Slice { .. } => self.eval(e)?.lo(),
+            // a container member of a struct value (looked into, not copied)
+            EK::Slice { .. } => self.eval_nh(e)?.lo(),
             EK::CIdx(b, i) => {
                 let bct = ctx(b)?;
                 let h = self.handle_of(b)?;
@@ -274,11 +274,19 @@ impl<'a, E: Env> Ev<'a, E> {
     fn slot_ensure(&mut self, s: &Slot, ct: &Rc<CTy>) -> u64 {
         let h = self.slot_get(s);
         if let Slot::Bits(_) = s {
-            // the container of a struct member may be shared by copies of
-            // the struct: the member gets a copy to change
+            // the container of a struct member is changed in place when the
+            // member is its only holder; else it may be shared by copies of
+            // the struct, and the member gets a copy to change (see sdyn.rs)
+            if self.env.heap().is_owned(h) {
+                return h;
+            }
             let nh = crate::sdyn::cow(self.env.heap(), h, ct);
             self.slot_set(s, V::N(nh, 0));
-            return if self.slot_get(s) == nh { nh } else { 0 };
+            if self.slot_get(s) != nh {
+                return 0;
+            }
+            self.env.heap().own(nh);
+            return nh;
         }
         if h != 0 {
             return h;
@@ -300,10 +308,21 @@ impl<'a, E: Env> Ev<'a, E> {
                 self.env.heap().release(Obj::Seq(extra), ct);
             }
         }
+        // (elements copied from elsewhere that hold containers of struct
+        // members: those are now shared, see sdyn.rs)
+        self.env.heap().disown_obj(&o, ct);
         let h = self.slot_get(s);
         if let Slot::Bits(_) = s {
-            let nh = self.env.heap().alloc_managed(o, ct);
-            self.slot_set(s, V::N(nh, 0));
+            if self.env.heap().is_owned(h) {
+                self.env.heap().replace(h, o, ct);
+            } else {
+                let nh = self.env.heap().alloc_managed(o, ct);
+                self.env.heap().own(nh);
+                self.slot_set(s, V::N(nh, 0));
+                if self.slot_get(s) != nh {
+                    self.env.heap().disown(nh);
+                }
+            }
         } else if h == 0 {
             let nh = self.env.heap().alloc(o);
             self.slot_set(s, V::N(nh, 0));
@@ -688,6 +707,7 @@ impl<'a, E: Env> Ev<'a, E> {
                             q.push_back(V::N(self.env.heap().alloc(o), 0));
                             continue;
                         }
+                        self.env.heap().disown_bits(&x, var.w);
                         q.push_back(if var.w == ct.ew || ct.ereal { x } else { val::ext(&x, var.w, ct.ew, var.signed) });
                     }
                 }
@@ -777,6 +797,9 @@ impl<'a, E: Env> Ev<'a, E> {
                         if old != 0 && old != x.lo() {
                             self.env.heap().free(old, ct);
                         }
+                    } else {
+                        // (an array of structs holding containers, see sdyn.rs)
+                        self.env.heap().disown_bits(&x, var.w);
                     }
                     self.env.put(v, off, x);
                 }
@@ -801,13 +824,22 @@ impl<'a, E: Env> Ev<'a, E> {
                     let o = self.env.heap().copy_of(x.lo(), ct);
                     *x = V::N(self.env.heap().alloc(o), 0);
                 }
+            } else {
+                // (structs holding containers, see sdyn.rs)
+                for x in q.iter() {
+                    self.env.heap().disown_bits(x, var.w);
+                }
             }
             return AV::O(Obj::Seq(q));
         }
         let x = self.env.get(v, 0);
         match self.env.var(v).ct.clone() {
             Some(ct) => AV::O(self.env.heap().copy_of(x.lo(), &ct)),
-            None => AV::V(x),
+            None => {
+                let w = self.env.var(v).w;
+                self.env.heap().disown_bits(&x, w);
+                AV::V(x)
+            }
         }
     }
 

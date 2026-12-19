@@ -184,6 +184,9 @@ impl<'a, E: Env> Ev<'a, E> {
                     let o = self.env.heap().copy_of(ch, ct);
                     f[k] = V::from_u64(64, self.env.heap().alloc(o));
                 }
+            } else if fd.desc.ehh {
+                // a struct holding containers: they are now shared (see sdyn.rs)
+                self.env.heap().disown_bits(&f[k], fd.w);
             }
         }
         let modes = self.rand_modes(c);

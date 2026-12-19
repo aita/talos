@@ -1,1 +1,1 @@
-tests/sv/err_stream_struct_dyn.sv:7: streaming of a struct holding a dynamic array, queue or associative array is not supported
+tests/sv/err_stream_struct_dyn.sv:7: streaming of containers of containers, class handles, reals or structs holding containers is not supported

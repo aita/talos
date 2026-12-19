@@ -1937,7 +1937,15 @@ impl Layout {
             .map(|(v, e, ct)| {
                 let x = k.get(*v, *e);
                 match ct {
-                    None => x,
+                    None => {
+                        let var = &k.d.vars[*v as usize];
+                        if var.cm {
+                            // a copy (see sdyn.rs)
+                            let w = var.w;
+                            k.heap().disown_bits(&x, w);
+                        }
+                        x
+                    }
                     Some(ct) => enc_cont(k.heap(), x.lo(), ct),
                 }
             })

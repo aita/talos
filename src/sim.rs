@@ -2512,8 +2512,14 @@ impl Kernel {
         self.threads[tid as usize].autos.iter().position(|(x, _)| *x == v)
     }
 
-    fn new_cell(&self, v: VarId) -> Cell {
-        Rc::new(std::cell::RefCell::new(self.raw_read(v)))
+    fn new_cell(&mut self, v: VarId) -> Cell {
+        let vals = self.raw_read(v);
+        if self.d.vars[v as usize].cm {
+            // a copy: the containers of struct members are now shared (see sdyn.rs)
+            let w = self.d.vars[v as usize].w;
+            vals.iter().for_each(|x| self.heap.disown_bits(x, w));
+        }
+        Rc::new(std::cell::RefCell::new(vals))
     }
 
     /// free the heap objects held by the values of a container variable
@@ -5328,6 +5334,11 @@ impl Env for Kernel {
         for cells in done {
             for (v, c) in cells {
                 let mut vals = self.raw_read(v);
+                if self.d.vars[v as usize].cm {
+                    // (structs holding containers, see sdyn.rs)
+                    let w = self.d.vars[v as usize].w;
+                    vals.iter().for_each(|x| self.heap.disown_bits(x, w));
+                }
                 // the frame goes away: the threads get their own containers
                 if let Some(ct) = self.d.vars[v as usize].ct.clone() {
                     for x in vals.iter_mut() {

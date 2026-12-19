@@ -170,27 +170,95 @@ impl Elab {
 }
 
 impl Elab {
-    /// streaming (11.4.14) of a struct holding containers is not supported:
-    /// its bits hold container handles, not the contents
-    pub(super) fn stream_no_conts(&mut self, sc: &ScopeRef, items: &[ast::Expr]) -> R<()> {
+    /// the items of a stream with each struct holding containers replaced
+    /// by its members, and each fixed-size array of such structs by its
+    /// elements (left index first), recursively: 11.4.14 streams an
+    /// unpacked struct member by member, and a dynamic array, queue or
+    /// associative array member element by element (6.24.3)
+    pub(super) fn stream_expand(&mut self, sc: &ScopeRef, items: &[ast::Expr]) -> R<Vec<ast::Expr>> {
+        let mut out = Vec::with_capacity(items.len());
         for x in items {
-            let x = match &x.k {
-                AK::With(b, _) => &**b,
-                AK::Stream(_, _, inner) => {
-                    self.stream_no_conts(sc, inner)?;
-                    continue;
-                }
-                _ => x,
-            };
-            if !matches!(x.k, AK::Id(_) | AK::Member(..) | AK::Index(..) | AK::Range(..) | AK::IdxRange(..) | AK::Scoped(..)) {
+            if let AK::Stream(left, slice, inner) = &x.k {
+                let inner = self.stream_expand(sc, inner)?;
+                out.push(ast::mk(AK::Stream(*left, slice.clone(), inner), x.loc));
                 continue;
             }
-            if let Ok((_, t)) = self.select(sc, x) {
-                if t.has_conts() {
-                    return err(x.loc, "streaming of a struct holding a dynamic array, queue or associative array is not supported");
+            let idx = |b: &ast::Expr, i: i64| {
+                let n = ast::mk(AK::Num(crate::parser::parse_number(x.loc, &i.to_string()).unwrap()), x.loc);
+                let n = if i < 0 { ast::mk(AK::Unop("-", Box::new(ast::mk(AK::Num(crate::parser::parse_number(x.loc, &(-i).to_string()).unwrap()), x.loc))), x.loc) } else { n };
+                ast::mk(AK::Index(Box::new(b.clone()), Box::new(n)), x.loc)
+            };
+            if let Some(v) = self.whole_array(sc, x)? {
+                if self.var_ty[v as usize].has_conts() {
+                    // a fixed-size array of structs holding containers
+                    let dims = self.d.vars[v as usize].udims.clone();
+                    let mut elems = Vec::new();
+                    for ix in all_indices(&dims) {
+                        elems.push(ix.iter().fold(x.clone(), |b, &i| idx(&b, i)));
+                    }
+                    out.extend(self.stream_expand(sc, &elems)?);
+                    continue;
                 }
+                out.push(x.clone());
+                continue;
             }
+            if !matches!(x.k, AK::Id(_) | AK::Member(..) | AK::Index(..) | AK::Range(..) | AK::IdxRange(..) | AK::Scoped(..)) {
+                out.push(x.clone());
+                continue;
+            }
+            let t = match self.select(sc, x) {
+                Ok((_, t)) if t.has_conts() => t,
+                _ => {
+                    out.push(x.clone());
+                    continue;
+                }
+            };
+            let parts: Vec<ast::Expr> = if let Some(si) = t.strukt.as_ref().filter(|s| s.tag.is_none() && !s.union) {
+                si.fields.iter().map(|f| ast::mk(AK::Member(Box::new(x.clone()), f.0.clone()), x.loc)).collect()
+            } else if let (true, [(l, r)]) = (is_arr(&t), t.dims.as_slice()) {
+                all_indices(&[(*l, *r)]).into_iter().map(|ix| idx(x, ix[0])).collect()
+            } else {
+                return err(x.loc, "streaming of a container whose elements hold dynamic arrays, queues or associative arrays is not supported");
+            };
+            out.extend(self.stream_expand(sc, &parts)?);
         }
-        Ok(())
+        Ok(out)
+    }
+
+    /// the source of an assignment to a stream: a struct holding
+    /// containers (or a fixed-size array of them) is streamed as its
+    /// members (see stream_expand)
+    pub(super) fn stream_expand_rhs(&mut self, sc: &ScopeRef, rhs: &ast::Expr) -> R<ast::Expr> {
+        let x = self.stream_expand(sc, std::slice::from_ref(rhs))?;
+        Ok(match x.as_slice() {
+            [y] => y.clone(),
+            _ => ast::mk(AK::Stream(false, None, x), rhs.loc),
+        })
+    }
+
+    /// is `x` a struct holding containers or a fixed-size array of them
+    pub(super) fn holds_conts(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<bool> {
+        if let Some(v) = self.whole_array(sc, x)? {
+            return Ok(self.var_ty[v as usize].has_conts());
+        }
+        if !matches!(x.k, AK::Id(_) | AK::Member(..) | AK::Index(..) | AK::Scoped(..)) {
+            return Ok(false);
+        }
+        Ok(matches!(self.select(sc, x), Ok((_, t)) if t.has_conts()))
+    }
+
+    /// a bit-stream cast (6.24.3) to a struct type holding containers: the
+    /// operand streamed into a temporary of that type
+    pub(super) fn cast_to_conts(&mut self, sc: &ScopeRef, t: &Rc<Ty>, a: &ast::Expr, l: Loc) -> R<Expr> {
+        let bsc = new_scope(Some(sc), &sc.borrow().path.clone());
+        let v = self.tmp_var(&bsc, "$bc", t, l);
+        let n = format!("$bc{}", self.tmp_count);
+        bsc.borrow_mut().tbl.insert(n.clone(), Sym::Var(v));
+        let src = ast::mk(AK::Stream(false, None, vec![a.clone()]), l);
+        let st = self.stream_assign(&bsc, false, &None, &[ast::mk(AK::Id(n), l)], &src, false, l)?;
+        let (e, _) = self.var_expr(v);
+        let mut x = e.clone();
+        x.k = EK::Seq(Box::new(st), Box::new(e));
+        Ok(x)
     }
 }

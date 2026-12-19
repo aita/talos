@@ -243,6 +243,29 @@ impl<'a, E: Env> Ev<'a, E> {
     /// stack (see gc.rs) until the enclosing statement completes
     #[inline]
     pub fn eval(&mut self, e: &Expr) -> R<V> {
+        let v = self.eval_nh(e)?;
+        if e.w >= 64 && self.env.heap().any_owned() && !matches!(e.k, EK::Const(_) | EK::Un(..) | EK::Bin(..) | EK::Cond(..) | EK::Concat(_) | EK::Repl(..) | EK::Ext(_) | EK::ToReal(_) | EK::FromReal(_) | EK::Inside(..)) {
+            // a value read from a place is a copy: the containers of struct
+            // members it holds are now shared (see sdyn.rs); the operators
+            // listed combine values that were read this way
+            self.env.heap().disown_bits(&v, e.w);
+        }
+        Ok(v)
+    }
+
+    /// the value of (the first element of) a variable, as a copy (see eval)
+    pub fn get_copy(&mut self, v: VarId) -> V {
+        let x = self.env.get(v, 0);
+        let w = self.env.var(v).w;
+        self.env.heap().disown_bits(&x, w);
+        x
+    }
+
+    /// eval for a value that is only looked into (the base of a member
+    /// select, a container of a struct member that is read): the
+    /// containers it holds are not copied
+    #[inline]
+    pub fn eval_nh(&mut self, e: &Expr) -> R<V> {
         let v = self.eval_x(e)?;
         if e.cls.is_some() || (e.st && e.w == crate::strs::STR_W) {
             // (a string handle is rooted the same way, see strs.rs)
@@ -277,7 +300,8 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
             }
             EK::Slice { base, idx, mul, c } => {
-                let bv = self.eval(base)?;
+                // (the slice is what is copied, see eval)
+                let bv = self.eval_nh(base)?;
                 let off = match idx {
                     None => Some(*c),
                     Some(i) => {
@@ -642,7 +666,7 @@ impl<'a, E: Env> Ev<'a, E> {
         self.env.heap().gc.temps.truncate(mark);
         self.env.heap().gc.pins.truncate(pins);
         let fl = fl?;
-        let r = func.ret.map(|rv| self.env.get(rv, 0));
+        let r = func.ret.map(|rv| self.get_copy(rv));
         let mut outv = Vec::new();
         for (dir, v) in &func.args {
             if *dir != "input" {
@@ -714,7 +738,7 @@ impl<'a, E: Env> Ev<'a, E> {
                 self.env.put(rv, 0, V::zero(64));
                 crate::cont::AV::O(o)
             }
-            Some(rv) => crate::cont::AV::V(self.env.get(rv, 0)),
+            Some(rv) => crate::cont::AV::V(self.get_copy(rv)),
             None => crate::cont::AV::V(V::zero(1)),
         };
         let mut outv = Vec::with_capacity(outs.len());

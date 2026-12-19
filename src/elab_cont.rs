@@ -675,7 +675,7 @@ impl Elab {
         }
         // elements that are containers: no ordering among them, so the
         // methods that compare elements need a with clause (7.12)
-        let cmp_with = matches!(cm, CM::Find | CM::FindIndex | CM::FindFirst | CM::FindFirstIndex | CM::FindLast | CM::FindLastIndex | CM::Min | CM::Max | CM::Unique | CM::UniqueIndex | CM::Sum | CM::Product | CM::And | CM::Or | CM::Xor);
+        let cmp_with = matches!(cm, CM::Sort | CM::Rsort | CM::Find | CM::FindIndex | CM::FindFirst | CM::FindFirstIndex | CM::FindLast | CM::FindLastIndex | CM::Min | CM::Max | CM::Unique | CM::UniqueIndex | CM::Sum | CM::Product | CM::And | CM::Or | CM::Xor);
         if et.cont.is_some() && cmp_with && with.is_none() && !matches!(cm, CM::Find | CM::FindIndex | CM::FindFirst | CM::FindFirstIndex | CM::FindLast | CM::FindLastIndex) {
             return err(l, format!("method {} on an array of containers needs a with clause", m));
         }
@@ -882,7 +882,7 @@ impl Elab {
                 }
                 continue;
             }
-            if self.cont_arg(sc, x)?.is_some() || self.whole_array(sc, x)?.is_some() {
+            if self.cont_arg(sc, x)?.is_some() || self.whole_array(sc, x)?.is_some() || self.holds_conts(sc, x)? {
                 return Ok(true);
             }
         }
@@ -891,12 +891,13 @@ impl Elab {
 
     /// a stream of containers: `$__cpack(left, slice, items...)`, a queue of bits
     fn stream_cont(&mut self, sc: &ScopeRef, left: bool, n: u32, items: &[ast::Expr], l: Loc) -> R<Expr> {
+        let items = &self.stream_expand(sc, items)?[..];
         let items = &self.stream_pack_items(sc, items)?[..];
         let mut its = vec![Expr::int32(left as i64), Expr::int32(n as i64)];
         for x in items {
             if let Some((ce, _)) = self.cont_arg(sc, x)? {
-                if ce.ct.as_ref().map_or(false, |c| c.econt.is_some() || c.ecls.is_some() || c.ereal) {
-                    return err(x.loc, "streaming of containers of containers, class handles or reals is not supported");
+                if ce.ct.as_ref().map_or(false, |c| c.econt.is_some() || c.ecls.is_some() || c.ereal || c.edeep) {
+                    return err(x.loc, "streaming of containers of containers, class handles, reals or structs holding containers is not supported");
                 }
                 its.push(ce);
             } else if let Some(v) = self.whole_array(sc, x)? {
@@ -921,7 +922,7 @@ impl Elab {
             return err(l, "streaming into a struct holding a dynamic array, queue or associative array is not supported");
         }
         if let Some(info) = &t.cont {
-            if info.ct.econt.is_some() || info.ct.ecls.is_some() || info.ct.ereal || info.ct.is_assoc() {
+            if info.ct.econt.is_some() || info.ct.ecls.is_some() || info.ct.ereal || info.ct.is_assoc() || info.ct.edeep {
                 return err(l, "streaming into this kind of container is not supported");
             }
             let mut x = Expr::new(EK::Sys("$__cunpack".into(), vec![e]), 64, false);
@@ -1036,7 +1037,7 @@ impl Elab {
 
     /// `{<< N {a, b}}` / `{>> {a, b}}` as a value
     pub(super) fn stream_expr(&mut self, sc: &ScopeRef, left: bool, slice: &Option<Box<ast::Expr>>, items: &[ast::Expr], l: Loc) -> R<Expr> {
-        self.stream_no_conts(sc, items)?;
+        let items = &self.stream_expand(sc, items)?[..];
         let items = &self.stream_pack_items(sc, items)?[..];
         let n = self.stream_slice(sc, slice)?;
         if self.stream_has_cont(sc, items)? {
@@ -1063,8 +1064,8 @@ impl Elab {
 
     /// `{<< N {a, b}} = rhs` / `{>> {a, b}} = rhs`
     pub(super) fn stream_assign(&mut self, sc: &ScopeRef, left: bool, slice: &Option<Box<ast::Expr>>, items: &[ast::Expr], rhs: &ast::Expr, nb: bool, l: Loc) -> R<Stmt> {
-        self.stream_no_conts(sc, items)?;
-        self.stream_no_conts(sc, std::slice::from_ref(rhs))?;
+        let items = &self.stream_expand(sc, items)?[..];
+        let rhs = &self.stream_expand_rhs(sc, rhs)?;
         let n = self.stream_slice(sc, slice)?;
         if items.iter().any(|x| matches!(x.k, AK::With(..))) || (items.len() > 1 && self.stream_has_cont(sc, items)?) {
             if nb {
@@ -1182,7 +1183,7 @@ impl Elab {
             };
             let k = if let Some((_, t)) = self.cont_arg(sc, base)? {
                 let ct = t.cont.as_ref().unwrap().ct.clone();
-                if ct.is_assoc() || ct.econt.is_some() || ct.ecls.is_some() || ct.ereal {
+                if ct.is_assoc() || ct.econt.is_some() || ct.ecls.is_some() || ct.ereal || ct.edeep {
                     return err(x.loc, "streaming into this kind of container is not supported");
                 }
                 Tg::Cont(if ct.est { 8 } else { ct.ew.max(1) })

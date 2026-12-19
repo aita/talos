@@ -191,6 +191,9 @@ pub struct Var {
     pub ct: Option<Rc<CTy>>,
     /// a struct (or array of structs) holding handles: the collector scans its bits
     pub hh: bool,
+    /// a struct (or array of structs) holding containers of struct members
+    /// (see sdyn.rs): its values are copied only by the interpreter
+    pub cm: bool,
     /// bit offsets of the events inside each element of a struct (or array
     /// of structs) holding events: each gets a new event object at creation
     pub evo: Vec<u32>,

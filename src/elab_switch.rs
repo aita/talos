@@ -142,6 +142,7 @@ impl Elab {
                     fork_local: false,
                     ct: None,
                     hh: false,
+                    cm: false,
                     evo: vec![],
                 });
                 self.var_ty.push(ty.clone());

@@ -6,6 +6,13 @@ All notable changes to Talos are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Streaming (11.4.14) and bit-stream casts (6.24.3) of unpacked structs
+  holding dynamic arrays, queues or associative arrays (associative arrays
+  are packed only): member by member, a
+  container member element by element; unpacking fills the first dynamic
+  member greedily and leaves later ones empty.
+- `sort` / `rsort` with a `with` clause on arrays whose elements are
+  containers (7.12.2).
 - DPI: exported tasks take open array arguments (`int a[]`); C passes the
   svOpenArrayHandle of a running import (IEEE 1800-2017 35.5.6.1). An
   open array with a descending range reaches the formal left to right, as
@@ -133,6 +140,16 @@ All notable changes to Talos are documented here. The format follows
   array methods (`find*`, `reverse`, `with` reductions) on arrays of
   containers; an assignment pattern compared with an array or container
   element (`rq[1] == '{1.0, 2.0}`).
+
+### Changed
+- Containers held by members of unpacked structs are changed in place
+  (`s.q.push_back(x)`, `s.q[i] = x`, `s.m[k] = v`, also through arrays,
+  container elements and class properties) instead of being copied at
+  every write: building one element by element takes linear time (20000
+  `push_back` calls: 31 s before, 0.1 s now). Copies of the struct stay
+  independent.
+- A size cast of a struct holding containers is an error (it is not an
+  integral value).
 
 ### Fixed
 - A bit or part select of a variable, or of a net of a user-defined nettype,

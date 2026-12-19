@@ -1082,6 +1082,7 @@ impl Elab {
             fork_local: false,
             ct: t.cont.as_ref().map(|c| c.ct.clone()),
             hh: t.hh(),
+            cm: t.has_conts(),
             evo: t.ev_offs(),
         });
         if let Some(l) = &mut self.auto_locals {
@@ -1816,7 +1817,13 @@ impl Elab {
                 self.pattern(sc, &t, items, l)?
             }
             AK::Cast(c, a) => {
-                let ta = self.expr(sc, a)?;
+                let ta = match &**c {
+                    // a bit-stream cast of a struct holding containers (6.24.3)
+                    ast::Cast::Type(_) if self.holds_conts(sc, a)? => self.stream_expr(sc, false, &None, std::slice::from_ref(&**a), l)?,
+                    // (its bits are container handles)
+                    _ if self.holds_conts(sc, a)? => return err(l, "a struct holding a dynamic array, queue or associative array is not an integral value"),
+                    _ => self.expr(sc, a)?,
+                };
                 match &**c {
                     ast::Cast::Signed => {
                         let ta = self_det(ta);
@@ -1868,6 +1875,9 @@ impl Elab {
                     }
                     ast::Cast::Type(dt) => {
                         let t = self.resolve_type(sc, dt)?;
+                        if t.has_conts() && t.un.is_empty() {
+                            return self.cast_to_conts(sc, &t, a, l);
+                        }
                         if elab_cont::is_cpack(&ta) {
                             let x = self.stream_to(ta, &t, l)?;
                             if t.cont.is_some() || t.kind == VKind::Str || !t.two {
@@ -5077,6 +5087,14 @@ impl Elab {
                     }
                     let s = self.stream_assign(sc, *left, slice, items, rhs, *nb, l)?;
                     return Ok(Stmt::Line(l, Box::new(s)));
+                }
+                if let (AK::Stream(..), None) = (&rhs.k, delay) {
+                    if self.holds_conts(sc, lhs)? {
+                        // a stream unpacked into a struct holding containers
+                        // (11.4.14, 6.24.3): into its members
+                        let s = self.stream_assign(sc, false, &None, std::slice::from_ref(lhs), rhs, *nb, l)?;
+                        return Ok(Stmt::Line(l, Box::new(s)));
+                    }
                 }
                 if let (AK::Concat(parts), None) = (&lhs.k, delay) {
                     // a concatenation with characters of strings: assign the
@@ -8779,6 +8797,7 @@ impl Elab {
                     fork_local: false,
                     ct: None,
                     hh: false,
+                    cm: false,
                     evo: vec![],
                 });
                 self.var_ty.push(ty.clone());
@@ -8908,6 +8927,7 @@ impl Elab {
                         fork_local: false,
                         ct: None,
                         hh: false,
+                        cm: false,
                         evo: vec![],
                     });
                     self.var_ty.push(ty.clone());
@@ -8954,6 +8974,7 @@ impl Elab {
             fork_local: false,
             ct: None,
             hh: false,
+                    cm: false,
                     evo: vec![],
         };
         self.d.vars.push(nv);
@@ -9016,6 +9037,7 @@ impl Elab {
             fork_local: false,
             ct: None,
             hh: false,
+                    cm: false,
                     evo: vec![],
         });
         self.var_ty.push(Rc::new(Ty::bits(8, false, false)));
@@ -9119,6 +9141,7 @@ impl Elab {
                         fork_local: false,
                         ct: None,
                         hh: false,
+                    cm: false,
                     evo: vec![],
                     });
                     self.var_ty.push(ty.clone());

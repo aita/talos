@@ -107,9 +107,14 @@ pub struct Heap {
     /// garbage collection state (see gc.rs)
     pub gc: crate::gc::GcState,
     /// containers held by struct members (see sdyn.rs), by handle, with
-    /// their type: shared by the copies of the struct value, never changed
-    /// once stored (a write makes a new one) and freed by the collector
+    /// their type: shared by the copies of the struct value and freed by
+    /// the collector
     pub managed: HashMap<u64, std::rc::Rc<CTy>>,
+    /// by slot: the managed container is held by one place only and may be
+    /// changed in place (see sdyn.rs)
+    owned: Vec<bool>,
+    /// number of slots marked in `owned`
+    n_owned: usize,
 }
 
 impl Heap {
@@ -180,8 +185,99 @@ impl Heap {
             if !self.managed.is_empty() {
                 self.managed.remove(&h);
             }
+            if self.n_owned > 0 && self.owned.get(i).copied() == Some(true) {
+                self.owned[i] = false;
+                self.n_owned -= 1;
+            }
         }
         o
+    }
+
+    /// mark a managed container as held by one place only (see sdyn.rs)
+    pub fn own(&mut self, h: u64) {
+        if let Some(i) = self.slot_of(h) {
+            if self.owned.len() <= i {
+                self.owned.resize(i + 1, false);
+            }
+            if !self.owned[i] {
+                self.owned[i] = true;
+                self.n_owned += 1;
+            }
+        }
+    }
+
+    /// whether a managed container is held by one place only
+    #[inline]
+    pub fn is_owned(&self, h: u64) -> bool {
+        self.n_owned > 0 && self.slot_of(h).is_some_and(|i| self.owned.get(i).copied() == Some(true))
+    }
+
+    /// whether some container is marked as held by one place only
+    #[inline]
+    pub fn any_owned(&self) -> bool {
+        self.n_owned > 0
+    }
+
+    /// a managed container may now be held by more than one place
+    #[inline]
+    pub fn disown(&mut self, h: u64) {
+        if let Some(i) = self.slot_of(h) {
+            if self.owned.get(i).copied() == Some(true) {
+                self.owned[i] = false;
+                self.n_owned -= 1;
+            }
+        }
+    }
+
+    /// every managed container whose handle is among the bits of a value
+    /// of `w` bits (at any bit offset) may now be held by more than one
+    /// place: the value is a copy (a plain number that happens to equal a
+    /// handle only costs a copy later)
+    pub fn disown_bits(&mut self, x: &V, w: u32) {
+        if self.n_owned == 0 || w < 64 {
+            return;
+        }
+        let nw = w.div_ceil(64) as usize;
+        for o in 0..=(w - 64) as usize {
+            let (i, b) = (o / 64, o % 64);
+            let lo = x.a_word(i) >> b;
+            let h = if b == 0 || i + 1 >= nw { lo } else { lo | (x.a_word(i + 1) << (64 - b)) };
+            if h != 0 && (h & 0xFFFF_FFFF) as usize <= self.owned.len() {
+                self.disown(h);
+                if self.n_owned == 0 {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// disown_bits for the elements of a container value of type `ct`
+    /// (elements that are structs holding containers, or containers of
+    /// such elements)
+    pub fn disown_obj(&mut self, o: &Obj, ct: &CTy) {
+        if self.n_owned == 0 || !(ct.edeep || ct.econt.is_some()) {
+            return;
+        }
+        let vals: Vec<&V> = match o {
+            Obj::Seq(q) => q.iter().collect(),
+            Obj::Map(m, d) => m.values().chain(d.iter()).collect(),
+            _ => return,
+        };
+        if let Some(et) = &ct.econt {
+            if !(et.edeep || et.econt.is_some()) {
+                return;
+            }
+            let hs: Vec<u64> = vals.iter().map(|x| x.lo()).collect();
+            for h in hs {
+                if let Some(inner) = self.get(h).cloned() {
+                    self.disown_obj(&inner, et);
+                }
+            }
+        } else {
+            for x in vals {
+                self.disown_bits(x, ct.ew);
+            }
+        }
     }
 
     /// randc deck of (object handle, property, element)
@@ -227,7 +323,12 @@ impl Heap {
     pub fn deep(&mut self, o: &Obj, ct: &CTy) -> Obj {
         let et = match &ct.econt {
             Some(et) => et.clone(),
-            None => return o.clone(),
+            None => {
+                // (elements holding containers of struct members: those
+                // are now shared, see sdyn.rs)
+                self.disown_obj(o, ct);
+                return o.clone();
+            }
         };
         let mut c = o.clone();
         let copy = |heap: &mut Heap, x: &mut V| {

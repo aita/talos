@@ -265,7 +265,9 @@ struct Check<'a> {
 type FuncId_ = crate::ir::FuncId;
 
 fn var_ok(v: &Var) -> bool {
-    v.kind == VKind::Logic && v.w <= 128 && v.w > 0
+    // (copies of a struct holding containers are tracked by the
+    // interpreter, see sdyn.rs)
+    v.kind == VKind::Logic && v.w <= 128 && v.w > 0 && !v.cm
 }
 
 /// Cranelift type holding a value of width w

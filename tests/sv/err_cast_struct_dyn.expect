@@ -1,0 +1,1 @@
+tests/sv/err_cast_struct_dyn.sv:7: a struct holding a dynamic array, queue or associative array is not an integral value

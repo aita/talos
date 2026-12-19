@@ -4,13 +4,28 @@
 //! Structs are stored as flat bit vectors, so that purely integral structs
 //! cost nothing extra. A container member is a 64-bit heap handle inside
 //! those bits (0 = empty). Copying a struct value copies the bits, so the
-//! copies share the handle; value semantics come from never changing such a
-//! container once its handle is stored in a struct: every write through a
-//! member (`s.q.push_back(x)`, `s.q[i] = x`, `s.q = q2`) stores a new
-//! container in the member (copy on write, `Slot::Bits` in cont.rs). These
-//! containers are owned by no place; the heap records their types
-//! (`Heap::managed`) and the collector frees them once no struct value
-//! refers to them (gc.rs).
+//! copies share the handle. These containers are owned by no place; the
+//! heap records their types (`Heap::managed`) and the collector frees them
+//! once no struct value refers to them (gc.rs).
+//!
+//! Value semantics: a write through a member (`s.q.push_back(x)`,
+//! `s.q[i] = x`, `s.q = q2`, also through arrays, container elements and
+//! class properties, `Slot::Bits` in cont.rs) changes the container in
+//! place when the heap marks it as *owned* (`Heap::own`): held by that one
+//! place only. Otherwise the member first gets a copy of its own, which is
+//! then owned. A container stops being owned whenever its handle may have
+//! been copied: every value the evaluator reads out of a place
+//! (`Ev::eval`, which disowns the handles found among the bits of a value
+//! of 64 bits or more, at any bit offset), the return value and output
+//! arguments of subroutines, fixed-size array arguments, copies of
+//! containers of such structs (`Heap::deep`, values stored by
+//! `slot_store`), shallow copies of objects, the automatic variables
+//! captured by forked threads and the local variables of assertions.
+//! Reads that only look into a value (the base of a member select, a
+//! container member being read, `==`) use `Ev::eval_nh` and leave the
+//! containers owned. Compiled code never copies such structs: the JIT
+//! leaves variables holding them to the interpreter (`Var::cm`). A plain
+//! number that happens to equal a handle only costs a copy later.
 //!
 //! Equality and `%p` of such structs look into the containers: both walk the
 //! struct's layout description (`elab::pfmt_str`), in which a container
@@ -235,8 +250,9 @@ impl<'a, E: Env> Ev<'a, E> {
 
     /// `$__deq(a, b, layout, case)`: equality of two structs holding containers
     pub fn deq(&mut self, args: &[Expr]) -> R<V> {
-        let a = self.eval(&args[0])?;
-        let b = self.eval(&args[1])?;
+        // (the operands are only looked into)
+        let a = self.eval_nh(&args[0])?;
+        let b = self.eval_nh(&args[1])?;
         let ds = val::to_str(args[2].w, &self.eval(&args[2])?);
         let case = self.eval(&args[3])?.lo() != 0;
         let d = desc(&ds);
