@@ -16,8 +16,11 @@ TALOS=${TALOS:-$ROOT/target/release/talos}
 case "$TALOS" in /*) ;; *) TALOS=$ROOT/$TALOS ;; esac
 OUT=${OUT:-/tmp/talos-vpi}; mkdir -p "$OUT"
 pass=0; fail=0; skip=0; failed=()
-ok() { pass=$((pass+1)); }
-bad() { fail=$((fail+1)); failed+=("$1"); }
+# RESULTS=FILE: also append one "PASS name" / "FAIL name" line per test to FILE
+# ("NAME (what)" is written as NAME:what)
+rec() { [ -n "$RESULTS" ] && echo "$1 $(printf %s "$2" | sed -e 's/ (\(.*\))$/:\1/' -e 's/ /_/g')" >> "$RESULTS"; return 0; }
+ok() { pass=$((pass+1)); rec PASS "$1"; }
+bad() { fail=$((fail+1)); failed+=("$1"); rec FAIL "$1"; }
 
 # ---------------------------------------------------------------- C module
 inc=${VPI_INCLUDE:-}
@@ -36,7 +39,7 @@ else
   for mode in "" "--jit" "--jit --two-state"; do
     tag=basic${mode// /}
     timeout 20 "$TALOS" run $mode -M "$OUT" -m basic tests/vpi/basic.v > "$OUT/$tag.out" 2>&1
-    if diff -q "$OUT/basic.ref" "$OUT/$tag.out" >/dev/null; then ok; else bad "$tag"; fi
+    if diff -q "$OUT/basic.ref" "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
   done
   # strengths, ports, named events, tasks / functions, cbForce / cbRelease
   # (partly beyond Icarus: compared with tests/vpi/more.expect)
@@ -44,7 +47,7 @@ else
   for mode in "" "--jit" "--jit --two-state"; do
     tag=more${mode// /}
     timeout 20 "$TALOS" run $mode -M "$OUT" -m more tests/vpi/more.v > "$OUT/$tag.out" 2>&1
-    if diff -q tests/vpi/more.expect "$OUT/$tag.out" >/dev/null; then ok; else bad "$tag"; fi
+    if diff -q tests/vpi/more.expect "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
   done
 fi
 
@@ -77,7 +80,7 @@ else
       tag=cocotb${mode// /}-trust$trust
       COCOTB_TRUST_INERTIAL_WRITES=$trust run_cocotb $tag "$TALOS" run $mode -s dut --vpi "$LIB" "$ROOT/tests/vpi/cocotb/dut.sv"
       n=$(wc -l < "$OUT/$tag.rows")
-      if [ "$n" -ge 7 ] && ! grep -qv ' PASS ' "$OUT/$tag.rows" && { [ -z "$ref" ] || diff -q "$ref" "$OUT/$tag.rows" >/dev/null; }; then ok; else bad "$tag"; fi
+      if [ "$n" -ge 7 ] && ! grep -qv ' PASS ' "$OUT/$tag.rows" && { [ -z "$ref" ] || diff -q "$ref" "$OUT/$tag.rows" >/dev/null; }; then ok "$tag"; else bad "$tag"; fi
     done
   done
 fi

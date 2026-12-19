@@ -4,7 +4,8 @@
 # loads the result with $load_coverage_db, `talos cov report` prints it.
 # Expected: each run covers 1 of 4 bins (25%), the merged database 2 of 4.
 cd "$(dirname "$0")/.."
-T=$PWD/${TALOS:-./target/release/talos}
+T=${TALOS:-./target/release/talos}
+case "$T" in /*) ;; *) T=$PWD/$T ;; esac
 OUT=${OUT:-/tmp/talos-covdb}; mkdir -p "$OUT"; cd "$OUT" && rm -f *.db
 {
   $T run $FLAGS $OLDPWD/tests/covdb/run.sv +A=1 --coverage-db r1.db

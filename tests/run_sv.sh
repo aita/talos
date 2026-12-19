@@ -5,6 +5,8 @@ cd "$(dirname "$0")/.."
 TALOS=${TALOS:-./target/release/talos}
 OUT=${OUT:-/tmp/talos-sv}; mkdir -p "$OUT"
 pass=0; fail=0; failed=()
+# RESULTS=FILE: also append one "PASS name" / "FAIL name" line per test to FILE
+rec() { [ -n "$RESULTS" ] && echo "$1 $2" >> "$RESULTS"; return 0; }
 for f in tests/sv/*.sv; do
   n=$(basename "$f" .sv)
   if [ -f "tests/sv/$n.expect" ]; then cp "tests/sv/$n.expect" "$OUT/$n.ref"; else
@@ -14,8 +16,9 @@ for f in tests/sv/*.sv; do
   for mode in int jit; do
     flag=--no-jit; [ $mode = jit ] && flag=--jit
     timeout 20 $TALOS run $flag $extra "$f" > "$OUT/$n.$mode" 2>&1
-    if diff -q "$OUT/$n.ref" "$OUT/$n.$mode" >/dev/null; then pass=$((pass+1)); else fail=$((fail+1)); failed+=("$n.$mode"); fi
+    if diff -q "$OUT/$n.ref" "$OUT/$n.$mode" >/dev/null; then pass=$((pass+1)); rec PASS "$n.$mode"; else fail=$((fail+1)); failed+=("$n.$mode"); rec FAIL "$n.$mode"; fi
   done
 done
 echo "SV: $pass passed, $fail failed"
 for n in "${failed[@]}"; do echo "--- $n"; diff "$OUT/${n%.*}.ref" "$OUT/$n" | head -${DIFFN:-10}; done
+[ $fail -eq 0 ]

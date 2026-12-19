@@ -13,6 +13,8 @@ if [ -z "$UVM_HOME" ] || [ ! -f "$UVM_HOME/src/uvm_pkg.sv" ]; then
 fi
 OUT=${OUT:-/tmp/talos-uvm}; mkdir -p "$OUT"
 pass=0; fail=0; failed=()
+# RESULTS=FILE: also append one "PASS name" / "FAIL name" line per test to FILE
+rec() { [ -n "$RESULTS" ] && echo "$1 $2" >> "$RESULTS"; return 0; }
 for f in tests/uvm/*.sv; do
   n=$(basename "$f" .sv)
   tests=$(sed -n 's,^// uvm-tests: ,,p' "$f" | head -1)
@@ -23,7 +25,7 @@ for f in tests/uvm/*.sv; do
       flag=; [ $mode = jit ] && flag=--jit
       timeout ${UVM_TIMEOUT:-120} $TALOS run $flag +incdir+"$UVM_HOME/src" -DUVM_NO_DPI "$UVM_HOME/src/uvm_pkg.sv" "$f" $targs 2>&1 \
         | grep -v '^note: ' | sed "s|$UVM_HOME|\$UVM_HOME|g" > "$OUT/$id.$mode"
-      if diff -q "tests/uvm/$id.expect" "$OUT/$id.$mode" >/dev/null 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); failed+=("$id.$mode"); fi
+      if diff -q "tests/uvm/$id.expect" "$OUT/$id.$mode" >/dev/null 2>&1; then pass=$((pass+1)); rec PASS "$id.$mode"; else fail=$((fail+1)); failed+=("$id.$mode"); rec FAIL "$id.$mode"; fi
     done
   done
 done
