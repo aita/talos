@@ -1,0 +1,9 @@
+1 1 1
+0 0
+50
+d 2 1
+1 0
+ce 0
+null 1 a=5
+Warning: N.randomize(): the constraints cannot be satisfied; variables unchanged
+null 0 a=50

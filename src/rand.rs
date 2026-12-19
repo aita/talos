@@ -536,6 +536,11 @@ impl<'a, E: Env> Ev<'a, E> {
                 if off.contains(&cr.name) {
                     continue;
                 }
+                if let Some((_, mv)) = cl.static_cons.iter().find(|x| x.0 == cr.name) {
+                    if self.env.get(*mv, 0).lo() == 0 {
+                        continue;
+                    }
+                }
                 let tv = self.env.classes()[cr.owner as usize].this_var;
                 sources.push((Rc::new(cr.items.clone()), vec![(tv, V::from_u64(64, o))]));
             }
@@ -707,6 +712,8 @@ impl<'a, E: Env> Ev<'a, E> {
     /// a variable given in the argument list of randomize()
     fn add_listed_var(&mut self, p: &mut Prob, x: &Expr) -> R<()> {
         match &x.k {
+            // randomize(null)
+            EK::Const(_) => Ok(()),
             EK::Prop(b, idx) => {
                 let h = self.eval(b)?.lo();
                 let fields = self.fields_of(h);

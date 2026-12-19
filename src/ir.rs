@@ -409,6 +409,8 @@ pub struct ClassRt {
     pub this_var: VarId,
     /// static random properties: variable, variable holding its rand_mode
     pub static_rand: Vec<(VarId, VarId)>,
+    /// static constraint blocks: name, variable holding its constraint_mode
+    pub static_cons: Vec<(String, VarId)>,
     pub pre_rand: Option<FuncId>,
     pub post_rand: Option<FuncId>,
     pub builtin: Option<Builtin>,

@@ -83,6 +83,9 @@ pub(super) struct ClassEl {
     /// static random properties (inherited ones included): variable and
     /// the variable holding its rand_mode (shared by all instances)
     pub(super) static_rand: Vec<(VarId, VarId)>,
+    /// static constraint blocks (inherited ones included): name and the
+    /// variable holding its constraint_mode (shared by all instances)
+    pub(super) static_cons: Vec<(String, VarId)>,
     pub(super) builtin: Option<Builtin>,
     /// element type of a parameterized mailbox
     pub(super) elem: Option<Rc<Ty>>,
@@ -164,8 +167,9 @@ impl Elab {
                         self.extern_bodies.insert((c.clone(), f.name.clone()), Rc::new(f.clone()));
                     }
                 }
-                Item::ExternCons(c, n, cons, _, _) => {
+                Item::ExternCons(c, n, cons, stat, _) => {
                     self.extern_cons.insert((c.clone(), n.clone()), Rc::new(cons.clone()));
+                    self.extern_static.insert((c.clone(), n.clone()), *stat);
                 }
                 _ => {}
             }
@@ -210,6 +214,7 @@ impl Elab {
             vis: HashMap::new(),
             this_var: None,
             static_rand: vec![],
+            static_cons: vec![],
             builtin: None,
             elem: None,
             ty: Rc::new(handle_ty(id)),
@@ -260,6 +265,7 @@ impl Elab {
             vis: HashMap::new(),
             this_var: None,
             static_rand: vec![],
+            static_cons: vec![],
             builtin: Some(b),
             elem,
             ty: Rc::new(handle_ty(id)),
@@ -494,6 +500,7 @@ impl Elab {
         let mut vslots = Vec::new();
         let mut cons = Vec::new();
         let mut static_rand = Vec::new();
+        let mut static_cons: Vec<(String, VarId)> = Vec::new();
         let mut parent = None;
         let mut ifaces: Vec<u32> = Vec::new();
         let mut vis: HashMap<String, (u8, u32)> = HashMap::new();
@@ -520,6 +527,7 @@ impl Elab {
             vslots = pc.vslots.clone();
             cons = pc.cons.clone();
             static_rand = pc.static_rand.clone();
+            static_cons = pc.static_cons.clone();
             ifaces = pc.ifaces.clone();
             vis = pc.vis.clone();
             let ptbl: Vec<(String, Sym)> = pc.scope.borrow().tbl.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -699,13 +707,28 @@ impl Elab {
                     methods.insert(f.name.clone(), fe.clone());
                     scope.borrow_mut().tbl.insert(f.name.clone(), Sym::Func(fe));
                 }
-                ast::ClassItem::Constraint(n, items, _, v) => {
+                ast::ClassItem::Constraint(n, items, stat, v) => {
+                    static_cons.retain(|x| x.0 != *n);
+                    if *stat {
+                        let mt = Rc::new(Ty::bits(1, false, true));
+                        let mv = self.make_var(&scope, &format!("{}$constraint_mode", n), &mt, vec![], false, decl.loc);
+                        self.d.vars[mv as usize].init = V::from_u64(1, 1);
+                        static_cons.push((n.clone(), mv));
+                    }
                     cons.retain(|x: &(String, Rc<Vec<ast::Cons>>, u32)| x.0 != *n);
                     cons.push((n.clone(), Rc::new(items.clone()), c));
                     set_vis(&mut vis, n, *v);
                     scope.borrow_mut().tbl.insert(n.clone(), Sym::Cons(n.clone()));
                 }
-                ast::ClassItem::ConsProto(n, _, kind, v, _) => {
+                ast::ClassItem::ConsProto(n, stat, kind, v, _) => {
+                    let stat = *stat || matches!(self.extern_static.get(&(self.class_qual_name(c), n.clone())), Some(true));
+                    static_cons.retain(|x| x.0 != *n);
+                    if stat {
+                        let mt = Rc::new(Ty::bits(1, false, true));
+                        let mv = self.make_var(&scope, &format!("{}$constraint_mode", n), &mt, vec![], false, decl.loc);
+                        self.d.vars[mv as usize].init = V::from_u64(1, 1);
+                        static_cons.push((n.clone(), mv));
+                    }
                     // the body of a prototype is defined outside the class; an
                     // implicit prototype without one, and a pure constraint
                     // (which a derived class overrides), constrain nothing
@@ -792,6 +815,7 @@ impl Elab {
             }
         }
         self.classes[c as usize].static_rand = static_rand;
+        self.classes[c as usize].static_cons = static_cons;
         // embedded covergroups: their bodies see every member
         for cg in cgs {
             self.cover_body(&scope, &cg)?;
@@ -1224,6 +1248,18 @@ impl Elab {
                 }
             }));
         }
+        // a static constraint block: its mode is shared by all instances
+        if let (Some(Sym::Cons(cn)), "constraint_mode") = (&sym, m) {
+            if let Some(mv) = self.classes[c as usize].static_cons.iter().find(|x| x.0 == *cn).map(|x| x.1) {
+                return Ok(Some(match on {
+                    Some(on) => Inv::S(Stmt::Assign(LV::Var(mv), on)),
+                    None => {
+                        let e = to_width(self.var_expr(mv).0, 32);
+                        self.inv(sc, e, stmt, l)
+                    }
+                }));
+            }
+        }
         let key = match (&sym, m) {
             (Some(Sym::Prop(idx, _)), "rand_mode") => Expr::int32(*idx as i64),
             (Some(Sym::Cons(n)), "constraint_mode") => {
@@ -1524,6 +1560,15 @@ impl Elab {
         }
         let mut vars = Vec::new();
         for a in args {
+            if matches!(a.k, AK::Null) {
+                // randomize(null): no random variable, the constraints are
+                // only checked (18.11.1)
+                if args.len() != 1 {
+                    return err(a.loc, "randomize(null) takes no other argument");
+                }
+                vars.push(Expr::konst(64, false, V::zero(64)));
+                continue;
+            }
             let (x, _) = self.select(&ws, a)?;
             vars.push(x);
         }
@@ -1800,6 +1845,7 @@ impl Elab {
                 cons,
                 this_var: ce.this_var.unwrap_or(0),
                 static_rand: ce.static_rand.clone(),
+                static_cons: ce.static_cons.clone(),
                 ifaces: ce.ifaces.clone(),
                 imap: ce.imap.clone(),
                 pre_rand: fid("pre_randomize"),

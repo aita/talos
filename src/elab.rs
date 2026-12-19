@@ -434,6 +434,8 @@ pub struct Elab {
     extern_bodies: HashMap<(String, String), Rc<ast::Func>>,
     /// out-of-class constraint blocks: (class, constraint) -> items
     extern_cons: HashMap<(String, String), Rc<Vec<ast::Cons>>>,
+    /// whether an out-of-class constraint block is declared `static`
+    extern_static: HashMap<(String, String), bool>,
     /// elaborated constraint blocks: (class, name)
     cons_cache: HashMap<(u32, String), Rc<Vec<RC>>>,
     /// built-in classes: (kind, element type key) -> class id
@@ -677,6 +679,7 @@ impl Elab {
             classes: Vec::new(),
             extern_bodies: HashMap::new(),
             extern_cons: HashMap::new(),
+            extern_static: HashMap::new(),
             cons_cache: HashMap::new(),
             builtins: HashMap::new(),
             cur_program: None,
