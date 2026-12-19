@@ -95,6 +95,18 @@ All notable changes to Talos are documented here. The format follows
 - Checks: duplicate port names, non-constant port defaults, hierarchical
   references to automatic variables, a type used as a value, `.*` with
   nothing to connect.
+- Dynamic arrays, queues and associative arrays as members of unpacked
+  structs (IEEE 1800-2017 7.2), with value semantics on copy, comparison,
+  assignment patterns and `%p`; associative arrays indexed by such structs;
+  `s.c.v` through a class handle member.
+- Nonblocking assignment of a whole container (`q <= q2;`, `d <= '{...}`).
+- Classes extending `mailbox` and `semaphore`; containers, structs and
+  class handles as mailbox messages.
+- Containers whose element is a fixed-size array of `string`, `event` or
+  enum; unpacked arrays of containers as subroutine arguments; equality and
+  array methods (`find*`, `reverse`, `with` reductions) on arrays of
+  containers; an assignment pattern compared with an array or container
+  element (`rq[1] == '{1.0, 2.0}`).
 
 ### Fixed
 - A bit or part select of a variable, or of a net of a user-defined nettype,

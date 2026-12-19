@@ -48,18 +48,17 @@ with a `note:`).
   array (or an element of a container of fixed-size arrays) passed to an
   `output`, `inout` or `ref` argument is copied in and out, so writes
   through the formal are not seen by other processes until the call
-  returns. Unpacked arrays of containers (dynamic arrays, queues,
-  associative arrays) as arguments, and some comparisons and array methods
-  on multi-dimensional arrays of containers, are rejected.
-- **Containers of fixed-size arrays hold packed elements.** Queues, dynamic
-  and associative arrays whose element is a fixed-size unpacked array of
-  integral or `real` values (`int q[$][2]`, `real rq[$][2]`, `pair_t d[]`)
-  are supported, but arrays of `string` or `event` as the element type are
-  rejected, and `%p` prints enumeration elements as numbers.
-- **Dynamic arrays, queues and associative arrays inside structs** are not
-  supported; nonblocking assignment of a whole container is not supported.
-- **Built-in classes cannot be extended**, and containers cannot be put into
-  mailboxes.
+  returns.
+- **Arrays of containers**: the array methods that compare elements
+  (`sort`, `rsort`, and `min`, `max`, `unique` and the reductions without a
+  `with` clause) are rejected on arrays whose elements are dynamic arrays,
+  queues or associative arrays; array methods on multi-dimensional
+  fixed-size arrays are not supported.
+- **Containers inside unpacked structs** are copy-on-write values: every
+  change through a struct member (`s.q.push_back(x)`, `s.q[i] = x`) makes a
+  new copy of that container, so building a large container element by
+  element through a struct member takes quadratic time (build it in a
+  variable and assign it). Streaming such a struct is rejected.
 - **Concurrent assertions**: these SVA features are skipped with a note
   (`concurrent assertion ignored: ...`) rather than checked: multiply-clocked
   sequences and properties (16.13: a clocking event inside a sequence or

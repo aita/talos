@@ -323,9 +323,6 @@ impl Elab {
             return err(l, "array methods on multi-dimensional unpacked arrays are not supported");
         }
         let et = self.var_ty[v as usize].clone();
-        if et.cont.is_some() {
-            return err(l, "array methods on fixed-size arrays of containers are not supported");
-        }
         let t = self.cont_ty(&UD::Dyn, et, l)?;
         let mut e = Expr::new(EK::CLit(vec![CItem::Arr(v)]), 64, false);
         e.ct = t.cont.as_ref().map(|c| c.ct.clone());
@@ -676,7 +673,13 @@ impl Elab {
         if fixed && matches!(cm, CM::Delete | CM::Size) {
             return err(l, format!("method {} on a fixed-size array", m));
         }
-        if et.cont.is_some() && !matches!(cm, CM::Size | CM::Delete | CM::Insert | CM::PushBack | CM::PushFront | CM::PopBack | CM::PopFront | CM::Exists | CM::First | CM::Last | CM::Next | CM::Prev | CM::Reverse | CM::Shuffle) {
+        // elements that are containers: no ordering among them, so the
+        // methods that compare elements need a with clause (7.12)
+        let cmp_with = matches!(cm, CM::Find | CM::FindIndex | CM::FindFirst | CM::FindFirstIndex | CM::FindLast | CM::FindLastIndex | CM::Min | CM::Max | CM::Unique | CM::UniqueIndex | CM::Sum | CM::Product | CM::And | CM::Or | CM::Xor);
+        if et.cont.is_some() && cmp_with && with.is_none() && !matches!(cm, CM::Find | CM::FindIndex | CM::FindFirst | CM::FindFirstIndex | CM::FindLast | CM::FindLastIndex) {
+            return err(l, format!("method {} on an array of containers needs a with clause", m));
+        }
+        if et.cont.is_some() && !cmp_with && !matches!(cm, CM::Size | CM::Delete | CM::Insert | CM::PushBack | CM::PushFront | CM::PopBack | CM::PopFront | CM::Exists | CM::First | CM::Last | CM::Next | CM::Prev | CM::Reverse | CM::Shuffle) {
             return err(l, format!("method {} on an array of containers is not supported", m));
         }
         let locator = matches!(cm, CM::Find | CM::FindIndex | CM::FindFirst | CM::FindFirstIndex | CM::FindLast | CM::FindLastIndex);
@@ -914,6 +917,9 @@ impl Elab {
 
     /// convert a stream of containers to a value of type `t`
     pub(super) fn stream_to(&mut self, e: Expr, t: &Rc<Ty>, l: Loc) -> R<Expr> {
+        if t.has_conts() {
+            return err(l, "streaming into a struct holding a dynamic array, queue or associative array is not supported");
+        }
         if let Some(info) = &t.cont {
             if info.ct.econt.is_some() || info.ct.ecls.is_some() || info.ct.ereal || info.ct.is_assoc() {
                 return err(l, "streaming into this kind of container is not supported");
@@ -1030,6 +1036,7 @@ impl Elab {
 
     /// `{<< N {a, b}}` / `{>> {a, b}}` as a value
     pub(super) fn stream_expr(&mut self, sc: &ScopeRef, left: bool, slice: &Option<Box<ast::Expr>>, items: &[ast::Expr], l: Loc) -> R<Expr> {
+        self.stream_no_conts(sc, items)?;
         let items = &self.stream_pack_items(sc, items)?[..];
         let n = self.stream_slice(sc, slice)?;
         if self.stream_has_cont(sc, items)? {
@@ -1056,6 +1063,8 @@ impl Elab {
 
     /// `{<< N {a, b}} = rhs` / `{>> {a, b}} = rhs`
     pub(super) fn stream_assign(&mut self, sc: &ScopeRef, left: bool, slice: &Option<Box<ast::Expr>>, items: &[ast::Expr], rhs: &ast::Expr, nb: bool, l: Loc) -> R<Stmt> {
+        self.stream_no_conts(sc, items)?;
+        self.stream_no_conts(sc, std::slice::from_ref(rhs))?;
         let n = self.stream_slice(sc, slice)?;
         if items.iter().any(|x| matches!(x.k, AK::With(..))) || (items.len() > 1 && self.stream_has_cont(sc, items)?) {
             if nb {

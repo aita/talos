@@ -168,3 +168,29 @@ impl Elab {
         Ok(Some(deq_expr(bop, xa, xb, &ta)))
     }
 }
+
+impl Elab {
+    /// streaming (11.4.14) of a struct holding containers is not supported:
+    /// its bits hold container handles, not the contents
+    pub(super) fn stream_no_conts(&mut self, sc: &ScopeRef, items: &[ast::Expr]) -> R<()> {
+        for x in items {
+            let x = match &x.k {
+                AK::With(b, _) => &**b,
+                AK::Stream(_, _, inner) => {
+                    self.stream_no_conts(sc, inner)?;
+                    continue;
+                }
+                _ => x,
+            };
+            if !matches!(x.k, AK::Id(_) | AK::Member(..) | AK::Index(..) | AK::Range(..) | AK::IdxRange(..) | AK::Scoped(..)) {
+                continue;
+            }
+            if let Ok((_, t)) = self.select(sc, x) {
+                if t.has_conts() {
+                    return err(x.loc, "streaming of a struct holding a dynamic array, queue or associative array is not supported");
+                }
+            }
+        }
+        Ok(())
+    }
+}

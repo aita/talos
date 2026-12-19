@@ -682,6 +682,12 @@ impl<'a, E: Env> Ev<'a, E> {
                     let var = self.env.var(*v).clone();
                     for k in 0..var.elems() {
                         let x = self.env.get(*v, crate::eval::decl_off(&var, k));
+                        if let (Some(et), Some(_)) = (&ct.econt, &var.ct) {
+                            // a fixed-size array of containers: copies
+                            let o = self.env.heap().copy_of(x.lo(), et);
+                            q.push_back(V::N(self.env.heap().alloc(o), 0));
+                            continue;
+                        }
                         q.push_back(if var.w == ct.ew || ct.ereal { x } else { val::ext(&x, var.w, ct.ew, var.signed) });
                     }
                 }
@@ -764,7 +770,15 @@ impl<'a, E: Env> Ev<'a, E> {
                 let mut it = q.into_iter();
                 for k in 0..n {
                     let x = it.next().unwrap_or_else(|| init.clone());
-                    self.env.put(v, crate::eval::decl_off(&var, k), x);
+                    let off = crate::eval::decl_off(&var, k);
+                    if let Some(ct) = &var.ct {
+                        // an array of containers: the formal owns the copies
+                        let old = self.env.get(v, off).lo();
+                        if old != 0 && old != x.lo() {
+                            self.env.heap().free(old, ct);
+                        }
+                    }
+                    self.env.put(v, off, x);
                 }
             }
             AV::V(x) => self.env.put(v, 0, x),
@@ -780,7 +794,15 @@ impl<'a, E: Env> Ev<'a, E> {
     pub fn read_formal(&mut self, v: VarId) -> AV {
         if self.env.var(v).is_array() {
             let var = self.env.var(v).clone();
-            return AV::O(Obj::Seq((0..var.elems()).map(|k| self.env.get(v, crate::eval::decl_off(&var, k))).collect()));
+            let mut q: std::collections::VecDeque<V> = (0..var.elems()).map(|k| self.env.get(v, crate::eval::decl_off(&var, k))).collect();
+            if let Some(ct) = &var.ct {
+                // an array of containers: copies
+                for x in q.iter_mut() {
+                    let o = self.env.heap().copy_of(x.lo(), ct);
+                    *x = V::N(self.env.heap().alloc(o), 0);
+                }
+            }
+            return AV::O(Obj::Seq(q));
         }
         let x = self.env.get(v, 0);
         match self.env.var(v).ct.clone() {
@@ -798,7 +820,15 @@ impl<'a, E: Env> Ev<'a, E> {
                 let avar = self.env.var(*av).clone();
                 for (k, x) in q.iter().enumerate().take(an) {
                     let x = if fw == aw { x.clone() } else { val::ext(x, fw, aw, fs) };
-                    self.env.put(*av, crate::eval::decl_off(&avar, k), x);
+                    let off = crate::eval::decl_off(&avar, k);
+                    if let Some(ct) = &avar.ct {
+                        // an array of containers: the actual owns the copies
+                        let old = self.env.get(*av, off).lo();
+                        if old != 0 && old != x.lo() {
+                            self.env.heap().free(old, ct);
+                        }
+                    }
+                    self.env.put(*av, off, x);
                 }
                 return Ok(());
             }
@@ -1132,7 +1162,15 @@ impl<'a, E: Env> Ev<'a, E> {
             let var = self.env.var(v).clone();
             for (k, x) in q.into_iter().take(n).enumerate() {
                 let y = if var.w == bct.ew { x } else { val::ext(&x, bct.ew, var.w, bct.es) };
-                self.env.put(v, crate::eval::decl_off(&var, k), y);
+                let off = crate::eval::decl_off(&var, k);
+                if let Some(ct) = &var.ct {
+                    // an array of containers: the copies replace the elements
+                    let old = self.env.get(v, off).lo();
+                    if old != 0 && old != y.lo() {
+                        self.env.heap().free(old, ct);
+                    }
+                }
+                self.env.put(v, off, y);
             }
         }
         r
@@ -1140,6 +1178,22 @@ impl<'a, E: Env> Ev<'a, E> {
 
     /// evaluate a `with` expression for one element
     fn with_item(&mut self, iv: VarId, xv: VarId, bct: &CTy, k: &Key, x: V, we: &Expr) -> R<V> {
+        if let Some(et) = &bct.econt {
+            // a container element: the iterator refers to it while the with
+            // expression is evaluated, and owns nothing
+            let old = self.env.get(iv, 0).lo();
+            if old != 0 && old != x.lo() {
+                self.env.heap().free(old, et);
+            }
+            self.env.put(iv, 0, x);
+            let (kv, _) = self.ckey_val(bct, k);
+            let xw = self.env.var(xv).w;
+            let kv = val::ext(&kv, kv_width(bct), xw, false);
+            self.env.put(xv, 0, kv);
+            let r = self.eval(we);
+            self.env.put(iv, 0, V::zero(64));
+            return r;
+        }
         self.env.put(iv, 0, x);
         let (kv, _) = self.ckey_val(bct, k);
         let xw = self.env.var(xv).w;
@@ -1167,8 +1221,13 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
             }
         }
+        // a temporary operand (a fixed-size array copied to a container)
+        // holding containers is released once the result is copied
+        let mut tmp = None;
         if let CRef::O(o) = r {
-            if !matches!(c.m, CM::Find | CM::FindFirst | CM::FindLast | CM::Min | CM::Max | CM::Unique) {
+            if bct.econt.is_some() {
+                tmp = Some(o);
+            } else if !matches!(c.m, CM::Find | CM::FindFirst | CM::FindLast | CM::Min | CM::Max | CM::Unique) {
                 self.env.heap().release(o, bct);
             }
         }
@@ -1187,7 +1246,7 @@ impl<'a, E: Env> Ev<'a, E> {
         let rct = e.ct.clone();
         let seq = |v: Vec<V>| AV::O(Obj::Seq(v.into_iter().collect()));
         let (ew, es, st, real) = (bct.ew, bct.es, bct.est, bct.ereal);
-        Ok(match c.m {
+        let res = match c.m {
             CM::Find => seq(items.iter().enumerate().filter(|(i, _)| pick(*i)).map(|(_, (_, x))| x.clone()).collect()),
             CM::FindIndex => seq(items.iter().enumerate().filter(|(i, _)| pick(*i)).map(|(_, (k, _))| key_v(k)).collect()),
             CM::FindFirst => seq(items.iter().enumerate().find(|(i, _)| pick(*i)).map(|(_, (_, x))| x.clone()).into_iter().collect()),
@@ -1269,7 +1328,25 @@ impl<'a, E: Env> Ev<'a, E> {
                 let _ = rct;
                 return Err("unsupported container method".into());
             }
-        })
+        };
+        if let Some(et) = &bct.econt {
+            // elements that are containers: the result holds copies
+            let res = match res {
+                AV::O(Obj::Seq(q)) if matches!(c.m, CM::Find | CM::FindFirst | CM::FindLast | CM::Min | CM::Max | CM::Unique) => {
+                    let h = self.env.heap();
+                    AV::O(Obj::Seq(q.into_iter().map(|x| {
+                        let o = h.copy_of(x.lo(), et);
+                        V::N(h.alloc(o), 0)
+                    }).collect()))
+                }
+                r => r,
+            };
+            if let Some(o) = tmp {
+                self.env.heap().release(o, bct);
+            }
+            return Ok(res);
+        }
+        Ok(res)
     }
 
     // ------------------------------------------------------------ display

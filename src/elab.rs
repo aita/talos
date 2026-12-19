@@ -98,7 +98,8 @@ impl Ty {
     /// for other types (plain events are handled by kind)
     pub fn ev_offs(&self) -> Vec<u32> {
         let mut out = Vec::new();
-        if self.hh() {
+        // (a fixed-size array of events: the element of a container)
+        if self.hh() || (self.kind == VKind::Event && self.elem.is_some()) {
             self.ev_offs_at(0, &mut out);
         }
         out
@@ -1423,7 +1424,7 @@ impl Elab {
                     V::xall(et.w)
                 };
                 let eev = et.kind == VKind::Event && et.elem.is_none();
-                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eev, ehh: et.hh(), eevo: et.ev_offs(), eenm: et.enm.clone(), kcls, epf: { let (d, st) = pfmt_str(&et); (st || is_arr(&et)).then(|| Rc::from(d)) }, edeep: et.has_conts(), kdesc, kdeep }
+                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eev, ehh: et.hh() || (et.kind == VKind::Event && et.elem.is_some()), eevo: et.ev_offs(), eenm: et.enm.clone(), kcls, epf: { let (d, st) = pfmt_str(&et); (st || is_arr(&et)).then(|| Rc::from(d)) }, edeep: et.has_conts(), kdesc, kdeep }
             }
         };
         let info = CInfo { ct: Rc::new(ct), elem: et, key };
@@ -1440,8 +1441,8 @@ impl Elab {
                     if t.cont.is_some() {
                         return err(loc, "fixed-size arrays of dynamic arrays/queues/associative arrays are only supported as variables");
                     }
-                    if t.kind != VKind::Logic && t.kind != VKind::Event && t.kind != VKind::Real {
-                        return err(loc, "unpacked arrays of string/event are only supported as variables");
+                    if t.kind != VKind::Logic && t.kind != VKind::Event && t.kind != VKind::Real && t.kind != VKind::Str {
+                        return err(loc, "unpacked arrays of this type are only supported as variables");
                     }
                     let n = dim_len((*a, *b)) as u32;
                     // a fixed-size array of events keeps the event kind (its
@@ -2197,9 +2198,12 @@ impl Elab {
                 if self.d.vars[av as usize].elems() != n {
                     return err(x.loc, format!("unpacked array argument {} of {} has {} elements, the formal has {}", k + 1, func.name, self.d.vars[av as usize].elems(), n));
                 }
-                let (fct, act) = (self.var_ty[*v as usize].cont.is_some(), self.var_ty[av as usize].cont.is_some());
-                if fct || act || self.d.vars[*v as usize].ct.is_some() || self.d.vars[av as usize].ct.is_some() {
-                    return err(x.loc, "unpacked arrays of containers as arguments are not supported");
+                let (fct, act) = (self.d.vars[*v as usize].ct.clone(), self.d.vars[av as usize].ct.clone());
+                match (&fct, &act) {
+                    (None, None) => {}
+                    // unpacked arrays of containers: element by element copies
+                    (Some(f), Some(a)) if elab_sdyn::same_cty(f, a) && f.is_assoc() == a.is_assoc() => {}
+                    _ => return err(x.loc, format!("argument {} of {}: an unpacked array of containers needs an actual of the same element type", k + 1, func.name)),
                 }
                 if *dir != "output" {
                     let et = self.var_ty[*v as usize].clone();
@@ -3594,6 +3598,8 @@ impl Elab {
                 // an element of a fixed-size array of reals stored packed
                 // (the element of a container)
                 x.real = rt.kind == VKind::Real && rt.elem.is_none();
+                // an element of a fixed-size array of strings stored packed
+                x.st = rt.kind == VKind::Str && rt.elem.is_none();
                 Ok((x, rt))
             }
             AK::Range(b, m, ls) => {
@@ -4235,6 +4241,9 @@ impl Elab {
             return err(rhs.loc, "null cannot be assigned to a value of this type (only to a class handle, chandle, event or virtual interface)");
         }
         if let AK::Stream(..) = &rhs.k {
+            if t.has_conts() {
+                return err(rhs.loc, "streaming into a struct holding a dynamic array, queue or associative array is not supported");
+            }
             let r = self.expr(sc, rhs)?;
             if elab_cont::is_cpack(&r) {
                 return self.stream_to(r, t, rhs.loc);
