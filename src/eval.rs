@@ -1408,6 +1408,23 @@ impl<'a, E: Env> Ev<'a, E> {
             },
             _ => None,
         };
+        if let EK::Elem(u, idx) = &x.k {
+            // an element of an array of nets with resolved strengths
+            if let Some(sv) = self.env.str_var(*u) {
+                let mut vals = Vec::with_capacity(idx.len());
+                for i in idx {
+                    match &i.k {
+                        EK::Const(c) => vals.push(c.clone()),
+                        _ => return crate::switch::fmt_v_value(v, n),
+                    }
+                }
+                if let Some(k) = elem_offset(self.env.var(*u), &vals, idx) {
+                    let sw = self.env.var(sv).w;
+                    let sx = self.env.get(sv, k);
+                    return crate::switch::fmt_v_bits(&sx, sw, 0, n);
+                }
+            }
+        }
         if let Some((u, off)) = src {
             if let Some(sv) = self.env.str_var(u) {
                 let sw = self.env.var(sv).w;

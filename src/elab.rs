@@ -7245,6 +7245,25 @@ fn stmt_rewrite(s: &mut Stmt, net: VarId, drv: VarId) {
     }
 }
 
+/// stmt_rewrite for a driver of an element of array `net`: the element
+/// becomes the scalar `drv`
+fn stmt_rewrite_elem(s: &mut Stmt, net: VarId, drv: VarId) {
+    match s {
+        Stmt::Assign(lv, _) | Stmt::Nba(lv, _, _) => {
+            if matches!(lv, LV::Elem(x, _) if *x == net) {
+                *lv = LV::Var(drv);
+            }
+        }
+        Stmt::Block(_, l) => l.iter_mut().for_each(|x| stmt_rewrite_elem(x, net, drv)),
+        Stmt::Line(_, x) => stmt_rewrite_elem(x, net, drv),
+        Stmt::If(_, a, b) => {
+            stmt_rewrite_elem(a, net, drv);
+            stmt_rewrite_elem(b, net, drv)
+        }
+        _ => {}
+    }
+}
+
 fn not1(e: Expr) -> Expr {
     Expr::new(EK::Un(UOp::Not, Box::new(e)), 1, false)
 }
@@ -7790,6 +7809,7 @@ impl Elab {
         }
         let mut handled = self.resolve_tran_groups(&drivers, &other);
         self.switch_networks(&drivers, &other, &mut handled);
+        self.resolve_net_arrays(&drivers, &other);
         for v in 0..nv {
             let var = &self.d.vars[v];
             if handled[v] || var.is_array() || var.kind != VKind::Logic || other[v] || var.automatic {
@@ -7904,6 +7924,112 @@ impl Elab {
             self.add_proc(Proc { kind: PK::Assign, body, name, loc, sens: Some(vec![Sens { var: n, edge: Edge::Any, elem: None }]), run_at_start: true });
         }
         Ok(())
+    }
+
+    /// Unpacked arrays of nets whose elements are driven by continuous
+    /// assignments to constant elements (whole-array assignments included):
+    /// an element with several drivers, drive strengths or a resolving net
+    /// type is resolved like a net of its own. The strengths go to a hidden
+    /// array of the same shape (str_of).
+    fn resolve_net_arrays(&mut self, drivers: &[Vec<usize>], other: &[bool]) {
+        for v in 0..drivers.len() {
+            let var = &self.d.vars[v];
+            if !var.is_net || !var.is_array() || var.kind != VKind::Logic || other[v] || var.automatic || drivers[v].is_empty() {
+                continue;
+            }
+            let kind = self.net_kind.get(&(v as VarId)).copied().unwrap_or("wire");
+            let code = net_code(kind);
+            // the element each driver writes (whole elements only)
+            let mut by_elem: std::collections::BTreeMap<u32, (Vec<Expr>, Vec<usize>)> = Default::default();
+            let mut ok = true;
+            for &p in &drivers[v] {
+                if self.gate_str.contains_key(&p) {
+                    ok = false;
+                    break;
+                }
+                let mut elems = Vec::new();
+                stmt_lvs(&self.d.procs[p].body, &mut |lv| match lv {
+                    LV::Elem(x, idx) if *x as usize == v => elems.push(Some(idx.clone())),
+                    _ if lv_mask(lv, v as VarId, 1).is_some() => elems.push(None),
+                    _ => {}
+                });
+                match elems.as_slice() {
+                    [Some(idx)] => match crate::ir::const_elem(&self.d, v as VarId, idx) {
+                        Some(k) => by_elem.entry(k).or_insert_with(|| (idx.clone(), Vec::new())).1.push(p),
+                        None => ok = false,
+                    },
+                    _ => ok = false,
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok || !by_elem.values().any(|(_, ds)| code != 0 || ds.len() > 1 || ds.iter().any(|p| self.drive_str.contains_key(p))) {
+                continue;
+            }
+            let w = self.d.vars[v].w;
+            let name = self.d.vars[v].name.clone();
+            let loc = self.d.vars[v].loc;
+            let ty = self.var_ty[v].clone();
+            // the strengths: an array of the same shape, 8 bits per bit
+            let sv = self.d.vars.len() as VarId;
+            let mut sva = self.d.vars[v].clone();
+            sva.name = format!("{}$str", name);
+            sva.w = 8 * w;
+            sva.is_net = false;
+            sva.signed = false;
+            sva.init = crate::switch::enc_vec(&vec![None; w as usize]);
+            sva.arr_init = None;
+            sva.enm = None;
+            self.d.vars.push(sva);
+            self.var_ty.push(Rc::new(Ty::bits(8 * w, false, false)));
+            self.d.four_state.push(sv);
+            self.d.str_of.insert(v as VarId, sv);
+            self.str_done.insert(v as VarId);
+            self.d.four_state.push(v as VarId);
+            for (k, (idx, ds)) in by_elem {
+                let elem = |x: VarId, ew: u32| Expr::new(EK::Elem(x, idx.clone()), ew, false);
+                let mut args = vec![Expr::int32(code), elem(v as VarId, w)];
+                let mut sens = Vec::new();
+                for (n, p) in ds.into_iter().enumerate() {
+                    let id = self.d.vars.len() as VarId;
+                    let init = if self.proc_delayed(p) { V::xall(w) } else { V::zall(w) };
+                    self.d.vars.push(Var {
+                        name: format!("{}[{}]$drv{}", name, k, n),
+                        w,
+                        signed: false,
+                        two_state: false,
+                        kind: VKind::Logic,
+                        udims: vec![],
+                        is_net: false,
+                        init,
+                        arr_init: None,
+                        enm: None,
+                        loc,
+                        automatic: false,
+                        fork_local: false,
+                        ct: None,
+                        hh: false,
+                        evo: vec![],
+                    });
+                    self.var_ty.push(ty.clone());
+                    stmt_rewrite_elem(&mut self.d.procs[p].body, v as VarId, id);
+                    let (s0, s1) = self.drive_str.get(&p).copied().unwrap_or((6, 6));
+                    args.push(Expr::int32((s0 as i64) | ((s1 as i64) << 4)));
+                    args.push(Expr::new(EK::Var(id), w, false));
+                    sens.push(Sens { var: id, edge: Edge::Any, elem: None });
+                    self.d.four_state.push(id);
+                }
+                let body = Stmt::Block(
+                    None,
+                    vec![
+                        Stmt::Assign(LV::Elem(sv, idx.clone()), Expr::new(EK::Sys("$__sw_res".into(), args), 8 * w, false)),
+                        Stmt::Assign(LV::Elem(v as VarId, idx.clone()), Expr::new(EK::Sys("$__sw_val".into(), vec![elem(sv, 8 * w)]), w, false)),
+                    ],
+                );
+                self.add_proc(Proc { kind: PK::Assign, body, name: format!("{}[{}].resolve", name, k), loc, sens: Some(sens), run_at_start: true });
+            }
+        }
     }
 
     /// the hidden strength variable of net `v` (8 bits per bit, see switch::enc)
