@@ -1,0 +1,186 @@
+#!/bin/bash
+# Command-line interface: commands, per-command help, option aliases,
+# --opt=VALUE, `talos FILE` shorthand, error messages and exit codes.
+cd "$(dirname "$0")/.."
+ROOT=$(pwd)
+TALOS=${TALOS:-./target/release/talos}
+case "$TALOS" in /*) ;; *) TALOS=$ROOT/$TALOS ;; esac
+OUT=${OUT:-/tmp/talos-cli}; rm -rf "$OUT"; mkdir -p "$OUT/inc"; cd "$OUT"
+pass=0; fail=0; failed=()
+ok() { pass=$((pass+1)); }
+bad() { fail=$((fail+1)); failed+=("$1"); }
+
+# expect NAME CODE PATTERN CMD...: exit status CODE, PATTERN (grep -E) in
+# stdout+stderr (an empty PATTERN matches anything)
+expect() {
+  local name=$1 code=$2 pat=$3; shift 3
+  "$@" > out.txt 2>&1; local rc=$?
+  if [ $rc -ne $code ]; then bad "$name (exit $rc, want $code)"; sed 's/^/    /' out.txt | head -5; return; fi
+  if [ -n "$pat" ] && ! grep -qE -- "$pat" out.txt; then bad "$name (no /$pat/)"; sed 's/^/    /' out.txt | head -5; return; fi
+  ok
+}
+# same NAME CMD1 -- CMD2: both print the same and exit the same
+same() {
+  local name=$1; shift
+  local a=() b=()
+  while [ "$1" != "--" ]; do a+=("$1"); shift; done; shift; b=("$@")
+  "${a[@]}" > a.txt 2>&1; local ra=$?
+  "${b[@]}" > b.txt 2>&1; local rb=$?
+  if [ $ra = $rb ] && diff -q a.txt b.txt > /dev/null; then ok; else bad "$name"; diff a.txt b.txt | head -5; fi
+}
+
+cat > t.sv <<'SV'
+`timescale 1ns/1ps
+module t #(parameter P = 1);
+  initial begin
+`ifdef FOO
+    $display("FOO=%0d", `FOO);
+`endif
+`include "inc.svh"
+    $display("P=%0d INC=%0d", P, `INC);
+    if ($test$plusargs("hello")) $display("hello plusarg");
+    #5 $display("t=%0t", $time);
+  end
+endmodule
+SV
+echo '`define INC 7' > inc/inc.svh
+cat > fatal.sv <<'SV'
+module f; initial begin $display("before"); $fatal(1, "stop here"); $display("after"); end endmodule
+SV
+cat > err.sv <<'SV'
+module e; initial begin $display("x"); $error("reported"); end endmodule
+SV
+cat > bad.sv <<'SV'
+module b; initial begin $display("x") end endmodule
+SV
+cat > dpi.sv <<'SV'
+module d; import "DPI-C" function int add(input int a, input int b); initial $display("%0d", add(1, 2)); endmodule
+SV
+cat > cmd.f <<'F'
+// a command file
+# include directory
+-I inc
++define+FOO=3
+F
+
+# ---------------------------------------------------------------- help
+expect "talos --help" 0 'talos run \[OPTIONS\] FILES' $TALOS --help
+expect "talos -h" 0 'Exit status' $TALOS -h
+expect "talos help" 0 'talos dpi-header' $TALOS help
+expect "talos (no args)" 2 'Usage:' $TALOS
+for c in run check preprocess dpi-header; do
+  expect "$c --help" 0 "Usage: talos $c" $TALOS $c --help
+  expect "$c -h" 0 "Usage: talos $c" $TALOS $c -h
+  same "help $c" $TALOS help $c -- $TALOS $c --help
+done
+expect "run --help: groups" 0 '^Engine:' $TALOS run --help
+for h in '^Input:' '^Simulation:' '^Waveforms:' '^Timing:' '^Coverage:' '^VPI:' '^DPI:' '^Compatibility aliases' '--two-state' '--vpi-dir' '-sv_lib' '^Exit status'; do
+  expect "run --help has $h" 0 "$h" $TALOS run --help
+done
+# per-command help lists only the command's options
+$TALOS check --help > h.txt; if grep -qE -- '--jit|--vpi|--coverage' h.txt; then bad "check --help lists run-only options"; else ok; fi
+$TALOS preprocess --help > h.txt; if grep -qE -- '--top|--jit|--sv-lib' h.txt; then bad "preprocess --help lists other options"; else ok; fi
+expect "preprocess --help: --output" 0 '--output FILE' $TALOS preprocess --help
+expect "cov --help" 0 'talos cov merge' $TALOS cov --help
+expect "help cov" 0 'talos cov report' $TALOS help cov
+expect "help env" 0 'TALOS_JIT_PERFMAP' $TALOS help env
+expect "help env: TALOS_PP" 0 'TALOS_PP' $TALOS help env
+expect "help unknown" 2 "no help on 'nope'" $TALOS help nope
+# lines fit in 80 columns
+for c in "--help" "run --help" "check --help" "preprocess --help" "dpi-header --help" "cov --help" "help env"; do
+  if $TALOS $c | awk 'length > 79 { exit 1 }'; then ok; else bad "talos $c: line over 79 columns"; fi
+done
+
+# ------------------------------------------------------------- version
+expect "version" 0 '^talos [0-9]' $TALOS version
+same "--version" $TALOS version -- $TALOS --version
+same "-V" $TALOS version -- $TALOS -V
+
+# ------------------------------------------------------------ commands
+expect "run" 0 'P=1 INC=7' $TALOS run -I inc t.sv
+expect "run: plusarg" 0 'hello plusarg' $TALOS run -I inc t.sv +hello
+same "talos FILE = talos run FILE" $TALOS run -I inc t.sv -- $TALOS t.sv -I inc
+same "talos -OPT FILE = talos run" $TALOS run -I inc --jit t.sv -- $TALOS -I inc --jit t.sv
+expect "unknown command" 2 "unknown command 'frob'" $TALOS frob
+expect "unknown command: suggestion" 2 "did you mean 'run'" $TALOS rnu t.sv
+expect "check" 0 '^ok: ' $TALOS check -I inc t.sv
+expect "check: syntax error" 1 'syntax error' $TALOS check bad.sv
+expect "check accepts run options" 0 '^ok: ' $TALOS check -I inc --jit --seed 3 --max-time 9 t.sv
+expect "preprocess" 0 '^`line 2 "t.sv" 0' $TALOS preprocess -I inc -DFOO=5 t.sv
+expect "preprocess: macro" 0 'FOO=%0d" , 5' $TALOS preprocess -I inc -DFOO=5 t.sv
+expect "preprocess: timescale" 0 '^`timescale 1ns/1ps' $TALOS preprocess -I inc t.sv
+expect "preprocess -o" 0 '' $TALOS preprocess -I inc -DFOO=5 t.sv -o pp.sv
+# the preprocessed source simulates the same
+same "preprocessed source runs the same" $TALOS run -I inc -DFOO=5 t.sv -- $TALOS run pp.sv
+same "-E = preprocess" $TALOS preprocess -I inc t.sv -- $TALOS run -E -I inc t.sv
+expect "dpi-header" 0 'extern int add\(int a, int b\);' $TALOS dpi-header dpi.sv
+expect "dpi-header -o" 0 '' $TALOS dpi-header dpi.sv -o d1.h
+$TALOS check --dpi-header d2.h dpi.sv > /dev/null 2>&1
+$TALOS check -dpiheader d3.h dpi.sv > /dev/null 2>&1
+if cmp -s d1.h d2.h && cmp -s d1.h d3.h && grep -q 'extern int add' d1.h; then ok; else bad "dpi-header = check --dpi-header = -dpiheader"; fi
+
+# ------------------------------------------------- aliases, --opt=VALUE
+ref() { $TALOS run -I inc --define FOO=3 --param P=4 t.sv; }
+ref > ref.txt 2>&1
+alias_ok() { # NAME ARGS...: same output as ref
+  local name=$1; shift
+  $TALOS run "$@" > a.txt 2>&1 && diff -q ref.txt a.txt > /dev/null && ok || { bad "alias: $name"; diff ref.txt a.txt | head -4; }
+}
+alias_ok "-I DIR -D N=V -P N=V" -I inc -D FOO=3 -P P=4 t.sv
+alias_ok "attached -IDIR -DN=V -PN=V" -Iinc -DFOO=3 -PP=4 t.sv
+alias_ok "--opt=VALUE" --include=inc --define=FOO=3 --param=P=4 t.sv
+alias_ok "+incdir+ +define+" +incdir+inc +define+FOO=3 -P P=4 t.sv
+alias_ok "-f FILE" -f cmd.f -P P=4 t.sv
+alias_ok "-c FILE" -c cmd.f -P P=4 t.sv
+alias_ok "--file=FILE" --file=cmd.f --param P=4 t.sv
+for top in "--top t" "-s t" "-st" "--top=t"; do alias_ok "$top" -I inc -D FOO=3 -P P=4 $top t.sv; done
+alias_ok "iverilog -g2012 -Wall -o x" -g2012 -Wall -o ignored.out -I inc -D FOO=3 -P P=4 t.sv
+alias_ok "-- ends options" -I inc -D FOO=3 -P P=4 -- t.sv
+alias_ok "--define_with_underscore" --define FOO=3 --include inc --param P=4 t.sv
+# --max-time / --seed both forms
+same "--max-time T = --max-time=T" $TALOS run -I inc --max-time 3 t.sv -- $TALOS run -I inc --max-time=3 t.sv
+expect "--max-time stops" 0 '' $TALOS run -I inc --max-time 3 t.sv
+if grep -q 't=' out.txt; then bad "--max-time 3 did not stop"; else ok; fi
+same "--seed N = +ntb_random_seed=N" $TALOS run -I inc --seed 5 t.sv -- $TALOS run -I inc +ntb_random_seed=5 t.sv
+same "--timescale = +timescale+" $TALOS check --timescale=1ns/1ps fatal.sv -- $TALOS check +timescale+1ns/1ps fatal.sv
+same "--two-state = --jit --two-state" $TALOS run --two-state -I inc t.sv -- $TALOS run --jit --two-state -I inc t.sv
+expect "--two-state: no warning" 0 '' $TALOS run --two-state -I inc t.sv
+if grep -q warning out.txt; then bad "--two-state warns"; else ok; fi
+same "-fst = --fst" $TALOS run -fst -I inc t.sv -- $TALOS run --fst -I inc t.sv
+same "-gspecify = --specify" $TALOS check -gspecify t.sv -I inc -- $TALOS check --specify t.sv -I inc
+expect "-sv_lib missing" 1 'cannot find DPI library nolib' $TALOS run -sv_lib nolib dpi.sv
+expect "--sv_lib missing" 1 'cannot find DPI library nolib' $TALOS run --sv_lib nolib dpi.sv
+expect "--sv-lib=missing" 1 'cannot find DPI library nolib' $TALOS run --sv-lib=nolib dpi.sv
+expect "-sv_lib=missing" 1 'cannot find DPI library nolib' $TALOS run -sv_lib=nolib dpi.sv
+expect "-m missing" 1 'cannot find VPI module nomod' $TALOS run -M . -m nomod t.sv -I inc
+expect "--vpi-module missing" 1 'cannot find VPI module nomod' $TALOS run --vpi-dir=. --vpi-module=nomod t.sv -I inc
+
+# -------------------------------------------------- errors, exit codes
+expect "unknown option" 2 "unknown option '--foo' \(did you mean '--fst'\?\)" $TALOS run --foo t.sv
+expect "unknown option: typo" 2 "did you mean '--jit'" $TALOS run --jti t.sv
+expect "unknown option: =VALUE" 2 "unknown option '--frobnicate'$" $TALOS run --frobnicate=3 t.sv
+expect "unknown single-dash option" 2 "unknown option '-Q'" $TALOS run -Q t.sv
+expect "unknown option: hint" 2 "Try 'talos run --help'" $TALOS run --foo t.sv
+expect "missing value" 2 "option '--max-time' needs a value" $TALOS run t.sv --max-time
+expect "missing value (short)" 2 "option '-I' needs a value" $TALOS run t.sv -I
+expect "bad number" 2 "invalid value 'abc' for '--seed'" $TALOS run --seed abc t.sv
+expect "bad timescale" 2 "invalid timescale" $TALOS run --timescale 1ns t.sv
+expect "flag with value" 2 "option '--jit' takes no value" $TALOS run --jit=1 t.sv
+expect "-P without =" 2 "needs NAME=VALUE" $TALOS run -P foo t.sv
+expect "no input files" 2 'no input files' $TALOS run --jit
+expect "no input files: hint" 2 'usage: talos run \[OPTIONS\] FILES' $TALOS run
+expect "missing command file" 2 'nofile.f' $TALOS run -f nofile.f
+expect "missing source file" 1 '' $TALOS run nofile.sv
+expect "\$fatal exits 1" 1 'FATAL: .*stop here' $TALOS run fatal.sv
+if grep -q after out.txt; then bad "\$fatal did not stop"; else ok; fi
+expect "\$fatal exits 1 (--jit)" 1 'stop here' $TALOS run --jit fatal.sv
+expect "\$error exits 0" 0 'ERROR: .*reported' $TALOS run err.sv
+expect "cov: no subcommand" 2 'missing subcommand' $TALOS cov
+expect "cov: typo" 2 "did you mean 'merge'" $TALOS cov mrege a.db
+expect "cov merge: no databases" 2 'no coverage databases' $TALOS cov merge
+expect "cov report: missing database" 1 '' $TALOS cov report nofile.db
+expect "cov: unknown option" 2 "unknown option '--frob'" $TALOS cov merge --frob a.db
+
+echo "CLI: $pass passed, $fail failed"
+for n in "${failed[@]}"; do echo "--- $n"; done
+[ $fail = 0 ]

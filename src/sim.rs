@@ -742,6 +742,8 @@ pub struct Kernel {
     running: bool,
     pub heap: crate::heap::Heap,
     pub errors: u32,
+    /// $fatal was called (exit status 1)
+    pub fatal: bool,
     pub jit: Option<Box<dyn JitHook>>,
     /// concurrent assertion runtime (None without assertions)
     pub sva: Option<Box<crate::sva::Sva>>,
@@ -922,6 +924,7 @@ impl Kernel {
             running: false,
             heap: crate::heap::Heap::default(),
             errors: 0,
+            fatal: false,
             jit: None,
             sva: None,
             timeformat: (d.precision, 0, String::new(), 20),
@@ -2697,6 +2700,7 @@ impl Kernel {
                 let file = self.d.files.get(loc.file as usize).cloned().unwrap_or_default();
                 let _ = writeln!(self.out, "{}: {}:{}: {}", sev, file, loc.line, s);
                 if name == "$fatal" {
+                    self.fatal = true;
                     return Ok(Flow::Finish);
                 }
             }
