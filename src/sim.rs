@@ -3921,6 +3921,10 @@ impl Kernel {
                 }
                 self.slab[o] = a;
                 self.slab[o + 1] = b;
+                if oa ^ a == 1 << 63 && oa << 1 == 0 && ob == b && self.d.vars[v as usize].kind == VKind::Real {
+                    // 0.0 and -0.0 are equal real values: no update event
+                    return;
+                }
                 self.notify(v, off, ((oa & 1) != 0, (ob & 1) != 0), ((a & 1) != 0, (b & 1) != 0));
             }
             _ => {

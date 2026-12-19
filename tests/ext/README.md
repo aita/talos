@@ -99,5 +99,4 @@ The categories are root-cause buckets: *not implemented* (a named feature),
 *known bug* (wrong result, see the reason), *compile-time check missing*
 (`should_fail`/`CE` tests whose error Talos does not report), *iverilog-specific*
 (output text, `sorry` rejections or extensions that IEEE 1800-2017 does not
-require), SDF/specify tests and Verilog-AMS tests. ivtest `real_feedback`
-ends in the 20 s timeout deterministically.
+require), SDF/specify tests and Verilog-AMS tests.
