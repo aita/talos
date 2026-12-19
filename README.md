@@ -76,10 +76,19 @@ code coverage by themselves.
 
 ### Specify blocks and SDF
 
-`--specify` (or `-gspecify`) enables module path delays, timing checks
-(`$setup`, `$hold`, `$recovery`, `$removal`, `$width`, `$period`, `$nochange`,
-`$skew`, `$timeskew`, `$fullskew`, ...) and `$sdf_annotate`. Without it
-specify blocks are ignored, as in iverilog.
+Specify blocks are applied by default: module path delays (edge-sensitive,
+conditional and `ifnone` paths, paths to selected bits, 1/2/3/6/12 delay
+values, `PATHPULSE$` pulse limits), timing checks (`$setup`, `$hold`,
+`$setuphold`, `$recovery`, `$removal`, `$recrem`, `$width`, `$period`,
+`$nochange`, `$skew`, `$timeskew`, `$fullskew`) with notifiers, conditions
+and negative limits (delayed signals), and `$sdf_annotate` (IEEE 1497 SDF:
+`IOPATH` with edges, `COND` / `CONDELSE`, `INTERCONNECT`, `PORT`,
+`DEVICE`, `PATHPULSE`, `ABSOLUTE` / `INCREMENT`, `TIMESCALE`, min:typ:max
+selection with `-Tmin|typ|max` or the MTM argument, hierarchical and
+wildcard `INSTANCE` paths, timing check entries). Designs without specify
+blocks are not affected. `--no-specify` (or `-gno-specify`, iverilog's
+default) ignores them. See [examples/sdf](examples/sdf) for a gate-level
+netlist with an SDF file.
 
 ### VPI and cocotb
 

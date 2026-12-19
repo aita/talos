@@ -1,0 +1,22 @@
+(DELAYFILE
+  (SDFVERSION "3.0")
+  (DESIGN "top_gates")
+  (VENDOR "example")
+  (DIVIDER .)
+  (TIMESCALE 1ns)
+  (CELL (CELLTYPE "NAND2") (INSTANCE u_nand)
+    (DELAY (ABSOLUTE
+      (IOPATH A Y (0.30:0.35:0.40) (0.25:0.30:0.35))
+      (IOPATH B Y (0.30:0.35:0.40) (0.25:0.30:0.35)))))
+  (CELL (CELLTYPE "INV") (INSTANCE u_inv)
+    (DELAY (ABSOLUTE (IOPATH A Y (0.15) (0.12)))))
+  (CELL (CELLTYPE "INV") (INSTANCE u_inv2)
+    (DELAY (ABSOLUTE (IOPATH A Y (0.15) (0.12)))))
+  (CELL (CELLTYPE "top_gates") (INSTANCE)
+    (DELAY (ABSOLUTE
+      (INTERCONNECT u_inv2.Y u_ff.D (0.20) (0.20)))))
+  (CELL (CELLTYPE "DFF") (INSTANCE u_ff)
+    (DELAY (ABSOLUTE (IOPATH (posedge CK) Q (0.40) (0.45))))
+    (TIMINGCHECK
+      (SETUPHOLD D (posedge CK) (1.5) (0.3))))
+)

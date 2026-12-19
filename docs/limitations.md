@@ -128,8 +128,11 @@ with a `note:`).
   no value for it). `%p` prints a tagged union as `tagged member value`.
   A conditional expression with pattern matching whose matched expressions
   call functions is evaluated by the interpreter.
-- **Timing**: specify blocks, timing checks and `$sdf_annotate` are only
-  active with `--specify`.
+- **Timing (specify blocks and SDF)**: some details of iverilog's
+  delayed-signal model (31.9) differ: `$width` and other checks of a
+  signal that has a delayed copy use the raw signal; drive strengths do not
+  pass through INTERCONNECT / PORT delays; `$countdrivers` does not count
+  the driver of a delayed net. `showcancelled` is accepted and ignored.
 - **`` `__LINE__ `` in a multi-line macro call**: the standard does not say
   which line it is; Talos reports the line of the closing parenthesis, as
   iverilog and Verilator do.

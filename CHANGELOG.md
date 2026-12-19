@@ -26,6 +26,23 @@ All notable changes to Talos are documented here. The format follows
   (`pkg::name`) and names with a leading `$root.`. VPI routines can be
   called from DPI-C code without a VPI module. `vpi_get_vlog_info` lists the
   arguments of command files (`-f`) in place of the option.
+- SDF back-annotation (IEEE 1497) for gate-level timing simulation:
+  `INTERCONNECT` and `PORT` delays (at the load port, per receiver and per
+  bit), `IOPATH` matched by port selects, edge and `COND` / `CONDELSE`,
+  `PATHPULSE`, `DEVICE`, 6- and 12-value delays, `INCREMENT`, rounding to
+  the precision of each module, the MTM and scale arguments of
+  `$sdf_annotate`, wildcard and escaped `INSTANCE` paths, `SETUP` / `HOLD`
+  / `SETUPHOLD` / `RECOVERY` / `REMOVAL` / `RECREM` / `WIDTH` / `PERIOD` /
+  `SKEW` / `NOCHANGE` entries with signed limits; the delayed signals of
+  negative timing checks are computed again from the annotated limits.
+  Unmatched entries are reported with the SDF line. Example:
+  `examples/sdf`.
+- Specify paths to selected bits of a vector output, `PATHPULSE$` pulse
+  limits and `pulsestyle_ondetect`; path delays measured from the source
+  transition, with pulse filtering of each output bit.
+- `--no-specify` (`-gno-specify`).
+- An upward hierarchical reference may name an enclosing module by its
+  module name (IEEE 1800-2017 23.8).
 - DPI: exported tasks take open array arguments (`int a[]`); C passes the
   svOpenArrayHandle of a running import (IEEE 1800-2017 35.5.6.1). An
   open array with a descending range reaches the formal left to right, as
@@ -166,12 +183,18 @@ All notable changes to Talos are documented here. The format follows
   task, rather than copied in and out.
 - A size cast of a struct holding containers is an error (it is not an
   integral value).
+- Specify blocks (path delays, timing checks, `$sdf_annotate`) are applied
+  by default; `--no-specify` turns them off (iverilog's default). Designs
+  without specify blocks are not affected.
 
 ### Fixed
 - A static task first called from an automatic function no longer loses its
   arguments and variables when the function returns.
 - VPI: `vpi_put_value` with `vpiReleaseFlag` returns the value after the
   release in `value_p` (IEEE 1800-2017 38.34) and reads no value from it.
+- A wait on a bit or other expression of a net updated by a delayed
+  continuous assignment did not wake when nothing else ran in that time
+  slot.
 - A bit or part select of a variable, or of a net of a user-defined nettype,
   is an error as the target of `force`/`release`, and any select is an
   error as the target of a procedural `assign`/`deassign` (IEEE 1800-2017

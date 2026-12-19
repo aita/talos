@@ -9,7 +9,7 @@
 
 # ==== Invalid code accepted: compile-time check missing in Talos (0) ====
 
-# ==== iverilog-specific behaviour or diagnostics (not required by IEEE 1800-2017) (146) ====
+# ==== iverilog-specific behaviour or diagnostics (not required by IEEE 1800-2017) (160) ====
 always4A  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
 always4B  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
 array_of_objects  # iverilog "sorry: not supported yet" rejection of code that is valid per IEEE 1800 (or a limitation specific to iverilog); Talos accepts or implements it
@@ -37,6 +37,7 @@ ca_time_real  # iverilog prints a real argument without a format string as %f-st
 comment1  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
 deassign_concat_invalid_array  # deassign of a concatenation holding array elements: IEEE 1800-2017 10.6.1 forbids array elements (memory words) as assign/deassign targets; iverilog ignores the invalid ones, Talos reports an error
 decl_before_use6_warn  # iverilog-specific: calls through a hierarchical function name in $monitor args / -gno-strict-declaration relaxed rules
+delayed_sfunc  # the gold prints a real net in $monitor as 0.00000 but $realtime as 0 (iverilog's formatting of real nets); the path-delayed values match
 early_sig_elab2  # hierarchical name in a constant expression: not legal per IEEE 1800 11.2.1 / 6.20; iverilog accepts it as an extension
 eofmt_percent  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
 fmonitor1  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
@@ -53,6 +54,7 @@ line_directive  # iverilog diagnostic/message text or preprocessor/iverilog-spec
 localparam_type  # iverilog prints a real argument without a format string as %f-style ("3.00000"); IEEE 1800 21.2.1 default is %g-like, Talos prints "3"
 macro_str_esc  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
 module_no_port_mixed_instances  # instance without a port list: IEEE 1800-2017 A.4.1.1 requires the parenthesized list of port connections (iverilog accepts it as an extension)
+paired_timing_gate_history  # with an x timestamp_cond iverilog takes no time stamp; Talos treats an x/z timing check condition as true (IEEE 1800-2017 31.7, as for &&& conditions)
 param-width  # the gold is iverilog's default lossless sizing of untyped parameter expressions; per IEEE 1800-2017 6.20.2/11.6 an untyped parameter takes the width of its value (3'd4 + 3'd5 is 3 bits), which Talos prints (the param-width_std gold of -gstrict-expr-width)
 param_test3  # more ordered parameter value assignments than the module has parameters: IEEE 1800-2017 23.10.2.1 gives them no meaning; iverilog warns and ignores them, Verilator 5.020 and Talos report an error
 parameter_omit1  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
@@ -69,6 +71,10 @@ program3a  # the final block reads a net whose continuous update is still pendin
 recovery_hdl_conditional_fail  # iverilog 'supports only' limitation for $recovery: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
 recovery_hdl_selected_fail  # iverilog 'supports only' limitation for $recovery: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
 recovery_hdl_vector_fail  # iverilog 'supports only' limitation for $recovery: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
+recrem_falling_control_width_fallback  # iverilog stops delaying a signal (and ignores its negative limit) when the signal has another timing-check role (here a $period reference); IEEE 1800-2017 31.9 has no such rule: Talos delays the signal by the annotated negative removal limit
+recrem_falling_removal_sdf_fallback  # iverilog stops delaying a signal (and ignores its negative limit) when the signal has another timing-check role (here a $period reference); IEEE 1800-2017 31.9 has no such rule: Talos delays the signal by the SDF-annotated negative removal limit (passed before only because negative SDF limits were clamped to 0)
+recrem_falling_removal_sdf_late  # expects iverilog's "cannot establish negative REMOVAL" SDF warning for an annotation after time 0; Talos recomputes the delayed nets from the annotated limits (IEEE 1800-2017 31.9)
+recrem_falling_removal_sdf_tick  # expects iverilog's "sorry: negative REMOVAL" SDF warning text; Talos recomputes the delayed nets from the annotated limits (IEEE 1800-2017 31.9)
 recrem_hdl_data_condition_fail  # iverilog 'supports only' limitation for $recrem: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
 recrem_hdl_ref_condition_fail  # iverilog 'supports only' limitation for $recrem: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
 recrem_hdl_selected_fail  # iverilog 'supports only' limitation for $recrem: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
@@ -77,6 +83,12 @@ recrem_hdl_vector_reference_fail  # iverilog 'supports only' limitation for $rec
 removal_hdl_conditional_fail  # iverilog 'supports only' limitation for $removal: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
 removal_hdl_selected_fail  # iverilog 'supports only' limitation for $removal: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
 removal_hdl_vector_fail  # iverilog 'supports only' limitation for $removal: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
+sdf_escaped_missing  # iverilog prints two errors ("Cannot find a.b in scope top." and "Unable to find a\.b in scope top."); Talos prints the second one only
+sdf_instance_malformed  # expects the SDF parser messages of iverilog ("syntax error" and its "SDF parsing stopped" summary); Talos reports "Invalid/malformed INSTANCE argument" and skips the cell
+sdf_interconnect1  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
+sdf_interconnect2  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
+sdf_interconnect3  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
+sdf_interconnect4  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
 setup_hdl_conditional_fail  # iverilog 'supports only' limitation for $setup: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
 setup_hdl_edge_data_fail  # iverilog 'supports only' limitation for $setup: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
 setup_hdl_edge_reference_fail  # iverilog 'supports only' limitation for $setup: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
@@ -87,6 +99,7 @@ setuphold_hdl_ref_condition_fail  # iverilog 'supports only' limitation for $set
 setuphold_hdl_selected_fail  # iverilog 'supports only' limitation for $setuphold: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
 setuphold_hdl_vector_data_fail  # iverilog 'supports only' limitation for $setuphold: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
 setuphold_hdl_vector_reference_fail  # iverilog 'supports only' limitation for $setuphold: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
+specparam_specify_reference_order  # a specparam used before its declaration: rejected by Talos's strict declaration order (declare before use); passes with --relaxed-declaration-order
 sv_and_or_xor_with  # uses a bare `index` in a with clause; IEEE 1800-2017 7.12.4 provides the iteration index only as item.index (Talos passes the test with item.index)
 sv_array_compare_fail  # iverilog "sorry: not supported yet" rejection of code that is valid per IEEE 1800 (or a limitation specific to iverilog); Talos accepts or implements it
 sv_array_fixed_reduce  # uses a bare `index` in a with clause; IEEE 1800-2017 7.12.4 provides the iteration index only as item.index (Talos passes the test with item.index)
@@ -136,6 +149,7 @@ sv_vif_nested_write_fail  # iverilog "sorry: not supported yet" rejection of cod
 sv_vif_param_fail  # iverilog "sorry: not supported yet" rejection of code that is valid per IEEE 1800 (or a limitation specific to iverilog); Talos accepts or implements it
 sv_vif_param_read_fail  # iverilog "sorry: not supported yet" rejection of code that is valid per IEEE 1800 (or a limitation specific to iverilog); Talos accepts or implements it
 sv_virtual_array_arg_fail  # iverilog "sorry: not supported yet" rejection of code that is valid per IEEE 1800 (or a limitation specific to iverilog); Talos accepts or implements it
+timing_check_delayed_signals  # the timing check notifier is declared as a wire; IEEE 1800-2017 31.6 requires a notifier to be a variable (reg); iverilog accepts a net
 timing_check_syntax  # the timing check notifiers are declared as wires; IEEE 1800-2017 31.6 requires a notifier to be a variable (reg); iverilog accepts a net
 timing_delayed_bit_index_fail  # iverilog limitation on $setuphold/$recrem delayed terminals (local packed net, constant in-range bit, shared-bit source); IEEE 1800-2017 31.9 allows a terminal identifier with an optional constant select and requires no such error
 timing_delayed_bit_nospecify_index_fail  # iverilog limitation on $setuphold/$recrem delayed terminals (local packed net, constant in-range bit, shared-bit source); IEEE 1800-2017 31.9 allows a terminal identifier with an optional constant select and requires no such error
@@ -157,74 +171,15 @@ vpi_queue_pattern_prefix  # %p of an empty queue expected as `{}`; Talos, like V
 width_hdl_edge_unsupported  # iverilog 'supports only' limitation: edge-control specifiers and &&& conditions on $width reference events are legal (IEEE 1800-2017 31.2, 31.4.4, A.7.5.3)
 width_hdl_vector_fail  # iverilog 'supports only' limitation for $width: edge-control specifiers, &&& conditions with general expressions, and vector or selected terminals are legal timing-check events (IEEE 1800-2017 31.2, A.7.5.3); iverilog rejects them
 
-# ==== SDF annotation, INTERCONNECT and specify/timing checks (67) ====
-br_gh1248  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-delayed_sfunc  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-modpath_clocked_output_bits  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-modpath_selected_bits  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-modpath_selected_condelse  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-modpath_timezero_edge  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-paired_timing_gate_history  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-recrem_falling_control_width  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-recrem_falling_control_width_fallback  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-recrem_falling_removal_sdf  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-recrem_falling_removal_sdf_late  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-recrem_falling_removal_sdf_tick  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-sdf_cond_vlog95  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-sdf_condelse_no_default  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-sdf_escaped_generate  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_escaped_instance  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-sdf_escaped_instance_slash  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-sdf_escaped_interconnect  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_escaped_interconnect_slash  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_escaped_local  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-sdf_escaped_missing  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-sdf_instance_malformed  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-sdf_interconnect1  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect2  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect3  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect4  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_declared_bit  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_inout_load  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_live  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_pulse_asymmetric  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_pulse_fanout  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_pulse_finish  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_pulse_rearm  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_scope_cell_coarse  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_scope_cell_us  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_scope_head_us  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_scope_load_coarse  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_scope_load_us  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_scope_root_order  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_scope_same  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_scope_source_us  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_scope_tail_coarse  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_scope_tail_us  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_scope_top_us  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_scope_up_output  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_slice  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_vector_bit  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_vector_clocked_receiver  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_interconnect_vector_strength  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-sdf_iopath_empty  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-sdf_path_literal_brackets  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-sdf_selected_bits  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-sdf_tchk_data_bit  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-setuphold_delayed_aliases  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-setuphold_hdl_disabled  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-setuphold_sdf_implicit_startup  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-setuphold_sdf_startup_negative_hold  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-setuphold_shared_delayed_data  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-specparam_parent_event  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-specparam_specify_reference_order  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-specparam_wrapper_sdf  # SDF annotation details: escaped instance names, selected bits, empty IOPATH, negative RECREM/REMOVAL handling or iverilog-worded SDF error/warning text
-timing_check_delayed_signals  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-timing_check_shared_copies  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-timing_delayed_bit  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-timing_delayed_bit_nospecify  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
-vlog95_receiver_event  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
-vlog95_tied_input_event  # specify path / timing-check / delayed-signal semantics (IEEE 1800 clauses 30-31) differing from iverilog or not implemented (selected-bit paths, delayed bit terminals, time-zero edges)
+# ==== SDF annotation, INTERCONNECT and specify/timing checks (8) ====
+recrem_falling_control_width  # iverilog also runs the $width checks of a signal with a delayed copy (31.9) on the delayed signal; Talos checks the raw signal
+recrem_falling_removal_sdf  # iverilog also runs the $width checks of a signal with a delayed copy (31.9) on the delayed signal; Talos checks the raw signal
+sdf_interconnect_vector_strength  # drive strengths are not carried through an INTERCONNECT / PORT delay (the delayed load sees the resolved value with strong strength)
+setuphold_delayed_aliases  # delayed-signal edge history of iverilog (a simultaneous raw data and reference event collapsed into one delayed event) not reproduced
+setuphold_sdf_implicit_startup  # delayed-signal edge history of iverilog at startup (a preinitialized implicit delayed net) not reproduced
+setuphold_shared_delayed_data  # one data signal with an explicit and an implicit delayed net in two checks: iverilog gives both the same delay, Talos solves each net separately
+timing_delayed_bit  # $countdrivers does not count the driver of a delayed net (31.9) on the signal
+timing_delayed_bit_nospecify  # $countdrivers does not count the driver of a delayed net (31.9) on the signal
 
 # ==== Verilog-AMS and iverilog extensions (26) ====
 begin_keywords_vams_2_3  # VAMS math functions ($abs/$min/$max/$sqrt as plain names), nature/discipline, wreal, from-ranges, va_math VPI module, VAMS keyword versions; not IEEE 1800

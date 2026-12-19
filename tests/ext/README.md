@@ -68,7 +68,9 @@ passes on a failing run or a mismatch. Only stdout is compared with gold
 files (iverilog's own compiler/vvp diagnostics are worded differently).
 Skipped: `NI` tests, tests with VPI sources, `-E` tests, tests with vvp
 options other than `+plusargs`. iverilog flags are passed to Talos as
-aliases; `-S -u -T* -p*` are dropped.
+aliases; `-S -u -T* -p*` are dropped. As iverilog ignores specify blocks
+without `-gspecify`, every test runs with `--no-specify` unless its flags
+include `-gspecify`.
 
 The CSV has the columns `test,type,flags,result,category,detail`; `result`
 is `pass`, `fail`, `timeout`, `crash` (signal or Rust panic) or `skip`;
@@ -81,7 +83,7 @@ Each test runs in a scratch directory with a 20 s timeout (`--timeout`).
 that fails today with a reason, grouped by category. `tests/regress.sh ext`
 exits non-zero on a failure that is not listed (a regression) and reports
 listed tests that now pass as `xpass` (remove their lines). Counts are for
-sv-tests (1028 tests, 1027 pass) and ivtest master (1539 run, 1300 pass,
+sv-tests (1028 tests, 1027 pass) and ivtest master (1539 run, 1345 pass,
 303 skipped):
 
 | category | sv-tests | ivtest |
@@ -90,10 +92,10 @@ sv-tests (1028 tests, 1027 pass) and ivtest master (1539 run, 1300 pass,
 | Known Talos bug | 0 | 0 |
 | Invalid code accepted: compile-time check missing in Talos | 0 | 0 |
 | Test expectation unsatisfiable or contradicts the LRM | 1 | 0 |
-| iverilog-specific behaviour or diagnostics (not required by IEEE 1800-2017) | 0 | 146 |
-| SDF annotation, INTERCONNECT and specify/timing checks | 0 | 67 |
+| iverilog-specific behaviour or diagnostics (not required by IEEE 1800-2017) | 0 | 160 |
+| SDF annotation, INTERCONNECT and specify/timing checks | 0 | 8 |
 | Verilog-AMS and iverilog extensions | 0 | 26 |
-| **total** | 1 | 239 |
+| **total** | 1 | 194 |
 
 The categories are root-cause buckets: *not implemented* (a named feature),
 *known bug* (wrong result, see the reason), *compile-time check missing*
