@@ -10,7 +10,7 @@ Usage (Python runner)::
     runner.test(hdl_toplevel="dut", test_module="test_dut")
 
 The talos binary is ``$TALOS`` if set, else ``talos`` from ``PATH``; extra
-talos options (e.g. ``--jit``) come from ``$TALOS_FLAGS`` or the
+talos options (e.g. ``--two-state``) come from ``$TALOS_FLAGS`` or the
 ``talos_flags`` attribute. Talos compiles and simulates in one step, so the
 build step only checks the sources (``talos check``) and remembers the
 options for the test step.

@@ -16,8 +16,9 @@ talos run --vpi path/to/lib.so:entry ...    # calls entry() instead
 directory, then the path as given (`.vpi` and `.so` suffixes are tried).
 The `talos` binary exports all `vpi_*` symbols (it is linked with
 `-rdynamic`), so modules resolve them against the running simulator.
-VPI works with the interpreter (the default when a VPI module is loaded) and
-with `--jit` (also `--two-state`).
+VPI works with the JIT (the default engine, also `--two-state`) and with
+the interpreter (`--no-jit`). A VPI force hands the compiled code that writes
+the forced signal back to the interpreter for the rest of the run.
 
 Related options useful for test benches:
 
@@ -66,8 +67,6 @@ See also `docs/limitations.md`.
 - Class objects, packages and interfaces' contents beyond variables are not
   exposed as VPI objects.
 - Forcing individual elements of unpacked arrays is not supported.
-- Under `--jit`, a VPI force of a variable that compiled code writes can be
-  overwritten by the next write of the compiled process.
 - `cbValueChange` reports the value at the end of each process step, so a
   glitch inside one process step is not reported.
 - `vpi_put_value` ignores strength, the `vpiShortIntVal`, `vpiLongIntVal`
@@ -101,7 +100,7 @@ include $(shell cocotb-config --makefiles)/Makefile.sim
 or, without touching the cocotb installation, include
 `contrib/cocotb/Makefile.talos` instead of `Makefile.sim`.
 `TALOS` selects the binary (default: `talos` in `PATH`) and
-`TALOS_FLAGS` passes options, e.g. `make TALOS_FLAGS=--jit`.
+`TALOS_FLAGS` passes options, e.g. `make TALOS_FLAGS=--two-state`.
 `WAVES=1` writes a VCD of the toplevel.
 
 ### Python runner
@@ -122,8 +121,8 @@ r.test(hdl_toplevel="dut", test_module="test_dut")
 
 ## Tests
 
-`tests/run_vpi.sh` runs the C VPI test (`tests/vpi/basic_vpi.c`, compared
-against `vvp` / `tests/vpi/basic.expect`) with the interpreter, `--jit` and
-`--jit --two-state`, and the cocotb tests in `tests/vpi/cocotb` on Icarus
-(when installed) and on Talos with and without `--jit`, checking that the
+`tests/run_vpi.sh` runs the C VPI tests (`tests/vpi/*_vpi.c`, compared
+against `vvp` or `.expect` files) with the JIT, `--no-jit` and
+`--two-state`, and the cocotb tests in `tests/vpi/cocotb` on Icarus
+(when installed) and on Talos with and without the JIT, checking that the
 per-test results and simulation times agree.

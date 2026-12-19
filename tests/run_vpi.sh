@@ -5,11 +5,14 @@
 #     with vvp running the same module (or tests/vpi/basic.expect), and
 #     tests/vpi/more_vpi.c (strengths, ports, named events, tasks and
 #     functions, cbForce / cbRelease) on tests/vpi/more.v, compared with
-#     tests/vpi/more.expect;
-#  2. cocotb tests (tests/vpi/cocotb) on talos (interpreter, --jit, and with
+#     tests/vpi/more.expect, and tests/vpi/force_vpi.c (VPI force / release
+#     of what compiled code writes) on tests/vpi/force.sv, compared with
+#     tests/vpi/force.expect and, but for value-change callbacks (Icarus
+#     orders them differently and reports writes of forced variables), vvp;
+#  2. cocotb tests (tests/vpi/cocotb) on talos (JIT, --no-jit, and with
 #     COCOTB_TRUST_INERTIAL_WRITES=1) and on Icarus: all must pass with the
 #     same simulated times.
-# Modes run: interpreter, --jit, --jit --two-state (C test).
+# Modes run: JIT (the default), --no-jit, --two-state (C tests).
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 TALOS=${TALOS:-$ROOT/target/release/talos}
@@ -37,7 +40,7 @@ else
   else
     cp tests/vpi/basic.expect "$OUT/basic.ref"
   fi
-  for mode in "" "--jit" "--jit --two-state"; do
+  for mode in "" "--no-jit" "--two-state"; do
     tag=basic${mode// /}
     timeout ${TEST_TIMEOUT:-20} "$TALOS" run $mode -M "$OUT" -m basic tests/vpi/basic.v > "$OUT/$tag.out" 2>&1
     if diff -q "$OUT/basic.ref" "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
@@ -45,10 +48,27 @@ else
   # strengths, ports, named events, tasks / functions, cbForce / cbRelease
   # (partly beyond Icarus: compared with tests/vpi/more.expect)
   cc -shared -fPIC -I"$inc" -o "$OUT/more.vpi" tests/vpi/more_vpi.c || bad "cc more_vpi.c"
-  for mode in "" "--jit" "--jit --two-state"; do
+  for mode in "" "--no-jit" "--two-state"; do
     tag=more${mode// /}
     timeout ${TEST_TIMEOUT:-20} "$TALOS" run $mode -M "$OUT" -m more tests/vpi/more.v > "$OUT/$tag.out" 2>&1
     if diff -q tests/vpi/more.expect "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
+  done
+  # VPI force / release of variables and nets compiled code writes
+  # (TALOS_JIT_LAZY=0: compiled at once, so that the force also comes while
+  # compiled code runs)
+  cc -shared -fPIC -I"$inc" -o "$OUT/force.vpi" tests/vpi/force_vpi.c || bad "cc force_vpi.c"
+  nochange() { grep -v ' change ' "$1"; }
+  if command -v vvp >/dev/null && iverilog -g2012 -o "$OUT/force.vvp" tests/vpi/force.sv 2>/dev/null; then
+    (cd "$OUT" && timeout ${TEST_TIMEOUT:-20} vvp -M"$OUT" -mforce force.vvp 2>&1) | grep -v -E '\$finish called' > "$OUT/force.vvp.out"
+    nochange "$OUT/force.vvp.out" > "$OUT/force.ref"
+  else
+    nochange tests/vpi/force.expect > "$OUT/force.ref"
+  fi
+  for mode in "" "--no-jit" "--two-state" "lazy0" "lazy0 --two-state"; do
+    tag=force${mode// /}
+    lazy=; [ "${mode#lazy0}" != "$mode" ] && lazy=TALOS_JIT_LAZY=0
+    env $lazy timeout ${TEST_TIMEOUT:-20} "$TALOS" run ${mode#lazy0} -M "$OUT" -m force tests/vpi/force.sv > "$OUT/$tag.out" 2>&1
+    if diff -q tests/vpi/force.expect "$OUT/$tag.out" >/dev/null && nochange "$OUT/$tag.out" | diff -q "$OUT/force.ref" - >/dev/null; then ok "$tag"; else bad "$tag"; fi
   done
 fi
 
@@ -63,7 +83,7 @@ else
   export PYGPI_PYTHON_BIN=$($PY -m cocotb_tools.config --python-bin)
   export PYTHONPATH="$ROOT/tests/vpi/cocotb${PYTHONPATH:+:$PYTHONPATH}"
   export COCOTB_TOPLEVEL=dut TOPLEVEL_LANG=verilog
-  export COCOTB_TEST_MODULES=test_dut,test_more
+  export COCOTB_TEST_MODULES=test_dut,test_more,test_force
   # summary rows: test name, status, simulated time
   rows() { grep -E '^ +\*\* test_' "$1" | awk '{print $2, $3, $4}'; }
   run_cocotb() { # tag, command...
@@ -76,12 +96,12 @@ else
     iverilog -g2012 -s dut -o "$OUT/dut.vvp" tests/vpi/cocotb/dut.sv && run_cocotb icarus vvp -m "$LIB" "$OUT/dut.vvp" && ref="$OUT/icarus.rows"
     [ -s "$ref" ] || ref=
   fi
-  for mode in "" "--jit"; do
+  for mode in "" "--no-jit"; do
     for trust in 0 1; do
       tag=cocotb${mode// /}-trust$trust
       COCOTB_TRUST_INERTIAL_WRITES=$trust run_cocotb $tag "$TALOS" run $mode -s dut --vpi "$LIB" "$ROOT/tests/vpi/cocotb/dut.sv"
       n=$(wc -l < "$OUT/$tag.rows")
-      if [ "$n" -ge 7 ] && ! grep -qv ' PASS ' "$OUT/$tag.rows" && { [ -z "$ref" ] || diff -q "$ref" "$OUT/$tag.rows" >/dev/null; }; then ok "$tag"; else bad "$tag"; fi
+      if [ "$n" -ge 9 ] && ! grep -qv ' PASS ' "$OUT/$tag.rows" && { [ -z "$ref" ] || diff -q "$ref" "$OUT/$tag.rows" >/dev/null; }; then ok "$tag"; else bad "$tag"; fi
     done
   done
 fi
@@ -92,6 +112,7 @@ for n in "${failed[@]}"; do
   case $n in
     basic*) diff "$OUT/basic.ref" "$OUT/$n.out" | head -${DIFFN:-10} ;;
     more*) diff tests/vpi/more.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
+    force*) { diff tests/vpi/force.expect "$OUT/$n.out"; nochange "$OUT/$n.out" | diff "$OUT/force.ref" -; } | head -${DIFFN:-10} ;;
     cocotb*) { [ -n "$ref" ] && diff "$ref" "$OUT/$n.rows"; tail -5 "$OUT/$n.log"; } | head -${DIFFN:-20} ;;
   esac
 done

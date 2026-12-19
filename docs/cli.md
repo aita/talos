@@ -88,11 +88,8 @@ Simulation:
 
 Engine:
   --jit                       compile processes to native code (the default;
-                              same 4-state results as the interpreter); also
-                              with VPI modules, where it is off by default
-  --no-jit                    interpret every process (the reference engine;
-                              the default when a VPI module is loaded, as a VPI
-                              force can be lost under the JIT)
+                              same 4-state results as the interpreter)
+  --no-jit                    interpret every process (the reference engine)
   --two-state                 2-state simulation (needs the JIT); faster (x/z
                               initial values and x/z written by compiled code
                               become 0, like Verilator)

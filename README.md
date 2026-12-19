@@ -84,7 +84,9 @@ talos run --vpi path/lib.so[:entry] d.sv   # load a VPI module by path
 
 The binary exports the `vpi_*` API, so ordinary VPI modules work, and so does
 cocotb through its Icarus VPI library. See [contrib/cocotb](contrib/cocotb/README.md)
-for the makefile and Python runner integration (`SIM=talos`).
+for the makefile and Python runner integration (`SIM=talos`). VPI modules run
+with the JIT like any other design: a VPI force hands the compiled code that
+writes the forced signal back to the interpreter.
 
 ### DPI-C
 

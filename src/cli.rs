@@ -60,7 +60,7 @@ pub struct Opts {
     pub libexts: Vec<String>,
     pub libfiles: Vec<PathBuf>,
     pub stats: bool,
-    /// --jit / --no-jit; None: the JIT unless a VPI module is loaded (see use_jit)
+    /// --jit / --no-jit; None: the default (the JIT)
     pub jit: Option<bool>,
     pub jit_report: bool,
     pub coverage: bool,
@@ -273,9 +273,9 @@ static SPECS: &[Spec] = &[
       "print kernel statistics and an assertion summary to stderr"),
     // ------------------------------------------------------------ Engine
     s(&["--jit"], false, Act::Jit, Grp::Engine, RUN, "--jit",
-      "compile processes to native code (the default; same 4-state results as\nthe interpreter); also with VPI modules, where it is off by default"),
+      "compile processes to native code (the default; same 4-state results as\nthe interpreter)"),
     s(&["--no-jit", "--interp"], false, Act::NoJit, Grp::Engine, RUN, "--no-jit",
-      "interpret every process (the reference engine; the default when a VPI\nmodule is loaded, as a VPI force can be lost under the JIT)"),
+      "interpret every process (the reference engine)"),
     s(&["--two-state"], false, Act::TwoState, Grp::Engine, RUN, "--two-state",
       "2-state simulation (needs the JIT); faster (x/z initial values and x/z\nwritten by compiled code become 0, like Verilator)"),
     s(&["--jit-report"], false, Act::JitReport, Grp::Engine, RUN, "--jit-report",
@@ -681,10 +681,9 @@ pub fn parse(cmd: Cmd, args: &[String]) -> Result<Opts, CliErr> {
 }
 
 impl Opts {
-    /// whether to install the JIT: on unless --no-jit, or a VPI module is
-    /// loaded and neither --jit, --two-state nor --jit-report asks for it
+    /// whether to install the JIT: on unless --no-jit
     pub fn use_jit(&self) -> bool {
-        self.jit.unwrap_or(self.vpi_mods.is_empty() || self.two_state || self.jit_report)
+        self.jit.unwrap_or(true)
     }
 }
 

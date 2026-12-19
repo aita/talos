@@ -78,10 +78,7 @@ which removes the regular-expression and backdoor helpers.
   called; `cbValueChange` reports the value at the end of each process step,
   so a glitch inside a single process step is not reported.
 - Forcing individual elements of unpacked arrays through VPI is not
-  supported, and under the JIT a VPI force of a variable that compiled code
-  writes can be overwritten by the next write of the compiled process. For
-  this reason the JIT is off by default when a VPI module is loaded; `--jit`
-  turns it on.
+  supported.
 - `vpiShortIntVal`, `vpiLongIntVal` and `vpiRawTwoStateVal` formats are not
   implemented. `compiletf` runs at the first call of a system task.
 - `vpiReset` is refused by `vpi_control`.

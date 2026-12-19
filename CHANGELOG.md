@@ -12,7 +12,8 @@ First release. Platform: Linux x86_64.
   per-thread automatic frames, timescales and per-module time units.
 - Cranelift JIT, on by default: native code for static processes with
   4-state semantics identical to the interpreter (`--no-jit` interprets
-  everything; the JIT is off by default when a VPI module is loaded);
+  everything), also with VPI modules: a VPI force hands the compiled code
+  that writes the forced signal back to the interpreter;
   `--two-state` for a faster 2-state mode; `--jit-report` shows what was
   compiled and why not.
 - Command line with subcommands: `talos run` (or `talos FILE...`),

@@ -86,8 +86,9 @@ environment, `run_e1.sh`, `run_e2.sh`, `run_sv.sh`, `run_dpi.sh`,
 `FAIL name` line per test to FILE (their normal output is unchanged). Test
 names: E1/E2/FST `NAME`; SV `NAME.int`, `NAME.jit`; UVM `NAME.mode` or
 `NAME.TEST.mode`; DPI `NAME`, `NAME:header`, `NAME:cc`, `NAME:verilator`,
-`missing`; VPI the tags of `run_vpi.sh` (`basic`, `basic--jit`, ...,
-`cocotb--jit-trust1`); sv-tests and ivtest the `test` column of their CSV.
+`missing`; VPI the tags of `run_vpi.sh` (`basic`, `basic--no-jit`, ...,
+`forcelazy0--two-state`, `cocotb--no-jit-trust1`); sv-tests and ivtest the
+`test` column of their CSV.
 
 ## Expected failures
 

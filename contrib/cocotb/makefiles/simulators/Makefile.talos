@@ -8,7 +8,7 @@
 # or include contrib/cocotb/Makefile.talos instead of Makefile.sim.
 #
 # Variables: TALOS (talos binary, default: talos in PATH), TALOS_FLAGS
-# (e.g. --jit), plus the usual cocotb ones (VERILOG_SOURCES, COCOTB_TOPLEVEL,
+# (e.g. --two-state), plus the usual cocotb ones (VERILOG_SOURCES, COCOTB_TOPLEVEL,
 # COCOTB_TEST_MODULES, COMPILE_ARGS, SIM_ARGS, EXTRA_ARGS, COCOTB_PLUSARGS,
 # WAVES=1 for a VCD of the toplevel).
 
