@@ -2919,6 +2919,12 @@ impl Elab {
             ast::Timing::Delay(d) => Timing::Delay(self.delay_expr(sc, d)?),
             ast::Timing::Event(ast::EventSpec::Star) => return err(Loc::default(), "@* is only allowed as a statement prefix"),
             ast::Timing::Event(ast::EventSpec::Events(evs)) => Timing::Event(self.ev_terms(sc, evs)?),
+            ast::Timing::Repeat(_, ast::EventSpec::Star) => return err(Loc::default(), "@* is only allowed as a statement prefix"),
+            ast::Timing::Repeat(n, ast::EventSpec::Events(evs)) => {
+                let n = self.expr(sc, n)?;
+                let n = if n.real { n } else { self_det(n) };
+                Timing::Repeat(n, self.ev_terms(sc, evs)?)
+            }
         })
     }
 
@@ -3085,7 +3091,18 @@ impl Elab {
                             let tmp = self.make_var(sc, &format!("$tmp{}", self.tmp_count), &tt, vec![], false, l);
                             let tm = self.timing(sc, tm)?;
                             let (te, _) = self.var_expr(tmp);
-                            Stmt::Block(None, vec![Stmt::Assign(LV::Var(tmp), r), Stmt::Timed(tm, Box::new(Stmt::Assign(lv, te)))])
+                            match tm {
+                                // a = repeat(n) @(e) b  ->  tmp = b; repeat (n) @(e); a = tmp
+                                Timing::Repeat(n, terms) => Stmt::Block(
+                                    None,
+                                    vec![
+                                        Stmt::Assign(LV::Var(tmp), r),
+                                        Stmt::Repeat(n, Box::new(Stmt::Timed(Timing::Event(terms), Box::new(Stmt::Null)))),
+                                        Stmt::Assign(lv, te),
+                                    ],
+                                ),
+                                tm => Stmt::Block(None, vec![Stmt::Assign(LV::Var(tmp), r), Stmt::Timed(tm, Box::new(Stmt::Assign(lv, te)))]),
+                            }
                         }
                     }
                 }
@@ -3474,6 +3491,10 @@ impl Elab {
                 r => r?,
             },
             SK::Assert(c, pass, fail, kind) => {
+                // a deferred assertion: "assert #0" / "assert final"
+                let mut kw = kind.split(' ');
+                let kind = &kw.next().unwrap_or("assert");
+                let deferred = kw.next();
                 let c = self_det(self.expr(sc, c)?);
                 let pass = match pass {
                     Some(p) => self.stmt(sc, p)?,
@@ -3492,6 +3513,24 @@ impl Elab {
                             Stmt::Sys("$__assert_fail".into(), vec![], Rc::from(path.as_str()), l)
                         }
                     }
+                };
+                // deferred: the action is put in the deferred assertion report
+                // queue and runs when it matures (16.4.1): in the Reactive region
+                // (#0) or the Postponed region (final)
+                let (pass, fail) = match deferred {
+                    Some(dk) => {
+                        let path: Rc<str> = Rc::from(sc.borrow().path.as_str());
+                        let mut wrap = |st: Stmt| -> Stmt {
+                            if matches!(st, Stmt::Null) {
+                                return st;
+                            }
+                            let i = self.d.deferred_actions.len();
+                            self.d.deferred_actions.push((dk == "final", st));
+                            Stmt::Sys("$__deferred".into(), vec![SysArg::E(Expr::int32(i as i64))], path.clone(), l)
+                        };
+                        (wrap(pass), wrap(fail))
+                    }
+                    None => (pass, fail),
                 };
                 // cover: pass action only; assert/assume: if (c) pass else fail
                 let tc = Expr::new(EK::Bin(BOp::Eq, Box::new(c), Box::new(Expr::konst(1, false, V::N(1, 0)))), 1, false);

@@ -1,0 +1,6 @@
+pass final a=0 b=0
+pass final a=1 b=1
+ERROR: tests/sv/deferred_assert.sv:6: c=1 a=0 b=1
+fail final a=0 b=1
+pass final a=0 b=0
+n=1

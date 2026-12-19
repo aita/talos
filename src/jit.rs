@@ -4555,7 +4555,10 @@ fn stmt_refs(d: &Design, st: &Stmt) -> Vec<VarId> {
         fn timing(&mut self, t: &Timing) {
             match t {
                 Timing::Delay(e) => self.e(e),
-                Timing::Event(terms) => {
+                Timing::Event(terms) | Timing::Repeat(_, terms) => {
+                    if let Timing::Repeat(n, _) = t {
+                        self.e(n)
+                    }
                     for t in terms {
                         self.e(&t.e);
                         if let Some(i) = &t.iff {

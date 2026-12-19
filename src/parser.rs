@@ -1469,6 +1469,12 @@ impl Parser {
         Ok(None)
     }
 
+    /// `[label:] assert|assume|cover #0|final (`
+    fn is_deferred_assertion_item(&self) -> bool {
+        let k = if self.is_id(0) && self.at_k(1, ":") { 2 } else { 0 };
+        matches!(self.peek(k), Tok::Kw("assert" | "assume" | "cover")) && (self.at_k(k + 1, "#") || self.at_k(k + 1, "final"))
+    }
+
     pub fn stmt(&mut self) -> R<Stmt> {
         let l = self.loc();
         let mks = |s| Stmt { s, loc: l };
@@ -1771,9 +1777,29 @@ impl Parser {
             },
             Tok::Kw(k @ ("assert" | "assume" | "cover")) => {
                 self.adv();
-                if self.accept("final") || self.at("#") {
-                    return self.err("deferred assertions are not supported");
-                }
+                // deferred assertions (IEEE 1800-2017 16.4): `#0` (observed) and `final`
+                let k: &'static str = if self.accept("final") {
+                    match k {
+                        "assert" => "assert final",
+                        "assume" => "assume final",
+                        _ => "cover final",
+                    }
+                } else if self.at("#") {
+                    self.adv();
+                    match self.tok() {
+                        Tok::Num(n) if n.trim() == "0" => {
+                            self.adv();
+                        }
+                        _ => return self.err("expected 0 after '#' in a deferred assertion"),
+                    }
+                    match k {
+                        "assert" => "assert #0",
+                        "assume" => "assume #0",
+                        _ => "cover #0",
+                    }
+                } else {
+                    k
+                };
                 self.expect("(")?;
                 let c = self.expr()?;
                 self.expect(")")?;
@@ -1963,8 +1989,13 @@ impl Parser {
                 self.adv();
                 let delay = if self.at("#") || self.at("@") {
                     self.timing()?
-                } else if self.at("repeat") {
-                    return self.err("repeat event control is not supported");
+                } else if self.accept("repeat") {
+                    // repeat event control (IEEE 1800-2017 9.4.5)
+                    self.expect("(")?;
+                    let n = self.expr()?;
+                    self.expect(")")?;
+                    self.expect("@")?;
+                    Some(Timing::Repeat(Box::new(n), self.event_expr()?))
                 } else {
                     None
                 };
@@ -2153,6 +2184,9 @@ impl Parser {
                 Ok(vec![Item::Modport(String::new())])
             }
             Tok::Kw("assert" | "assume" | "cover") | Tok::Id(_) if self.sva_is_assertion() => Ok(self.sva_assertion()?.into_iter().collect()),
+            // a deferred immediate assertion as a module item: behaves as if in an
+            // always_comb procedure (IEEE 1800-2017 16.4.3)
+            Tok::Kw("assert" | "assume" | "cover") | Tok::Id(_) if self.is_deferred_assertion_item() => Ok(vec![Item::Always("always_comb", self.stmt()?)]),
             Tok::Id(_) if self.id_kw(0, "property") || self.id_kw(0, "sequence") => Ok(vec![self.sva_decl()?]),
             Tok::Id(_) if self.id_kw(0, "clocking") => Ok(vec![self.sva_clocking()?]),
             Tok::Kw("default") if self.word_k(1, "clocking") || self.at_k(1, "disable") => Ok(vec![self.sva_clocking()?]),

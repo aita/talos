@@ -306,6 +306,8 @@ pub enum StmtKind {
 pub enum Timing {
     Delay(Expr),
     Event(EventSpec),
+    /// intra-assignment `repeat (count) @(event)`
+    Repeat(Box<Expr>, EventSpec),
 }
 
 #[derive(Debug, Clone)]

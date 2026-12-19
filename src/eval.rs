@@ -69,6 +69,11 @@ pub trait Env {
     fn nba(&mut self, _targets: Vec<(Target, V)>, _delay: Option<u64>) -> Result<(), String> {
         Err("non-blocking assignment not allowed here".into())
     }
+    /// non-blocking assignment whose update waits for `count` occurrences of
+    /// an event (`a <= repeat (count) @(e) b`)
+    fn nba_ev(&mut self, _targets: Vec<(Target, V)>, _terms: &[EvTerm], _count: u64) -> Result<(), String> {
+        Err("non-blocking assignment not allowed here".into())
+    }
     /// event object `h` was triggered (its state is updated): wake up its
     /// waiters
     fn ev_fired(&mut self, _h: u64) -> Result<(), String> {
@@ -1506,7 +1511,20 @@ impl<'a, E: Env> Ev<'a, E> {
                         let dv = self.eval(de)?;
                         Some(delay_ticks(de, &dv))
                     }
-                    Some(Timing::Event(_)) => return Err("event-controlled non-blocking assignment is not supported".into()),
+                    Some(Timing::Event(terms)) => {
+                        // the value and the target are taken now; the update
+                        // waits for the event (IEEE 1800-2017 9.4.5)
+                        let parts = Self::split(ts, v, e.w);
+                        self.env.nba_ev(parts, terms, 1)?;
+                        return Ok(Flow::Normal);
+                    }
+                    Some(Timing::Repeat(ne, terms)) => {
+                        let nv = self.eval(ne)?;
+                        let n = repeat_count(ne, &nv);
+                        let parts = Self::split(ts, v, e.w);
+                        self.env.nba_ev(parts, terms, n)?;
+                        return Ok(Flow::Normal);
+                    }
                 };
                 let parts = Self::split(ts, v, e.w);
                 self.env.nba(parts, delay)?;
@@ -1940,6 +1958,31 @@ fn udp_eval(table: &str, seq: bool, q: char, prev: &[char], cur: &[char]) -> cha
         };
     }
     q
+}
+
+/// The count of a `repeat` event control: a negative, x or z count is 0 (the
+/// assignment happens as if there were no event control).
+pub fn repeat_count(e: &Expr, v: &V) -> u64 {
+    if e.real {
+        let f = real_of(v);
+        return if f <= 0.0 || f.is_nan() { 0 } else { f.round() as u64 };
+    }
+    if v.has_xz() || e.w == 0 {
+        return 0;
+    }
+    if e.s && val::get_bits(v, e.w, (e.w - 1) as i64, 1).lo() == 1 {
+        return 0;
+    }
+    match v {
+        V::N(a, _) => *a,
+        V::W(a, _) => {
+            if a.iter().skip(1).any(|x| *x != 0) {
+                u64::MAX
+            } else {
+                a[0]
+            }
+        }
+    }
 }
 
 pub fn delay_ticks(e: &Expr, v: &V) -> u64 {

@@ -490,6 +490,8 @@ pub enum CaseKind {
 pub enum Timing {
     Delay(Expr),
     Event(Vec<EvTerm>),
+    /// intra-assignment `repeat (count) @(event)` (non-blocking assignments only)
+    Repeat(Expr, Vec<EvTerm>),
 }
 
 #[derive(Debug, Clone)]
@@ -589,6 +591,9 @@ pub struct Proc {
 
 #[derive(Debug, Default)]
 pub struct Design {
+    /// action blocks of deferred immediate assertions: (final, action), run
+    /// through `$__deferred(index)`
+    pub deferred_actions: Vec<(bool, Stmt)>,
     /// `disable` of a block elaborated after the statement: the block's id
     pub block_alias: std::collections::HashMap<BlockId, BlockId>,
     /// hierarchical scope paths of module tasks and functions (for VPI)

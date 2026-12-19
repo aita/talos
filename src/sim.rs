@@ -47,6 +47,9 @@ pub enum Op {
     Ret,
     /// end of a thread (or a fork branch)
     End,
+    /// the thread of a pending event-controlled non-blocking assignment
+    /// (see Kernel::nba_ev)
+    EvNba,
 }
 
 #[derive(Debug, Default)]
@@ -232,9 +235,17 @@ impl<'a> Lower<'a> {
             }
             Stmt::Timed(t, body) => {
                 match t {
-                    Timing::Delay(d) => self.emit(Op::Delay(d.clone())),
-                    Timing::Event(ev) => self.emit(Op::Event(Rc::new(ev.clone()))),
-                };
+                    Timing::Delay(d) => {
+                        self.emit(Op::Delay(d.clone()));
+                    }
+                    Timing::Event(ev) => {
+                        self.emit(Op::Event(Rc::new(ev.clone())));
+                    }
+                    Timing::Repeat(n, ev) => {
+                        let w = Stmt::Repeat(n.clone(), Box::new(Stmt::Timed(Timing::Event(ev.clone()), Box::new(Stmt::Null))));
+                        self.stmt(&w, ctx, fix);
+                    }
+                }
                 self.stmt(body, ctx, fix);
             }
             Stmt::Wait(c, body) => {
@@ -325,7 +336,10 @@ impl<'a> Lower<'a> {
 fn timing_reads(s: &Stmt, out: &mut Vec<Sens>, d: &Design) {
     let t = |tm: &Timing, out: &mut Vec<Sens>| match tm {
         Timing::Delay(e) => expr_reads(e, out, d),
-        Timing::Event(terms) => {
+        Timing::Event(terms) | Timing::Repeat(_, terms) => {
+            if let Timing::Repeat(n, _) = tm {
+                expr_reads(n, out, d);
+            }
             for x in terms {
                 expr_reads(&x.e, out, d);
                 if let Some(i) = &x.iff {
@@ -704,6 +718,11 @@ pub struct Kernel {
     meta: Vec<VarMeta>,
     pub slab: Vec<u64>,
     code: Rc<Vec<Op>>,
+    /// the code of the threads of pending event-controlled non-blocking
+    /// assignments, and their state: (event, occurrences still to wait
+    /// for, the update)
+    ev_nba_pc: usize,
+    ev_nbas: HashMap<ThreadId, (Rc<Vec<EvTerm>>, u64, Vec<(Target, V)>)>,
     /// see lower_program
     fn_forks: Vec<FnFork>,
     /// automatic variables of threads forked by functions still running
@@ -759,6 +778,11 @@ pub struct Kernel {
     pub finished: bool,
     pub out: std::io::BufWriter<std::io::Stdout>,
     strobe_q: Vec<(Vec<Expr>, char, Rc<str>)>,
+    /// deferred assertion report queue: (owner process, final, action with
+    /// its arguments captured); see `$__deferred`
+    deferred_q: Vec<(u64, bool, Stmt)>,
+    /// the process running now, as an owner of deferred assertion reports
+    defer_owner: u64,
     monitor: Option<Monitor>,
     monitor_on: bool,
     /// root seed (+ntb_random_seed); None: the default seed
@@ -910,7 +934,9 @@ impl Kernel {
                 }
             }
         }
-        let (code, entries, task_entry, fn_forks, blocks) = lower_program(&d);
+        let (mut code, entries, task_entry, fn_forks, blocks) = lower_program(&d);
+        let ev_nba_pc = code.len();
+        code.push(Op::EvNba);
         let comb_level = crate::ir::comb_levels(&d);
         let nvars = d.vars.len();
         let nprocs = d.procs.len();
@@ -918,6 +944,8 @@ impl Kernel {
             meta,
             slab,
             code: Rc::new(code),
+            ev_nba_pc,
+            ev_nbas: HashMap::new(),
             entries,
             task_entry,
             fn_forks,
@@ -952,6 +980,8 @@ impl Kernel {
             finished: false,
             out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()),
             strobe_q: Vec::new(),
+            deferred_q: Vec::new(),
+            defer_owner: 0,
             monitor: None,
             monitor_on: true,
             root_seed: None,
@@ -1766,6 +1796,17 @@ impl Kernel {
                     continue;
                 }
             }
+            // observed deferred assertions mature: their action blocks run (16.4.1)
+            if self.deferred_q.iter().any(|x| !x.1) {
+                self.run_deferred(false)?;
+                if !self.to_check.is_empty() {
+                    self.check_waits();
+                }
+                if self.finished {
+                    return self.postponed();
+                }
+                continue;
+            }
             // reactive region set: threads of program blocks (IEEE 1800-2017 §4.4.3, §24.3)
             if !self.reactive_q.is_empty() || !self.re_inactive.is_empty() || !self.re_nba.is_empty() {
                 self.run_reactive()?;
@@ -1831,7 +1872,81 @@ impl Kernel {
         }
     }
 
+    /// Runs the matured reports of the deferred assertion report queue:
+    /// observed ones (`#0`) or final ones.
+    fn run_deferred(&mut self, fin: bool) -> Result<(), String> {
+        let (now, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred_q).into_iter().partition(|x| x.1 == fin);
+        self.deferred_q = keep;
+        for (_, _, st) in now {
+            let mut ev = Ev::new(self);
+            match ev.exec(&st)? {
+                Flow::Finish => self.finished = true,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// A process reached a deferred assertion flush point (it resumed):
+    /// its pending reports are dropped (16.4.2).
+    fn defer_flush(&mut self, owner: u64) {
+        self.defer_owner = owner;
+        if !self.deferred_q.is_empty() {
+            self.deferred_q.retain(|x| x.0 != owner);
+        }
+    }
+
+    /// A deferred assertion action with the input values of a subroutine call
+    /// evaluated now (16.4: actual arguments are evaluated when the
+    /// assertion is).
+    fn defer_capture(&mut self, st: &Stmt) -> Result<Stmt, String> {
+        fn plain(e: &Expr) -> bool {
+            !e.st && e.ct.is_none() && e.cls.is_none() && !e.is_const()
+        }
+        Ok(match st {
+            Stmt::Line(l, b) => Stmt::Line(*l, Box::new(self.defer_capture(b)?)),
+            Stmt::Sys(n, args, sc, l) => {
+                let mut out = Vec::with_capacity(args.len());
+                for a in args {
+                    out.push(match a {
+                        SysArg::E(e) if plain(e) => {
+                            let mut ev = Ev::new(self);
+                            let v = ev.eval(e)?;
+                            let mut c = e.clone();
+                            c.k = EK::Const(v);
+                            SysArg::E(c)
+                        }
+                        a => a.clone(),
+                    });
+                }
+                Stmt::Sys(n.clone(), out, sc.clone(), *l)
+            }
+            Stmt::Task(f, ins, outs) => {
+                let mut out = Vec::with_capacity(ins.len());
+                for e in ins {
+                    out.push(if plain(e) {
+                        let mut ev = Ev::new(self);
+                        let v = ev.eval(e)?;
+                        let mut c = e.clone();
+                        c.k = EK::Const(v);
+                        c
+                    } else {
+                        e.clone()
+                    });
+                }
+                Stmt::Task(*f, out, outs.clone())
+            }
+            s => s.clone(),
+        })
+    }
+
     fn postponed(&mut self) -> Result<(), String> {
+        // after $finish no action block runs any more: pending reports never mature
+        if self.finished {
+            self.deferred_q.clear();
+        } else if self.deferred_q.iter().any(|x| x.1) {
+            self.run_deferred(true)?;
+        }
         if self.vpi_on {
             crate::vpi::read_only(self);
         }
@@ -1900,6 +2015,7 @@ impl Kernel {
 
     fn run_proc_body(&mut self, p: ProcId) -> Result<(), String> {
         self.stats.proc_runs += 1;
+        self.defer_flush(p as u64);
         if let Some(mut j) = self.jit.take() {
             let done = j.run(self, p);
             self.jit = Some(j);
@@ -2087,6 +2203,7 @@ impl Kernel {
             self.swap_in(tid);
         }
         self.running = true;
+        self.defer_flush(1 << 63 | (self.threads[tid as usize].gen as u64) << 32 | tid as u64);
         let r = self.run_thread_inner(tid);
         self.running = false;
         // a finished thread still writes back: its cells may be shared with others
@@ -2098,6 +2215,71 @@ impl Kernel {
             }
         }
         r
+    }
+
+    /// Suspends thread `tid` on the event terms; it continues at `next_pc`.
+    fn wait_event(&mut self, tid: ThreadId, terms: &Rc<Vec<EvTerm>>, next_pc: usize) {
+        // a wait on an event waits on the event object the event
+        // expression refers to now (IEEE 1800-2017 15.5.5.1:
+        // assigning the variable later does not affect the wait)
+        let terms: Rc<Vec<EvTerm>> = if terms.iter().any(|t| ev_term(t).is_some()) {
+            let mut v: Vec<EvTerm> = terms.as_ref().clone();
+            for t in v.iter_mut() {
+                if let Some(x) = ev_term(t) {
+                    let h = self.eval_quiet(x).lo();
+                    t.e = Expr::new(EK::Sys("$__ev_state".into(), vec![Expr::konst(64, false, V::from_u64(64, h))]), 64, false);
+                }
+            }
+            Rc::new(v)
+        } else {
+            terms.clone()
+        };
+        let mut prev = Vec::with_capacity(terms.len());
+        for t in terms.iter() {
+            prev.push(self.eval_quiet(&t.e));
+        }
+        let gen = self.threads[tid as usize].gen;
+        let mut vars = Vec::new();
+        for t in terms.iter() {
+            let mut r = Vec::new();
+            expr_reads(&t.e, &mut r, &self.d);
+            if let Some(c) = &t.iff {
+                expr_reads(c, &mut r, &self.d);
+            }
+            for s in r {
+                if !vars.contains(&s.var) {
+                    vars.push(s.var);
+                }
+            }
+        }
+        for v in vars {
+            self.dyn_waiters[v as usize].push(DynWaiter { tid, gen });
+            self.jit_flags[v as usize] |= 1;
+        }
+        let t = &mut self.threads[tid as usize];
+        t.ev_terms = Some(terms);
+        t.ev_prev = prev;
+        t.pc = next_pc;
+    }
+
+    /// A non-blocking assignment `a <= repeat (count) @(e) b` (count 1 for
+    /// `a <= @(e) b`): the update is made in the NBA region after `count`
+    /// occurrences of the event. A detached thread waits for them.
+    fn nba_ev_start(&mut self, targets: Vec<(Target, V)>, terms: &[EvTerm], count: u64) -> Result<(), String> {
+        if count == 0 {
+            return self.nba(targets, None);
+        }
+        let (name, prog) = match (self.running, self.cur_thread) {
+            (true, Some(t)) => (self.threads[t as usize].name.clone(), self.threads[t as usize].prog),
+            _ => (Rc::from("nba"), None),
+        };
+        let pc = self.ev_nba_pc;
+        let tid = self.spawn(pc, None, name);
+        self.threads[tid as usize].prog = prog;
+        let terms = Rc::new(terms.to_vec());
+        self.ev_nbas.insert(tid, (terms.clone(), count - 1, targets));
+        self.wait_event(tid, &terms, pc);
+        Ok(())
     }
 
     fn run_thread_inner(&mut self, tid: ThreadId) -> Result<(), String> {
@@ -2193,48 +2375,23 @@ impl Kernel {
                     self.stats.thread_steps += steps;
                     return Ok(());
                 }
-                Op::Event(terms) => {
-                    // a wait on an event waits on the event object the event
-                    // expression refers to now (IEEE 1800-2017 15.5.5.1:
-                    // assigning the variable later does not affect the wait)
-                    let terms: Rc<Vec<EvTerm>> = if terms.iter().any(|t| ev_term(t).is_some()) {
-                        let mut v: Vec<EvTerm> = terms.as_ref().clone();
-                        for t in v.iter_mut() {
-                            if let Some(x) = ev_term(t) {
-                                let h = self.eval_quiet(x).lo();
-                                t.e = Expr::new(EK::Sys("$__ev_state".into(), vec![Expr::konst(64, false, V::from_u64(64, h))]), 64, false);
-                            }
-                        }
-                        Rc::new(v)
-                    } else {
-                        terms.clone()
+                Op::EvNba => {
+                    self.stats.thread_steps += steps;
+                    let Some((terms, left, parts)) = self.ev_nbas.remove(&tid) else {
+                        self.end_thread(tid);
+                        return Ok(());
                     };
-                    let mut prev = Vec::with_capacity(terms.len());
-                    for t in terms.iter() {
-                        prev.push(self.eval_quiet(&t.e));
+                    if left == 0 {
+                        self.nba(parts, None)?;
+                        self.end_thread(tid);
+                    } else {
+                        self.ev_nbas.insert(tid, (terms.clone(), left - 1, parts));
+                        self.wait_event(tid, &terms, pc);
                     }
-                    let gen = self.threads[tid as usize].gen;
-                    let mut vars = Vec::new();
-                    for t in terms.iter() {
-                        let mut r = Vec::new();
-                        expr_reads(&t.e, &mut r, &self.d);
-                        if let Some(c) = &t.iff {
-                            expr_reads(c, &mut r, &self.d);
-                        }
-                        for s in r {
-                            if !vars.contains(&s.var) {
-                                vars.push(s.var);
-                            }
-                        }
-                    }
-                    for v in vars {
-                        self.dyn_waiters[v as usize].push(DynWaiter { tid, gen });
-                        self.jit_flags[v as usize] |= 1;
-                    }
-                    let t = &mut self.threads[tid as usize];
-                    t.ev_terms = Some(terms.clone());
-                    t.ev_prev = prev;
-                    t.pc = pc + 1;
+                    return Ok(());
+                }
+                Op::Event(terms) => {
+                    self.wait_event(tid, terms, pc + 1);
                     self.stats.thread_steps += steps;
                     return Ok(());
                 }
@@ -2906,6 +3063,17 @@ impl Kernel {
                     return Ok(Flow::Finish);
                 }
             }
+            "$__deferred" => {
+                let i = match args.first() {
+                    Some(SysArg::E(e)) => eval_const(e).to_u64().unwrap_or(0) as usize,
+                    _ => 0,
+                };
+                let d = self.d.clone();
+                let (fin, st) = &d.deferred_actions[i];
+                let st = self.defer_capture(st)?;
+                let owner = self.defer_owner;
+                self.deferred_q.push((owner, *fin, st));
+            }
             "$__assert_fail" => {
                 self.errors += 1;
                 let file = self.d.files.get(loc.file as usize).cloned().unwrap_or_default();
@@ -3397,6 +3565,9 @@ struct ForceState {
 }
 
 impl Env for Kernel {
+    fn nba_ev(&mut self, targets: Vec<(Target, V)>, terms: &[EvTerm], count: u64) -> Result<(), String> {
+        self.nba_ev_start(targets, terms, count)
+    }
     fn var(&self, v: VarId) -> &Var {
         &self.d.vars[v as usize]
     }
