@@ -1,7 +1,8 @@
 //! Build script: export the VPI and DPI C APIs from the talos binary so that
 //! VPI modules (`-m`, `--vpi`) and DPI libraries (`-sv_lib`) loaded at run
 //! time resolve vpi_* / sv* against it, and compile the parts written in C
-//! (variadic VPI entry points, svdpi.h bit and array access).
+//! (the variadic VPI and svdpi.h entry points: stable Rust cannot define
+//! C variadic functions).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -28,7 +29,7 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let lib = out.join("libtalos_vpi_c.a");
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
-    // the variadic VPI entry points and the C part of svdpi.h (DPI)
+    // the variadic VPI entry points and the variadic part of svdpi.h (DPI)
     let mut objs = Vec::new();
     let mut ok = true;
     for src in ["vpi_varargs", "dpi"] {

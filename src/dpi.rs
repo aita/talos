@@ -369,7 +369,11 @@ fn decode(t: DTy, b: &[u8], w: u32) -> V {
     }
 }
 
-// ------------------------------------------------------------------ open arrays (layout shared with src/c/dpi.c)
+// ------------------------------------------------------------------ open arrays (accessed by src/dpi_svdpi.rs)
+
+/// svdpi.h bit / part selects and open-array access
+#[path = "dpi_svdpi.rs"]
+mod svdpi;
 
 const OA_MAXD: usize = 8;
 
@@ -752,7 +756,7 @@ extern "C" {
 }
 #[cfg(not(talos_no_vpi_c))]
 extern "C" {
-    /// in src/c/dpi.c: keeps the C part of svdpi.h linked in
+    /// in src/c/dpi.c: keeps the variadic part of svdpi.h linked in
     fn talos_dpi_c_anchor() -> c_int;
 }
 #[cfg(talos_no_vpi_c)]
@@ -1715,7 +1719,7 @@ fn keep_exports() -> usize {
         svIsDisabledState as *const () as usize,
         svAckDisabledState as *const () as usize,
     ];
-    v.iter().sum::<usize>() + unsafe { talos_dpi_c_anchor() } as usize
+    v.iter().chain(&svdpi::exports()).sum::<usize>() + unsafe { talos_dpi_c_anchor() } as usize
 }
 
 #[cfg(test)]
