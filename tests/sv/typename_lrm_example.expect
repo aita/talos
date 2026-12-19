@@ -1,0 +1,5 @@
+bit[2:0]
+int
+enum{A=32'sd0,B=32'sd1,C=32'sd99}A::e$1
+bit[9:1]
+struct{bit A;bit B;}top.AB_t$[0:9]

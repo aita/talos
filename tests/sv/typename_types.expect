@@ -1,11 +1,14 @@
 bit[2:0]
 int
-$unit::ab_t$[0:9]
-$unit::ab_t
-$unit::en_t
-$unit::le_t
-enum{Q=0,R=1}
-struct{int a;byte b;}
+struct{bit a;bit b;}$unit::ab_t$[0:9]
+struct{bit a;bit b;}$unit::ab_t
+enum{A=32'sd0,B=32'sd1,C=32'sd99}$unit::en_t
+enum logic[1:0]{L0=2'd0,L1=2'd1}$unit::le_t
+struct packed{logic[3:0] x;bit y;}$unit::pk_t
+union{int i;real r;}$unit::un_t
+class $unit::C1
+enum{Q=32'sd0,R=32'sd1}top.e$1
+struct{int a;byte b;}top.s$1
 shortreal
 realtime
 real
@@ -23,19 +26,19 @@ bit[3:0]
 string
 chandle
 event
-$unit::en_t$[3:0]
-$unit::en_t[1:0]
+enum{A=32'sd0,B=32'sd1,C=32'sd99}$unit::en_t$[3:0]
+enum{A=32'sd0,B=32'sd1,C=32'sd99}$unit::en_t[1:0]
 int$[0:3]
 int$[$]
 int$[]
 int$[string]
 byte$[0:1][0:2]
 bit[9:1]
-P::pe_t
+enum{X1=32'sd0,X2=32'sd5}P::pe_t
 bit[9:1]
-P::pe_t
+enum{X1=32'sd0,X2=32'sd5}P::pe_t
 bit
-$unit::ab_t
+struct{bit a;bit b;}$unit::ab_t
 shortreal
 int unsigned
 byte unsigned

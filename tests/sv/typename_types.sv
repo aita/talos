@@ -19,6 +19,7 @@ module top;
   initial begin
     $display("%s", $typename(X)); $display("%s", $typename(Y)); $display("%s", $typename(AB));
     $display("%s", $typename(AB[1])); $display("%s", $typename(e)); $display("%s", $typename(le));
+    $display("%s", $typename(pk)); $display("%s", $typename(un)); $display("%s", $typename(c));
     $display("%s", $typename(anon)); $display("%s", $typename(sa));
     $display("%s", $typename(sr)); $display("%s", $typename(rt)); $display("%s", $typename(r));
     $display("%s", $typename(by)); $display("%s", $typename(i)); $display("%s", $typename(si));

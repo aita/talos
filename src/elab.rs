@@ -54,6 +54,7 @@ pub struct StructInfo {
     /// name, lsb offset, type
     pub fields: Vec<(String, i64, Rc<Ty>)>,
     pub union: bool,
+    pub packed: bool,
 }
 
 impl Ty {
@@ -417,6 +418,10 @@ pub struct Elab {
     base_types: HashMap<VarId, &'static str>,
     /// declarations of the typedefs (by the type they name; the Rc keeps the
     /// address unique), for the DPI mapping by declared base type
+    /// anonymous enum / struct / union counters per scope path, and whether
+    /// a typedef is being resolved (its type gets the typedef name instead)
+    anon_ty: HashMap<String, u32>,
+    in_typedef: bool,
     pub(super) typedef_decls: HashMap<*const Ty, (Rc<Ty>, ast::DataType, ScopeRef)>,
     /// parameter overrides from the command line (-P NAME=VALUE, -P top.NAME=VALUE)
     pub cli_params: Vec<(String, String)>,
@@ -709,6 +714,8 @@ impl Elab {
         Elab {
             d: Design::default(),
             base_types: HashMap::new(),
+            anon_ty: HashMap::new(),
+            in_typedef: false,
             typedef_decls: HashMap::new(),
             cli_params: Vec::new(),
             modules: HashMap::new(),
@@ -929,7 +936,7 @@ impl Elab {
                     next = val::add(bt.w, &v, &V::from_u64(bt.w, 1));
                     items.push((n.clone(), v));
                 }
-                let info = Rc::new(EnumInfo { name: String::new(), w: bt.w, items });
+                let info = Rc::new(EnumInfo { name: self.anon_name(sc, "e"), w: bt.w, items });
                 let t = Rc::new(Ty { enm: Some(info.clone()), ..(*bt).clone() });
                 for (n, v) in &info.items {
                     if !sc.borrow().tbl.contains_key(n) {
@@ -966,7 +973,8 @@ impl Elab {
                 }
                 let two = out.iter().all(|f| f.2.two);
                 let s = dt.signed.unwrap_or(false);
-                Rc::new(Ty { w: total, s, two, kind: VKind::Logic, dims: vec![], elem: None, strukt: Some(Rc::new(StructInfo { name: String::new(), fields: out, union: *union })), enm: None, cont: None, un: vec![], cls: None, vif: None, tn: None })
+                let anon = self.anon_name(sc, if *union { "u" } else { "s" });
+                Rc::new(Ty { w: total, s, two, kind: VKind::Logic, dims: vec![], elem: None, strukt: Some(Rc::new(StructInfo { name: anon, fields: out, union: *union, packed: *packed })), enm: None, cont: None, un: vec![], cls: None, vif: None, tn: None })
             }
             TypeKind::ClassSpec(pkg, n, args) => self.class_spec_type(sc, pkg.as_deref(), n, args, dt.loc)?,
             TypeKind::Scoped(..) | TypeKind::Named(..) => {
@@ -2307,7 +2315,8 @@ impl Elab {
         if let (Some(c), VKind::Handle) = (t.cls, t.kind) {
             let ce = &self.classes[c as usize];
             let n = ce.decl.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| ce.name.clone());
-            return format!("class {}", n);
+            let ps = ce.scope.borrow().parent.clone().unwrap_or_else(|| ce.scope.clone());
+            return format!("class {}", self.qual_name(&ps, &n));
         }
         match t.kind {
             VKind::Str => return "string".into(),
@@ -2323,19 +2332,27 @@ impl Elab {
             }
         }
         if let Some(e) = &t.enm {
-            if !e.name.is_empty() {
-                return e.name.clone();
-            }
-            // anonymous: the base type (omitted for int) and the constants
+            // the constants as sized literals, then the (generated) type name
             let b = self.ty_name(&Ty { enm: None, ..t.clone() });
-            let items: Vec<String> = e.items.iter().map(|(n, v)| format!("{}={}", n, crate::eval::to_i64(v, e.w, t.s).map(|x| x.to_string()).unwrap_or_else(|| "x".into()))).collect();
-            return format!("enum{}{{{}}}", if b == "int" { String::new() } else { format!(" {}", b) }, items.join(","));
+            let items: Vec<String> = e
+                .items
+                .iter()
+                .map(|(n, v)| {
+                    let lit = match crate::eval::to_i64(v, e.w, t.s) {
+                        Some(x) => format!("{}'{}d{}", e.w, if t.s { "s" } else { "" }, x),
+                        None => format!("{}'b{}", e.w, (0..e.w).rev().map(|i| { let b = val::get_bits(v, e.w, i as i64, 1); if b.has_xz() { 'x' } else if b.lo() == 1 { '1' } else { '0' } }).collect::<String>()),
+                    };
+                    format!("{}={}", n, lit)
+                })
+                .collect();
+            let base = if b == "int" || b == "bit signed[31:0]" { String::new() } else { format!(" {}", b) };
+            return format!("enum{}{{{}}}{}", base, items.join(","), e.name);
         }
         if let Some(si) = &t.strukt {
-            if !si.name.is_empty() {
-                return si.name.clone();
-            }
             let mut out = String::from(if si.union { "union" } else { "struct" });
+            if si.packed {
+                out.push_str(" packed");
+            }
             if t.s {
                 out.push_str(" signed");
             }
@@ -2344,6 +2361,7 @@ impl Elab {
                 out.push_str(&format!("{} {};", self.ty_name(ft), n));
             }
             out.push('}');
+            out.push_str(&si.name);
             return out;
         }
         if let (Some(k), true) = (t.tn, t.dims.len() <= 1 && t.elem.is_none()) {
@@ -3014,17 +3032,41 @@ impl Elab {
         Ok(body)
     }
 
+    /// `name` qualified with its scope: `$unit::n`, `pkg::n` or `top.inst.n`
+    fn qual_name(&self, sc: &ScopeRef, n: &str) -> String {
+        let p = sc.borrow().path.clone();
+        if p.is_empty() {
+            format!("$unit::{}", n)
+        } else if self.packages.contains_key(&p) {
+            format!("{}::{}", p, n)
+        } else {
+            format!("{}.{}", p, n)
+        }
+    }
+
+    /// the generated name of an anonymous enum / struct / union (`e$1`)
+    fn anon_name(&mut self, sc: &ScopeRef, k: &str) -> String {
+        if self.in_typedef {
+            return String::new();
+        }
+        let p = sc.borrow().path.clone();
+        let c = self.anon_ty.entry(format!("{}{}", p, k)).or_insert(0);
+        *c += 1;
+        let c = *c;
+        self.qual_name(sc, &format!("{}${}", k, c))
+    }
+
     fn typedef(&mut self, sc: &ScopeRef, n: &str, dt: &ast::DataType, ud: &[UDim]) -> R<()> {
-        let (t, tun) = self.resolve_type_un(sc, dt)?;
+        self.in_typedef = true;
+        let r = self.resolve_type_un(sc, dt);
+        self.in_typedef = false;
+        let (t, tun) = r?;
         let mut all = self.uds(sc, ud)?;
         all.extend(tun);
         let t = if all.is_empty() { t } else { Rc::new(Ty { un: all, ..(*t).clone() }) };
         // enum / struct / union typedefs are named by their typedef name,
         // qualified with the scope (IEEE 1800-2017 20.6.1)
-        let qn = {
-            let p = sc.borrow().path.clone();
-            if p.is_empty() { format!("$unit::{}", n) } else if sc.borrow().parent.is_none() || self.packages.contains_key(&p) { format!("{}::{}", p, n) } else { format!("{}.{}", p, n) }
-        };
+        let qn = self.qual_name(sc, n);
         let t = match (&t.enm, &t.strukt) {
             (Some(e), _) if t.elem.is_none() => {
                 let mut info = (**e).clone();
