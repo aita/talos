@@ -801,6 +801,9 @@ pub struct Kernel {
     /// generation of the pending delayed update of each delayed continuous
     /// assignment: a newer evaluation cancels the older update (inertial delay)
     ca_gen: HashMap<ProcId, u32>,
+    /// the values of the pending delayed update of each delayed continuous
+    /// assignment (while it is pending)
+    ca_pend: HashMap<ProcId, Vec<V>>,
     /// per variable: has forced / procedurally assigned bits
     forced: Vec<bool>,
     force_state: HashMap<VarId, ForceState>,
@@ -978,6 +981,7 @@ impl Kernel {
             timeformat: (d.precision, 0, String::new(), 20),
             cur_proc: None,
             ca_gen: HashMap::new(),
+            ca_pend: HashMap::new(),
             forced: vec![false; nvars],
             force_state: HashMap::new(),
             force_poked: Vec::new(),
@@ -1607,6 +1611,7 @@ impl Kernel {
                     Future::Ev(h) => self.nba.push(Nba::Ev(h)),
                     Future::Assign(p, g, ws) => {
                         if self.ca_gen.get(&p) == Some(&g) {
+                            self.ca_pend.remove(&p);
                             let mut ev = Ev::new(self);
                             for (t, x) in ws {
                                 ev.store(&t, x);
@@ -3819,16 +3824,24 @@ impl Env for Kernel {
     fn nba(&mut self, targets: Vec<(Target, V)>, delay: Option<u64>) -> Result<(), String> {
         if let (Some(p), Some(d)) = (self.cur_proc, delay) {
             if self.d.procs.get(p as usize).map(|x| x.kind) == Some(PK::Assign) {
-                // delayed continuous assignment: replaces a pending update
+                // delayed continuous assignment: replaces a pending update;
+                // the same value again keeps the pending update and its time
+                if let Some(pv) = self.ca_pend.get(&p) {
+                    if pv.len() == targets.len() && pv.iter().zip(&targets).all(|(a, (_, b))| a == b) {
+                        return Ok(());
+                    }
+                }
                 let g = self.ca_gen.entry(p).or_insert(0);
                 *g = g.wrapping_add(1);
                 let g = *g;
                 if d == 0 {
+                    self.ca_pend.remove(&p);
                     let mut ev = Ev::new(self);
                     for (t, x) in targets {
                         ev.store(&t, x);
                     }
                 } else {
+                    self.ca_pend.insert(p, targets.iter().map(|(_, x)| x.clone()).collect());
                     self.future.entry(self.time + d).or_default().push(Future::Assign(p, g, targets));
                 }
                 return Ok(());

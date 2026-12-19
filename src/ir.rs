@@ -251,6 +251,9 @@ pub struct Expr {
     pub ct: Option<Rc<CTy>>,
     /// a class handle of this (static) class
     pub cls: Option<u32>,
+    /// an unsized literal whose leftmost bit is x or z: that bit fills
+    /// a wider context (IEEE 1364-2005 3.5.1)
+    pub xext: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -434,7 +437,7 @@ impl ClassRt {
 
 impl Expr {
     pub fn new(k: EK, w: u32, s: bool) -> Expr {
-        Expr { k, w, s, real: false, st: false, ct: None, cls: None }
+        Expr { k, w, s, real: false, st: false, ct: None, cls: None, xext: false }
     }
     pub fn konst(w: u32, s: bool, v: V) -> Expr {
         Expr::new(EK::Const(v), w, s)

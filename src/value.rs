@@ -918,16 +918,23 @@ pub fn to_dec_string(w: u32, s: bool, v: &V) -> String {
     }
 }
 
+/// The real value of an integer value; x and z bits count as 0
+/// (IEEE 1800-2017 6.12.2).
 pub fn to_f64(w: u32, s: bool, v: &V) -> f64 {
     match v {
-        V::N(a, _) => {
+        V::N(a, b) => {
+            let a = a & !b;
             if s {
-                sext(*a, w) as f64
+                sext(a, w) as f64
             } else {
-                *a as f64
+                a as f64
             }
         }
-        _ => to_bigint(w, v, s).to_f64().unwrap_or(0.0),
+        V::W(a, b) => {
+            let a: Vec<u64> = a.iter().zip(b.iter()).map(|(a, b)| a & !b).collect();
+            let n = a.len();
+            to_bigint(w, &V::W(a.into(), vec![0; n].into()), s).to_f64().unwrap_or(0.0)
+        }
     }
 }
 
@@ -939,7 +946,8 @@ pub fn from_f64(w: u32, f: f64) -> V {
     if r.abs() < 9.0e18 {
         V::from_i64(w, r as i64)
     } else {
-        let bi = BigInt::from(r as i128);
+        // exact: a double this large is an integer
+        let bi = <BigInt as num_traits::FromPrimitive>::from_f64(r).unwrap_or_default();
         from_bigint(w, &bi)
     }
 }

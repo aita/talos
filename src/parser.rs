@@ -570,8 +570,15 @@ impl Parser {
                                 // clocking event argument of a sampled-value function
                                 args.push(Some(self.sva_event_arg()?));
                             } else if self.at_type_start() && !self.is_value_id() {
+                                let start = self.i;
                                 let dt = self.data_type()?;
-                                args.push(Some(mk(ExprKind::Type(Box::new(dt)), l)));
+                                if self.at("'") {
+                                    // a cast T'(e) or N'(e): an expression
+                                    self.i = start;
+                                    args.push(Some(self.expr()?));
+                                } else {
+                                    args.push(Some(mk(ExprKind::Type(Box::new(dt)), l)));
+                                }
                             } else {
                                 args.push(Some(self.expr()?));
                             }

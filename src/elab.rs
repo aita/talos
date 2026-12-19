@@ -513,6 +513,13 @@ pub fn fin(e: Expr, w: u32, s: bool) -> Expr {
             e.s = s;
             e
         }
+        EK::Const(ref v) if e.xext && w > e.w => {
+            // the leftmost x or z bit of an unsized literal fills the context
+            let top = val::get_bits(v, e.w, (e.w - 1) as i64, 1);
+            let mut parts = vec![(top, 1); (w - e.w) as usize];
+            parts.push((v.clone(), e.w));
+            Expr::konst(w, s, val::concat(&parts, w))
+        }
         _ => {
             if e.w == w && e.s == s {
                 e
@@ -1009,7 +1016,9 @@ impl Elab {
     // ------------------------------------------------------------ expressions
 
     fn konst_num(&self, n: &ast::Num) -> Expr {
-        Expr::konst(n.width, n.signed, V::from_big(n.width, &n.a, &n.b))
+        let mut x = Expr::konst(n.width, n.signed, V::from_big(n.width, &n.a, &n.b));
+        x.xext = n.size.is_none() && n.b.bit((n.width - 1) as u64);
+        x
     }
 
     pub fn expr(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<Expr> {
@@ -1101,6 +1110,13 @@ impl Elab {
                 let tb = self.expr(sc, b)?;
                 if ta.ct.is_some() || tb.ct.is_some() {
                     return err(l, format!("operator {} on a dynamic array, queue or associative array", op));
+                }
+                if (ta.real || tb.real) && matches!(bop, BOp::LAnd | BOp::LOr | BOp::Impl | BOp::Equiv) {
+                    // each operand is tested on its own: an x in an integral
+                    // operand stays unknown rather than converting to 0.0
+                    let ra = if ta.real { ta } else { self_det(ta) };
+                    let rb = if tb.real { tb } else { self_det(tb) };
+                    return Ok(Expr::new(EK::Bin(bop, Box::new(ra), Box::new(rb)), 1, false));
                 }
                 if ta.real || tb.real {
                     let ra = to_real(ta);
@@ -1245,11 +1261,16 @@ impl Elab {
                         if w <= 0 {
                             return err(l, "bad cast width");
                         }
-                        // like an assignment to a [w-1:0] variable (6.24.1):
-                        // the operand is evaluated in the wider of the widths
+                        // as if assigned to a variable of that width (IEEE
+                        // 1800-2017 6.24.1): the width is the context of the
+                        // operand; the signedness passes through
                         let s = ta.s;
                         let ta = to_width(ta, w as u32);
-                        Expr::new(EK::Ext(Box::new(ta)), w as u32, s)
+                        if ta.w == w as u32 && ta.s == s {
+                            ta
+                        } else {
+                            Expr::new(EK::Ext(Box::new(ta)), w as u32, s)
+                        }
                     }
                     ast::Cast::Type(dt) if matches!(&dt.kind, TypeKind::Named(None, n) if !matches!(lookup(sc, n), Some(Sym::Type(_)))) => {
                         // N'(e) with N a parameter or constant: width cast
@@ -1263,7 +1284,11 @@ impl Elab {
                         }
                         let s = ta.s;
                         let ta = to_width(ta, w as u32);
-                        Expr::new(EK::Ext(Box::new(ta)), w as u32, s)
+                        if ta.w == w as u32 && ta.s == s {
+                            ta
+                        } else {
+                            Expr::new(EK::Ext(Box::new(ta)), w as u32, s)
+                        }
                     }
                     ast::Cast::Type(dt) => {
                         let t = self.resolve_type(sc, dt)?;
@@ -1283,8 +1308,7 @@ impl Elab {
                             x.s = t.s;
                             return Ok(x);
                         }
-                        // like an assignment to a variable of the type (6.24.1)
-                        let ta = if t.kind != VKind::Str && !ta.st && ta.w < t.w { to_width(ta, t.w) } else { self_det(ta) };
+                        let ta = if ta.cls.is_some() || ta.st || t.kind == VKind::Str { self_det(ta) } else { to_width(ta, t.w) };
                         let s0 = ta.s;
                         let e1 = if ta.w == t.w { ta } else { Expr::new(EK::Ext(Box::new(ta)), t.w, s0) };
                         let e2 = if e1.s == t.s { e1 } else { Expr::new(EK::Ext(Box::new(e1)), t.w, t.s) };
@@ -4902,6 +4926,12 @@ impl Elab {
 
     /// delay expression (ticks) for a driver with the given delays and new value `val`
     fn drive_delay(&mut self, sc: &ScopeRef, delays: &[ast::Expr], val: &Expr) -> R<Option<Expr>> {
+        self.drive_delay_st(sc, delays, val, None)
+    }
+
+    /// like drive_delay; with a highz0/highz1 drive strength the bits driven
+    /// with highz count as z, so a transition to them takes the turn-off delay
+    fn drive_delay_st(&mut self, sc: &ScopeRef, delays: &[ast::Expr], val: &Expr, st: Option<(u8, u8)>) -> R<Option<Expr>> {
         if delays.is_empty() {
             return Ok(None);
         }
@@ -4914,7 +4944,12 @@ impl Elab {
         }
         let mut args = vec![val.clone()];
         args.extend(ds);
-        Ok(Some(Expr::new(EK::Sys("$__gdelay".into(), args), 64, false)))
+        let name = match st {
+            Some((_, 0)) => "$__gdelay_hz1",
+            Some((0, _)) => "$__gdelay_hz0",
+            _ => "$__gdelay",
+        };
+        Ok(Some(Expr::new(EK::Sys(name.into(), args), 64, false)))
     }
 
     /// a net with a delayed driver is unknown until the driver's first update
@@ -4933,7 +4968,7 @@ impl Elab {
 
     /// a continuous assignment with optional drive strength and delays
     fn cont_assign_drive(&mut self, sc: &ScopeRef, lv: LV, r: Expr, l: Loc, drive: &ast::Drive) -> R<()> {
-        match self.drive_delay(sc, &drive.delays, &r)? {
+        match self.drive_delay_st(sc, &drive.delays, &r, drive.strength)? {
             None => self.cont_assign(sc, lv, r, l),
             Some(d) => {
                 self.delayed_init(&lv);
@@ -5298,6 +5333,20 @@ impl Elab {
                     continue;
                 }
                 let id = self.d.vars.len() as VarId;
+                // a delayed driver drives x until its first update
+                // (IEEE 1364-2005 4.6), other bits of the net stay z
+                let init = if self.proc_delayed(p) {
+                    let mut a = num_bigint::BigUint::default();
+                    for (b, on) in masks[k].iter().enumerate() {
+                        if *on {
+                            a.set_bit(b as u64, true);
+                        }
+                    }
+                    let ones = (num_bigint::BigUint::from(1u32) << w) - 1u32;
+                    V::from_big(w, &a, &ones)
+                } else {
+                    V::zall(w)
+                };
                 self.d.vars.push(Var {
                     name: format!("{}$drv{}", name, k),
                     w,
@@ -5306,7 +5355,7 @@ impl Elab {
                     kind: VKind::Logic,
                     udims: vec![],
                     is_net: false,
-                    init: V::zall(w),
+                    init,
                     arr_init: None,
                     enm: None,
                     loc,
@@ -5392,6 +5441,15 @@ impl Elab {
     /// if process `p` is a gate with strength driving bit `pos` of net `v`:
     /// turn it into a process computing the strength-encoded output into a
     /// new 8-bit variable; returns (that variable, pos)
+    /// a continuous assignment or gate with a delay
+    fn proc_delayed(&self, p: usize) -> bool {
+        let mut body = &self.d.procs[p].body;
+        while let Stmt::Line(_, b) = body {
+            body = b;
+        }
+        matches!(body, Stmt::Nba(_, _, Some(_)))
+    }
+
     pub(super) fn gate_driver(&mut self, p: usize, v: VarId, w: u32) -> Option<(VarId, u32)> {
         let (code, data, ctl, st) = self.gate_str.get(&p)?.clone();
         let mut pos = None;
@@ -5414,6 +5472,8 @@ impl Elab {
         };
         let id = self.d.vars.len() as VarId;
         let name = format!("{}$gate{}", self.d.vars[v as usize].name, p);
+        // a delayed gate drives x of its strength until its first update
+        let init = if timing.is_some() { (8 - (st & 15)) | ((8 + ((st >> 4) & 15)) << 4) } else { 0x88 };
         let loc = self.d.vars[v as usize].loc;
         self.d.vars.push(Var {
             name,
@@ -5423,7 +5483,7 @@ impl Elab {
             kind: VKind::Logic,
             udims: vec![],
             is_net: false,
-            init: V::from_u64(8, 0x88),
+            init: V::from_u64(8, init as u64),
             arr_init: None,
             enm: None,
             loc,

@@ -365,7 +365,8 @@ impl<'a, E: Env> Ev<'a, E> {
                     let x = self.eval(t)?;
                     let y = self.eval(f)?;
                     if e.real {
-                        return Ok(x);
+                        // IEEE 1364-2005 5.1.13: real operands give 0.0
+                        return Ok(real_v(0.0));
                     }
                     // bitwise merge: equal known bits kept, others x
                     merge_x(w, &x, &y)
@@ -389,11 +390,7 @@ impl<'a, E: Env> Ev<'a, E> {
             }
             EK::ToReal(a) => {
                 let x = self.eval(a)?;
-                if x.has_xz() {
-                    real_v(0.0)
-                } else {
-                    real_v(val::to_f64(a.w, a.s, &x))
-                }
+                real_v(val::to_f64(a.w, a.s, &x))
             }
             EK::FromReal(a) => {
                 let x = self.eval(a)?;
@@ -758,10 +755,20 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
                 resolve(w, code, &prev, &drv)
             }
-            "$__gdelay" => {
+            "$__gdelay" | "$__gdelay_hz0" | "$__gdelay_hz1" => {
                 // rise / fall / turn-off delay chosen by the new value
-                let x = self.eval(arg(0)?)?;
+                let mut x = self.eval(arg(0)?)?;
                 let xw = args[0].w.max(1);
+                if name != "$__gdelay" {
+                    // bits driven with highz strength are z
+                    let hz = name == "$__gdelay_hz1";
+                    for i in 0..xw {
+                        let (a, b) = x.bit(i);
+                        if !b && a == hz {
+                            val::set_bits(&mut x, xw, i as i64, 1, &V::N(0, 1));
+                        }
+                    }
+                }
                 let mut ds = Vec::new();
                 for a in &args[1..] {
                     let v = self.eval(a)?;

@@ -271,7 +271,9 @@ impl Lexer {
         if st.active() {
             // a size from a macro followed by a based literal: `W'h1
             if let Tok::Num(n) = &t {
-                if n.starts_with('\'') && n.len() > 1 && !b"01xXzZ".contains(&n.as_bytes()[1]) {
+                let nt = self.toks.len();
+                let after_hash = nt >= 2 && matches!(self.toks[nt - 2].t, Tok::Op("#"));
+                if n.starts_with('\'') && n.len() > 1 && !b"01xXzZ".contains(&n.as_bytes()[1]) && !after_hash {
                     if let Some(Token { t: Tok::Num(p), .. }) = self.toks.last_mut() {
                         if p.bytes().all(|c| c.is_ascii_digit() || c == b'_') {
                             p.push_str(n);
@@ -407,7 +409,10 @@ impl Lexer {
                 while j < st.src.len() && (st.src[j].is_ascii_digit() || st.src[j] == b'_') {
                     j += 1;
                 }
-                let k = st.skip_ws(j);
+                // a delay value is not the size of a based literal after
+                // white space: `#1 'h5` is a delay and a value
+                let after_hash = matches!(self.toks.last(), Some(Token { t: Tok::Op("#"), .. }));
+                let k = if after_hash { j } else { st.skip_ws(j) };
                 if k < st.src.len() && st.src[k] == b'\'' {
                     if let Some(e) = st.based_tail(k + 1) {
                         let t = st.collect(st.i, e);
