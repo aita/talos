@@ -4526,6 +4526,16 @@ impl Elab {
                             a.push(SysArg::Scope(s.borrow().path.clone()));
                             continue;
                         }
+                        // a path into another top-level module (maybe not
+                        // elaborated yet): resolved by name at run time
+                        if let (AK::Member(..), "$printtimescale") = (&x.k, name) {
+                            let n = show_name(x);
+                            let first = n.split(['.', '[']).next().unwrap_or("");
+                            if self.tops.contains_key(first) && lookup(sc, first).is_none() {
+                                a.push(SysArg::Scope(n));
+                                continue;
+                            }
+                        }
                     }
                     if name == "$fscanf" || name == "$sscanf" {
                         if k >= 2 {
