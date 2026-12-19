@@ -1,0 +1,8 @@
+derived 0 at 1
+quick 1
+derived 2 at 2
+quick 3
+left 0
+bq 4 '{9, 1, 2, 3}
+bq 4 '{9, 1, 2, 3}
+strobe at 25

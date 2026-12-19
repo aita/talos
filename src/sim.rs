@@ -583,6 +583,9 @@ pub struct Kernel {
     seeds: [i32; 2],
     /// functional coverage runtime (None without covergroups)
     pub cover: Option<Box<crate::cover::Cover>>,
+    /// a runtime error raised while the JIT ran interpreted code: ends the run
+    /// with this error, as the interpreter would
+    jit_err: Option<String>,
     /// 2-state mode (--two-state): x/z initial values became 0
     pub two_state: bool,
 }
@@ -706,6 +709,7 @@ impl Kernel {
             force_poked: Vec::new(),
             seeds: [0, 0],
             cover: None,
+            jit_err: None,
             two_state: opts.two_state,
             d,
         };
@@ -772,7 +776,9 @@ impl Kernel {
             Ok(Flow::Finish) => self.finished = true,
             Ok(_) => {}
             Err(e) => {
-                eprintln!("error at time {}: {}", self.time, e);
+                if self.jit_err.is_none() {
+                    self.jit_err = Some(e);
+                }
                 self.finished = true;
             }
         }
@@ -794,7 +800,9 @@ impl Kernel {
             Ok(Flow::Finish) => self.finished = true,
             Ok(_) => {}
             Err(e) => {
-                eprintln!("error at time {}: {}: {}", self.time, d.procs[p as usize].name, e);
+                if self.jit_err.is_none() {
+                    self.jit_err = Some(format!("{}: {}", d.procs[p as usize].name, e));
+                }
                 self.finished = true;
             }
         }
@@ -1221,7 +1229,7 @@ impl Kernel {
                     self.check_waits();
                 }
                 if self.finished {
-                    return Ok(());
+                    return self.postponed();
                 }
                 if !self.active.is_empty() || !self.inactive.is_empty() || !self.nba.is_empty() || self.comb_pending > 0 {
                     continue;
@@ -1658,14 +1666,19 @@ impl Kernel {
                     pc += 1;
                 }
                 Op::Call(..) | Op::VCall(..) => {
-                    let (f, entry, ins, outs) = match &code[pc] {
-                        Op::Call(f, entry, ins, outs) => (*f, *entry, ins.clone(), outs.clone()),
+                    let (f, entry, ins, outs, pre) = match &code[pc] {
+                        Op::Call(f, entry, ins, outs) => (*f, *entry, ins.clone(), outs.clone(), None),
                         Op::VCall(f, slot, ins, outs) => {
-                            // the target is resolved from the object (the first input)
+                            // the arguments are evaluated once; the target is
+                            // resolved from the object (the first input)
                             let mut ev = Ev::new(self);
-                            let h = match ins.first() {
-                                Some(e) => ev.eval(e)?.lo(),
-                                None => 0,
+                            let mut vals = Vec::with_capacity(ins.len());
+                            for e in ins.iter() {
+                                vals.push(ev.eval_arg(e)?);
+                            }
+                            let h = match vals.first() {
+                                Some(crate::cont::AV::V(x)) => x.lo(),
+                                _ => 0,
                             };
                             let t = ev.resolve_virtual(*f, *slot, h)?;
                             let outs = Rc::new(ev.remap_outs(*f, t, outs));
@@ -1674,7 +1687,7 @@ impl Kernel {
                                 None => {
                                     // a timing-free implementation: run it in place
                                     let mut ev = Ev::new(self);
-                                    let fl = ev.task(t, ins, &outs)?;
+                                    let fl = ev.task_vals(t, vals, &outs)?;
                                     if fl == Flow::Finish {
                                         self.finished = true;
                                         self.threads[tid as usize].pc = pc + 1;
@@ -1684,7 +1697,7 @@ impl Kernel {
                                     continue;
                                 }
                             };
-                            (t, entry, ins.clone(), outs)
+                            (t, entry, ins.clone(), outs, Some(vals))
                         }
                         _ => unreachable!(),
                     };
@@ -1692,11 +1705,17 @@ impl Kernel {
                     let func = &self.d.funcs[*f as usize];
                     let args: Vec<(&'static str, VarId)> = func.args.clone();
                     let automatic = func.automatic;
-                    let mut ev = Ev::new(self);
-                    let mut vals = Vec::new();
-                    for e in ins.iter() {
-                        vals.push(ev.eval_arg(e)?);
-                    }
+                    let vals = match pre {
+                        Some(v) => v,
+                        None => {
+                            let mut ev = Ev::new(self);
+                            let mut vals = Vec::new();
+                            for e in ins.iter() {
+                                vals.push(ev.eval_arg(e)?);
+                            }
+                            vals
+                        }
+                    };
                     // automatic task: a fresh frame owned by this thread
                     let mut frame = Vec::new();
                     let mut saved = None;
@@ -2684,11 +2703,11 @@ impl Env for Kernel {
                     let var = &self.d.vars[lv_var(&lv) as usize];
                     let (tw, real) = (var.w, var.kind == VKind::Real);
                     let x = match it {
-                        crate::scan::Item::Num(v, w) => {
+                        crate::scan::Item::Num(v, w, neg) => {
                             if real {
                                 V::N(val::to_f64(w, true, &v).to_bits(), 0)
                             } else {
-                                val::ext(&v, w, tw, false)
+                                val::ext(&v, w, tw, neg)
                             }
                         }
                         crate::scan::Item::Str(s) => {
@@ -2998,7 +3017,11 @@ impl Kernel {
     /// run the whole simulation
     pub fn simulate(&mut self) -> Result<(), String> {
         self.init();
-        self.run()
+        let r = self.run();
+        match self.jit_err.take() {
+            Some(e) => Err(e),
+            None => r,
+        }
     }
 }
 

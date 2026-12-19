@@ -5,8 +5,9 @@ use num_bigint::BigUint;
 
 /// one converted item
 pub enum Item {
-    /// a 4-state number of the given base (digits may include x / z)
-    Num(V, u32),
+    /// a 4-state number of the given base (digits may include x / z), its
+    /// width, and whether it is negative (sign-extended into the target)
+    Num(V, u32, bool),
     Str(String),
     Real(f64),
 }
@@ -118,7 +119,7 @@ pub fn scan(input: &[u8], pos: &mut usize, fmt: &str) -> (Vec<Item>, i32) {
         let item = match conv {
             b'c' => {
                 *pos += 1;
-                Item::Num(V::from_u64(8, input[start] as u64), 8)
+                Item::Num(V::from_u64(8, input[start] as u64), 8, false)
             }
             b's' => {
                 take(pos, &|ch, _| !ch.is_ascii_whitespace());
@@ -131,7 +132,7 @@ pub fn scan(input: &[u8], pos: &mut usize, fmt: &str) -> (Vec<Item>, i32) {
                     break;
                 }
                 let (v, w) = digits_value(&s, 10);
-                Item::Num(v, w)
+                Item::Num(v, w, s.starts_with('-'))
             }
             b'h' | b'x' | b'o' | b'b' => {
                 let radix = match conv {
@@ -145,7 +146,7 @@ pub fn scan(input: &[u8], pos: &mut usize, fmt: &str) -> (Vec<Item>, i32) {
                     break;
                 }
                 let (v, w) = digits_value(&s, radix);
-                Item::Num(v, w)
+                Item::Num(v, w, false)
             }
             b'f' | b'e' | b'g' | b't' => {
                 take(pos, &|ch, n| ch.is_ascii_digit() || ch == b'.' || ch == b'e' || ch == b'E' || ((n == 0 || matches!(input[start + n - 1], b'e' | b'E')) && (ch == b'-' || ch == b'+')));

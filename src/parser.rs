@@ -1645,7 +1645,11 @@ impl Parser {
             };
             if let Some(n) = target {
                 if self.at_k(n, "(") || self.at_k(n, ";") {
-                    let e = self.primary_call()?;
+                    let mut e = self.primary_call()?;
+                    // a method call on the result: f().m(); q.pop_front().m();
+                    if self.at(".") {
+                        e = self.postfix(e)?;
+                    }
                     if self.at(";") {
                         return Ok(match e.k {
                             ExprKind::Call(f, a) => mks(StmtKind::Call(*f, a)),

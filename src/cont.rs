@@ -731,6 +731,12 @@ impl<'a, E: Env> Ev<'a, E> {
                     if let (Some(Key::Int(i)), Some(x)) = (&key, new_items.pop()) {
                         if (*i as usize) <= q.len() {
                             q.insert(*i as usize, x);
+                            // a bounded queue keeps its first `bound` elements
+                            if let Some(b) = bound {
+                                while q.len() > b {
+                                    freed.extend(q.pop_back());
+                                }
+                            }
                         } else {
                             freed.push(x);
                         }

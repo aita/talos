@@ -3444,7 +3444,14 @@ impl Elab {
         }
         for m in &mods {
             if m.kind != UnitKind::Package {
-                self.modules.insert(m.name.clone(), Rc::new(m.clone()));
+                // a source-file module takes precedence over a library one
+                let from_lib = self.lib_files.contains(&(m.loc.file as usize));
+                if from_lib && self.modules.get(&m.name).is_some_and(|o| !self.lib_files.contains(&(o.loc.file as usize))) {
+                    continue;
+                }
+                if !from_lib || !self.modules.contains_key(&m.name) {
+                    self.modules.insert(m.name.clone(), Rc::new(m.clone()));
+                }
             }
         }
         // one simulation tick: the finest precision of all modules

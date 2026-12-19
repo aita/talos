@@ -331,7 +331,10 @@ fn main() {
                         0
                     } else {
                         let d = Rc::new(d);
-                        let mut k = sim::Kernel::new(d, sim::SimOptions { two_state: o.two_state, max_time: o.max_time, plusargs: o.plusargs.clone() });
+                        if o.two_state && !o.jit {
+                            eprintln!("warning: --two-state has no effect without --jit");
+                        }
+                        let mut k = sim::Kernel::new(d, sim::SimOptions { two_state: o.two_state && o.jit, max_time: o.max_time, plusargs: o.plusargs.clone() });
                         if o.jit {
                             match jit::install(&mut k) {
                                 Ok(rep) => {

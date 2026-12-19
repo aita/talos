@@ -1,0 +1,1 @@
+-v tests/e2/lib/cells.vlib
