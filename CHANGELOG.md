@@ -228,6 +228,15 @@ All notable changes to Talos are documented here. The format follows
 - An `output` port declared without a data type is a net (IEEE 1800-2017
   23.2.2.3), so procedural assignments to it are rejected.
 - `@(edge x)` waits for a posedge or a negedge (IEEE 1800-2017 9.4.2).
+- Automatic variables declared in a block (`automatic int j = i;` in a
+  loop of an `initial` or `always`, the block variables of class methods
+  and automatic tasks and functions) get a new instance on each entry to
+  the block, so the threads of a `fork ... join_none` in that block keep
+  the values of their own activation instead of all seeing the last one
+  (IEEE 1800-2017 6.21, 9.3.2). The parent's later writes in the same
+  activation are still shared with them, an automatic block variable
+  without an initializer is reset on each entry, and threads forked by an
+  automatic task see the task's final values after it returns.
 
 ## [0.1.0] - 2026-12-17
 
