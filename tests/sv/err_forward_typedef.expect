@@ -1,0 +1,1 @@
+tests/sv/err_forward_typedef.sv:3: syntax error: forward typedef missing_t has no definition

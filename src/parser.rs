@@ -118,6 +118,10 @@ pub struct Parser {
     toks: Vec<Token>,
     i: usize,
     typedefs: HashSet<String>,
+    /// forward type declarations (`typedef [class] name;`): each needs a definition
+    fwd_types: Vec<(String, Loc)>,
+    /// types defined by a typedef or a class declaration
+    defined_types: HashSet<String>,
     /// names of packages seen so far (for pkg::name)
     packages: HashSet<String>,
     /// names of interfaces seen so far (for interface ports)
@@ -193,6 +197,8 @@ impl Parser {
             type_params: HashSet::new(),
             class_tparams: Default::default(),
             ts_marks: Vec::new(),
+            fwd_types: Vec::new(),
+            defined_types: HashSet::new(),
         }
     }
 
@@ -487,6 +493,11 @@ impl Parser {
         let mut args = Vec::new();
         if !self.at(")") {
             loop {
+                // positional arguments precede named ones (IEEE 1800-2017 13.5.4)
+                let named_before = matches!(args.last(), Some(Some(Expr { k: ExprKind::NamedArg(..), .. })));
+                if named_before && !(self.at(".") && self.is_id(1)) {
+                    return self.err("a positional (or empty) argument follows a named argument");
+                }
                 if self.at(",") || self.at(")") {
                     args.push(None);
                 } else if self.at(".") && self.is_id(1) {
@@ -1143,6 +1154,7 @@ impl Parser {
             self.adv();
             let n = self.ident()?;
             self.expect(";")?;
+            self.fwd_types.push((n.clone(), self.loc()));
             self.typedefs.insert(n);
             return Ok(Item::Ignored("forward class typedef", self.loc()));
         }
@@ -1153,6 +1165,7 @@ impl Parser {
             }
             let n = self.ident()?;
             self.expect(";")?;
+            self.fwd_types.push((n.clone(), self.loc()));
             self.typedefs.insert(n);
             return Ok(Item::Ignored("forward typedef", self.loc()));
         }
@@ -1160,6 +1173,7 @@ impl Parser {
         let name = self.ident()?;
         let ud = self.udims()?;
         self.expect(";")?;
+        self.defined_types.insert(name.clone());
         self.typedefs.insert(name.clone());
         Ok(Item::Typedef(name, dt, ud))
     }
@@ -1482,6 +1496,13 @@ impl Parser {
         if self.is_id(0) && self.at_k(1, ":") && !self.at_k(2, ":") {
             let name = self.ident()?;
             self.adv();
+            if self.is_id(0) && self.at_k(1, ":") && !self.at_k(2, ":") {
+                return self.err("a statement has more than one label");
+            }
+            // a label and a block name are exclusive (IEEE 1800-2017 9.3.5)
+            if (self.at("begin") || self.at("fork")) && self.at_k(1, ":") {
+                return self.err(format!("block labelled {} also has a block name", name));
+            }
             let s = self.stmt()?;
             return Ok(match s.s {
                 StmtKind::Block(None, d, b) => Stmt { s: StmtKind::Block(Some(name), d, b), loc: s.loc },
@@ -1893,7 +1914,21 @@ impl Parser {
         let name = if self.accept(":") { Some(self.ident()?) } else { None };
         let mut decls = Vec::new();
         let mut stmts = Vec::new();
+        // statement labels and block names declared in this block
+        let mut labels: HashSet<String> = HashSet::new();
         while !self.at("end") {
+            let lab = if self.is_id(0) && self.at_k(1, ":") && !self.at_k(2, ":") {
+                self.id_at(0).map(|s| s.to_string())
+            } else if (self.at("begin") || self.at("fork")) && self.at_k(1, ":") && self.is_id(2) {
+                self.id_at(2).map(|s| s.to_string())
+            } else {
+                None
+            };
+            if let Some(lab) = lab {
+                if !labels.insert(lab.clone()) {
+                    return self.err(format!("{} is declared more than once in this block", lab));
+                }
+            }
             if self.at("typedef") && stmts.is_empty() {
                 if let Some(d) = self.local_typedef()? {
                     decls.push(d);
@@ -2548,18 +2583,21 @@ impl Parser {
         let default_dt = DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: l };
         if self.accept("(") {
             let mut d = "input";
+            let mut refk = 0u8;
             let mut dt = default_dt.clone();
             while !self.at(")") {
                 match self.tok().clone() {
                     Tok::Kw(k @ ("input" | "output" | "inout" | "ref")) => {
                         self.adv();
                         d = if k == "ref" { "inout" } else { k };
+                        refk = (k == "ref") as u8;
                         let _ = self.accept("var");
                         dt = self.opt_dtype(true)?.unwrap();
                     }
                     Tok::Kw("const") if self.at_k(1, "ref") => {
                         self.i += 2;
                         d = "input";
+                        refk = 2;
                         dt = self.opt_dtype(true)?.unwrap();
                     }
                     _ => {
@@ -2574,7 +2612,7 @@ impl Parser {
                 let n = self.ident()?;
                 let ud = self.udims()?;
                 let default = if self.accept("=") { Some(self.expr()?) } else { None };
-                args.push(FuncArg { dir: d, dt: dt.clone(), name: n, udims: ud, default });
+                args.push(FuncArg { dir: d, refk, dt: dt.clone(), name: n, udims: ud, default });
                 if !self.accept(",") {
                     break;
                 }
@@ -2595,7 +2633,7 @@ impl Parser {
                     loop {
                         let n = self.ident()?;
                         let ud = self.udims()?;
-                        args.push(FuncArg { dir: k, dt: dt.clone(), name: n, udims: ud, default: None });
+                        args.push(FuncArg { dir: k, refk: 0, dt: dt.clone(), name: n, udims: ud, default: None });
                         if !self.accept(",") {
                             break;
                         }
@@ -2915,7 +2953,8 @@ impl Parser {
         let l = self.loc();
         let start = self.i;
         self.adv();
-        let _ = self.accept("automatic") || self.accept("static");
+        let unit_automatic = self.accept("automatic");
+        let _ = unit_automatic || self.accept("static");
         let name = self.ident()?;
         let endkw = match kind {
             UnitKind::Module => "endmodule",
@@ -2934,6 +2973,7 @@ impl Parser {
             items.extend(self.import()?);
         }
         let mut params = Vec::new();
+        let has_param_ports = self.at("#");
         if self.accept("#") {
             self.expect("(")?;
             if !self.at(")") {
@@ -2951,6 +2991,10 @@ impl Parser {
                         dt = None;
                     } else if !(self.is_id(0) && (self.at_k(1, "=") || self.at_k(1, ",") || self.at_k(1, ")"))) {
                         dt = self.opt_dtype(false)?;
+                        // `[7:0] P` / `signed P` without `parameter`: not a parameter_port_declaration
+                        if matches!(&dt, Some(DataType { kind: TypeKind::Implicit, .. })) {
+                            return self.err("a parameter port with only a range or signing needs the `parameter` keyword");
+                        }
                     }
                     params.push(self.param_assign(dt.clone(), local, is_type)?);
                     if !self.accept(",") {
@@ -2979,6 +3023,23 @@ impl Parser {
         }
         self.expect(endkw)?;
         self.end_label();
+        if unit_automatic {
+            // `module automatic`: tasks and functions are automatic by default
+            for it in items.iter_mut() {
+                if let Item::Func(f) = it {
+                    f.automatic = true;
+                }
+            }
+        }
+        if has_param_ports {
+            // with a parameter port list (even an empty one), a `parameter`
+            // in the body is a local parameter (IEEE 1800-2017 6.20.1)
+            for it in items.iter_mut() {
+                if let Item::Param(p) = it {
+                    p.local = true;
+                }
+            }
+        }
         let mut ts = self.ts_at(start);
         for it in &items {
             if let Item::TimeUnit(u, p) = it {
@@ -3018,6 +3079,12 @@ impl Parser {
                 0,
                 Module { kind: UnitKind::Package, name: "$unit".into(), params: vec![], ports: vec![], items: unit_items, loc: l0, ts: self.ts_at(0), udp: None },
             );
+        }
+        // a forward typedef is completed by a definition (IEEE 1800-2017 6.18)
+        for (n, l) in &self.fwd_types {
+            if !self.defined_types.contains(n) {
+                return Err(ParseError { loc: *l, msg: format!("forward typedef {} has no definition", n) });
+            }
         }
         Ok(mods)
     }
@@ -3099,6 +3166,7 @@ impl Parser {
         }
         self.adv(); // class
         let name = self.ident()?;
+        self.defined_types.insert(name.clone());
         self.typedefs.insert(name.clone());
         let outer_tparams = self.type_params.clone();
         let r = self.class_decl_rest(l, name.clone(), is_virtual, is_iface);

@@ -1,0 +1,1 @@
+tests/sv/err_label_twice.sv:5: syntax error: CHECK is declared more than once in this block

@@ -1,0 +1,1 @@
+tests/sv/err_label_and_block_name.sv:3: syntax error: block labelled A also has a block name

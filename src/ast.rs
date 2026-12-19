@@ -353,6 +353,8 @@ pub enum Conn {
 #[derive(Debug, Clone)]
 pub struct FuncArg {
     pub dir: &'static str,
+    /// passed by reference: 1 `ref`, 2 `const ref` (dir is then inout / input)
+    pub refk: u8,
     pub dt: DataType,
     pub name: String,
     pub udims: Vec<UDim>,

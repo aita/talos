@@ -90,7 +90,7 @@ impl Parser {
             let n = self.ident()?;
             let ud = self.udims()?;
             let default = if self.accept("=") { Some(self.expr()?) } else { None };
-            args.push(FuncArg { dir: d, dt: dt.clone(), name: n, udims: ud, default });
+            args.push(FuncArg { dir: d, refk: 0, dt: dt.clone(), name: n, udims: ud, default });
             if !self.accept(",") {
                 break;
             }
