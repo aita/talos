@@ -906,8 +906,11 @@ impl<'a> Env for SEnv<'a> {
     fn nba(&mut self, targets: Vec<(Target, V)>, delay: Option<u64>) -> Result<(), String> {
         self.k.nba(targets, delay)
     }
-    fn trigger(&mut self, v: VarId) {
-        self.k.trigger(v)
+    fn ev_fired(&mut self, h: u64) -> Result<(), String> {
+        self.k.ev_fired(h)
+    }
+    fn ev_nb(&mut self, h: u64, delay: Option<u64>) -> Result<(), String> {
+        self.k.ev_nb(h, delay)
     }
     fn call_depth(&mut self) -> &mut u32 {
         self.k.call_depth()

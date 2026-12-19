@@ -581,12 +581,7 @@ impl Elab {
                             }
                         }
                     }
-                    let mut t = self.fold(b, &all, d.loc)?;
-                    if t.kind == VKind::Event {
-                        // an event property: trigger count (low 64 bits) and
-                        // time + 1 of the last trigger (high 64 bits)
-                        t = super::ev_elem(t);
-                    }
+                    let t = self.fold(b, &all, d.loc)?;
                     let idx = fields.len() as u32;
                     fields.push((d.name.clone(), t.clone(), *rand));
                     set_vis(&mut vis, &d.name, *v);
@@ -1653,6 +1648,7 @@ impl Elab {
                         einit: init.clone(),
                         econt: t.cont.as_ref().map(|c| c.ct.clone()),
                         ecls: t.cls,
+                        eev: t.kind == VKind::Event && t.elem.is_none() && t.cont.is_none(),
                         eenm: t.enm.clone(),
                         kcls: None,
                     });

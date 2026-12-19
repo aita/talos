@@ -40,6 +40,12 @@ pub enum Obj {
     Sem(i64),
     /// process: thread id and its serial number
     Process(u32, u64),
+    /// event (synchronization object, IEEE 1800-2017 15.5): trigger count and
+    /// time + 1 of the last trigger (0: never triggered). Every event
+    /// variable, array element, container element and event property holds
+    /// a handle of one (0 = null); assigning an event copies the handle, so
+    /// both names then refer to the same object
+    Event(u64, u64),
 }
 
 /// per-object randomization switches
@@ -66,7 +72,7 @@ impl Obj {
             Obj::Map(m, _) => m.len(),
             Obj::Class(_, f, _) => f.len(),
             Obj::Mailbox(q, _) => q.len(),
-            Obj::Sem(_) | Obj::Process(..) => 0,
+            Obj::Sem(_) | Obj::Process(..) | Obj::Event(..) => 0,
         }
     }
 }
@@ -104,7 +110,7 @@ pub struct Heap {
 
 impl Heap {
     pub fn alloc(&mut self, o: Obj) -> u64 {
-        if matches!(o, Obj::Class(..) | Obj::Mailbox(..) | Obj::Sem(_) | Obj::Process(..)) {
+        if matches!(o, Obj::Class(..) | Obj::Mailbox(..) | Obj::Sem(_) | Obj::Process(..) | Obj::Event(..)) {
             self.since_gc += 1;
         }
         let i = match self.free.pop() {

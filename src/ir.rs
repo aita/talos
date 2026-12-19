@@ -54,6 +54,8 @@ pub struct CTy {
     pub econt: Option<Rc<CTy>>,
     /// elements are handles of objects of this class
     pub ecls: Option<u32>,
+    /// elements are events (handles of event objects, see heap.rs)
+    pub eev: bool,
     /// elements are of this enum type
     pub eenm: Option<Rc<EnumInfo>>,
     /// keys of an associative array are handles of objects of this class
@@ -519,7 +521,9 @@ pub enum Stmt {
     DisableFork,
     Null,
     Fork(ForkKind, Vec<Stmt>),
-    Trigger(VarId),
+    /// `-> e` (false) / `->> [#d] e` (true): an expression of event type (a
+    /// handle of an event object, see heap.rs), nonblocking, delay
+    Trigger(Expr, bool, Option<Expr>),
     Line(Loc, Box<Stmt>),
 }
 
@@ -598,6 +602,9 @@ pub struct Design {
     /// a pseudo variable touched whenever an object in the heap changes
     /// (wakes up waits on class properties, mailboxes, semaphores)
     pub heap_var: Option<VarId>,
+    /// a pseudo variable touched whenever an event object is triggered
+    /// (wakes up waits on events, see `$__ev_state`)
+    pub ev_var: Option<VarId>,
     /// module / interface instances (for VPI): filled by elaboration
     pub insts: Vec<InstInfo>,
     /// declared type of each variable (index = variable id), for VPI
@@ -795,6 +802,12 @@ pub fn expr_reads(e: &Expr, out: &mut Vec<Sens>, des: &Design) {
                 // heap-dependent built-ins (mailboxes, semaphores, processes)
                 if n.starts_with("$__h") {
                     heap_reads(out, des);
+                }
+                // the state of an event object
+                if n.starts_with("$__ev_") {
+                    if let Some(v) = des.ev_var {
+                        out.push(Sens { var: v, edge: Edge::Any, elem: None });
+                    }
                 }
             }
         }
@@ -1048,6 +1061,12 @@ fn stmt_reads_depth(s: &Stmt, out: &mut Vec<Sens>, des: &Design, depth: u32) {
             }
         }
         Stmt::Return(Some(e)) => r(e, out),
+        Stmt::Trigger(e, _, d) => {
+            r(e, out);
+            if let Some(d) = d {
+                r(d, out)
+            }
+        }
         Stmt::Fork(_, l) => {
             for x in l {
                 stmt_reads_depth(x, out, des, depth)
@@ -1117,7 +1136,6 @@ pub fn stmt_writes(s: &Stmt, out: &mut Vec<Sens>, des: &Design) {
                     }
                 }
             }
-            Stmt::Trigger(v) => out.push(Sens { var: *v, edge: Edge::Any, elem: None }),
             _ => {}
         }
     }

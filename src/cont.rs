@@ -424,7 +424,9 @@ impl<'a, E: Env> Ev<'a, E> {
                     }
                 }
                 while q.len() < k as usize {
-                    q.push_back(ct.einit.clone());
+                    // new elements of an array of events are new events
+                    let x = if ct.eev { V::from_u64(64, self.new_event()) } else { ct.einit.clone() };
+                    q.push_back(x);
                 }
                 Obj::Seq(q)
             }

@@ -539,16 +539,29 @@ pub struct StaticWaiter {
     pub internal: bool,
 }
 
+/// the event expression of a wait on an event (unless already a constant
+/// handle)
+fn ev_term(t: &EvTerm) -> Option<&Expr> {
+    match &t.e.k {
+        EK::Sys(n, a) if n == "$__ev_state" && a.len() == 1 && !matches!(a[0].k, EK::Const(_)) => Some(&a[0]),
+        _ => None,
+    }
+}
+
 /// an entry of the NBA region
 pub enum Nba {
     W(Target, V),
     /// commit the shadow state of JIT clock domain d
     Jit(u32),
+    /// `->> e`: trigger the event object
+    Ev(u64),
 }
 
 enum Future {
     Wake(ThreadId),
     Nba(Vec<(Target, V)>),
+    /// `->> #d e`: trigger the event object in the NBA region
+    Ev(u64),
     /// delayed update of a continuous assignment (process, generation)
     Assign(ProcId, u32, Vec<(Target, V)>),
 }
@@ -669,8 +682,6 @@ pub struct Kernel {
     force_poked: Vec<VarId>,
     /// implicit seed of $random (shared by all processes, as in Verilog)
     seed_random: i32,
-    /// time of the last trigger of each named event (for `.triggered`)
-    ev_times: HashMap<VarId, u64>,
     /// functional coverage runtime (None without covergroups)
     pub cover: Option<Box<crate::cover::Cover>>,
     /// a runtime error raised while the JIT ran interpreted code: ends the run
@@ -823,7 +834,6 @@ impl Kernel {
             stats: Stats::default(),
             cur_thread: None,
             running: false,
-            ev_times: HashMap::new(),
             heap: crate::heap::Heap::default(),
             errors: 0,
             jit: None,
@@ -1359,6 +1369,21 @@ impl Kernel {
     // ------------------------------------------------------------ running
 
     pub fn init(&mut self) {
+        // every static event variable (each element of an array of events)
+        // refers to its own event object
+        for vi in 0..self.d.vars.len() {
+            let v = &self.d.vars[vi];
+            if v.kind != VKind::Event || v.ct.is_some() {
+                continue;
+            }
+            let m = &self.meta[vi];
+            let (base, stride, nw, elems) = (m.base, m.stride, m.nw, m.elems);
+            for e in 0..elems {
+                for k in 0..nw {
+                    self.slab[base + e * stride + k] = self.heap.alloc(crate::heap::Obj::Event(0, 0));
+                }
+            }
+        }
         for i in 0..self.d.procs.len() {
             let p = &self.d.procs[i];
             if p.kind == PK::Final {
@@ -1420,6 +1445,7 @@ impl Kernel {
                         }
                     }
                     Future::Nba(ws) => self.nba.extend(ws.into_iter().map(|(t, x)| Nba::W(t, x))),
+                    Future::Ev(h) => self.nba.push(Nba::Ev(h)),
                     Future::Assign(p, g, ws) => {
                         if self.ca_gen.get(&p) == Some(&g) {
                             let mut ev = Ev::new(self);
@@ -1525,6 +1551,10 @@ impl Kernel {
                             }
                             committed = true;
                         }
+                        Nba::Ev(h) => {
+                            let mut ev = Ev::new(self);
+                            ev.ev_fire(h)?;
+                        }
                     }
                 }
                 self.nba_spare = ws;
@@ -1608,9 +1638,16 @@ impl Kernel {
                 let ws = std::mem::take(&mut self.re_nba);
                 self.stats.nba += ws.len() as u64;
                 for it in ws {
-                    if let Nba::W(t, x) = it {
-                        let mut ev = Ev::new(self);
-                        ev.store(&t, x);
+                    match it {
+                        Nba::W(t, x) => {
+                            let mut ev = Ev::new(self);
+                            ev.store(&t, x);
+                        }
+                        Nba::Ev(h) => {
+                            let mut ev = Ev::new(self);
+                            ev.ev_fire(h)?;
+                        }
+                        Nba::Jit(_) => {}
                     }
                 }
                 if !self.to_check.is_empty() {
@@ -1940,6 +1977,21 @@ impl Kernel {
                     return Ok(());
                 }
                 Op::Event(terms) => {
+                    // a wait on an event waits on the event object the event
+                    // expression refers to now (IEEE 1800-2017 15.5.5.1:
+                    // assigning the variable later does not affect the wait)
+                    let terms: Rc<Vec<EvTerm>> = if terms.iter().any(|t| ev_term(t).is_some()) {
+                        let mut v: Vec<EvTerm> = terms.as_ref().clone();
+                        for t in v.iter_mut() {
+                            if let Some(x) = ev_term(t) {
+                                let h = self.eval_quiet(x).lo();
+                                t.e = Expr::new(EK::Sys("$__ev_state".into(), vec![Expr::konst(64, false, V::from_u64(64, h))]), 64, false);
+                            }
+                        }
+                        Rc::new(v)
+                    } else {
+                        terms.clone()
+                    };
                     let mut prev = Vec::with_capacity(terms.len());
                     for t in terms.iter() {
                         prev.push(self.eval_quiet(&t.e));
@@ -2157,7 +2209,14 @@ impl Kernel {
                                 None => self.threads[tid as usize].autos.push((v, c)),
                             }
                             let var = &self.d.vars[v as usize];
-                            let init = vec![var.init.clone(); var.elems()];
+                            let init = if var.kind == VKind::Event && var.ct.is_none() {
+                                // events refer to new event objects
+                                let (n, w) = (var.elems(), var.w);
+                                let mut ev = Ev::new(self);
+                                (0..n).map(|_| ev.new_events(w)).collect()
+                            } else {
+                                vec![var.init.clone(); var.elems()]
+                            };
                             self.raw_write(v, &init);
                         }
                         if !old.is_empty() {
@@ -2231,19 +2290,31 @@ impl Kernel {
         // variables (automatic ones of the running thread included; stale
         // values of suspended threads' automatics only keep garbage alive)
         for (vi, v) in d.vars.iter().enumerate() {
-            if v.kind == VKind::Handle {
+            if v.kind == VKind::Handle || (v.kind == VKind::Event && v.ct.is_some()) {
                 let meta = &self.meta[vi];
                 for e in 0..meta.elems {
                     m.root(self.slab[meta.base + e * meta.stride], v.ct.as_ref());
+                }
+            } else if v.kind == VKind::Event {
+                // events (each word a handle)
+                let meta = &self.meta[vi];
+                for e in 0..meta.elems {
+                    for k in 0..meta.nw {
+                        m.root(self.slab[meta.base + e * meta.stride + k], None);
+                    }
                 }
             }
         }
         // automatic variables of suspended threads and of their callers' frames
         let handle_vals = |m: &mut crate::gc::Marker, v: VarId, vals: &[V]| {
             let var = &d.vars[v as usize];
-            if var.kind == VKind::Handle {
+            if var.kind == VKind::Handle || (var.kind == VKind::Event && var.ct.is_some()) {
                 for x in vals {
                     m.root(x.lo(), var.ct.as_ref());
+                }
+            } else if var.kind == VKind::Event {
+                for x in vals {
+                    crate::gc::ev_words(x, var.w, |h| m.root(h, None));
                 }
             }
         };
@@ -2256,6 +2327,14 @@ impl Kernel {
                     handle_vals(&mut m, *v, &c.borrow());
                 }
             }
+            // the event objects a thread waits on
+            for term in t.ev_terms.iter().flat_map(|x| x.iter()) {
+                if let EK::Sys(n, a) = &term.e.k {
+                    if let (true, Some(EK::Const(h))) = (n == "$__ev_state", a.first().map(|x| &x.k)) {
+                        m.root(h.lo(), None);
+                    }
+                }
+            }
         }
         // pending non-blocking and delayed assignments
         let target = |m: &mut crate::gc::Marker, t: &Target, x: &V| match &t.cel {
@@ -2263,7 +2342,7 @@ impl Kernel {
                 m.root(*h, None);
                 if desc.econt.is_some() {
                     m.root(x.lo(), desc.econt.as_ref());
-                } else if desc.ecls.is_some() {
+                } else if desc.ecls.is_some() || desc.eev {
                     m.root(x.lo(), None);
                 }
             }
@@ -3404,18 +3483,22 @@ impl Env for Kernel {
         }
         Ok(())
     }
-    fn trigger(&mut self, v: VarId) {
-        // named event: toggle a hidden value so that waiters see a change
-        let x = self.get(v, 0);
-        let nx = V::N(x.lo() ^ 1, 0);
-        self.ev_times.insert(v, self.time);
-        self.put(v, 0, nx);
+    fn ev_fired(&mut self, h: u64) -> Result<(), String> {
+        // toggle the pseudo variable (a change, also for waits that compare
+        // its value)
+        if let Some(v) = self.d.ev_var {
+            let x = self.get(v, 0);
+            self.put(v, 0, V::N(x.lo() ^ 1, 0));
+        }
+        crate::cover::event_fired(self, h)
     }
-    fn ev_time(&self, v: VarId) -> Option<u64> {
-        self.ev_times.get(&v).copied()
-    }
-    fn class_event(&mut self, h: u64, idx: u32) -> Result<(), String> {
-        crate::cover::class_event(self, h, idx)
+    fn ev_nb(&mut self, h: u64, delay: Option<u64>) -> Result<(), String> {
+        match delay {
+            None | Some(0) if self.in_program() => self.re_nba.push(Nba::Ev(h)),
+            None | Some(0) => self.nba.push(Nba::Ev(h)),
+            Some(d) => self.future.entry(self.time + d).or_default().push(Future::Ev(h)),
+        }
+        Ok(())
     }
     fn rng_get(&mut self, h: Option<u64>) -> u64 {
         self.proc_rs_of(h).to_u64()
@@ -3430,6 +3513,13 @@ impl Env for Kernel {
         &mut self.heap
     }
     fn touch(&mut self, v: VarId) {
+        if Some(v) == self.d.heap_var {
+            // the heap pseudo variable changes its value (seen also by waits
+            // on several terms, which compare values)
+            let x = self.get(v, 0);
+            self.put(v, 0, V::N(x.lo() ^ 1, 0));
+            return;
+        }
         self.notify(v, 0, (false, false), (false, false));
     }
     fn time_format(&self, scope: &str) -> Option<(i32, i32, usize, String, usize)> {

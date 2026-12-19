@@ -4,6 +4,7 @@
 //! code serves the simulator and constant evaluation during elaboration.
 
 use crate::fmt;
+use crate::heap::Obj;
 use crate::ir::*;
 use crate::value::{self as val, V};
 
@@ -68,14 +69,15 @@ pub trait Env {
     fn nba(&mut self, _targets: Vec<(Target, V)>, _delay: Option<u64>) -> Result<(), String> {
         Err("non-blocking assignment not allowed here".into())
     }
-    fn trigger(&mut self, _v: VarId) {}
-    /// time of the last trigger of the event variable `v`
-    fn ev_time(&self, _v: VarId) -> Option<u64> {
-        None
-    }
-    /// event property `idx` of object `h` was triggered
-    fn class_event(&mut self, _h: u64, _idx: u32) -> Result<(), String> {
+    /// event object `h` was triggered (its state is updated): wake up its
+    /// waiters
+    fn ev_fired(&mut self, _h: u64) -> Result<(), String> {
         Ok(())
+    }
+    /// `->> [#d] e`: trigger event object `h` in the NBA region (of the time
+    /// step `delay` ticks ahead)
+    fn ev_nb(&mut self, _h: u64, _delay: Option<u64>) -> Result<(), String> {
+        Err("nonblocking event trigger not allowed here".into())
     }
     /// state of the random generator of process object `h` (None or not a
     /// live process: the running process) for randomize(), std::randomize(),
@@ -535,11 +537,7 @@ impl<'a, E: Env> Ev<'a, E> {
         let mark = self.temps_mark();
         if func.automatic {
             for l in func.locals.iter().chain(func.args.iter().filter(|a| a.0 == "output").map(|a| &a.1)).chain(func.ret.iter()) {
-                let init = self.env.var(*l).init.clone();
-                let n = self.env.var(*l).elems();
-                for o in 0..n {
-                    self.env.put(*l, o, init.clone());
-                }
+                self.init_local(*l);
             }
         }
         let mut vals = vals.into_iter();
@@ -585,11 +583,7 @@ impl<'a, E: Env> Ev<'a, E> {
         let mark = self.temps_mark();
         for l in &func.locals {
             if func.automatic {
-                let init = self.env.var(*l).init.clone();
-                let n = self.env.var(*l).elems();
-                for o in 0..n {
-                    self.env.put(*l, o, init.clone());
-                }
+                self.init_local(*l);
             }
         }
         let mut vals = vals.into_iter();
@@ -646,6 +640,11 @@ impl<'a, E: Env> Ev<'a, E> {
                         if x.lo() != 0 {
                             self.env.heap().gc.pins.push((x.lo(), ct.clone()));
                         }
+                    }
+                } else if var.kind == VKind::Event && var.ct.is_none() {
+                    let w = var.w;
+                    for x in vals {
+                        crate::gc::ev_words(x, w, |h| self.env.heap().gc.pins.push((h, None)));
                     }
                 }
             }
@@ -862,22 +861,20 @@ impl<'a, E: Env> Ev<'a, E> {
                 let (sw, sv) = val::from_str(&s);
                 val::ext(&sv, sw, w, false)
             }
-            "$__ev_bump" => {
-                // `->` of an event element: count + 1, time + 1 of this trigger
-                let x = self.eval(&args[0])?;
-                let n = if x.has_xz() { 1 } else { x.a_word(0).wrapping_add(1) };
-                V::from_words(128, &[n, self.env.time().wrapping_add(1)], &[0, 0])
+            "$__ev_state" => {
+                // the trigger count of an event object (0 for null)
+                let h = self.eval(&args[0])?.lo();
+                let n = match self.env.heap().get(h) {
+                    Some(Obj::Event(n, _)) => *n,
+                    _ => 0,
+                };
+                V::from_u64(w, n)
             }
             "$__ev_trig" => {
-                // an event variable (time of its last trigger kept by the kernel)
-                // or an event property (time + 1 in the high 64 bits)
-                let a = &args[0];
-                let t = self.env.time();
-                let x = self.eval(a)?;
-                let hit = match &a.k {
-                    EK::Var(v) if a.w == 1 => self.env.ev_time(*v) == Some(t),
-                    _ => a.w == 128 && x.a_word(1) == t.wrapping_add(1),
-                };
+                // `e.triggered`: the event object was triggered in this time step
+                let h = self.eval(&args[0])?.lo();
+                let t = self.env.time().wrapping_add(1);
+                let hit = matches!(self.env.heap().get(h), Some(Obj::Event(_, lt)) if *lt == t);
                 V::bool1(hit)
             }
             "$__in_cont" => {
@@ -1413,8 +1410,20 @@ impl<'a, E: Env> Ev<'a, E> {
             Stmt::Continue => Ok(Flow::Continue),
             Stmt::Disable(b) => Ok(Flow::Disable(*b)),
             Stmt::Null => Ok(Flow::Normal),
-            Stmt::Trigger(v) => {
-                self.env.trigger(*v);
+            Stmt::Trigger(e, nb, d) => {
+                let h = self.eval(e)?.lo();
+                if *nb {
+                    let delay = match d {
+                        Some(de) => {
+                            let dv = self.eval(de)?;
+                            Some(delay_ticks(de, &dv))
+                        }
+                        None => None,
+                    };
+                    self.env.ev_nb(h, delay)?;
+                } else {
+                    self.ev_fire(h)?;
+                }
                 Ok(Flow::Normal)
             }
             Stmt::Timed(..) | Stmt::Wait(..) | Stmt::Fork(..) | Stmt::WaitFork | Stmt::DisableFork => {
@@ -1437,11 +1446,7 @@ impl<'a, E: Env> Ev<'a, E> {
         let saved = if func.automatic { Some(self.save_frame(&func)) } else { None };
         if func.automatic {
             for l in func.locals.iter().chain(func.args.iter().filter(|a| a.0 == "output").map(|a| &a.1)) {
-                let init = self.env.var(*l).init.clone();
-                let n = self.env.var(*l).elems();
-                for o in 0..n {
-                    self.env.put(*l, o, init.clone());
-                }
+                self.init_local(*l);
             }
         }
         let mut vals = vals.into_iter();

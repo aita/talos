@@ -1689,9 +1689,9 @@ fn real(f: f64) -> V {
     V::N(f.to_bits(), 0)
 }
 
-/// event property `idx` of object `h` was triggered: sample the embedded
-/// covergroups of the object that use it as their sampling event
-pub fn class_event(k: &mut Kernel, h: u64, idx: u32) -> Result<(), String> {
+/// event object `ev` was triggered: sample the embedded covergroups whose
+/// sampling event is an event property of their object that refers to it
+pub fn event_fired(k: &mut Kernel, ev: u64) -> Result<(), String> {
     if k.cover.is_none() {
         return Ok(());
     }
@@ -1699,7 +1699,17 @@ pub fn class_event(k: &mut Kernel, h: u64, idx: u32) -> Result<(), String> {
     with_cover(k, |k, c| {
         for ii in 0..c.insts.len() {
             let ty = &d.cover.types[c.insts[ii].ty];
-            if ty.owner && ty.ev_prop == Some(idx) && c.insts[ii].args.first().map(|x| x.lo()) == Some(h) {
+            let (Some(idx), true) = (ty.ev_prop, ty.owner) else {
+                continue;
+            };
+            let Some(obj) = c.insts[ii].args.first().map(|x| x.lo()) else {
+                continue;
+            };
+            let hit = match k.heap.get(obj) {
+                Some(crate::heap::Obj::Class(_, f, _)) => f.get(idx as usize).map(|x| x.lo()) == Some(ev),
+                _ => false,
+            };
+            if hit {
                 sample(k, c, ii, &[])?;
             }
         }

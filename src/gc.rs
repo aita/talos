@@ -2,7 +2,7 @@
 //!
 //! Containers have value semantics and are freed by their owners (see
 //! heap.rs), but class objects (and the built-in mailbox, semaphore and
-//! process objects) are shared by reference and need a collector.
+//! process objects, and events) are shared by reference and need a collector.
 //!
 //! The collector is a precise mark-and-sweep run by the kernel at safe
 //! points: between processes, between the statements of a thread, and at
@@ -69,12 +69,20 @@ impl Default for GcState {
 
 /// a container type of which values hold no handles
 fn plain(ct: &CTy) -> bool {
-    ct.econt.is_none() && ct.ecls.is_none() && ct.kcls.is_none()
+    ct.econt.is_none() && ct.ecls.is_none() && ct.kcls.is_none() && !ct.eev
+}
+
+/// push every 64-bit word of a value of event type (an event or a fixed-size
+/// array of events) as a handle
+pub fn ev_words(x: &crate::value::V, w: u32, mut f: impl FnMut(u64)) {
+    for k in 0..w.div_ceil(64) as usize {
+        f(x.a_word(k))
+    }
 }
 
 /// do two container types trace their values alike
 fn same_shape(a: &CTy, b: &CTy) -> bool {
-    if a.ecls.is_some() != b.ecls.is_some() || a.kcls.is_some() != b.kcls.is_some() {
+    if a.ecls.is_some() != b.ecls.is_some() || a.kcls.is_some() != b.kcls.is_some() || a.eev != b.eev {
         return false;
     }
     match (&a.econt, &b.econt) {
@@ -144,6 +152,8 @@ impl<'a> Marker<'a> {
                     for (fd, x) in cl.fields.iter().zip(f.iter()) {
                         if let Some(fct) = &fd.ct {
                             self.push(x.lo(), Some(fct));
+                        } else if fd.kind == VKind::Event {
+                            ev_words(x, fd.w, |h| self.push(h, None));
                         } else if fd.cls.is_some() || fd.kind == VKind::Handle {
                             self.push(x.lo(), None);
                         }
@@ -161,7 +171,7 @@ impl<'a> Marker<'a> {
                     }
                 }
             }
-            Some(Obj::Sem(_)) | Some(Obj::Process(..)) => self.live[i] = true,
+            Some(Obj::Sem(_)) | Some(Obj::Process(..)) | Some(Obj::Event(..)) => self.live[i] = true,
             Some(o @ (Obj::Seq(_) | Obj::Map(..))) => {
                 self.live[i] = true;
                 let ct = match ct {
@@ -176,6 +186,7 @@ impl<'a> Marker<'a> {
                 let el: Option<Option<&Rc<CTy>>> = match (&ct.econt, ct.ecls) {
                     (Some(et), _) => Some(Some(et)),
                     (None, Some(_)) => Some(None),
+                    (None, None) if ct.eev => Some(None),
                     _ => None,
                 };
                 match o {
@@ -220,7 +231,7 @@ impl Heap {
         let mut freed = 0;
         for (i, &l) in live.iter().enumerate() {
             let h = self.handle_at(i);
-            if l || !matches!(self.get(h), Some(Obj::Class(..) | Obj::Mailbox(..) | Obj::Sem(_) | Obj::Process(..))) {
+            if l || !matches!(self.get(h), Some(Obj::Class(..) | Obj::Mailbox(..) | Obj::Sem(_) | Obj::Process(..) | Obj::Event(..))) {
                 continue;
             }
             let o = self.take(h);

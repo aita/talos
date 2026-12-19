@@ -19,6 +19,42 @@ impl<'a, E: Env> Ev<'a, E> {
         }
     }
 
+    /// a new event object (see heap.rs)
+    pub fn new_event(&mut self) -> u64 {
+        self.env.heap().alloc(Obj::Event(0, 0))
+    }
+
+    /// a value of event type of width `w` (an event or a fixed-size array of
+    /// events) referring to new event objects
+    pub fn new_events(&mut self, w: u32) -> V {
+        let words: Vec<u64> = (0..w.div_ceil(64)).map(|_| self.new_event()).collect();
+        V::from_words(w, &words, &vec![0; words.len()])
+    }
+
+    /// set an automatic variable to its initial value at the start of a call
+    /// (events refer to new event objects)
+    pub fn init_local(&mut self, l: VarId) {
+        let var = self.env.var(l);
+        let (init, n, ev, w) = (var.init.clone(), var.elems(), var.kind == VKind::Event && var.ct.is_none(), var.w);
+        for o in 0..n {
+            let x = if ev { self.new_events(w) } else { init.clone() };
+            self.env.put(l, o, x);
+        }
+    }
+
+    /// `-> e`: trigger event object `h` (null: no effect)
+    pub fn ev_fire(&mut self, h: u64) -> R<()> {
+        let t = self.env.time().wrapping_add(1);
+        match self.env.heap().get_mut(h) {
+            Some(Obj::Event(n, lt)) => {
+                *n = n.wrapping_add(1);
+                *lt = t;
+            }
+            _ => return Ok(()),
+        }
+        self.env.ev_fired(h)
+    }
+
     /// the class of an object
     pub fn class_of(&mut self, h: u64) -> Option<u32> {
         match self.env.heap().get(h) {
@@ -65,10 +101,14 @@ impl<'a, E: Env> Ev<'a, E> {
         for a in args {
             vals.push(self.eval_arg(a)?);
         }
-        let f: Vec<V> = match self.env.classes().get(c as usize) {
-            Some(cl) => cl.fields.iter().map(|f| f.init.clone()).collect(),
+        let (mut f, evs): (Vec<V>, Vec<(usize, u32)>) = match self.env.classes().get(c as usize) {
+            Some(cl) => (cl.fields.iter().map(|f| f.init.clone()).collect(), cl.fields.iter().enumerate().filter(|(_, f)| f.kind == VKind::Event && f.ct.is_none()).map(|(i, f)| (i, f.w)).collect()),
             None => return Err("unknown class".into()),
         };
+        // every event property refers to a new event object
+        for (i, w) in evs {
+            f[i] = self.new_events(w);
+        }
         // an object that can be randomized gets its own generator, seeded
         // with the next value of the creating process's (IEEE 1800-2017 §18.14.1)
         let modes = self.rand_modes(c);
@@ -418,17 +458,6 @@ impl<'a, E: Env> Ev<'a, E> {
                         let s = av(self, 1)?.lo();
                         let z = splitmix(s);
                         self.env.rng_set(Some(h), z);
-                        V::from_u64(w, 0)
-                    }
-                    "$__h_evtrig" => {
-                        // `->obj.e`: count the trigger and remember its time
-                        let idx = int(&av(self, 1)?, 1) as u32;
-                        let cur = self.prop_get(h, idx)?;
-                        let n = cur.lo().wrapping_add(1);
-                        let t = self.env.time().wrapping_add(1);
-                        self.prop_set(h, idx, V::from_words(128, &[n, t], &[0, 0]));
-                        self.heap_touch();
-                        self.env.class_event(h, idx)?;
                         V::from_u64(w, 0)
                     }
                     "$__h_randmode" | "$__h_randmode_q" => {

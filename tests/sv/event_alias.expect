@@ -1,0 +1,20 @@
+1 q[0] woke
+1 e[0] woke
+1 q[0].triggered
+3 d[1] woke
+3 h.pe woke
+3 task arg e[1] woke
+1 1 0 1
+5 a woke
+5 b woke
+5 m[7] woke
+5 h.pq[0] woke
+5 a.triggered=1 b.triggered=1 c.triggered=0
+1 1 1
+1 0
+11 e[0] woke again
+12 after ->>: a.triggered=0
+12 b woke (nb)
+14 pending
+15 a woke (nb #2)
+17 done

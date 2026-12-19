@@ -4444,7 +4444,12 @@ fn stmt_refs(d: &Design, st: &Stmt) -> Vec<VarId> {
                     self.func(*f)
                 }
                 Stmt::Return(Some(e)) => self.e(e),
-                Stmt::Trigger(v) => mark(self.own, *v, self.p),
+                Stmt::Trigger(e, _, d) => {
+                    self.e(e);
+                    if let Some(d) = d {
+                        self.e(d)
+                    }
+                }
                 _ => {}
             }
         }

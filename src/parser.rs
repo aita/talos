@@ -1539,12 +1539,15 @@ impl Parser {
             }
             Tok::Op("->") => {
                 self.adv();
+                // `->>`: a nonblocking trigger, with an optional delay
+                let nb = self.accept(">");
+                let delay = if nb && self.accept("#") { Some(self.delay_value()?) } else { None };
                 let el = self.loc();
                 // an event, a hierarchical / member name or an element: e, a.b.e, e[i], o.q[i]
                 let n = self.ident()?;
                 let e = self.lv_postfix(mk(ExprKind::Id(n), el))?;
                 self.expect(";")?;
-                Ok(mks(StmtKind::Trigger(e)))
+                Ok(mks(StmtKind::Trigger(e, nb, delay)))
             }
             Tok::Op("#") | Tok::Op("@") => {
                 let tm = self.timing()?.unwrap();

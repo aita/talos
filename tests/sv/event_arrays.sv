@@ -23,7 +23,9 @@ module t;
       c.waiter(3);
       begin @(c.ev[2]); $display("%0t c.ev[2] seen", $time); end
       begin wait (c.ev[3].triggered); $display("%0t c.ev[3].triggered", $time); end
-      begin @(c.q[1]); $display("%0t c.q[1] seen", $time); end
+      // c.q[1] does not exist yet: wait until it does (a wait on a
+      // nonexistent element waits on null, never triggered)
+      begin wait (c.q.size() == 2); @(c.q[1]); $display("%0t c.q[1] seen", $time); end
       begin @(c.d[1]); $display("%0t c.d[1] seen", $time); end
       begin @(me[1][2]); $display("%0t me[1][2] seen", $time); end
       begin wait (me[0][1].triggered); $display("%0t me[0][1].triggered", $time); end

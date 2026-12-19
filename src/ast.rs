@@ -274,7 +274,8 @@ pub enum StmtKind {
     Disable(String),
     /// force / release / assign / deassign: kind, target, value
     Force(&'static str, Expr, Option<Expr>),
-    Trigger(Expr),
+    /// `-> e` / `->> [#d] e`: event, nonblocking, delay
+    Trigger(Expr, bool, Option<Expr>),
     /// immediate assertion: expr, pass action, fail action, kind
     Assert(Expr, Option<Box<Stmt>>, Option<Box<Stmt>>, &'static str),
     /// concurrent assertion in procedural code
