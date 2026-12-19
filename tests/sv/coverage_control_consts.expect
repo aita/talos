@@ -1,0 +1,7 @@
+0 1 2 3
+10 11
+20 21 22 23
+-2 -1 0 1 2
+toggle check 0
+statement start 0
+bad control -1

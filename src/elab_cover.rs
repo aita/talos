@@ -1065,11 +1065,18 @@ impl Elab {
         Ok(Some(match name {
             "$get_coverage" => real_e(EK::Sys("$__cg_total".into(), vec![])),
             "$coverage_control" => {
+                // (control_constant, coverage_type, scope_def, modules_or_instance):
+                // the scope arguments are not used (the control applies to
+                // every covergroup instance)
                 let c = match args.first() {
                     Some(Some(x)) => self_det(self.expr(sc, x)?),
                     _ => return err(l, "$coverage_control needs a control argument"),
                 };
-                Expr::new(EK::Sys("$__cg_control".into(), vec![c]), 32, true)
+                let t = match args.get(1) {
+                    Some(Some(x)) => self_det(self.expr(sc, x)?),
+                    _ => return err(l, "$coverage_control needs a coverage type argument"),
+                };
+                Expr::new(EK::Sys("$__cg_control".into(), vec![c, t]), 32, true)
             }
             // coverage databases (see cover_db.rs)
             "$coverage_get_max" | "$coverage_get" | "$coverage_merge" | "$coverage_save" | "$set_coverage_db_name" | "$load_coverage_db" => {

@@ -2053,8 +2053,18 @@ pub fn sysfunc(k: &mut Kernel, name: &str, args: &[Expr], _w: u32) -> Result<V, 
             Ok(V::zero(1))
         }
         "$__cg_control" => {
-            // $coverage_control(control, ...): SV_COV_START 0, STOP 1, RESET 2, CHECK 3
+            // $coverage_control(control, type, ...): SV_COV_START 0, STOP 1,
+            // RESET 2, CHECK 3; it applies to the functional coverage of
+            // covergroups (as $coverage_get, see cover_db.rs); there is no FSM
+            // state (21), statement (22) or toggle (23) coverage: SV_COV_NOCOV
             let ctl = ev_i64(k, &args[0])?;
+            let ty = ev_i64(k, &args[1])?;
+            if !(0..=3).contains(&ctl) {
+                return Ok(V::from_i64(32, -1));
+            }
+            if matches!(ty, 21..=23) {
+                return Ok(V::from_i64(32, 0));
+            }
             let r = match &mut k.cover {
                 None => 0,
                 Some(c) => {

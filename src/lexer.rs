@@ -221,9 +221,30 @@ pub fn time_exp(s: &str) -> Option<i32> {
 
 impl Lexer {
     pub fn new() -> Self {
+        // the coverage control constants (IEEE 1800-2017 20.14.1)
+        let defines = [
+            ("SV_COV_START", "0"),
+            ("SV_COV_STOP", "1"),
+            ("SV_COV_RESET", "2"),
+            ("SV_COV_CHECK", "3"),
+            ("SV_COV_MODULE", "10"),
+            ("SV_COV_HIER", "11"),
+            ("SV_COV_ASSERTION", "20"),
+            ("SV_COV_FSM_STATE", "21"),
+            ("SV_COV_STATEMENT", "22"),
+            ("SV_COV_TOGGLE", "23"),
+            ("SV_COV_OVERFLOW", "-2"),
+            ("SV_COV_ERROR", "-1"),
+            ("SV_COV_NOCOV", "0"),
+            ("SV_COV_OK", "1"),
+            ("SV_COV_PARTIAL", "2"),
+        ]
+        .iter()
+        .map(|(n, v)| (n.to_string(), Macro { params: None, body: v.to_string() }))
+        .collect();
         Lexer {
             files: Vec::new(),
-            defines: HashMap::new(),
+            defines,
             incdirs: Vec::new(),
             toks: Vec::new(),
             ts_marks: Vec::new(),
