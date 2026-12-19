@@ -5466,7 +5466,7 @@ impl Elab {
                 }
                 let (lv, t) = self.lval_implicit(sc, &e, i.loc)?;
                 let (pe, _) = self.var_expr(pv);
-                let r = to_width(pe, t.w);
+                let r = if t.kind == VKind::Real { to_real(pe) } else { to_width(pe, t.w) };
                 self.cont_assign(sc, lv, r, i.loc);
             }
         }
@@ -5870,7 +5870,8 @@ impl Elab {
             }
             Some(rhs) => {
                 // the value lives in a hidden variable kept up to date by a process
-                let ft = Rc::new(Ty::bits(t.w, t.s, false));
+                // a real target keeps a real value (converted from integral ones)
+                let ft = if t.kind == VKind::Real && t.un.is_empty() { t.clone() } else { Rc::new(Ty::bits(t.w, t.s, false)) };
                 self.tmp_count += 1;
                 let fv = self.make_var(sc, &format!("$force{}", self.tmp_count), &ft, vec![], false, l);
                 let r = self.assign_rhs(sc, &LV::Var(fv), &ft, rhs)?;

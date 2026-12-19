@@ -1296,6 +1296,16 @@ impl Parser {
         Ok(out)
     }
 
+    /// after a net type keyword: an explicit data type follows (`wire logic`,
+    /// `wire real`, `wire my_type`), not a range or the net's name
+    fn net_data_type_follows(&self) -> bool {
+        match self.peek(1) {
+            Tok::Kw(k) => matches!(*k, "logic" | "real" | "realtime" | "shortreal" | "bit" | "reg" | "struct" | "union" | "enum" | "int" | "integer" | "byte" | "shortint" | "longint" | "time"),
+            Tok::Id(n) => self.typedefs.contains(n) && !matches!(self.peek(2), Tok::Op(";" | "," | "=" | "[")),
+            _ => false,
+        }
+    }
+
     fn decl(&mut self) -> R<Vec<Decl>> {
         let kind = if self.kw_in(NET_KWS) { DKind::Net } else { DKind::Var };
         let is_const = self.accept("const");
@@ -1303,7 +1313,7 @@ impl Parser {
         let automatic = self.accept("automatic");
         let is_static = self.accept("static");
         let mut drive = Drive::default();
-        let dt = if kind == DKind::Net && (self.at_k(1, "(") || self.at_k(1, "scalared") || self.at_k(1, "vectored")) {
+        let dt = if kind == DKind::Net && (self.at_k(1, "(") || self.at_k(1, "scalared") || self.at_k(1, "vectored") || self.net_data_type_follows()) {
             // net type, strength, then the data type
             let l = self.loc();
             let nk = match self.tok() {
@@ -1315,7 +1325,8 @@ impl Parser {
             let _ = self.accept("scalared") || self.accept("vectored");
             match self.opt_dtype(true)? {
                 Some(mut d) => {
-                    if matches!(d.kind, TypeKind::Implicit) {
+                    // logic is the default data type of a net: keep the net kind
+                    if matches!(d.kind, TypeKind::Implicit | TypeKind::Base("logic")) {
                         d.kind = TypeKind::Base(nk);
                     }
                     d
