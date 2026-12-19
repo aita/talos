@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Differential fuzzing of the JIT: random designs (4-state values, x/z
-constants, constant-count loops, case/if, NBA clock domains, statements of
-threads) run in the interpreter and with --jit; outputs must be equal.
+constants, constant-count loops, case/if, NBA clock domains, blocking
+assignments in clocked blocks that change a variable only for a moment,
+statements of threads) run in the interpreter and with --jit; outputs must
+be equal. A process the interpreter runs counts how often clocked variables
+wake it up.
 
 usage: tests/fuzz_jit.py [N_SEEDS] [FIRST_SEED]   (env TALOS, FLAGS, KEEP)
 
@@ -69,18 +72,54 @@ def gen(rng):
 
     ff = [n for n, _ in vs[: nv // 2 + 1]]
     cb = [n for n, _ in vs[nv // 2 + 1:]]
+    # variables clocked blocks assign with =, each in one block only: values
+    # that change for a moment (b = 5; ... b = old) wake combinational
+    # readers in the interpreter, even if the final value is the old one
+    nb = rng.choice([0, 0, 1, 2, 3])
+    bvs = [(f"b{i}", rng.choice([1, 4, 8, 64, 65, 100])) for i in range(nb)]
+    W.update(dict(bvs))
     out = ["module top;", "  reg clk = 0;", "  reg [7:0] mem [0:7];"]
-    out += [f"  reg [{w - 1}:0] {n};" for n, w in vs]
-    for _ in range(rng.randint(1, 3)):
-        out.append("  always @(posedge clk) begin " + " ".join(stmt(0, ff, "<=") for _ in range(rng.randint(1, 4))) + " end")
-    rd = list(ff)
+    out += [f"  reg [{w - 1}:0] {n};" for n, w in vs + bvs]
+    blocks = [[] for _ in range(rng.randint(1, 3))]
+    for n, _ in bvs:
+        rng.choice(blocks).append(n)
+    for own in blocks:
+        # (a clocked block reads only the other blocks' non-blocking targets
+        # and its own blocking ones: reading another block's would race)
+        rd = ff + own
+        body = [stmt(0, ff, "<=") for _ in range(rng.randint(1, 4))]
+        for b in own:
+            k = rng.randrange(len(body) + 1)
+            first = const(W[b]) if rng.random() < 0.5 else expr()
+            # (back to x, the value it starts with: the change lasts a moment)
+            last = rng.choice([f"{W[b]}'bx", f"{W[b]}'bx", expr(), const(W[b])])
+            glitch = [f"{b} = {first};", stmt(1, [b], "="), f"{b} = {last};"]
+            if rng.random() < 0.3:
+                glitch = [f"if ({expr()}) begin {' '.join(glitch)} end"]
+            body[k:k] = glitch
+        out.append("  always @(posedge clk) begin " + " ".join(body) + " end")
+    rd = ff + [n for n, _ in bvs]
     for n in cb:
         body = f"{n} = {expr()}; {stmt(1, [n], '=')}"
+        if bvs and rng.random() < 0.5:
+            # (=== tells whether it ran: x inputs give known results)
+            b, w = rng.choice(bvs)
+            body = f"{n} = ({b} === {w}'bx) + {expr()}; {stmt(1, [n], '=')}"
         # (always @* with a for loop: the interpreter's sensitivity includes
         # the loop variable, and the process wakes itself up forever)
         kw = "always_comb" if "for (" in body else "always @*"
         out.append(f"  {kw} begin {body} end")
         rd.append(n)
+    # a process the interpreter runs (real arithmetic) counting how often
+    # clocked variables wake it: on every change, even one lasting a moment
+    watch = rng.sample(ff + [n for n, _ in bvs], rng.randint(0, min(3, len(ff) + nb)))
+    if watch:
+        out.append("  real wk = 0;")
+        out.append("  always @* wk = wk + 1.0" + "".join(f" + ({n} !== {W[n]}'bx)" for n in watch) + ";")
+    if bvs:
+        # (combinational values that depend on blocking targets change in
+        # the same time step as the clock edge: reading them would race)
+        rd = list(ff)
     out.append("  always @(posedge clk) mem[v0[2:0]] <= " + expr() + ";")
     out.append("  initial begin")
     # (some clocked variables start x and may stay x: a settled always @*
@@ -89,7 +128,9 @@ def gen(rng):
     out.append(f"    repeat ({rng.randint(5, 40)}) begin")
     out.append("      #1 clk = 1; #1 clk = 0;")
     out.append(f"      {rng.choice(ff)} = {expr()};")
-    out.append('      $display("' + " ".join(rng.choice(["%b", "%h", "%d"]) for _ in range(nv + 1)) + '", ' + ", ".join(n for n, _ in vs) + ", mem[v0[2:0]]);")
+    out.append('      $display("' + " ".join(rng.choice(["%b", "%h", "%d"]) for _ in range(nv + nb + 1)) + '", ' + ", ".join(n for n, _ in vs + bvs) + ", mem[v0[2:0]]);")
+    if watch:
+        out.append('      $display("wk %0.0f", wk);')
     out.append("    end")
     out.append("    $finish;")
     out.append("  end")

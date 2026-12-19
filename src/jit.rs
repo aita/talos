@@ -26,6 +26,8 @@
 //!   design runs a clock cycle with no kernel scheduling at all. An `always @*`
 //!   runs there only once an input has changed (Kernel::jit_started): the
 //!   interpreter never runs one whose inputs keep their initial values.
+//!   A change that lasts only a moment (x = 5; x = 0 in one clock edge, or
+//!   two non-blocking assignments) is reported as the interpreter would.
 //! * In 4-state code only the fast versions of the settle pass and clock
 //!   domains (all b planes zero) are compiled up front; general versions and
 //!   the functions of combinational processes the kernel runs are compiled
@@ -698,8 +700,19 @@ struct Cg<'a, 'b> {
     /// promoted elements the unit assigns that are inputs of guarded bodies:
     /// an I64 flag, nonzero once an assignment changed the element (the
     /// interpreter would have woken their readers, even if a later
-    /// assignment restores the value)
+    /// assignment restores the value). Also the promoted elements the unit
+    /// may assign more than once in a run (see path_writes), in clock domains
+    /// and in functions the kernel runs: the flush at the end then reports
+    /// a change that did not last (x = 5; x = 0) to readers outside the unit
+    /// (Kernel::notify), which the interpreter wakes on it too.
     dirty: HashMap<(VarId, u32), Variable>,
+    /// for elements in `dirty`: an I64 flag, nonzero once the element has
+    /// been assigned in this run (an element not loaded on entry, see
+    /// wfirst, has no old value to compare its first assignment with; the
+    /// value at the end, compared with the slab, covers that change)
+    fresh: HashMap<(VarId, u32), Variable>,
+    /// Gen::nba_multi
+    nba_multi: &'a [bool],
 }
 
 /// shadow entry layout (bytes): a plane, b plane, mask of the written bits
@@ -710,7 +723,7 @@ const SHADOW_STRIDE: i64 = 64;
 const SH_B: i32 = 16;
 const SH_M: i32 = 32;
 const SH_VALID: i32 = 48;
-/// (inputs of guarded bodies only: see Cg::nba_dirty)
+/// (see Cg::nba_dirty)
 const SH_DIRTY: i32 = 56;
 
 /// processes inlined into one aggregate function at most
@@ -1322,7 +1335,13 @@ impl<'a, 'b> Cg<'a, 'b> {
                 let c2 = self.b.ins().icmp(IntCC::NotEqual, ob, nb);
                 ch = self.b.ins().bor(ch, c2);
             }
-            let ch = self.b.ins().uextend(I64, ch);
+            let mut ch = self.b.ins().uextend(I64, ch);
+            if let Some(&fv) = self.fresh.get(&key) {
+                let f = self.b.use_var(fv);
+                ch = self.b.ins().band(ch, f);
+                let one = self.c(1);
+                self.b.def_var(fv, one);
+            }
             let old = self.b.use_var(dv);
             let n = self.b.ins().bor(old, ch);
             self.b.def_var(dv, n);
@@ -2290,7 +2309,7 @@ impl<'a, 'b> Cg<'a, 'b> {
             // scalar in a clock domain: the shadow collects the written bits
             // (value and mask); the commit merges them into the variable
             let sh = self.b.ins().iadd_imm(self.shadow, self.slots[&x] * SHADOW_STRIDE);
-            if self.ginputs.contains_key(&x) {
+            if self.ginputs.contains_key(&x) || self.nba_multi[x as usize] {
                 self.nba_dirty(x, sh, m, va, vb);
             }
             if full {
@@ -2328,15 +2347,17 @@ impl<'a, 'b> Cg<'a, 'b> {
     }
 
     /// a non-blocking assignment to the shadow slot `sh` of an input of a
-    /// guarded body (see Cg::dirty): the slot's dirty word notes whether it
+    /// guarded body (see Cg::dirty), or of a variable assigned with <= more
+    /// than once (Gen::nba_multi): the slot's dirty word notes whether it
     /// changes the value the variable would have if the assignments so far
     /// were committed (the interpreter commits them one by one, waking
     /// readers on each change)
     fn nba_dirty(&mut self, x: VarId, sh: Value, m: Value, va: Value, vb: Option<Value>) {
         let vw = self.d.vars[x as usize].w;
-        // (only while some reader has not been woken: bit 3 of the flags)
+        // (only while some reader has not been woken: bit 3 of the flags; or
+        // for a variable assigned more than once, while it is observed)
         let f = self.b.ins().uload8(I64, Self::fl(), self.flags, x as i32);
-        let t = self.b.ins().band_imm(f, 8);
+        let t = self.b.ins().band_imm(f, if self.nba_multi[x as usize] { self.fmask | 8 } else { 8 });
         let (track, done) = (self.block(), self.block());
         self.b.ins().brif(t, track, &[], done, &[]);
         self.b.switch_to_block(track);
@@ -2512,6 +2533,11 @@ impl<'a, 'b> Cg<'a, 'b> {
         for dv in self.dirty.values() {
             self.b.def_var(*dv, z);
         }
+        let one = self.c(1);
+        let l: Vec<((VarId, u32), Variable)> = self.fresh.iter().map(|(k, v)| (*k, *v)).collect();
+        for (k, fv) in l {
+            self.b.def_var(fv, if self.wfirst.contains(&k) { z } else { one });
+        }
     }
 
     fn flush_promoted(&mut self) {
@@ -2595,7 +2621,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                 vars.dedup();
                 let old: Vec<P> = vars.iter().map(|v| self.use_promo(*v)).collect();
                 // (change flags: of the arm taken)
-                let dvs: Vec<Variable> = vars.iter().filter_map(|v| self.dirty.get(v).copied()).collect();
+                let dvs: Vec<Variable> = vars.iter().filter_map(|v| self.dirty.get(v).copied()).chain(vars.iter().filter_map(|v| self.fresh.get(v).copied())).collect();
                 let d0: Vec<Value> = dvs.iter().map(|dv| self.b.use_var(*dv)).collect();
                 self.s(a);
                 let tv: Vec<P> = vars.iter().map(|v| self.use_promo(*v)).collect();
@@ -2815,6 +2841,10 @@ struct Gen {
     ginputs: HashMap<VarId, Vec<Option<u32>>>,
     /// Kernel::jit_flags
     flags: *const u8,
+    /// per variable: a clock domain may assign it with <= more than once in
+    /// one run (see path_writes): its shadow slot tracks changes (see
+    /// Cg::nba_dirty), as the interpreter wakes readers on each commit
+    nba_multi: Vec<bool>,
 }
 
 impl Gen {
@@ -3296,6 +3326,18 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         dom_slots.push(nba_vars.iter().enumerate().map(|(k, v)| (*v, k as i64)).collect());
         dom_nba.push(nba_vars);
     }
+    let mut nba_multi = vec![false; d.vars.len()];
+    for members in &dom_members {
+        let mut n = HashMap::new();
+        for &i in members {
+            path_writes(&d.procs[i].body, &d, true, &mut n);
+        }
+        for ((v, _), c) in n {
+            if c >= 2 && !d.vars[v as usize].is_array() {
+                nba_multi[v as usize] = true;
+            }
+        }
+    }
     // lazy entries (see Lazy): every compiled process outside clock domains,
     // and in 4-state code the general version of every unit (added below)
     let mut ents: Vec<LazyEnt> = Vec::new();
@@ -3350,6 +3392,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             d.vars.iter().enumerate().map(|(i, v)| v.w <= 64 && !partial[i]).collect()
         },
         flags: k.jit_flags.as_ptr(),
+        nba_multi,
         ginputs: {
             let mut m: HashMap<VarId, Vec<Option<u32>>> = HashMap::new();
             for &(_, pi) in guards.values() {
@@ -3558,7 +3601,7 @@ impl Gen {
     fn unit(&mut self, module: &mut JITModule, name: &str, bodies: &[&Stmt], commit: &[VarId], slots: &HashMap<VarId, i64>, in_ff: bool, subs: &[FuncId], general: Option<usize>, fast: bool, fmask: i64, spec: Option<&Spec>) -> Result<FuncId, String> {
         let dr = self.d.clone();
         let d: &Design = &dr;
-        let Gen { base, promotable, four, hf, fctx, cells, table, perfmap, full_nba, respec_after, guards, ginputs, flags: kflags, .. } = self;
+        let Gen { base, promotable, four, hf, fctx, cells, table, perfmap, full_nba, respec_after, guards, ginputs, flags: kflags, nba_multi, .. } = self;
         // (a process once woken stays woken, and bit 3 of the flags never
         // comes back: guards of woken processes, and change tracking for
         // inputs only woken processes read, are dead code)
@@ -3575,6 +3618,19 @@ impl Gen {
         let no_guards = HashMap::new();
         let (mut wfirst, wfirst_fast) = if bodies.iter().all(|b| no_sys(b)) { (write_first(&d, &bodies, &keys, guards), write_first(&d, &bodies, &keys, &no_guards)) } else { Default::default() };
         wfirst.retain(|k| !dirty_keys.contains(k));
+        // elements that may change only for a moment (see Cg::dirty): in
+        // clock domains and functions the kernel runs (which run when the
+        // interpreter would run the processes; the settle pass runs processes
+        // the interpreter may not run)
+        let multi: Vec<(VarId, u32)> = if in_ff || fmask == 3 {
+            let mut n = HashMap::new();
+            for b in bodies {
+                path_writes(b, &d, false, &mut n);
+            }
+            written.iter().filter(|k| n.get(k).map_or(false, |c| *c >= 2)).copied().collect()
+        } else {
+            Vec::new()
+        };
         // flags of the guarded bodies of the unit (see Cg::dirty)
         let unit_guards: Vec<i64> = bodies.iter().filter_map(|b| guards.get(&(*b as *const Stmt)).map(|g| g.0)).collect();
         // fast version of each body: the promoted elements with a b plane it refers to
@@ -3626,15 +3682,17 @@ impl Gen {
                 let cp = b.block_params(entry)[0];
                 let slab = b.ins().load(I64, MemFlags::trusted(), cp, OFF_SLAB);
                 let promoted = declare_promoted(&mut b, &d, &keys, &has_b);
-                let dirty: HashMap<(VarId, u32), Variable> = dirty_keys
-                    .iter()
-                    .map(|k| {
+                let mut decl = |l: &mut dyn Iterator<Item = &(VarId, u32)>| -> HashMap<(VarId, u32), Variable> {
+                    l.map(|k| {
                         let v = b.declare_var(I64);
                         let z = b.ins().iconst(I64, 0);
                         b.def_var(v, z);
                         (*k, v)
                     })
-                    .collect();
+                    .collect()
+                };
+                let dirty = decl(&mut dirty_keys.iter().chain(multi.iter().filter(|k| !dirty_keys.contains(k))));
+                let fresh = decl(&mut multi.iter());
                 let flags = b.ins().load(I64, MemFlags::trusted(), cp, OFF_FLAGS);
                 let shadow = b.ins().load(I64, MemFlags::trusted(), cp, OFF_SHADOW);
                 let mut cg = Cg {
@@ -3662,6 +3720,8 @@ impl Gen {
                     guards: &*guards,
                     ginputs: &*ginputs,
                     dirty,
+                    fresh,
+                    nba_multi: &nba_multi[..],
                 };
                 for (slot, &v) in commit.iter().enumerate() {
                     let vw = d.vars[v as usize].w;
@@ -3682,7 +3742,7 @@ impl Gen {
                     } else {
                         None
                     };
-                    let dirty = if ginputs.contains_key(&v) {
+                    let dirty = if ginputs.contains_key(&v) || nba_multi[v as usize] {
                         let dv = cg.b.ins().load(I64, Cg::fl(), sh, SH_DIRTY);
                         cg.b.ins().store(Cg::fl(), z, sh, SH_DIRTY);
                         Some(dv)
@@ -3736,11 +3796,18 @@ impl Gen {
                     // a single body is checked on every entry: its general
                     // version then has no fast version of its own
                     let single = bodies.len() == 1 || semi.is_some();
+                    // a specialized version tracks changes of inputs of guarded
+                    // bodies and checks the guards in its fast version too: a
+                    // reader may never be woken (its inputs keep their
+                    // values), and the unit would never run a fast version
+                    let track = semi.is_some() && (!unit_guards.is_empty() || !dirty_keys.is_empty());
+                    let wf_fast = if track { &wfirst } else { &wfirst_fast };
                     if !uk.is_empty() {
                         let general = cg.block();
-                        if !unit_guards.is_empty() || !dirty_keys.is_empty() {
-                            // the whole-unit fast version neither tracks changes
-                            // of inputs of guarded bodies nor checks the guards:
+                        if !track && (!unit_guards.is_empty() || !dirty_keys.is_empty()) {
+                            // the whole-unit fast version (not specialized) neither
+                            // tracks changes of inputs of guarded bodies nor
+                            // checks the guards:
                             // only once every guarded body (anywhere) that reads
                             // what the unit assigns, and every guarded body of
                             // the unit, has been woken
@@ -3778,7 +3845,7 @@ impl Gen {
                             cg.b.switch_to_block(check);
                         }
                         let mut acc: Option<Value> = None;
-                        for &(v, kk) in uk.iter().filter(|k| !wfirst_fast.contains(k)) {
+                        for &(v, kk) in uk.iter().filter(|k| !wf_fast.contains(k)) {
                             let w = d.vars[v as usize].w;
                             let off = if d.vars[v as usize].is_array() { Some(cg.c(kk as i64)) } else { None };
                             let ad = cg.word_addr(v, off);
@@ -3825,9 +3892,12 @@ impl Gen {
                         }
                         cg.known = uk.iter().copied().collect();
                         cg.unit_fast = true;
-                        cg.wfirst = wfirst_fast.clone();
-                        let dirty = std::mem::take(&mut cg.dirty);
-                        cg.guards = &no_guards;
+                        cg.wfirst = wf_fast.clone();
+                        let dirty = cg.dirty.clone();
+                        if !track {
+                            cg.dirty.retain(|k, _| multi.contains(k));
+                            cg.guards = &no_guards;
+                        }
                         cg.load_promoted();
                         for body in bodies {
                             cg.s(body);
@@ -4039,6 +4109,72 @@ fn no_sys(s: &Stmt) -> bool {
         Stmt::Case(_, _, items, def) => items.iter().all(|(_, b)| no_sys(b)) && no_sys(def),
         Stmt::For(a, _, b, c) => no_sys(a) && no_sys(b) && no_sys(c),
         _ => true,
+    }
+}
+
+/// Elements (variable, constant element: 0 for a scalar, u32::MAX for an
+/// unknown one) a statement may assign more than once in one run: the most
+/// assignments of each (blocking ones, or with `nba` non-blocking ones) on
+/// any path through it, up to 2, added to `out` (a loop body counts twice).
+/// An element assigned once on every path changes at most once, so its value
+/// before and after tell whether the interpreter would wake its readers;
+/// one assigned more often can change only for a moment (x = 5; x = 0).
+fn path_writes(s: &Stmt, d: &Design, nba: bool, out: &mut HashMap<(VarId, u32), u8>) {
+    fn add(out: &mut HashMap<(VarId, u32), u8>, m: HashMap<(VarId, u32), u8>, times: u8) {
+        for (k, n) in m {
+            let e = out.entry(k).or_insert(0);
+            *e = (*e + n * times).min(2);
+        }
+    }
+    fn lv(l: &LV, d: &Design, out: &mut HashMap<(VarId, u32), u8>) {
+        let k = match l {
+            LV::Var(v) => (*v, 0),
+            LV::Elem(v, _) if !d.vars[*v as usize].is_array() => (*v, 0),
+            LV::Elem(v, idx) => (*v, const_elem(d, *v, idx).unwrap_or(u32::MAX)),
+            LV::Slice { base, .. } => return lv(base, d, out),
+            LV::Concat(p) => return p.iter().for_each(|(x, _)| lv(x, d, out)),
+            LV::CElem(..) | LV::Prop(..) => return,
+        };
+        let e = out.entry(k).or_insert(0);
+        *e = (*e + 1).min(2);
+    }
+    fn alt(l: &[&Stmt], d: &Design, nba: bool, out: &mut HashMap<(VarId, u32), u8>) {
+        let mut m: HashMap<(VarId, u32), u8> = HashMap::new();
+        for x in l {
+            let mut a = HashMap::new();
+            path_writes(x, d, nba, &mut a);
+            for (k, n) in a {
+                let e = m.entry(k).or_insert(0);
+                *e = (*e).max(n);
+            }
+        }
+        add(out, m, 1);
+    }
+    let mut looped = |x: &Stmt, out: &mut HashMap<(VarId, u32), u8>| {
+        let mut a = HashMap::new();
+        path_writes(x, d, nba, &mut a);
+        add(out, a, 2);
+    };
+    match s {
+        Stmt::Assign(l, _) if !nba => lv(l, d, out),
+        Stmt::Nba(l, _, _) if nba => lv(l, d, out),
+        Stmt::Task(_, _, outs) | Stmt::VTask(_, _, _, outs) if !nba => outs.iter().for_each(|(l, _)| lv(l, d, out)),
+        Stmt::Block(_, l) => l.iter().for_each(|x| path_writes(x, d, nba, out)),
+        Stmt::Line(_, x) => path_writes(x, d, nba, out),
+        Stmt::If(_, a, b) => alt(&[a, b], d, nba, out),
+        Stmt::Case(_, _, items, def) => {
+            let mut l: Vec<&Stmt> = items.iter().map(|(_, b)| b).collect();
+            l.push(def);
+            alt(&l, d, nba, out)
+        }
+        Stmt::For(a, _, b, c) => {
+            path_writes(a, d, nba, out);
+            looped(b, out);
+            looped(c, out);
+        }
+        Stmt::While(_, x) | Stmt::DoWhile(x, _) | Stmt::Repeat(_, x) | Stmt::Forever(x) | Stmt::Timed(_, x) | Stmt::Wait(_, x) => looped(x, out),
+        Stmt::Fork(_, l) => l.iter().for_each(|x| looped(x, out)),
+        _ => {}
     }
 }
 
