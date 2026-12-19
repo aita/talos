@@ -561,6 +561,9 @@ pub struct Func {
     pub body: Stmt,
     pub is_task: bool,
     pub automatic: bool,
+    /// variables declared `automatic` in the blocks of a static task or
+    /// function: a fresh copy for each call (IEEE 1800-2017 6.21)
+    pub autos: Vec<VarId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

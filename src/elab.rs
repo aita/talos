@@ -452,6 +452,9 @@ pub struct Elab {
     /// while elaborating the body of an automatic function or task: the
     /// variables created there (block locals, loop variables, temporaries)
     auto_locals: Option<Vec<VarId>>,
+    /// while elaborating the body of a static function or task: the
+    /// variables declared `automatic` there
+    static_autos: Option<Vec<VarId>>,
     /// container bases of the queue indices being elaborated (for `$`)
     dollar: Vec<Expr>,
     /// global time precision (power of ten of a second): one simulation tick
@@ -719,6 +722,7 @@ impl Elab {
             sva: elab_sva::SvaCtx::default(),
             cover: elab_cover::CoverCtx::default(),
             auto_locals: None,
+            static_autos: None,
             dollar: Vec::new(),
             prec: 0,
             net_kind: HashMap::new(),
@@ -2748,7 +2752,7 @@ impl Elab {
             Some(c) => format!("{}::{}", self.classes[c as usize].name, def.name),
             None => def.name.clone(),
         };
-        self.d.funcs.push(Func { name: fname, ret: None, args: vec![], locals: vec![], body: Stmt::Null, is_task: def.is_task, automatic: def.automatic });
+        self.d.funcs.push(Func { name: fname, ret: None, args: vec![], locals: vec![], body: Stmt::Null, is_task: def.is_task, automatic: def.automatic, autos: vec![] });
         fe.borrow_mut().id = Some(id);
         if mcls.is_none() && self.dpi.import_of(&def).is_none() {
             self.d.func_scopes.push((fsc.borrow().path.clone(), id));
@@ -2814,13 +2818,17 @@ impl Elab {
                 continue;
             }
             let v = self.declare_local(&fsc, d)?;
-            if d.is_static {
+            if d.is_static || (!def.automatic && !d.automatic) {
+                // a static variable: initialized once, before all processes
+                // (IEEE 1800-2017 6.21)
                 if let Some(e) = &d.init {
                     self.static_local_init(&fsc, v, e, d.loc)?;
                 }
                 continue;
             }
-            locals.push(v);
+            if !d.automatic || def.automatic {
+                locals.push(v);
+            }
             if let Some(e) = &d.init {
                 inits.push((v, e.clone(), d.loc));
             }
@@ -2835,6 +2843,7 @@ impl Elab {
             self.d.vars[*v as usize].automatic = def.automatic;
         }
         let saved_auto = if def.automatic { self.auto_locals.replace(Vec::new()) } else { self.auto_locals.take() };
+        let saved_sauto = if def.automatic { self.static_autos.take() } else { self.static_autos.replace(Vec::new()) };
         // the body of a task is a named block (for `disable task`)
         let bid = if def.is_task {
             let b = self.new_block();
@@ -2848,6 +2857,8 @@ impl Elab {
         };
         let r = self.func_body(&fsc, def, inits);
         let extra = std::mem::replace(&mut self.auto_locals, saved_auto).unwrap_or_default();
+        let autos = std::mem::replace(&mut self.static_autos, saved_sauto).unwrap_or_default();
+        self.d.funcs[id as usize].autos = autos;
         let mut body = Stmt::Block(bid, r?);
         if !def.is_task {
             spawn_forks(&mut body, &mut self.d.fn_forks);
@@ -2918,6 +2929,9 @@ impl Elab {
         }
         if d.automatic {
             self.d.vars[v as usize].automatic = true;
+            if let Some(l) = &mut self.static_autos {
+                l.push(v);
+            }
         }
         if d.is_const {
             self.const_vars.insert(v);
@@ -2931,6 +2945,18 @@ impl Elab {
         }
         self.declare(sc, &d.name, Sym::Var(v), d.loc)?;
         Ok(v)
+    }
+
+    /// a statement setting local variable `v` to its initial value (a new
+    /// instance of an automatic variable)
+    fn reset_local(&mut self, v: VarId, l: Loc) -> Stmt {
+        let var = &self.d.vars[v as usize];
+        if !var.is_array() && var.ct.is_none() && var.evo.is_empty() && var.kind == VKind::Logic {
+            let e = Expr::konst(var.w, var.signed, var.init.clone());
+            return Stmt::Line(l, Box::new(Stmt::Assign(LV::Var(v), e)));
+        }
+        let id = Expr::konst(32, false, V::from_u64(32, v as u64));
+        Stmt::Sys("$__init_local".into(), vec![SysArg::E(id)], "".into(), l)
     }
 
     /// the initializer of a `static` local variable: run once, before all processes
@@ -3748,9 +3774,18 @@ impl Elab {
                         continue;
                     }
                     let v = self.declare_local(&bsc, d)?;
-                    if let (Some(e), true) = (&d.init, d.is_static) {
+                    // a variable of a block in a static context is static
+                    // unless declared automatic: its initializer runs once
+                    // (IEEE 1800-2017 6.21)
+                    let is_static = d.is_static || (!d.automatic && self.auto_locals.is_none());
+                    if let (Some(e), true) = (&d.init, is_static) {
                         self.static_local_init(&bsc, v, e, d.loc)?;
                         continue;
+                    }
+                    if d.init.is_none() && d.automatic && d.kind != DKind::Net {
+                        // an explicitly automatic variable is created afresh
+                        // on each entry to its block
+                        out.push(self.reset_local(v, d.loc));
                     }
                     if let Some(e) = &d.init {
                         let t = self.var_ty[v as usize].clone();

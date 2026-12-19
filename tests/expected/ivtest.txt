@@ -125,9 +125,6 @@ vpi_array_word_select_signedness  # $countdrivers / $fputc not implemented
 vpi_queue_pattern_prefix  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
 
 # ==== Known Talos bug (40) ====
-automatic_static_block  # automatic variables declared in a begin-end block of a static task/function are not re-initialised per call / not X after exit or disable (IEEE 1800 6.21, 13.4)
-automatic_static_block_exit  # automatic variables declared in a begin-end block of a static task/function are not re-initialised per call / not X after exit or disable (IEEE 1800 6.21, 13.4)
-automatic_static_block_overlap  # automatic variables declared in a begin-end block of a static task/function are not re-initialised per call / not X after exit or disable (IEEE 1800 6.21, 13.4)
 br_gh1549b  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
 br_gh1554b  # `.*` implicit connection after/before an explicit empty `.p()` connection must leave the port unconnected (z), Talos applies the port default (IEEE 1800 23.3.2.4)
 br_gh1574b  # whole unpacked array copy/argument passing with opposite dimension directions assigns elements in the wrong order (IEEE 1800 7.6)

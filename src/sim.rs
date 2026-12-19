@@ -2621,9 +2621,15 @@ impl Kernel {
                     // automatic task: a fresh frame owned by this thread
                     let mut frame = Vec::new();
                     let mut saved = None;
-                    if automatic {
+                    let autos = !self.d.funcs[*f as usize].autos.is_empty();
+                    if automatic || autos {
                         let func = &self.d.funcs[*f as usize];
-                        frame = func.args.iter().map(|a| a.1).chain(func.locals.iter().copied()).chain(func.ret).collect();
+                        frame = if automatic {
+                            func.args.iter().map(|a| a.1).chain(func.locals.iter().copied()).chain(func.ret).chain(func.autos.iter().copied()).collect()
+                        } else {
+                            // a static task: only its automatic block variables
+                            func.autos.clone()
+                        };
                         let mut old = Vec::new();
                         for &v in &frame {
                             let c = self.new_cell(v);

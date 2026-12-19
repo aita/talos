@@ -3,5 +3,5 @@ queens bad=0
 arith p=391 c_ok=1 ab_ok=1
 std arrays bad=0
 listed addr=1232 mode=1
-big bad=0 checksum=1550442902
+big bad=0 checksum=-2108519865
 srandom same=1
