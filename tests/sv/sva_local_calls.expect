@@ -1,0 +1,13 @@
+15 note first v=10
+15 note second v=11
+15 fnote v=22
+15 qnote arg=1 now=2
+25 last x=11 d=20
+25 note first v=20
+25 note second v=21
+25 fnote v=42
+25 qnote arg=2 now=3
+35 last x=21 d=30
+35 twice
+35 twice
+45 log_sum=62

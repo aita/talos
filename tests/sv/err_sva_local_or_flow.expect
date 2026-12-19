@@ -1,0 +1,1 @@
+tests/sv/err_sva_local_or_flow.sv:8: local variable y is referenced before it is assigned (IEEE 1800-2017 16.10)

@@ -1,0 +1,14 @@
+25 inout z=21
+25 def base=17
+25 pair p=14 q=4
+25 a_inout pass
+25 a_lim pass
+35 out total=1030
+35 a_out pass
+75 inout z=121
+75 def base=67
+75 pair p=64 q=4
+75 a_inout pass
+75 a_lim pass
+85 out total=1130
+85 a_out pass

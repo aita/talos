@@ -1,0 +1,14 @@
+45 s_sum sum=90
+45 p_goto n=2
+45 a_goto pass
+55 a_star pass
+55 c_range hit
+105 s_sum sum=270
+105 p_goto n=2
+105 a_star fail
+105 a_goto pass
+145 s_sum sum=390
+145 p_goto n=2
+145 a_goto pass
+155 a_star pass
+155 c_range hit

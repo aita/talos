@@ -41,6 +41,14 @@ with a `note:`).
   with IEEE 1364/1800 net resolution.
 - **Concurrent assertions**: unsupported SVA features are skipped with a note
   rather than checked.
+- **Local variables in sequences and properties** (16.10): local variables
+  of unpacked array, class, container or event type, sampled value functions
+  (`$past`, `$rose`, ...) of local variables, and a local variable passed to
+  a sequence whose `.triggered` / `.matched` is used are not supported.
+  Match items cannot be attached to a sequence that can match empty.
+  Subroutine calls attached to a sequence run at every match of every
+  attempt, but two threads of one attempt that reach the same match with
+  the same local variable values run them once.
 - **Assertion control tasks** (`$assertcontrol`, `$asserton`, ...): a
   `levels` argument without a list of scopes is ignored (the task applies to
   every assertion), and the `unique`/`unique0`/`priority` assertion types

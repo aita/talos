@@ -1,0 +1,1 @@
+tests/sv/err_sva_local_target.sv:8: count: a sequence match item can only assign a local variable

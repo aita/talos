@@ -1,0 +1,27 @@
+25 or x=10
+25 first x=30
+25 a_first pass
+25 a_if pass
+35 or x=110
+35 and x=10 y=120
+35 and2 x=40
+35 inter x=11 y=20
+35 a_or done
+35 a_and pass
+35 a_and2 pass
+35 a_inter pass
+45 a_thru pass
+45 a_within pass
+75 or x=60
+75 first x=130
+75 a_thru fail
+75 a_first pass
+85 or x=160
+85 and x=60 y=170
+85 inter x=61 y=70
+85 a_or done
+85 a_and pass
+85 a_and2 fail
+85 a_inter pass
+85 a_if pass
+95 a_within pass

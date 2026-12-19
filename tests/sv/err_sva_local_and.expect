@@ -1,0 +1,1 @@
+tests/sv/err_sva_local_and.sv:8: local variable x is referenced after an and/intersect that assigns it in both operands (IEEE 1800-2017 16.10)

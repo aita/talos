@@ -1,0 +1,10 @@
+25 c_step x=77
+25 s_step.triggered
+25 @s_step
+35 p_after x=4
+35 a_after pass x=77
+85 c_step x=77
+85 s_step.triggered
+85 @s_step
+95 p_after x=9
+95 a_after pass x=77

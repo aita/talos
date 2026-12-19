@@ -1,0 +1,1 @@
+tests/sv/err_sva_local_disable.sv:8: disable iff cannot reference local variable x (IEEE 1800-2017 16.12)
