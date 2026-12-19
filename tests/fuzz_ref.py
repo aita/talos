@@ -46,7 +46,8 @@ Talos follows the standard):
   - ?: of reals with an x condition (IEEE 1364-2005 5.1.13 says 0.0;
     iverilog gives the operand when both are equal)
   - part-selects of signed memory words (iverilog keeps them signed)
-  - memory indices wider than 32 bits (iverilog drops the high bits)
+  - memory and bit-select indices wider than 32 bits (iverilog drops the
+    high bits)
   - drivers with strength whose value is truncated to the net (iverilog
     resolves (weak1, strong0) 16'hffff on a 2-bit tri against strong 0 as
     StX); they are cast to the net width
@@ -271,7 +272,12 @@ class Gen:
             if self.two:
                 # keep it in range: (u % width) + lo is still unsigned-safe
                 return f"(({u[0]} & 7) + {lo})" if hi - lo >= 7 and lo >= 0 else str(r.randint(lo, hi))
-            return u[0] if self.width(u) <= 8 else f"{u[0]}[{min(u[1], u[2]) + 3}:{min(u[1], u[2])}]" if self.width(u) > 4 and u[1] > u[2] else u[0]
+            if self.width(u) <= 8:
+                return u[0]
+            # a 4-bit slice: iverilog drops the high bits of an index wider
+            # than 32 bits instead of giving x
+            b = min(u[1], u[2])
+            return f"{u[0]}[{b + 3}:{b}]" if u[1] > u[2] else f"{u[0]}[{b}:{b + 3}]"
         if self.two:
             return str(r.randint(lo, hi))
         return r.choice(["1'bx", "4'bz", "'bx"])
