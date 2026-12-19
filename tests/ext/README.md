@@ -62,3 +62,30 @@ The CSV has the columns `test,type,flags,result,category,detail`; `result`
 is `pass`, `fail`, `timeout`, `crash` (signal or Rust panic) or `skip`;
 `category` is a heuristic root-cause bucket for non-passing tests.
 Each test runs in a scratch directory with a 20 s timeout.
+
+## Known failures
+
+`tests/expected/sv-tests.txt` and `tests/expected/ivtest.txt` list every test
+that fails today with a reason, grouped by category. `tests/regress.sh ext`
+exits non-zero on a failure that is not listed (a regression) and reports
+listed tests that now pass as `xpass` (remove their lines). Counts are for
+sv-tests (1028 tests, 983 pass) and ivtest master (1539 run, 1090 pass,
+303 skipped):
+
+| category | sv-tests | ivtest |
+|---|---:|---:|
+| Not implemented in Talos | 35 | 119 |
+| Known Talos bug | 3 | 40 |
+| Invalid code accepted: compile-time check missing in Talos | 6 | 126 |
+| Test expectation unsatisfiable or contradicts the LRM | 1 | 0 |
+| iverilog-specific behaviour or diagnostics (not required by IEEE 1800-2017) | 0 | 67 |
+| SDF annotation, INTERCONNECT and specify/timing checks | 0 | 69 |
+| Verilog-AMS and iverilog extensions | 0 | 28 |
+| **total** | 45 | 449 |
+
+The categories are root-cause buckets: *not implemented* (a named feature),
+*known bug* (wrong result, see the reason), *compile-time check missing*
+(`should_fail`/`CE` tests whose error Talos does not report), *iverilog-specific*
+(output text, `sorry` rejections or extensions that IEEE 1800-2017 does not
+require), SDF/specify tests and Verilog-AMS tests. ivtest `real_feedback`
+ends in the 20 s timeout deterministically.
