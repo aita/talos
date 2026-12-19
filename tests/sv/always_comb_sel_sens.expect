@@ -1,0 +1,6 @@
+0 latch
+0 comb part=000
+2 comb part=001
+3 latch
+y=0111
+y=1111

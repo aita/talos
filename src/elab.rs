@@ -505,6 +505,8 @@ pub struct Elab {
     /// input ports of the module being elaborated that are connected to a
     /// whole variable: bound to that variable when the types match
     port_alias: HashMap<String, VarId>,
+    /// hidden nets of selected bits watched by always_comb (see sens_net)
+    sens_nets: HashMap<(VarId, Vec<bool>), VarId>,
     /// names of force / release targets (see declare_port)
     forced_names: std::collections::HashSet<String>,
     /// the element of an instance array being elaborated: (slice, number of
@@ -809,6 +811,7 @@ impl Elab {
             depth: 0,
             port_alias: HashMap::new(),
             forced_names: Default::default(),
+            sens_nets: HashMap::new(),
             inst_split: None,
             sva: elab_sva::SvaCtx::default(),
             clk: elab_clocking::ClkCtx::default(),
@@ -6561,6 +6564,99 @@ impl Elab {
         self.add_proc(Proc { kind: PK::Assign, body, name, loc: l, sens: Some(sens), run_at_start: true });
     }
 
+    /// The implicit sensitivity of always_comb / always_latch body `b`
+    /// (IEEE 1800-2017 9.2.2.2.1): the longest static prefixes read in the
+    /// block or in the functions it calls, less what the block writes (a
+    /// vector partly written by the block stays in the list for its other
+    /// bits). A vector read only through constant selects by a block whose
+    /// runs can be observed (system tasks, $time, ...) is watched through a
+    /// hidden net holding just the selected bits, so a change of other bits
+    /// does not wake the block; other blocks watch the whole vector, which
+    /// only adds runs that change nothing.
+    fn comb_sens(&mut self, sc: &ScopeRef, b: &Stmt, all: Vec<Sens>, writes: &[Sens], l: Loc) -> Vec<Sens> {
+        let mut rd = HashMap::new();
+        let mut calls = Vec::new();
+        let precise = bit_reads_s(b, &self.d, &mut rd, &mut calls);
+        let observable = side_effects(b);
+        // read inside the called functions: whole variables
+        let mut fr = Vec::new();
+        let mut fw = Vec::new();
+        for f in calls {
+            expr_reads(&Expr::new(EK::Call(f, vec![]), 1, false), &mut fr, &self.d);
+            if let Some(func) = self.d.funcs.get(f as usize) {
+                stmt_writes(&func.body, &mut fw, &self.d);
+            }
+        }
+        let mut out = Vec::new();
+        for s in all {
+            if self.is_assert_ctl(s.var) {
+                continue;
+            }
+            let v = s.var;
+            let var = &self.d.vars[v as usize];
+            let w = var.w as usize;
+            let whole = !precise || s.elem.is_some() || var.is_array() || var.kind != VKind::Logic || w == 0 || w > 4096 || fr.iter().any(|x| x.var == v) || fw.iter().any(|x| x.var == v);
+            if whole {
+                if !writes.iter().any(|x| x.var == v) {
+                    out.push(s);
+                }
+                continue;
+            }
+            let mut m = rd.get(&v).cloned().unwrap_or_else(|| vec![true; w]);
+            stmt_lvs(b, &mut |lv| {
+                if let Some(wm) = lv_mask(lv, v, w as u32) {
+                    for (a, x) in m.iter_mut().zip(wm) {
+                        *a &= !x;
+                    }
+                }
+            });
+            if !m.iter().any(|x| *x) {
+                continue;
+            }
+            if m.iter().all(|x| *x) || !observable {
+                // (extra runs of a block without side effects change
+                // nothing: its own writes do not wake it again)
+                out.push(s);
+                continue;
+            }
+            let h = self.sens_net(sc, v, &m, l);
+            out.push(Sens { var: h, edge: Edge::Any, elem: None });
+        }
+        normalize_sens(out)
+    }
+
+    /// a hidden net continuously assigned the bits `m` of vector `v`
+    fn sens_net(&mut self, sc: &ScopeRef, v: VarId, m: &[bool], l: Loc) -> VarId {
+        if let Some(&h) = self.sens_nets.get(&(v, m.to_vec())) {
+            return h;
+        }
+        let var = &self.d.vars[v as usize];
+        let (vw, name) = (var.w, var.name.clone());
+        // runs of selected bits, most significant first
+        let mut parts = Vec::new();
+        let mut b = m.len();
+        while b > 0 {
+            if !m[b - 1] {
+                b -= 1;
+                continue;
+            }
+            let hi = b;
+            while b > 0 && m[b - 1] {
+                b -= 1;
+            }
+            let n = (hi - b) as u32;
+            parts.push(Expr::new(EK::Slice { base: Box::new(Expr::new(EK::Var(v), vw, false)), idx: None, mul: 0, c: b as i64 }, n, false));
+        }
+        let w: u32 = parts.iter().map(|x| x.w).sum();
+        let r = if parts.len() == 1 { parts.pop().unwrap() } else { Expr::new(EK::Concat(parts), w, false) };
+        self.tmp_count += 1;
+        let h = self.make_var(sc, &format!("{}$sens{}", name, self.tmp_count), &Rc::new(Ty::bits(w, false, false)), vec![], true, l);
+        self.d.vars[h as usize].init = V::xall(w);
+        self.cont_assign(sc, LV::Var(h), r, l);
+        self.sens_nets.insert((v, m.to_vec()), h);
+        h
+    }
+
     fn always(&mut self, sc: &ScopeRef, kind: &str, body: &ast::Stmt) -> R<()> {
         // the event control of a clocked always block clocks $past/$rose/... inside it
         let prev_ev = std::mem::replace(&mut self.sva.proc_ev, elab_sva::proc_clock(body));
@@ -6582,7 +6678,7 @@ impl Elab {
             // variables written in the block (loop variables, intermediates)
             // are not part of the implicit sensitivity (IEEE 1800 9.2.2.2);
             // with no other reads the block runs once at time zero only
-            let sens: Vec<Sens> = all.into_iter().filter(|s| !writes.iter().any(|w| w.var == s.var) && !self.is_assert_ctl(s.var)).collect();
+            let sens = self.comb_sens(sc, &b, all, &writes, body.loc);
             self.add_proc(Proc { kind: if kind == "always_comb" { PK::Comb } else { PK::Latch }, body: b, name, loc: body.loc, sens: Some(sens), run_at_start: true });
             return Ok(());
         }
@@ -7275,6 +7371,120 @@ fn stmt_rewrite(s: &mut Stmt, net: VarId, drv: VarId) {
             stmt_rewrite(b, net, drv)
         }
         _ => {}
+    }
+}
+
+/// whether running `s` has effects other than its writes: system tasks,
+/// or reading the time or a random generator
+fn side_effects(s: &Stmt) -> bool {
+    fn e_eff(e: &Expr) -> bool {
+        match &e.k {
+            EK::Sys(n, a) => matches!(n.as_str(), "$time" | "$stime" | "$realtime" | "$random" | "$urandom" | "$urandom_range") || n.starts_with("$dist_") || a.iter().any(e_eff),
+            EK::Un(_, a) | EK::Ext(a) | EK::Repl(_, a) | EK::ToReal(a) | EK::FromReal(a) => e_eff(a),
+            EK::Bin(_, a, b) => e_eff(a) || e_eff(b),
+            EK::Cond(a, b, c) => e_eff(a) || e_eff(b) || e_eff(c),
+            EK::Concat(l) | EK::Call(_, l) => l.iter().any(e_eff),
+            EK::Slice { base, idx, .. } => e_eff(base) || idx.as_ref().map_or(false, |i| e_eff(i)),
+            EK::Elem(_, l) => l.iter().any(e_eff),
+            _ => false,
+        }
+    }
+    match s {
+        Stmt::Sys(n, ..) => !n.starts_with("$__"),
+        Stmt::Block(_, l) => l.iter().any(side_effects),
+        Stmt::Line(_, x) => side_effects(x),
+        Stmt::Assign(_, e) | Stmt::Nba(_, e, _) => e_eff(e),
+        Stmt::If(c, a, b) => e_eff(c) || side_effects(a) || side_effects(b),
+        Stmt::Case(_, e, items, def) => e_eff(e) || items.iter().any(|(_, x)| side_effects(x)) || side_effects(def),
+        Stmt::For(i, c, st, b) => side_effects(i) || c.as_ref().map_or(false, e_eff) || side_effects(st) || side_effects(b),
+        Stmt::While(c, b) | Stmt::Repeat(c, b) | Stmt::DoWhile(b, c) => e_eff(c) || side_effects(b),
+        _ => false,
+    }
+}
+
+/// The bits of vectors read by statement `s` (see Elab::comb_sens): a
+/// constant select of a variable reads its bits, any other use all of them
+/// (arrays are not tracked); the functions called go to `calls`. False if
+/// `s` holds something this analysis does not follow.
+fn bit_reads_s(s: &Stmt, d: &Design, out: &mut HashMap<VarId, Vec<bool>>, calls: &mut Vec<FuncId>) -> bool {
+    match s {
+        Stmt::Block(_, l) => l.iter().all(|x| bit_reads_s(x, d, out, calls)),
+        Stmt::Line(_, x) => bit_reads_s(x, d, out, calls),
+        Stmt::Assign(lv, e) | Stmt::Nba(lv, e, None) => bit_reads_lv(lv, d, out, calls) && bit_reads_e(e, d, out, calls),
+        Stmt::If(c, a, b) => bit_reads_e(c, d, out, calls) && bit_reads_s(a, d, out, calls) && bit_reads_s(b, d, out, calls),
+        Stmt::Case(_, e, items, def) => {
+            bit_reads_e(e, d, out, calls)
+                && items.iter().all(|(xs, st)| {
+                    xs.iter().all(|x| match x {
+                        InsideItem::Val(a) => bit_reads_e(a, d, out, calls),
+                        InsideItem::Range(a, b) => bit_reads_e(a, d, out, calls) && bit_reads_e(b, d, out, calls),
+                    }) && bit_reads_s(st, d, out, calls)
+                })
+                && bit_reads_s(def, d, out, calls)
+        }
+        Stmt::For(i, c, st, body) => bit_reads_s(i, d, out, calls) && c.as_ref().map_or(true, |c| bit_reads_e(c, d, out, calls)) && bit_reads_s(st, d, out, calls) && bit_reads_s(body, d, out, calls),
+        Stmt::While(c, body) | Stmt::Repeat(c, body) | Stmt::DoWhile(body, c) => bit_reads_e(c, d, out, calls) && bit_reads_s(body, d, out, calls),
+        Stmt::Sys(_, args, ..) => args.iter().all(|a| match a {
+            SysArg::E(e) => bit_reads_e(e, d, out, calls),
+            _ => true,
+        }),
+        Stmt::Return(e) => e.as_ref().map_or(true, |e| bit_reads_e(e, d, out, calls)),
+        Stmt::Break | Stmt::Continue | Stmt::Null => true,
+        _ => false,
+    }
+}
+
+fn bit_reads_lv(lv: &LV, d: &Design, out: &mut HashMap<VarId, Vec<bool>>, calls: &mut Vec<FuncId>) -> bool {
+    match lv {
+        LV::Var(_) => true,
+        LV::Elem(_, idx) => idx.iter().all(|i| bit_reads_e(i, d, out, calls)),
+        LV::Slice { base, idx, .. } => bit_reads_lv(base, d, out, calls) && idx.as_ref().map_or(true, |i| bit_reads_e(i, d, out, calls)),
+        LV::Concat(ps) => ps.iter().all(|(p, _)| bit_reads_lv(p, d, out, calls)),
+        _ => false,
+    }
+}
+
+fn bit_reads_e(e: &Expr, d: &Design, out: &mut HashMap<VarId, Vec<bool>>, calls: &mut Vec<FuncId>) -> bool {
+    let mut mark = |v: VarId, lo: i64, n: i64| {
+        let var = &d.vars[v as usize];
+        if var.is_array() {
+            return;
+        }
+        let w = var.w as i64;
+        let m = out.entry(v).or_insert_with(|| vec![false; w as usize]);
+        for b in lo.max(0)..(lo + n).min(w) {
+            m[b as usize] = true;
+        }
+    };
+    match &e.k {
+        EK::Const(_) => true,
+        EK::Var(v) => {
+            mark(*v, 0, i64::MAX / 2);
+            true
+        }
+        EK::Elem(_, idx) => idx.iter().all(|i| bit_reads_e(i, d, out, calls)),
+        EK::Slice { base, idx: None, c, .. } if matches!(base.k, EK::Var(_)) => {
+            let EK::Var(v) = base.k else { unreachable!() };
+            mark(v, *c, e.w as i64);
+            true
+        }
+        EK::Slice { base, idx, .. } => bit_reads_e(base, d, out, calls) && idx.as_ref().map_or(true, |i| bit_reads_e(i, d, out, calls)),
+        EK::Un(_, a) | EK::Ext(a) | EK::Repl(_, a) | EK::ToReal(a) | EK::FromReal(a) => bit_reads_e(a, d, out, calls),
+        EK::Bin(_, a, b) => bit_reads_e(a, d, out, calls) && bit_reads_e(b, d, out, calls),
+        EK::Cond(a, b, c) => bit_reads_e(a, d, out, calls) && bit_reads_e(b, d, out, calls) && bit_reads_e(c, d, out, calls),
+        EK::Concat(l) | EK::Sys(_, l) => l.iter().all(|x| bit_reads_e(x, d, out, calls)),
+        EK::Call(f, args) => {
+            calls.push(*f);
+            args.iter().all(|x| bit_reads_e(x, d, out, calls))
+        }
+        EK::Inside(a, items) => {
+            bit_reads_e(a, d, out, calls)
+                && items.iter().all(|x| match x {
+                    InsideItem::Val(a) => bit_reads_e(a, d, out, calls),
+                    InsideItem::Range(a, b) => bit_reads_e(a, d, out, calls) && bit_reads_e(b, d, out, calls),
+                })
+        }
+        _ => false,
     }
 }
 
