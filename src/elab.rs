@@ -34,6 +34,8 @@ mod elab_switch;
 mod elab_port;
 #[path = "elab_order.rs"]
 mod elab_order;
+#[path = "elab_aparam.rs"]
+mod elab_aparam;
 #[path = "elab_class.rs"]
 mod elab_class;
 #[path = "elab_dpi.rs"]
@@ -4332,6 +4334,24 @@ impl Elab {
                 None => x,
             });
         }
+        if let AK::Cond(c, a, b) = &rhs.k {
+            // an assignment pattern as an operand of ?: gets the type of the
+            // target (10.9: its type comes from the assignment-like context)
+            fn pat(e: &ast::Expr) -> bool {
+                match &e.k {
+                    AK::Pattern(_) => true,
+                    AK::Cond(_, a, b) => pat(a) || pat(b),
+                    _ => false,
+                }
+            }
+            if (pat(a) || pat(b)) && t.kind == VKind::Logic && t.un.is_empty() && !matches!(c.k, AK::CondPred(_)) {
+                let c = self.expr(sc, c)?;
+                let c = if c.real { c } else { self_det(c) };
+                let ta = self.assign_rhs_ty(sc, t, a)?;
+                let tb = self.assign_rhs_ty(sc, t, b)?;
+                return Ok(Expr::new(EK::Cond(Box::new(c), Box::new(to_width(ta, t.w)), Box::new(to_width(tb, t.w))), t.w, t.s));
+            }
+        }
         if let AK::Pattern(items) = &rhs.k {
             if let Some(si) = elab_tagged::tagged_info(t) {
                 return err(rhs.loc, format!("an assignment pattern cannot be assigned to the tagged union type {}: use a tagged expression", si.name));
@@ -4845,12 +4865,9 @@ impl Elab {
                 stmts = self.elem_writes(sc, v, lvs, vals, nb, rhs.loc)?;
             }
             AK::Id(_) | AK::Member(..) | AK::Scoped(..) => {
-                let src = match &rhs.k {
-                    AK::Id(n) => lookup(sc, n),
-                    _ => None,
-                };
-                match src {
-                    Some(Sym::Var(s)) if self.d.vars[s as usize].elems() == n => {
+                // (also an array named by a package or hierarchical name)
+                match self.whole_array(sc, rhs)? {
+                    Some(s) if self.d.vars[s as usize].elems() == n => {
                         let sidx = all_indices(&self.d.vars[s as usize].udims.clone());
                         for (ix, sx) in idxs.iter().zip(sidx.iter()) {
                             let (mut e, _) = self.var_expr(s);
@@ -6009,8 +6026,8 @@ impl Elab {
                             }
                         }
                     }
-                    if name == "$fscanf" || name == "$sscanf" {
-                        if k >= 2 {
+                    if name == "$fscanf" || name == "$sscanf" || name == "$value$plusargs" {
+                        if k >= 2 || (k == 1 && name == "$value$plusargs") {
                             let (lv, _) = self.lval(sc, x)?;
                             a.push(SysArg::E(lv_as_expr(&lv)));
                             continue;
@@ -6100,7 +6117,7 @@ impl Elab {
         if p.is_type {
             let t = match ov {
                 Some(OverrideVal::Type(t)) => t.clone(),
-                Some(OverrideVal::Val(..)) => return err(p.loc, format!("type parameter {} given a value", p.name)),
+                Some(OverrideVal::Val(..) | OverrideVal::Arr(..)) => return err(p.loc, format!("type parameter {} given a value", p.name)),
                 None => match &p.type_val {
                     Some(dt) => self.resolve_type(sc, dt)?,
                     None => return err(p.loc, format!("type parameter {} has no default", p.name)),
@@ -6156,6 +6173,7 @@ impl Elab {
         let (v, vt) = match ov {
             Some(OverrideVal::Val(e)) => (e.clone(), None),
             Some(OverrideVal::Type(_)) => return err(p.loc, format!("value parameter {} given a type", p.name)),
+            Some(OverrideVal::Arr(..)) => return err(p.loc, format!("parameter {} given an unpacked array", p.name)),
             None => match &p.val {
                 Some(e) => {
                     // the declared type may give a pattern its shape
@@ -6345,6 +6363,10 @@ impl Elab {
         self.declare_funcs(sc, &m.items)?;
         self.note_own_defparams(sc, &m.items, &m.params);
         for p in &m.params {
+            if !p.udims.is_empty() && !p.is_type {
+                self.array_param(sc, p, ov.get(&p.name))?;
+                continue;
+            }
             let dp = self.defparam_for(sc, p)?;
             let s = self.param_value(sc, p, dp.as_ref().or(ov.get(&p.name)))?;
             self.declare(sc, &p.name, s, p.loc)?;
@@ -6955,6 +6977,12 @@ impl Elab {
     }
 
     fn gen_block(&mut self, sc: &ScopeRef, b: &ast::GBlock) -> R<()> {
+        if b.direct {
+            // a directly nested conditional generate construct (`else if`):
+            // its blocks belong to the enclosing scope and share the number
+            // of the outer construct (IEEE 1800-2017 27.5, 27.6)
+            return self.elab_items(sc, &b.items, &HashMap::new(), &mut HashMap::new());
+        }
         sc.borrow_mut().gen_count += 1;
         let gc = sc.borrow().gen_count;
         let name = b.name.clone().unwrap_or_else(|| format!("genblk{}", gc));
@@ -7269,8 +7297,14 @@ impl Elab {
             return self.udp_instance(sc, u, i);
         }
         let mut overrides = Vec::new();
+        let mut pos = 0;
         for (n, e) in &i.params {
+            let arr = self.is_array_param(&i.mname, n, pos);
+            if n.is_none() {
+                pos += 1;
+            }
             let v = match &e.k {
+                _ if arr => OverrideVal::Arr(e.clone(), sc.clone()),
                 AK::Type(dt) => OverrideVal::Type(self.resolve_type(sc, dt)?),
                 AK::Id(nm) if matches!(lookup(sc, nm), Some(Sym::Type(_))) => match lookup(sc, nm) {
                     Some(Sym::Type(t)) => OverrideVal::Type(t),
@@ -9344,6 +9378,8 @@ fn cli_param_value(v: &str) -> Option<Expr> {
 enum OverrideVal {
     Val(Expr),
     Type(Rc<Ty>),
+    /// the value of an unpacked array parameter, in the instantiating scope
+    Arr(ast::Expr, ScopeRef),
 }
 
 fn normalize_sens_keep_edges(l: Vec<Sens>) -> Vec<Sens> {

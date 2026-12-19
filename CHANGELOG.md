@@ -252,6 +252,15 @@ All notable changes to Talos are documented here. The format follows
   localparam declared later in the module body (`input [AW-1:0] a` with
   `localparam AW = ...` in the body, as in ZipCPU); without it the error
   says that the name is used before its declaration.
+- Constructs found running the Ibex simple system: a cast with a
+  parenthesized size (`(W+1)'(x)`, IEEE 1800-2017 6.24.1); a cast as a
+  parameter override value (`#(.P(int'(x)))`); unpacked array parameters
+  (`parameter cfg_t C[N] = pkg::Rst`, 6.20.1) with defaults and overrides
+  given as array names or patterns; an assignment pattern as an operand
+  of `?:` (10.9); named blocks of an `else if`
+  generate chain visible from the enclosing scope (27.5); and
+  `$value$plusargs` / `$test$plusargs` called as tasks or through
+  `void'()`, with a field width in the format (`%0b`).
 
 ## [0.1.0] - 2026-12-17
 

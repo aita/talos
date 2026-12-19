@@ -553,6 +553,10 @@ pub struct ModportDecl {
 pub struct GBlock {
     pub name: Option<String>,
     pub items: Vec<Item>,
+    /// a conditional generate construct written without begin-end as the
+    /// block of another one (`else if`): directly nested, not a scope of
+    /// its own (IEEE 1800-2017 27.5)
+    pub direct: bool,
 }
 
 #[derive(Debug, Clone)]

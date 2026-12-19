@@ -1,0 +1,9 @@
+t.u0.g[0] mode=1 lock=0
+t.u0.g[1] mode=2 lock=1
+t.u0.g[2] mode=3 lock=0
+t.u1.g[0] mode=0 lock=1
+t.u1.g[1] mode=3 lock=1
+t.u2.g[0] mode=2 lock=0
+t.u0 T=7,8 sum=15
+t.u1 T=20,40 sum=60
+t.u2 T=3,4 sum=7

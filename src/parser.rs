@@ -903,6 +903,14 @@ impl Parser {
                 // ( min : typ : max )
                 let e = self.mintypmax_tail(e)?;
                 self.expect(")")?;
+                // a size cast with a parenthesized width: (N+1)'(e) (6.24.1,
+                // casting_type ::= constant_primary)
+                if self.at("'") && self.at_k(1, "(") {
+                    self.i += 2;
+                    let x = self.expr()?;
+                    self.expect(")")?;
+                    return self.postfix(mk(ExprKind::Cast(Box::new(Cast::Width(e)), Box::new(x)), l));
+                }
                 return self.postfix(e);
             }
             Tok::Op("'{") => {
@@ -3226,7 +3234,7 @@ impl Parser {
         if out.len() == 1 {
             Ok(Item::Inst(out.pop().unwrap()))
         } else {
-            Ok(Item::GenBlock(GBlock { name: Some(String::new()), items: out.into_iter().map(Item::Inst).collect() }))
+            Ok(Item::GenBlock(GBlock { name: Some(String::new()), items: out.into_iter().map(Item::Inst).collect(), direct: false }))
         }
     }
 
@@ -3244,8 +3252,7 @@ impl Parser {
                     let e = if self.at(")") {
                         None
                     } else if params && (self.at_virtual_if() || self.at_type_start() && !self.is_value_id()) {
-                        let dt = self.data_type()?;
-                        Some(mk(ExprKind::Type(Box::new(dt)), l))
+                        Some(self.type_or_cast(l)?)
                     } else {
                         Some(self.expr()?)
                     };
@@ -3259,8 +3266,7 @@ impl Parser {
                 }
             } else if params && (self.at_virtual_if() || self.at_type_start() && !self.is_value_id()) {
                 let l = self.loc();
-                let dt = self.data_type()?;
-                out.push(Conn::Positional(mk(ExprKind::Type(Box::new(dt)), l)));
+                out.push(Conn::Positional(self.type_or_cast(l)?));
             } else {
                 out.push(Conn::Positional(self.expr()?));
             }
@@ -3273,6 +3279,18 @@ impl Parser {
 
     fn func(&mut self) -> R<Func> {
         self.func_p(false)
+    }
+
+    /// a parameter value that starts like a data type: the type, or a cast
+    /// to it (`int'(x)`, `logic [3:0]'(x)`) starting an expression
+    fn type_or_cast(&mut self, l: Loc) -> R<Expr> {
+        let save = self.i;
+        let dt = self.data_type()?;
+        if self.at("'") && self.at_k(1, "(") {
+            self.i = save;
+            return self.expr();
+        }
+        Ok(mk(ExprKind::Type(Box::new(dt)), l))
     }
 
     /// a function or task; `proto`: a prototype only (pure virtual / extern)
@@ -3417,7 +3435,9 @@ impl Parser {
         if self.at("begin") {
             self.gen_block()
         } else {
-            Ok(GBlock { name: None, items: self.scoped(|p| p.module_item())? })
+            let items = self.scoped(|p| p.module_item())?;
+            let direct = matches!(items.as_slice(), [Item::GenIf(..) | Item::GenCase(..)]);
+            Ok(GBlock { name: None, items, direct })
         }
     }
 
@@ -3434,7 +3454,7 @@ impl Parser {
         }
         self.expect("end")?;
         self.end_label();
-        Ok(GBlock { name, items })
+        Ok(GBlock { name, items, direct: false })
     }
 
     fn gen_for(&mut self) -> R<Item> {
@@ -4147,7 +4167,11 @@ impl Parser {
                 self.expect("(")?;
             }
             let a = if self.at_virtual_if() || self.at_type_start() && !self.is_value_id() || self.kw_in(&["string", "real", "event"]) {
-                ParamArg::Type(self.data_type()?)
+                let l = self.loc();
+                match self.type_or_cast(l)? {
+                    Expr { k: ExprKind::Type(dt), .. } => ParamArg::Type(*dt),
+                    e => ParamArg::Val(e),
+                }
             } else {
                 ParamArg::Val(self.expr()?)
             };

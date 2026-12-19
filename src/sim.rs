@@ -3924,7 +3924,7 @@ impl Kernel {
                 let _ = writeln!(self.out, "Time scale of ({}) is {} / {}", inst, unit_str(u), unit_str(p));
             }
             "$__fill" => {}
-            "$system" | "$fscanf" | "$sscanf" | "$fgets" | "$fread" | "$fseek" | "$rewind" | "$ungetc" | "$fputc" => {
+            "$system" | "$fscanf" | "$sscanf" | "$value$plusargs" | "$test$plusargs" | "$fgets" | "$fread" | "$fseek" | "$rewind" | "$ungetc" | "$fputc" => {
                 // a system function called as a task: the result is discarded
                 let es: Vec<Expr> = args
                     .iter()
@@ -4891,7 +4891,8 @@ impl Env for Kernel {
                 let a = ev.eval(&args[0])?;
                 let fmt_s = val::to_str(args[0].w, &a);
                 let (prefix, conv) = match fmt_s.find('%') {
-                    Some(p) => (fmt_s[..p].to_string(), fmt_s[p + 1..].chars().next().unwrap_or('d')),
+                    // a field width (`%0b`, `%8h`) does not change the conversion
+                    Some(p) => (fmt_s[..p].to_string(), fmt_s[p + 1..].chars().find(|c| !c.is_ascii_digit()).unwrap_or('d').to_ascii_lowercase()),
                     None => (fmt_s.clone(), 'd'),
                 };
                 let found = self.plusargs.iter().find(|p| p.starts_with(&prefix)).cloned();

@@ -128,7 +128,7 @@ fn declared_item(it: &Item, i: usize, m: &mut HashMap<String, (NK, usize)>, udps
             }
             Item::Inst(x) => add(m, &x.iname, if udps.contains(&x.mname) { NK::Gate } else { NK::Inst }, i),
             // several instances in one statement
-            Item::GenBlock(GBlock { name: Some(n), items }) if n.is_empty() => {
+            Item::GenBlock(GBlock { name: Some(n), items, .. }) if n.is_empty() => {
                 for x in items {
                     declared_item(x, i, m, udps);
                 }
@@ -317,7 +317,7 @@ impl<'a> Names<'a> {
                 }
                 Ok(())
             }
-            Item::GenBlock(GBlock { name: Some(n), items }) if n.is_empty() => items.iter().try_for_each(|x| self.item(x)),
+            Item::GenBlock(GBlock { name: Some(n), items, .. }) if n.is_empty() => items.iter().try_for_each(|x| self.item(x)),
             Item::GenBlock(b) => self.gblock(b),
             _ => Ok(()),
         }
