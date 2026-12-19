@@ -65,6 +65,12 @@ First release. Platform: Linux x86_64.
   `-sv_lib`/`--sv-lib`/`-sv_root`/`-sv_liblist`, `--dpi-header`.
 - VCD and FST (`--fst`) waveform output.
 - MIPS CPU example with UART test bench (`examples/mips`).
+- Developer tasks in Rust (`cargo xtask`, standard library only): `regress`
+  (the regression entry point), `sv-tests` and `ivtest` (runners for the
+  external suites), `vcd-cmp`, and `mips asm|golden|mkhex` (the MIPS
+  example's assembler, ISA reference model and ELF converter). The
+  `svdpi.h` functions are implemented in Rust; a small C file remains for
+  the variadic VPI and `svdpi.h` entry points.
 - Test suites in `tests/` (iverilog/Verilator comparison, SV features, DPI,
   VPI/cocotb, FST, coverage database, UVM) a differential JIT fuzzer
   (`tests/fuzz_jit.py`) and a differential fuzzer against iverilog

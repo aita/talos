@@ -15,7 +15,11 @@ tests/regress.sh --list          # suites, tiers, expected-failure files
 (`.cargo/config.toml` defines the alias; the code is in `xtask/`, a
 workspace member that uses only the Rust standard library and is not built
 by a plain `cargo build` at the root). The individual scripts below still
-work on their own.
+work on their own. The helper tools are xtask commands too: `cargo xtask
+sv-tests` / `ivtest` (the external-suite runners), `vcd-cmp` (used by
+`run_fst.sh`) and `mips asm|golden|mkhex` (used by `examples/mips`); the
+scripts build xtask on first use unless `XTASK` names a built xtask binary
+(`cargo xtask regress` sets it).
 
 ## Tiers and suites
 
@@ -38,14 +42,14 @@ compiler or cargo warning (`--no-build` skips this step).
 | `dpi`, `dpi-interp`, `dpi-two-state` | `tests/run_dpi.sh`, same modes | cc |
 | `sv` | `tests/run_sv.sh`: `--no-jit` and `--jit` | iverilog, vvp |
 | `vpi` | `tests/run_vpi.sh`: C VPI modules, cocotb | cc; vpi_user.h (iverilog dev files) and cocotb, else those parts are skipped (noted) |
-| `fst` | `tests/run_fst.sh`: FST vs VCD dumps | fst2vcd (GTKWave), python3 |
+| `fst` | `tests/run_fst.sh`: FST vs VCD dumps (`cargo xtask vcd-cmp`) | fst2vcd (GTKWave) |
 | `covdb` | `tests/run_cov_db.sh`: coverage database save/merge/load/report | - |
 | `uvm` | `tests/run_uvm.sh` | `UVM_HOME` (uvm-core 2020.3.1 checkout) |
-| `mips` | `examples/mips/run.sh` (default engine) | iverilog, vvp, python3, clang, ld.lld, llvm-objdump, cc; Verilator optional |
+| `mips` | `examples/mips/run.sh` (default engine; tools: `cargo xtask mips`) | iverilog, vvp, clang, ld.lld, llvm-objdump, cc; Verilator optional |
 | `fuzz-jit` | `tests/fuzz_jit.py`, seeds 1..200, JIT vs interpreter | python3 |
 | `fuzz-ref` | `tests/fuzz_ref.py`, seeds 0..199, iverilog vs talos (4-state and 2-state designs) | python3, iverilog, vvp |
-| `sv-tests` | `tests/ext/run_sv_tests.py` | python3, sv-tests checkout (`SV_TESTS` or `--sv-tests`) |
-| `ivtest` | `tests/ext/run_ivtest.py` | python3, ivtest directory (`IVTEST` or `--ivtest`) |
+| `sv-tests` | `cargo xtask sv-tests` | sv-tests checkout (`SV_TESTS` or `--sv-tests`) |
+| `ivtest` | `cargo xtask ivtest` | ivtest directory (`IVTEST` or `--ivtest`) |
 
 A suite whose tools or inputs are missing is reported as `skipped` with the
 missing items named; that does not fail the run. The fuzzers use fixed seed
@@ -145,7 +149,8 @@ a list). `sv-tests.txt` and `ivtest.txt` are placeholders for now.
   line in `tests/cli.sh`; Rust tests of the command line go in
   `tests/cli.rs` (`cargo test`, no external tools).
 - **MIPS**: programs in `examples/mips/progs/*.s` (with an expected-output
-  model in `golden.py`) or `examples/mips/c/*.c`; see `examples/mips`.
+  model in the `expected` function of `xtask/src/cmd/mips/golden.rs`) or
+  `examples/mips/c/*.c`; see `examples/mips`.
 
 After adding a test, run `tests/regress.sh` (or the suite alone, e.g.
 `tests/regress.sh --only sv`). If it fails in `--two-state` only

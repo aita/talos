@@ -184,7 +184,7 @@ bash tests/run_e2.sh            # more iverilog-compat tests
 bash tests/run_sv.sh            # SystemVerilog feature tests, --no-jit and JIT
 bash tests/run_dpi.sh           # DPI-C tests (needs cc)
 bash tests/run_vpi.sh           # VPI C module and cocotb tests
-bash tests/run_fst.sh           # FST vs VCD comparison (needs fst2vcd, python3)
+bash tests/run_fst.sh           # FST vs VCD comparison (needs fst2vcd)
 bash tests/run_cov_db.sh        # coverage database flow
 UVM_HOME=/path/to/uvm-core bash tests/run_uvm.sh
 ```

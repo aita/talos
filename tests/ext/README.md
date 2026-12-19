@@ -1,9 +1,13 @@
 # External test suites
 
-Runners for third-party suites. The suites themselves are never vendored
-into this repository (they have their own licenses); clone them elsewhere.
+Runners for third-party suites, as xtask commands (Rust, code in
+`xtask/src/cmd/sv_tests/` and `xtask/src/cmd/ivtest/`). The suites
+themselves are never vendored into this repository (they have their own
+licenses); clone them elsewhere. `tests/regress.sh ext` runs both and
+checks the results against `tests/expected/sv-tests.txt` and
+`tests/expected/ivtest.txt`.
 
-## sv-tests (`run_sv_tests.py`)
+## sv-tests (`cargo xtask sv-tests`)
 
 Runs the [CHIPS Alliance sv-tests](https://github.com/chipsalliance/sv-tests)
 suite against Talos. sv-tests is not vendored: clone it yourself (UVM tests
@@ -13,24 +17,31 @@ need the `third_party/tests/uvm` submodule):
 git clone --depth 1 https://github.com/chipsalliance/sv-tests /path/to/sv-tests
 git -C /path/to/sv-tests submodule update --init --depth 1 third_party/tests/uvm
 cargo build --release
-python3 tests/ext/run_sv_tests.py /path/to/sv-tests --csv sv_tests_results.csv
-# or: SV_TESTS=/path/to/sv-tests python3 tests/ext/run_sv_tests.py
+cargo xtask sv-tests /path/to/sv-tests --csv sv_tests_results.csv
+# or: SV_TESTS=/path/to/sv-tests cargo xtask sv-tests
 ```
 
-Options: `--talos BIN`, `--timeout S` (default 20), `--uvm-timeout S`
-(default 60), `--jobs N`, `--filter REGEX`.
+Options: `--talos BIN`, `--csv FILE` (also `-o`), `--timeout S` (default
+20), `--uvm-timeout S` (default 60), `-j`/`--jobs N`, `--tests-dir D`,
+`--filter REGEX` (on the test path; Python `re.search` syntax: literals,
+`.`, classes, `\d \w \s`, anchors, groups, `|`, quantifiers).
 
 Semantics follow the sv-tests Icarus/Verilator runners: `simulation` tests
 use `talos run` and their `:assert:` lines are evaluated, `elaboration` /
 `parsing` tests use `talos check`, `preprocessing` tests use
 `talos preprocess`; `should_fail` tests pass when Talos reports an error.
+The `:assert:` expressions are Python expressions in sv-tests (evaluated
+with `eval()` by its log parser); the runner evaluates the subset they use
+(literals, `and`/`or`/`not`, comparisons, `in`, arithmetic) with Python
+semantics, and anything else counts as a failed assertion, as an exception
+does in sv-tests.
 Timeouts and crashes (panics) are always failures. UVM tests are built with
 `-DUVM_NO_DPI`. Tool-specific tests (`:compatible-runners:` without `all`)
 and the generated tests (not part of a plain checkout) are skipped and
 reported by reason. The summary (totals, per chapter, failure kinds, crashes)
 is printed and a per-test CSV is written.
 
-## ivtest
+## ivtest (`cargo xtask ivtest`)
 
 Runs the Icarus Verilog regression suite (`ivtest/`, list
 `regress-vvp.list` + `vvp_tests/*.json`) against Talos, mirroring the
@@ -39,12 +50,13 @@ semantics of `ivtest/vvp_reg.py`:
 ```
 cargo build --release
 git clone --depth 1 https://github.com/steveicarus/iverilog /path/to/iverilog
-python3 tests/ext/run_ivtest.py /path/to/iverilog/ivtest -o ivtest.csv
-# or: IVTEST=/path/to/iverilog/ivtest python3 tests/ext/run_ivtest.py
+cargo xtask ivtest /path/to/iverilog/ivtest -o ivtest.csv
+# or: IVTEST=/path/to/iverilog/ivtest cargo xtask ivtest
 ```
 
-Options: `--talos BIN` (default `target/release/talos`), `-j N`,
-`--filter REGEX`, `--list FILE` (repeatable), `--iverilog` (run real
+Options: `--talos BIN` (default `$TALOS` or `target/release/talos`),
+`-o`/`--csv FILE`, `-j N`, `--timeout S` (default 20), `--filter REGEX`
+(on the test name, as for sv-tests), `--list FILE` (repeatable), `--iverilog` (run real
 `iverilog` + `vvp` from `PATH` on the same tests, to validate the runner;
 use a build matching the checked-out ivtest, since ivtest master tests
 newer features than a released iverilog).
@@ -61,7 +73,7 @@ aliases; `-S -u -T* -p*` are dropped.
 The CSV has the columns `test,type,flags,result,category,detail`; `result`
 is `pass`, `fail`, `timeout`, `crash` (signal or Rust panic) or `skip`;
 `category` is a heuristic root-cause bucket for non-passing tests.
-Each test runs in a scratch directory with a 20 s timeout.
+Each test runs in a scratch directory with a 20 s timeout (`--timeout`).
 
 ## Known failures
 
