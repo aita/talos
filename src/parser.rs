@@ -997,7 +997,10 @@ impl Parser {
                 self.expect("{")?;
                 let mut fields = Vec::new();
                 while !self.accept("}") {
-                    let _ = self.accept("rand") || self.accept("randc");
+                    // random qualifier of a member (18.4)
+                    if self.word_k(0, "rand") || self.word_k(0, "randc") {
+                        self.adv();
+                    }
                     let dt = self.data_type()?;
                     loop {
                         let n = self.ident()?;
