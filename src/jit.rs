@@ -463,6 +463,9 @@ impl<'a> Check<'a> {
             }
             Stmt::Sys(n, ..) if n.starts_with("$__cg_") => Err("functional coverage".into()),
             Stmt::Sys(..) if !in_func => Ok(()),
+            // the body of a DPI import function: the interpreter runs it (it
+            // marshals the formals the compiled code has stored) and stores the result
+            Stmt::Sys(n, ..) if n == "$__dpi" => Ok(()),
             _ => Err("statement kind".into()),
         }
     }
@@ -3742,7 +3745,15 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     // register promotion: no other code runs while a compiled process runs
     // (calls into the interpreter flush and reload), so every scalar it uses
     // can live in an SSA variable; assigned ones are written back at the end
-    let promotable: Vec<bool> = d.vars.iter().map(|v| !v.is_array() && var_ok(v)).collect();
+    let mut promotable: Vec<bool> = d.vars.iter().map(|v| !v.is_array() && var_ok(v)).collect();
+    // the formals and result of a DPI import function stay in the slab: the
+    // interpreter marshals them for the C call
+    for imp in &d.dpi.imports {
+        let f = &d.funcs[imp.func as usize];
+        for v in f.args.iter().map(|a| a.1).chain(f.ret).chain(f.locals.iter().copied()) {
+            promotable[v as usize] = false;
+        }
+    }
     let t_start = std::time::Instant::now();
     let timing = std::env::var("TALOS_JIT_TIME").is_ok();
     let no_slots = HashMap::new();
