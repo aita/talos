@@ -1923,7 +1923,8 @@ impl Parser {
         match self.tok().clone() {
             Tok::Num(s) => {
                 self.adv();
-                if s.contains('.') {
+                // a real number: fixed point or exponent form (`#1e3`, A.8.7)
+                if s.contains('.') || ((s.contains('e') || s.contains('E')) && !s.contains('\'')) {
                     return Ok(mk(ExprKind::Real(s.replace('_', "").parse().unwrap_or(0.0)), l));
                 }
                 Ok(mk(ExprKind::Num(parse_number(l, &s)?), l))

@@ -5982,6 +5982,13 @@ impl Elab {
                             _ => {}
                         }
                     }
+                    // a whole array named hierarchically (`$readmemh(f, top.mem.ram)`)
+                    if matches!(x.k, AK::Member(..) | AK::Scoped(..)) && matches!(name, "$readmemh" | "$readmemb" | "$writememh" | "$writememb") {
+                        if let Some(v) = self.whole_array(sc, x)? {
+                            a.push(SysArg::Arr(v));
+                            continue;
+                        }
+                    }
                     if name.starts_with("$dump") || name == "$printtimescale" || name == "$sdf_annotate" {
                         if let Ok(Some(s)) = self.scope_of(sc, x) {
                             a.push(SysArg::Scope(s.borrow().path.clone()));

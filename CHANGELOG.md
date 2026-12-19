@@ -237,6 +237,11 @@ All notable changes to Talos are documented here. The format follows
   activation are still shared with them, an automatic block variable
   without an initializer is reset on each entry, and threads forked by an
   automatic task see the task's final values after it returns.
+- `$readmemh` / `$readmemb` / `$writememh` / `$writememb` accept a memory
+  named hierarchically (`$readmemh(file, top.ram.mem)`), as test benches
+  load firmware; it used to be a run-time error.
+- A delay written as a real number in exponent form (`#1e3`) is accepted
+  (it was a syntax error).
 
 ## [0.1.0] - 2026-12-17
 

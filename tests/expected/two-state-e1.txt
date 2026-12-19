@@ -6,4 +6,5 @@
 display_formats   # x/z digits in %h/%b/%d formats print as 0
 int_types         # integer starts as x (j === 32'bx is 1); 2-state integer starts as 0
 memory_rw_clock   # reads an unwritten memory word: x in 4-state, 0 in 2-state
+readmem_hier      # words the files leave unloaded (and x/z digits) read as x in 4-state, 0 in 2-state
 xz_logic          # x/z operands of logic operators; results print 0 instead of x
