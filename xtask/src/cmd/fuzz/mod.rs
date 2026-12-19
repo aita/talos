@@ -11,6 +11,7 @@
 //! directly (`full` tier, fixed seed ranges).
 
 pub mod jit;
+mod jit_gen;
 pub mod reference;
 mod ref_gen;
 mod rng;

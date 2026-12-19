@@ -1,10 +1,20 @@
 //! `cargo xtask fuzz-jit`: differential fuzzing of the JIT. Random designs
-//! (4-state values, x/z constants, constant-count loops, case/if, NBA clock
-//! domains, blocking assignments in clocked blocks that change a variable
-//! only for a moment, statements of threads) run in the interpreter and
-//! with --jit; outputs must be equal. A process the interpreter runs counts
-//! how often clocked variables wake it up; compiled processes sensitive to
-//! the same signals count how often they run.
+//! run in the interpreter and with --jit; outputs must be equal. Two
+//! generators share the seeds: the typed one of jit_gen.rs (signed and
+//! 2-state types, widths up to 130 bits, every kind of select, memories,
+//! functions, case/casez/casex/case inside, several clock domains and
+//! combinational logic, see there) and the one here (4-state values, x/z
+//! constants, constant-count loops, case/if, NBA clock domains, blocking
+//! assignments in clocked blocks that change a variable only for a moment,
+//! statements of threads). In both, processes count how often they run: a
+//! process the interpreter runs counts how often clocked variables wake it
+//! up; compiled processes sensitive to the same signals count how often
+//! they run.
+//!
+//! The JIT compiles the general (4-state) versions of processes only after
+//! the interpreter ran them a few times; the run under test lowers those
+//! thresholds for three seeds in four (jit_env), so that short runs reach
+//! that code too.
 //!
 //! The reference is the interpreter (`talos run --no-jit`); with
 //! `--ref-flags` (and `--ref-talos`, another build, say) it is
@@ -26,6 +36,8 @@ usage: cargo xtask fuzz-jit [N_SEEDS] [FIRST_SEED] [OPTIONS]
 Random designs run in the reference (talos run --no-jit) and with FLAGS
 (--jit); outputs must be equal. Default: 200 seeds from 1. Designs the
 reference rejects or does not finish (combinational loops) are skipped.
+The run under test gets TALOS_JIT_LAZY / TALOS_JIT_RESPEC for three seeds
+in four (printed with a mismatch).
 
 options (environment variables in parentheses):
   --flags F             flags of the run under test (FLAGS; default --jit)
@@ -87,9 +99,28 @@ pub fn main(args: &[String]) -> i32 {
     super::status(run(&o, &mut std::io::stdout()))
 }
 
-/// the design of `seed`
+/// the design of `seed`: of the typed generator (jit_gen.rs) or of the
+/// one here
 pub fn gen_seed(seed: u64) -> String {
-    Gen::new(seed).gen()
+    let mut r = Rng::new(seed ^ 0x6a17_7e57);
+    if r.random() < 0.65 {
+        super::jit_gen::Gen::new(Rng::new(seed)).gen()
+    } else {
+        Gen::new(seed).gen()
+    }
+}
+
+/// environment of the run under test of `seed`: the JIT compiles the
+/// general (4-state) versions of processes only after the interpreter ran
+/// them TALOS_JIT_LAZY times and specializes them after TALOS_JIT_RESPEC
+/// entries; short runs need lower limits to reach that code
+pub fn jit_env(seed: u64) -> &'static [(&'static str, &'static str)] {
+    match seed % 4 {
+        0 => &[],
+        1 => &[("TALOS_JIT_LAZY", "0")],
+        2 => &[("TALOS_JIT_LAZY", "1"), ("TALOS_JIT_RESPEC", "1")],
+        _ => &[("TALOS_JIT_LAZY", "2"), ("TALOS_JIT_RESPEC", "4")],
+    }
 }
 
 enum Outcome {
@@ -115,9 +146,14 @@ pub fn run(o: &Options, log: &mut dyn Write) -> Result<Report, String> {
         if let Err(e) = std::fs::write(&p, gen_seed(s)) {
             return Outcome::Fail(format!("cannot write {}: {e}", p.display()));
         }
-        let sim = |bin: &PathBuf, flags: &[String], t: Duration| {
+        let sim = |bin: &PathBuf, flags: &[String], t: Duration, env: &[(&str, &str)]| {
             let r = run_cmd(
-                Command::new(bin).arg("run").args(flags).arg(&p).current_dir(&d),
+                Command::new(bin)
+                    .arg("run")
+                    .args(flags)
+                    .arg(&p)
+                    .current_dir(&d)
+                    .envs(env.iter().copied()),
                 t,
             );
             if r.timed_out {
@@ -126,18 +162,22 @@ pub fn run(o: &Options, log: &mut dyn Write) -> Result<Report, String> {
                 r.text
             }
         };
-        let a = sim(&ref_talos, &o.ref_flags, c.timeout);
+        let a = sim(&ref_talos, &o.ref_flags, c.timeout, &[]);
         let res = if a == "TIMEOUT" || a.to_lowercase().contains("error") {
             // not a usable design (e.g. a combinational loop)
             Outcome::Skip
         } else {
-            let b = sim(&c.talos, &o.flags, c.timeout * 3);
+            let env = jit_env(s);
+            let b = sim(&c.talos, &o.flags, c.timeout * 3, env);
             if a == b {
                 Outcome::Pass
             } else {
                 let (n, x, y) = first_diff(&a, &b);
+                let env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v} ")).collect();
                 Outcome::Fail(format!(
-                    "outputs differ, line {n}: ref={x:?} test={y:?}{}",
+                    "outputs differ ({}talos run {}), line {n}: ref={x:?} test={y:?}{}",
+                    env.concat(),
+                    o.flags.join(" "),
                     if c.keep { format!(" ({})", p.display()) } else { String::new() }
                 ))
             }
