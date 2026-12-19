@@ -724,7 +724,20 @@ impl Gen {
             }
             13 if self.casts => return format!("$signed({})", self.expr(d1, sized)),
             14 if self.casts => return format!("$unsigned({})", self.expr(d1, sized)),
-            15 => return format!("$rtoi({})", self.small_rexpr(0)),
+            15 => {
+                // (a variable in the argument: iverilog folds $rtoi of a
+                // constant to a constant that stays signed in an unsigned
+                // expression, ($rtoi(-2.5) >>> 1) ^ u gives ffffffff, not
+                // 7fffffff; with no variable at hand, the concatenation
+                // makes it unsigned)
+                for _ in 0..50 {
+                    let r = self.small_rexpr(0);
+                    if self.has_var(&r) {
+                        return format!("$rtoi({r})");
+                    }
+                }
+                return format!("{{$rtoi({})}}", self.small_rexpr(0));
+            }
             16 if !self.reals.is_empty() => {
                 let a = self.with_arith(Some(false), |g| g.rexpr(d1));
                 let op = self.rng.choice(&["<", ">", "==", "!=", ">=", "<="]);

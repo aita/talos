@@ -95,6 +95,10 @@
 //!     b at 51 and f unchanged at 51 updates at 53, not at 52; IEEE
 //!     1364-2005 6.1.3 schedules on a change of the value). Delayed
 //!     drivers read signals that all change at one known time
+//!   - $rtoi of a constant: iverilog folds it to a constant that stays
+//!     signed in an unsigned expression (($rtoi(-2.5) >>> 1) ^ u with an
+//!     unsigned u gives ffffffff, not 7fffffff); the argument reads a
+//!     variable
 //!   - -0 against 0 (iverilog's unary minus of a real 0.0 gives 0.0, not
 //!     -0.0, and its constant folding drops the sign of -0.0): equal in
 //!     the comparison
