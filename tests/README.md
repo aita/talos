@@ -44,7 +44,7 @@ compiler or cargo warning (`--no-build` skips this step).
 | `vpi` | `tests/run_vpi.sh`: C VPI modules, cocotb | cc; vpi_user.h (iverilog dev files) and cocotb, else those parts are skipped (noted) |
 | `fst` | `tests/run_fst.sh`: FST vs VCD dumps (`cargo xtask vcd-cmp`) | fst2vcd (GTKWave) |
 | `covdb` | `tests/run_cov_db.sh`: coverage database save/merge/load/report | - |
-| `uvm` | `tests/run_uvm.sh` | `UVM_HOME` (uvm-core 2020.3.1 checkout) |
+| `uvm` | `tests/run_uvm.sh` | `UVM_HOME` (uvm-core 2020.3.1 checkout); C++ compiler for the `// uvm-dpi` tests, else they are skipped (noted) |
 | `mips` | `examples/mips/run.sh` (default engine; tools: `cargo xtask mips`) | iverilog, vvp, clang, ld.lld, llvm-objdump, cc; Verilator optional |
 | `fuzz-jit` | `cargo xtask fuzz-jit`, seeds 1..1000, JIT vs interpreter | - |
 | `fuzz-ref` | `cargo xtask fuzz-ref`, seeds 0..499, iverilog vs talos (4-state and 2-state designs) | iverilog, vvp |
@@ -139,7 +139,9 @@ a list). `sv-tests.txt` and `ivtest.txt` are placeholders for now.
 - **UVM** (`tests/uvm/NAME.sv`): compared with `NAME.expect`, or with
   `NAME.TEST.expect` for each test named in a `// uvm-tests: T1 T2` line
   (run with `+UVM_TESTNAME=T`); `--no-jit` and `--jit`. Paths below
-  `UVM_HOME` print as `$UVM_HOME`, `note:` lines are dropped.
+  `UVM_HOME` print as `$UVM_HOME`, `note:` lines are dropped. Tests are
+  built with `-DUVM_NO_DPI`, those with a `// uvm-dpi` line with
+  `--uvm-dpi` instead; a `// uvm-args: ...` line adds arguments.
 - **FST** (`tests/fst/NAME.sv`): must write `dump.vcd` (`$dumpfile` /
   `$dumpvars`); the VCD and the FST (`--fst`, read back with `fst2vcd`) must
   hold the same value changes.

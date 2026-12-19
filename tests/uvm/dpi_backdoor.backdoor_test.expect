@@ -1,0 +1,66 @@
+UVM_INFO $UVM_HOME/src/base/uvm_root.svh(476) @ 0: reporter [UVM/RELNOTES] 
+  ***********       IMPORTANT RELEASE NOTES         ************
+
+  This implementation of the UVM Library deviates from the 1800.2-2020
+  standard.  See the DEVIATIONS.md file contained in the release
+  for more details.
+
+----------------------------------------------------------------
+Accellera:1800.2:UVM:2020.3.1
+
+All copyright owners for this kit are listed in NOTICE.txt
+All Rights Reserved Worldwide
+----------------------------------------------------------------
+
+      (Specify +UVM_NO_RELNOTES to turn off this notice)
+
+UVM_INFO @ 0: reporter [RNTST] Running test backdoor_test...
+UVM_INFO tests/uvm/dpi_backdoor.sv(113) @ 1: uvm_test_top [REG] ctrl peek UVM_IS_OK 0000000000000001
+UVM_INFO tests/uvm/dpi_backdoor.sv(115) @ 1: uvm_test_top [REG] ctrl poke UVM_IS_OK: DUT ctrl=5a mirrored=000000000000005a
+UVM_INFO tests/uvm/dpi_backdoor.sv(117) @ 1: uvm_test_top [REG] data backdoor write UVM_IS_OK: DUT hi=be lo=ef
+UVM_INFO tests/uvm/dpi_backdoor.sv(119) @ 1: uvm_test_top [REG] data backdoor read UVM_IS_OK 000000000000beef
+UVM_INFO tests/uvm/dpi_backdoor.sv(122) @ 1: uvm_test_top [REG] data mirror UVM_IS_OK mirrored=000000000000be42
+UVM_INFO tests/uvm/dpi_backdoor.sv(124) @ 1: uvm_test_top [REG] status mirror UVM_IS_OK mirrored=00000000000000fe
+UVM_INFO tests/uvm/dpi_backdoor.sv(126) @ 1: uvm_test_top [MEM] mem[5] peek UVM_IS_OK 0000000000000015
+UVM_INFO tests/uvm/dpi_backdoor.sv(128) @ 1: uvm_test_top [MEM] mem[3] poke UVM_IS_OK: DUT mem[3]=77
+UVM_INFO $UVM_HOME/src/reg/sequences/uvm_reg_mem_hdl_paths_seq.svh(84) @ 1: reporter@@paths [uvm_reg_mem_hdl_paths_seq] checking HDL paths for all registers/memories in blk
+UVM_INFO $UVM_HOME/src/reg/sequences/uvm_reg_mem_hdl_paths_seq.svh(118) @ 1: reporter@@paths [uvm_reg_mem_hdl_paths_seq] Validating HDL paths in blk for default design abstraction
+UVM_INFO $UVM_HOME/src/reg/sequences/uvm_reg_mem_hdl_paths_seq.svh(99) @ 1: reporter@@paths [uvm_reg_mem_hdl_paths_seq] HDL path validation completed 
+UVM_INFO tests/uvm/dpi_backdoor.sv(132) @ 1: uvm_test_top [REG] hdl paths checked
+UVM_INFO tests/uvm/dpi_backdoor.sv(137) @ 1: uvm_test_top [HDL] check_path ctrl=1 nope=0 mem[2]=1 ctrl[7:4]=1
+UVM_INFO tests/uvm/dpi_backdoor.sv(102) @ 1: uvm_test_top [HDL] bit and part deposits: read top.u_dut.ctrl ok=1 value=00c1
+UVM_INFO tests/uvm/dpi_backdoor.sv(102) @ 1: uvm_test_top [HDL] part: read top.u_dut.ctrl[7:4] ok=1 value=000c
+UVM_INFO tests/uvm/dpi_backdoor.sv(102) @ 1: uvm_test_top [HDL] indexed part: read top.u_dut.ctrl[1+:3] ok=1 value=0000
+UVM_INFO tests/uvm/dpi_backdoor.sv(102) @ 2: uvm_test_top [HDL] net: read top.u_dut.status ok=1 value=003e
+UVM_INFO tests/uvm/dpi_backdoor.sv(147) @ 2: uvm_test_top [HDL] force status ok=1
+UVM_INFO tests/uvm/dpi_backdoor.sv(149) @ 4: uvm_test_top [HDL] forced status=33 (ctrl=0f)
+UVM_INFO tests/uvm/dpi_backdoor.sv(150) @ 4: uvm_test_top [HDL] release ok=1 status=f0
+UVM_INFO tests/uvm/dpi_backdoor.sv(152) @ 5: uvm_test_top [HDL] force cnt ok=1
+UVM_INFO tests/uvm/dpi_backdoor.sv(102) @ 30: uvm_test_top [HDL] forced counter: read top.u_dut.cnt ok=1 value=0080
+UVM_INFO tests/uvm/dpi_backdoor.sv(154) @ 30: uvm_test_top [HDL] release_and_read ok=1
+UVM_INFO tests/uvm/dpi_backdoor.sv(102) @ 30: uvm_test_top [HDL] released counter: read top.u_dut.cnt ok=1 value=0080
+UVM_INFO tests/uvm/dpi_backdoor.sv(102) @ 40: uvm_test_top [HDL] counting again: read top.u_dut.cnt ok=1 value=0081
+UVM_INFO tests/uvm/dpi_backdoor.sv(102) @ 40: uvm_test_top [HDL] part forced: read top.u_dut.ctrl ok=1 value=00f5
+UVM_INFO tests/uvm/dpi_backdoor.sv(102) @ 40: uvm_test_top [HDL] part released: read top.u_dut.ctrl ok=1 value=00ee
+UVM_INFO tests/uvm/dpi_backdoor.sv(102) @ 41: uvm_test_top [HDL] force_time: read top.u_dut.ctrl ok=1 value=0099
+UVM_INFO tests/uvm/dpi_backdoor.sv(102) @ 51: uvm_test_top [HDL] after force_time: read top.u_dut.ctrl ok=1 value=0012
+UVM_ERROR $UVM_HOME/src/dpi/uvm_hdl_vcs.c(420) @ 51: reporter [UVM/DPI/HDL_GET] get: unable to locate hdl path (top.u_dut.nope)
+ Either the name is incorrect, or you may not have PLI/ACC visibility to that name
+UVM_INFO tests/uvm/dpi_backdoor.sv(102) @ 51: uvm_test_top [HDL] unknown: read top.u_dut.nope ok=0 value=0000
+UVM_INFO $UVM_HOME/src/base/uvm_report_server.svh(1009) @ 51: reporter [UVM/REPORT/SERVER] 
+--- UVM Report Summary ---
+
+** Report counts by severity
+UVM_INFO :   32
+UVM_WARNING :    0
+UVM_ERROR :    1
+UVM_FATAL :    0
+** Report counts by id
+[HDL]    18
+[MEM]     2
+[REG]     7
+[RNTST]     1
+[UVM/DPI/HDL_GET]     1
+[UVM/RELNOTES]     1
+[uvm_reg_mem_hdl_paths_seq]     3
+

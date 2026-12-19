@@ -13,12 +13,19 @@ All notable changes to Talos are documented here. The format follows
   member greedily and leaves later ones empty.
 - `sort` / `rsort` with a `with` clause on arrays whose elements are
   containers (7.12.2).
+- UVM with its DPI-C code: `--uvm-dpi` compiles `src/dpi/uvm_dpi.cc` of the
+  UVM sources being compiled (or of `$UVM_HOME`) with the C++ compiler into
+  a cached library and loads it, so the backdoor (`uvm_hdl_*`, register
+  model `UVM_BACKDOOR`), regular-expression (`uvm_re_match`, `uvm_config_db`
+  with `/regex/` scopes) and command-line (`+uvm_set_config_int`, `-f`
+  files) helpers work without `-DUVM_NO_DPI`. `contrib/dpi` has
+  `vpi_user.h`, `sv_vpi_user.h`, `veriuser.h` and an empty `vcsuser.h`.
 - VPI: `vpi_handle_by_name` finds part selects (`r[7:4]`, `r[2+:4]`,
   `r[5-:2]`, also of array elements; `vpiPartSelect` objects that are read,
   written, forced, released and watched), package members and parameters
   (`pkg::name`) and names with a leading `$root.`. VPI routines can be
-  called from DPI-C code without a VPI module; `contrib/dpi` has
-  `vpi_user.h`, `sv_vpi_user.h` and `veriuser.h` for them.
+  called from DPI-C code without a VPI module. `vpi_get_vlog_info` lists the
+  arguments of command files (`-f`) in place of the option.
 - DPI: exported tasks take open array arguments (`int a[]`); C passes the
   svOpenArrayHandle of a running import (IEEE 1800-2017 35.5.6.1). An
   open array with a descending range reaches the formal left to right, as

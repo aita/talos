@@ -90,6 +90,12 @@ pub struct Opts {
     pub std: Option<String>,
     /// --std-v: language version of .v / .vh / .vlib files
     pub std_v: Option<String>,
+    /// --uvm-dpi: build (or reuse) and load UVM's DPI-C library
+    pub uvm_dpi: bool,
+    /// the arguments with command files replaced by their contents (what
+    /// vpi_get_vlog_info reports), and how many arguments were given
+    pub argv: Vec<String>,
+    pub argc_given: usize,
 }
 
 impl Opts {
@@ -127,6 +133,9 @@ impl Opts {
             out: None,
             std: None,
             std_v: None,
+            uvm_dpi: false,
+            argv: vec![],
+            argc_given: 0,
         }
     }
 }
@@ -179,6 +188,7 @@ enum Act {
     SvLib,
     SvRoot,
     SvLiblist,
+    UvmDpi,
     DpiHeader,
     Output,
     Preprocess,
@@ -324,6 +334,8 @@ static SPECS: &[Spec] = &[
       "directory searched for --sv-lib libraries"),
     s(&["--sv-liblist", "-sv_liblist"], true, Act::SvLiblist, Grp::Dpi, RUN, "--sv-liblist FILE",
       "load the DPI-C libraries listed in FILE (one per line, # comments)"),
+    s(&["--uvm-dpi"], false, Act::UvmDpi, Grp::Dpi, RUN, "--uvm-dpi",
+      "compile UVM's own DPI-C code (src/dpi/uvm_dpi.cc of the UVM sources\nbeing compiled, or of $UVM_HOME) with the C++ compiler into a cached\nlibrary and load it (see 'talos help env')"),
     s(&["--dpi-header", "-dpiheader"], true, Act::DpiHeader, Grp::Dpi, RUN | CHECK, "--dpi-header FILE",
       "also write the C prototypes of the DPI imports and exports to FILE\n(see 'talos dpi-header')"),
     // ------------------------------------------------------------ Output
@@ -581,6 +593,7 @@ fn apply(o: &mut Opts, act: Act, opt: &str, v: String) -> Result<(), CliErr> {
                 o.sv_libs.push(l.to_string());
             }
         }
+        Act::UvmDpi => o.uvm_dpi = true,
         Act::DpiHeader => o.dpi_header = Some(v),
         Act::Output => o.out = Some(v),
         Act::Preprocess => o.cmd = Cmd::Preprocess,
@@ -594,11 +607,15 @@ fn apply(o: &mut Opts, act: Act, opt: &str, v: String) -> Result<(), CliErr> {
 pub fn parse(cmd: Cmd, args: &[String]) -> Result<Opts, CliErr> {
     let mut o = Opts::new(cmd);
     let mut args: Vec<String> = args.to_vec();
+    o.argc_given = args.len();
+    // positions of command-file options and their values (dropped from o.argv)
+    let mut file_opts: Vec<usize> = Vec::new();
     let mut i = 0;
     let mut nfiles = 0;
     let mut only_files = false;
     while i < args.len() {
         let a = args[i].clone();
+        let at = i;
         i += 1;
         if only_files || a == "-" || a == "+" || !(a.starts_with('-') || a.starts_with('+')) {
             o.files.push(PathBuf::from(a));
@@ -651,6 +668,7 @@ pub fn parse(cmd: Cmd, args: &[String]) -> Result<Opts, CliErr> {
                 if nfiles > 64 {
                     return Err("command files nested too deeply".to_string().into());
                 }
+                file_opts.extend(at..i);
                 let more = read_cmdfile(&v)?;
                 // splice the command file's arguments in place
                 args.splice(i..i, more);
@@ -707,6 +725,7 @@ pub fn parse(cmd: Cmd, args: &[String]) -> Result<Opts, CliErr> {
             return Err("--jit-report needs the JIT; drop --no-jit".to_string().into());
         }
     }
+    o.argv = args.into_iter().enumerate().filter(|(j, _)| !file_opts.contains(j)).map(|(_, a)| a).collect();
     Ok(o)
 }
 
@@ -871,6 +890,11 @@ General:
                       where they are not generated directly (default cc)
   TALOS_DPI_EXPORT_CC=1  compile the stubs of DPI-C exports with the C compiler
                       instead of writing them directly (x86-64 Linux)
+  CXX                 C++ compiler used by --uvm-dpi (default c++)
+  UVM_HOME            UVM installation used by --uvm-dpi when the UVM
+                      sources are not among the files and include directories
+  TALOS_CACHE_DIR     where --uvm-dpi keeps the libraries it builds (default
+                      $XDG_CACHE_HOME/talos or ~/.cache/talos)
   $(VAR), ${VAR}      expanded in command files (-f FILE)
 
 Debugging aids:

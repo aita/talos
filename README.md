@@ -108,20 +108,36 @@ stubs of design **exports** are generated at run time as a small shared object
 on x86-64 Linux, so no C compiler is needed; on other platforms (or with
 `TALOS_DPI_EXPORT_CC=1`) they are compiled with the system C compiler, `cc` or
 `$CC`.
-The C-side API header is [contrib/dpi/svdpi.h](contrib/dpi/svdpi.h) (include
-it with `-Icontrib/dpi`).
+The C-side API headers are [contrib/dpi/svdpi.h](contrib/dpi/svdpi.h),
+[vpi_user.h](contrib/dpi/vpi_user.h) and
+[sv_vpi_user.h](contrib/dpi/sv_vpi_user.h) (include them with
+`-Icontrib/dpi`); DPI-C code may call the VPI routines too.
 
 ### UVM
 
 Talos can elaborate and run the Accellera UVM library (tested with
-uvm-core 2020.3.1). The UVM DPI code (regular-expression and backdoor
-helpers) is not needed for typical testbenches; disable it with
-`-DUVM_NO_DPI`:
+uvm-core 2020.3.1), with or without UVM's own DPI-C code. `--uvm-dpi`
+compiles that code (`src/dpi/uvm_dpi.cc`: register-model backdoors and the
+`uvm_hdl_*` routines, regular expressions in `uvm_config_db` lookups, the
+command-line reader) with the system C++ compiler (`c++` or `$CXX`) once,
+keeps the library in a cache and loads it:
 
 ```
-talos run +incdir+$UVM_HOME/src -DUVM_NO_DPI \
+talos run --uvm-dpi +incdir+$UVM_HOME/src \
     $UVM_HOME/src/uvm_pkg.sv tb.sv +UVM_TESTNAME=my_test
 ```
+
+The same library can be built by hand and loaded with `--sv-lib`
+(UVM's generic VPI variant of its backdoor code is selected with `-DVCS`;
+the headers are in `contrib/dpi`):
+
+```
+c++ -shared -fPIC -DVCS -Icontrib/dpi $UVM_HOME/src/dpi/uvm_dpi.cc -o uvm_dpi.so
+talos run --sv-lib ./uvm_dpi.so +incdir+$UVM_HOME/src $UVM_HOME/src/uvm_pkg.sv tb.sv
+```
+
+Without a C++ compiler, build UVM without its DPI code (`-DUVM_NO_DPI`):
+backdoors are then unavailable and configuration lookups take globs only.
 
 ## Features
 

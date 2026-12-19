@@ -138,9 +138,28 @@ with a `note:`).
 
 UVM (Accellera uvm-core 2020.3.1) elaborates and runs the test benches in
 `tests/uvm`, which cover the core features (components, phasing, factory,
-objections, TLM, sequences, a register model). Advanced features beyond
-these are untested. The DPI parts of UVM must be disabled (`-DUVM_NO_DPI`),
-which removes the regular-expression and backdoor helpers.
+objections, TLM, sequences, a register model with front and back door,
+`uvm_config_db` with globs and regular expressions, command-line settings).
+Advanced features beyond these are untested.
+
+- UVM's own DPI-C code (`src/dpi/uvm_dpi.cc`) is compiled and loaded with
+  `--uvm-dpi` (needs a C++ compiler, `$CXX` or `c++`), or by hand with
+  `c++ -shared -fPIC -DVCS -Icontrib/dpi $UVM_HOME/src/dpi/uvm_dpi.cc` and
+  `--sv-lib`. Without it, compile UVM with `-DUVM_NO_DPI`, which removes the
+  regular-expression and backdoor (`uvm_hdl_*`) helpers.
+- UVM selects its HDL access code by simulator; Talos uses the generic VPI
+  version UVM ships for VCS (`-DVCS`; `vcsuser.h` is an empty header in
+  `contrib/dpi`). That code expects `vpi_put_value(..., vpiReleaseFlag)` to
+  write the released value into the caller's buffer of the full signal
+  width, while IEEE 1800-2017 38.34 only says that the value is returned in
+  `value_p` like `vpi_get_value` (Talos, like Icarus Verilog, sets the
+  `s_vpi_value` to a buffer of its own). So `uvm_hdl_release_and_read`
+  returns the value passed to it; read the signal with `uvm_hdl_read` after
+  `uvm_hdl_release` instead.
+- HDL paths name variables and nets, elements of unpacked arrays and bit or
+  part selects of them (`top.u.r[7:4]`, `top.u.r[2+:4]`, `top.u.mem[3][1]`);
+  members of structures and unions are not reachable by name. The polling
+  package of UVM (`uvm_hdl_polling`) is untested.
 
 ## DPI-C
 

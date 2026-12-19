@@ -27,6 +27,7 @@ mod specify;
 mod strs;
 mod switch;
 mod sva;
+mod uvm_dpi;
 mod value;
 mod vpi;
 
@@ -426,7 +427,14 @@ fn design_cmd(cmd: Cmd, args: &[String]) -> i32 {
 /// talos check / run: the exit status
 fn run(o: &Opts) -> Result<i32, String> {
     let is_run = o.cmd == Cmd::Run;
-    vpi::set_args(&std::env::args().collect::<Vec<_>>());
+    // the command line as VPI reports it: command files are replaced by their
+    // arguments. IEEE 1800-2017 38.29 lets a simulator pass a -f file as a
+    // nested array; applications such as UVM read the entry after -f that
+    // way, so -f must not be passed on as a plain string.
+    let all: Vec<String> = std::env::args().collect();
+    let mut argv: Vec<String> = all[..all.len().saturating_sub(o.argc_given)].to_vec();
+    argv.extend(o.argv.iter().cloned());
+    vpi::set_args(&argv);
     if is_run {
         for (m, entry) in &o.vpi_mods {
             let path = vpi::find_module(m, &o.vpi_dirs).ok_or_else(|| format!("error: cannot find VPI module {}", m))?;
@@ -446,6 +454,9 @@ fn run(o: &Opts) -> Result<i32, String> {
             let p = PathBuf::from(l);
             let p = if p.is_file() { Some(p) } else { dpi::find_lib(l, &o.sv_roots) };
             libs.push(p.ok_or_else(|| format!("error: cannot find DPI library {}", l))?);
+        }
+        if o.uvm_dpi {
+            libs.push(uvm_dpi::library(o)?);
         }
         if !d.dpi.imports.is_empty() || !d.dpi.exports.is_empty() || !libs.is_empty() {
             dpi::load(&d, &libs)?;

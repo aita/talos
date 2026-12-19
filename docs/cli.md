@@ -138,6 +138,10 @@ DPI:
   --sv-root DIR               directory searched for --sv-lib libraries
   --sv-liblist FILE           load the DPI-C libraries listed in FILE (one per
                               line, # comments)
+  --uvm-dpi                   compile UVM's own DPI-C code (src/dpi/uvm_dpi.cc
+                              of the UVM sources being compiled, or of
+                              $UVM_HOME) with the C++ compiler into a cached
+                              library and load it (see 'talos help env')
   --dpi-header FILE           also write the C prototypes of the DPI imports
                               and exports to FILE (see 'talos dpi-header')
 
@@ -234,6 +238,11 @@ General:
                       where they are not generated directly (default cc)
   TALOS_DPI_EXPORT_CC=1  compile the stubs of DPI-C exports with the C compiler
                       instead of writing them directly (x86-64 Linux)
+  CXX                 C++ compiler used by --uvm-dpi (default c++)
+  UVM_HOME            UVM installation used by --uvm-dpi when the UVM
+                      sources are not among the files and include directories
+  TALOS_CACHE_DIR     where --uvm-dpi keeps the libraries it builds (default
+                      $XDG_CACHE_HOME/talos or ~/.cache/talos)
   $(VAR), ${VAR}      expanded in command files (-f FILE)
 
 Debugging aids:

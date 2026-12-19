@@ -407,6 +407,12 @@ expect "--std 1364-2005: end label" 1 '^stdlab.v:3: syntax error: a label after 
 printf 'module m;\n  reg [7:0] mem [4];\nendmodule\n' > stddim.v
 expect "--std 1364-2005: unpacked dimension size" 1 '^stddim.v:2: syntax error: an unpacked dimension given by its size' $TALOS run --std 1364-2005 stddim.v
 
+# --uvm-dpi: UVM's dpi/uvm_dpi.cc must be found; the C++ compiler must run
+printf 'module m;\n  initial $display("ok");\nendmodule\n' > uvmd.sv
+expect "--uvm-dpi without UVM" 1 '^error: --uvm-dpi: cannot find UVM' env -u UVM_HOME $TALOS run --uvm-dpi uvmd.sv
+mkdir -p uvmfake/src/dpi && : > uvmfake/src/dpi/uvm_dpi.cc
+expect "--uvm-dpi without a C++ compiler" 1 "^error: --uvm-dpi: cannot run the C\\+\\+ compiler 'talos-no-cxx'" env UVM_HOME="$OUT/uvmfake" CXX=talos-no-cxx TALOS_CACHE_DIR="$OUT/cache" $TALOS run --uvm-dpi uvmd.sv
+
 echo "CLI: $pass passed, $fail failed"
 for n in "${failed[@]}"; do echo "--- $n"; done
 [ $fail = 0 ]

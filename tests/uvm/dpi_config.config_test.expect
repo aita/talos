@@ -1,0 +1,51 @@
+UVM_INFO $UVM_HOME/src/base/uvm_root.svh(476) @ 0: reporter [UVM/RELNOTES] 
+  ***********       IMPORTANT RELEASE NOTES         ************
+
+  This implementation of the UVM Library deviates from the 1800.2-2020
+  standard.  See the DEVIATIONS.md file contained in the release
+  for more details.
+
+----------------------------------------------------------------
+Accellera:1800.2:UVM:2020.3.1
+
+All copyright owners for this kit are listed in NOTICE.txt
+All Rights Reserved Worldwide
+----------------------------------------------------------------
+
+      (Specify +UVM_NO_RELNOTES to turn off this notice)
+
+UVM_INFO @ 0: reporter [RNTST] Running test config_test...
+UVM_INFO @ 0: reporter [UVM_CMDLINE_PROC] Applying config setting from the command line: +uvm_set_config_int=uvm_test_top.env.b*,count,9
+UVM_INFO @ 0: reporter [UVM_CMDLINE_PROC] Applying config setting from the command line: +uvm_set_config_string=uvm_test_top.env.a1,tag,from_cmdline
+UVM_INFO tests/uvm/dpi_config.sv(62) @ 0: uvm_test_top [RES] cfg12 limit=42
+UVM_INFO tests/uvm/dpi_config.sv(64) @ 0: uvm_test_top [RES] cfg.x limit=43
+UVM_INFO tests/uvm/dpi_config.sv(66) @ 0: uvm_test_top [RES] cfgx has no limit
+UVM_INFO tests/uvm/dpi_config.sv(29) @ 0: uvm_test_top.env.a0 [CFG] count=5 mode=1 tag=none
+UVM_INFO tests/uvm/dpi_config.sv(30) @ 0: uvm_test_top.env.a0 [VERB] a UVM_HIGH message
+UVM_INFO tests/uvm/dpi_config.sv(29) @ 0: uvm_test_top.env.a1 [CFG] count=5 mode=1 tag=from_cmdline
+UVM_INFO tests/uvm/dpi_config.sv(29) @ 0: uvm_test_top.env.a10 [CFG] count=5 mode=7 tag=none
+UVM_INFO tests/uvm/dpi_config.sv(29) @ 0: uvm_test_top.env.b0 [CFG] count=9 mode=7 tag=none
+UVM_INFO tests/uvm/dpi_config.sv(74) @ 0: uvm_test_top [RE] uvm_re_match: 0 1 0 1
+UVM_INFO tests/uvm/dpi_config.sv(75) @ 0: uvm_test_top [RE] uvm_glob_to_re: /^a\.b.*c.$/ /^x+$/
+UVM_INFO tests/uvm/dpi_config.sv(76) @ 0: uvm_test_top [CLP] +MY_ARG= matches: 2
+UVM_INFO tests/uvm/dpi_config.sv(77) @ 0: uvm_test_top [CLP]   one
+UVM_INFO tests/uvm/dpi_config.sv(77) @ 0: uvm_test_top [CLP]   two
+UVM_INFO tests/uvm/dpi_config.sv(78) @ 0: uvm_test_top [CLP] +UVM_TESTNAME= matches: 1
+UVM_INFO $UVM_HOME/src/base/uvm_report_server.svh(1009) @ 10: reporter [UVM/REPORT/SERVER] 
+--- UVM Report Summary ---
+
+** Report counts by severity
+UVM_INFO :   18
+UVM_WARNING :    0
+UVM_ERROR :    0
+UVM_FATAL :    0
+** Report counts by id
+[CFG]     4
+[CLP]     4
+[RE]     2
+[RES]     3
+[RNTST]     1
+[UVM/RELNOTES]     1
+[UVM_CMDLINE_PROC]     2
+[VERB]     1
+
