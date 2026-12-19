@@ -6750,6 +6750,9 @@ impl Elab {
                 if self.whole_var(sc, &e) == Some(pv) {
                     continue; // aliased (inout, output net)
                 }
+                if d == "inout" && self.inout_tran(sc, &e, pv)? {
+                    continue;
+                }
                 let (lv, t) = self.lval_implicit(sc, &e, i.loc)?;
                 let (pe, _) = self.var_expr(pv);
                 let r = if t.kind == VKind::Real { to_real(pe) } else { to_width(pe, t.w) };
@@ -6821,6 +6824,36 @@ impl Elab {
             }
         }
         Ok(())
+    }
+
+    /// An inout port net connected to a net or a constant part-select of
+    /// one: the two are the same net (IEEE 1800-2017 23.3.3.7), joined
+    /// like a `tran` so that drivers on both sides are resolved together
+    /// and the other bits of the outer net are left alone.
+    fn inout_tran(&mut self, sc: &ScopeRef, e: &ast::Expr, pv: VarId) -> R<bool> {
+        let pvar = &self.d.vars[pv as usize];
+        if !pvar.is_net || pvar.kind != VKind::Logic || pvar.is_array() {
+            return Ok(false);
+        }
+        let pw = pvar.w;
+        let (lv, _) = match self.lval(sc, e) {
+            Ok(x) => x,
+            Err(_) => return Ok(false),
+        };
+        let (v, lo, w) = match lv {
+            LV::Var(v) => (v, 0, self.d.vars[v as usize].w),
+            LV::Slice { base, idx: None, c, w, .. } if c >= 0 => match *base {
+                LV::Var(v) => (v, c as u32, w),
+                _ => return Ok(false),
+            },
+            _ => return Ok(false),
+        };
+        let var = &self.d.vars[v as usize];
+        if !var.is_net || var.kind != VKind::Logic || var.is_array() || w != pw || v == pv {
+            return Ok(false);
+        }
+        self.switches.push((crate::switch::SwKind::Tran, (pv, 0), (v, lo), w, None));
+        Ok(true)
     }
 
     /// the variable a connection expression names as a whole, if it is a plain identifier
