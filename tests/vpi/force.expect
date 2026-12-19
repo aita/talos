@@ -72,6 +72,7 @@
 85 change p=08
 85 change rq=6c
 87 probe: q=08 c=bb v=07 n=f8 b=ee p=08 rq=6c rc=1f rv=08 rn=5c qq=11
+87 change b=08
 87 change b=09
 87 change qq=08
 90 q=08 c=bb v=07 n=f8 b=09 p=08 rq=6c rc=1f rv=08 rn=5c qq=08

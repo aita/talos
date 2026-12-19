@@ -20,6 +20,11 @@
 #     tests/vpi/cls.sv, compared with tests/vpi/cls.expect;
 #     tests/vpi/clsx_vpi.c (declared property types, array properties,
 #     methods, constraints) on tests/vpi/clsx.sv, with tests/vpi/clsx.expect;
+#     tests/vpi/stmt_vpi.c (processes, statements, cbStmt, cbError) on
+#     tests/vpi/stmt.sv, compared with tests/vpi/stmt.expect;
+#     tests/vpi/glitch_vpi.c (value changes that do not last) on
+#     tests/vpi/glitch.sv, compared with tests/vpi/glitch.expect and, but
+#     for callbacks on a bit (which Icarus does not support), vvp;
 #  2. cocotb tests (tests/vpi/cocotb) on talos (JIT, --no-jit, and with
 #     COCOTB_TRUST_INERTIAL_WRITES=1) and on Icarus: all must pass with the
 #     same simulated times.
@@ -122,6 +127,31 @@ else
     timeout ${TEST_TIMEOUT:-20} "$TALOS" run $mode -M "$OUT" -m cls tests/vpi/cls.sv > "$OUT/$tag.out" 2>&1
     if diff -q tests/vpi/cls.expect "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
   done
+  # processes and statements, statement callbacks (also in processes the
+  # JIT would compile), cbError (compared with tests/vpi/stmt.expect)
+  cc -shared -fPIC -I"$inc" -o "$OUT/stmt.vpi" tests/vpi/stmt_vpi.c || bad "cc stmt_vpi.c"
+  for mode in "" "--no-jit" "--two-state" "lazy0"; do
+    tag=stmt${mode// /}
+    lazy=; [ "$mode" = lazy0 ] && lazy=TALOS_JIT_LAZY=0
+    env $lazy timeout ${TEST_TIMEOUT:-20} "$TALOS" run ${mode#lazy0} -M "$OUT" -m stmt tests/vpi/stmt.sv > "$OUT/$tag.out" 2>&1
+    if diff -q tests/vpi/stmt.expect "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
+  done
+  # each value change of a variable written more than once in one process
+  # step (also in compiled code), with its value; compared with
+  # tests/vpi/glitch.expect and, but for the bit callback, vvp
+  cc -shared -fPIC -I"$inc" -o "$OUT/glitch.vpi" tests/vpi/glitch_vpi.c || bad "cc glitch_vpi.c"
+  nobit() { grep -v -F '.v[0]:' "$1"; }
+  if command -v vvp >/dev/null && iverilog -g2012 -o "$OUT/glitch.vvp" tests/vpi/glitch.sv 2>/dev/null; then
+    (cd "$OUT" && timeout ${TEST_TIMEOUT:-20} vvp -M"$OUT" -mglitch glitch.vvp 2>/dev/null) | grep -v -E '\$finish called' > "$OUT/glitch.ref"
+  else
+    nobit tests/vpi/glitch.expect > "$OUT/glitch.ref"
+  fi
+  for mode in "" "--no-jit" "--two-state" "lazy0"; do
+    tag=glitch${mode// /}
+    lazy=; [ "$mode" = lazy0 ] && lazy=TALOS_JIT_LAZY=0
+    env $lazy timeout ${TEST_TIMEOUT:-20} "$TALOS" run ${mode#lazy0} -M "$OUT" -m glitch tests/vpi/glitch.sv > "$OUT/$tag.out" 2>&1
+    if diff -q tests/vpi/glitch.expect "$OUT/$tag.out" >/dev/null && nobit "$OUT/$tag.out" | diff -q "$OUT/glitch.ref" - >/dev/null; then ok "$tag"; else bad "$tag"; fi
+  done
   # declared types of class properties, array properties and their
   # elements, methods and constraints (compared with tests/vpi/clsx.expect)
   cc -shared -fPIC -I"$inc" -o "$OUT/clsx.vpi" tests/vpi/clsx_vpi.c || bad "cc clsx_vpi.c"
@@ -174,6 +204,8 @@ for n in "${failed[@]}"; do
     more*) diff tests/vpi/more.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
     props*) diff "$OUT/props.ref" "$OUT/$n.out" | head -${DIFFN:-10} ;;
     misc*) diff tests/vpi/misc.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
+    glitch*) { diff tests/vpi/glitch.expect "$OUT/$n.out"; nobit "$OUT/$n.out" | diff "$OUT/glitch.ref" -; } | head -${DIFFN:-10} ;;
+    stmt*) diff tests/vpi/stmt.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
     clsx*) diff tests/vpi/clsx.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
     cls*) diff tests/vpi/cls.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
     ext*) diff tests/vpi/ext.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;

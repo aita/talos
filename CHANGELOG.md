@@ -20,6 +20,9 @@ All notable changes to Talos are documented here. The format follows
   properties are listed as `vpiArrayVar` with their elements (read, write,
   `vpi_handle_by_index`); `vpiMethods` and `vpiConstraint` iterate the
   methods and constraint blocks of a class (IEEE 1800-2017 37.29, 37.31).
+- VPI: processes and statements (`vpiProcess`, `vpiStmt`, statement
+  types, lines), `cbStmt` callbacks on statements (the design runs in the
+  interpreter once one is registered) and `cbError` (IEEE 1800-2017 38.36).
 - Compile-time checks required by IEEE 1800-2017 that were missing: name
   resolution order (use before declaration, names hidden by later local
   declarations, gate and module instance names), zero-time rules for
@@ -65,6 +68,9 @@ All notable changes to Talos are documented here. The format follows
   methods, formatting, containers, class properties, DPI (`const char*`) and
   VPI (`vpiStringVal`). Strings no longer referenced are reclaimed by the
   garbage collector, and string-heavy code runs much faster.
+- VPI: `cbValueChange` reports each change of a variable, also several in
+  one process step (a glitch), each with the value it changed to, as vvp
+  does; it used to report only the value at the end of the step.
 - An `output` port declared without a data type is a net (IEEE 1800-2017
   23.2.2.3), so procedural assignments to it are rejected.
 - `@(edge x)` waits for a posedge or a negedge (IEEE 1800-2017 9.4.2).

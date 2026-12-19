@@ -3489,6 +3489,30 @@ impl Jit {
         m
     }
 
+    /// hand compiled code `u` back to the interpreter
+    fn unit_off(&mut self, k: &mut Kernel, u: Unit) {
+        match u {
+            Unit::Proc(pi) => self.procs[pi] = None,
+            Unit::Op(pc) => k.jit_ops[pc] = false,
+            Unit::Domain(di) => self.domain_off(k, di),
+            Unit::Settle => {
+                if self.settle_on {
+                    // the kernel wakes the settled processes (each
+                    // compiled on its own) when their inputs change
+                    self.settle_on = false;
+                    for (vi, ws) in k.static_waiters.iter_mut().enumerate() {
+                        for w in ws.iter_mut() {
+                            if w.internal {
+                                w.internal = false;
+                                k.jit_flags[vi] |= 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// hand clock domain `di` back to the interpreter: its members wait on
     /// its signal again, in its place
     fn domain_off(&mut self, k: &mut Kernel, di: usize) {
@@ -3562,6 +3586,46 @@ impl crate::sim::JitHook for Jit {
         }
     }
 
+    fn deopt_all(&mut self, k: &mut Kernel) {
+        if self.writers.is_none() {
+            self.writers = Some(self.writers_map(k));
+        }
+        // (writers of nothing too: every process and clock domain)
+        self.procs.iter_mut().for_each(|p| *p = None);
+        k.jit_deopt = self.writers.as_ref().unwrap().keys().copied().collect();
+        self.deopt(k);
+        for di in 0..self.domains.len() {
+            self.domain_off(k, di);
+        }
+    }
+
+    fn deopt_glitch(&mut self, k: &mut Kernel, v: VarId) {
+        if self.writers.is_none() {
+            self.writers = Some(self.writers_map(k));
+        }
+        let d = k.d.clone();
+        let multi = |s: &Stmt| {
+            let mut n = HashMap::new();
+            path_writes(s, &d, false, &mut n);
+            n.iter().any(|(&(x, _), &c)| x == v && c >= 2)
+        };
+        let units = self.writers.as_ref().unwrap().get(&v).cloned().unwrap_or_default();
+        for u in units {
+            let glitchy = match u {
+                Unit::Proc(pi) => multi(&d.procs[pi].body),
+                Unit::Settle => self.settled.iter().any(|&pi| multi(&d.procs[pi].body)),
+                Unit::Domain(di) => self.dom_members[di].iter().any(|&pi| multi(&d.procs[pi].body)),
+                Unit::Op(pc) => matches!(&k.jit_code()[pc], Op::Exec(st, _) if multi(st)),
+            };
+            if glitchy {
+                self.unit_off(k, u);
+                for l in self.writers.as_mut().unwrap().values_mut() {
+                    l.retain(|x| *x != u);
+                }
+            }
+        }
+    }
+
     fn deopt(&mut self, k: &mut Kernel) {
         let vars = std::mem::take(&mut k.jit_deopt);
         if self.writers.is_none() {
@@ -3570,26 +3634,7 @@ impl crate::sim::JitHook for Jit {
         for v in vars {
             let Some(units) = self.writers.as_mut().unwrap().remove(&v) else { continue };
             for u in units {
-                match u {
-                    Unit::Proc(pi) => self.procs[pi] = None,
-                    Unit::Op(pc) => k.jit_ops[pc] = false,
-                    Unit::Domain(di) => self.domain_off(k, di),
-                    Unit::Settle => {
-                        if self.settle_on {
-                            // the kernel wakes the settled processes (each
-                            // compiled on its own) when their inputs change
-                            self.settle_on = false;
-                            for (vi, ws) in k.static_waiters.iter_mut().enumerate() {
-                                for w in ws.iter_mut() {
-                                    if w.internal {
-                                        w.internal = false;
-                                        k.jit_flags[vi] |= 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                self.unit_off(k, u);
             }
         }
     }

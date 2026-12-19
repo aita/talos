@@ -18,9 +18,9 @@ sv=01
 forced: mem a0 ab 66 cd
 released: mem a0 ab 66 cd
 rewritten: mem a0 88 66 cd
-error: vpi_register_cb: cbStmt: statement-level callbacks are not supported (statements are not exposed as VPI objects) (2)
+error: vpi_register_cb: cbStmt needs a statement handle (2)
 warning: vpi_control(vpiReset): resetting the simulation is not supported
 cbStmt handle: refused
-error level 3: vpi_register_cb: cbStmt: statement-level callbacks are not supported (statements are not exposed as VPI objects) (2)
+error level 3: vpi_register_cb: cbStmt needs a statement handle (2)
 cbEndOfSimulation handle: accepted
 vpiReset: error level 2: vpi_control(vpiReset): resetting the simulation is not supported

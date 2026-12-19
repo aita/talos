@@ -1,0 +1,40 @@
+process vpiAlways line 7 always type 1, scope top
+  vpiDelayControl line 7
+    vpiAssignment line 7 blocking 1
+process vpiAlways line 8 always type 1, scope top
+  vpiBegin line 8
+    vpiAssignment line 9 blocking 1
+    vpiIfElse line 10
+      vpiAssignment line 10 blocking 1
+    else:
+      vpiAssignment line 11 blocking 1
+process vpiInitial line 17 always type -1, scope top
+  vpiNamedBegin line 17
+    vpiDelayControl line 18
+      vpiAssignment line 18 blocking 1
+    vpiSysTaskCall line 19
+    vpiDelayControl line 20
+      vpiNullStmt line 20
+    vpiTaskCall line 21
+    vpiSysTaskCall line 22
+    vpiSysTaskCall line 23
+    vpiDelayControl line 24
+      vpiSysTaskCall line 24
+    vpiSysTaskCall line 25
+task bump:
+  vpiNamedBegin line 0
+    vpiDelayControl line 14
+      vpiNullStmt line 14
+    vpiAssignment line 15 blocking 1
+by index on a module: null
+cbError: level 3
+cbStmt #12: vpiDelayControl line 20 at 1: x 10 y 0
+cbStmt x=x+1: vpiAssignment line 9 at 5: x 10 y 0
+cbStmt else: vpiAssignment line 11 at 5: x 11 y 0
+cbStmt bump: vpiTaskCall line 21 at 13: x 11 y 0
+cbStmt x=x+1: vpiAssignment line 9 at 15: x 11 y 0
+cbStmt else: vpiAssignment line 11 at 15: x 12 y 0
+cbStmt y+=100: vpiAssignment line 15 at 16: x 12 y 0
+sv: 16 x 12 y 100
+callbacks removed
+sv: 36 x 14 y 127

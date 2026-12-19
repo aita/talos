@@ -42,6 +42,10 @@ pub type Handle = *mut c_void;
 #[path = "vpi_class.rs"]
 mod cls;
 use cls::{vpiConstraint, vpiIsConstraintEnabled, vpiIsRandomized, vpiMethods, vpiRandType, vpiVirtual};
+#[path = "vpi_stmt.rs"]
+mod stm;
+pub use stm::{exec_stmt, op_stmt};
+use stm::{vpiAlwaysType, vpiBlocking, vpiElseStmt, vpiProcess, vpiStmt, OWN_FUNC};
 
 // ------------------------------------------------------------------ vpi_user.h
 
@@ -360,6 +364,11 @@ enum Obj {
     Method { c: u32, f: u32 },
     /// constraint block `i` of class `c` (of object `h`; 0: of the class definition)
     Cons { h: u64, c: u32, i: u32 },
+    /// a process (initial, always, final)
+    Proc(u32),
+    /// statement node `s` (see vpi_stmt.rs) of process `o` (or task /
+    /// function `o & !OWN_FUNC`)
+    Stmt { s: u64, o: u32 },
 }
 
 enum Ent {
@@ -445,6 +454,12 @@ struct State {
     /// value-change callbacks of named events, cbForce / cbRelease callbacks
     ev_cbs: Vec<u64>,
     force_cbs: Vec<u64>,
+    /// statement callbacks: by statement node the interpreter runs, by
+    /// thread code position
+    stmt_cbs: HashMap<usize, Vec<u64>>,
+    op_cbs: HashMap<usize, Vec<u64>>,
+    /// cbError callbacks
+    err_cbs: Vec<u64>,
     loaded: bool,
     in_ro: bool,
 }
@@ -487,6 +502,20 @@ pub fn kernel_guard(k: &mut Kernel) -> impl Drop {
 
 fn set_err(level: i32, msg: String) {
     with(|s| s.err = Some((level, CString::new(msg).unwrap_or_default())));
+    // cbError: errors of VPI routines (not those its own callbacks cause)
+    thread_local! {
+        static IN_ERR: Cell<bool> = const { Cell::new(false) };
+    }
+    if level >= vpiError && !IN_ERR.with(|x| x.get()) {
+        let hs = with(|s| s.err_cbs.clone());
+        if let (false, Some(k)) = (hs.is_empty(), kernel()) {
+            IN_ERR.with(|x| x.set(true));
+            for h in hs {
+                fire(k, h, false);
+            }
+            IN_ERR.with(|x| x.set(false));
+        }
+    }
 }
 
 // ------------------------------------------------------------------ handles
@@ -879,6 +908,8 @@ fn obj_type(s: &State, d: &Design, o: Obj) -> i32 {
             }
         }
         Obj::Cons { .. } => vpiConstraint,
+        Obj::Proc(p) => stm::proc_type(d, p),
+        Obj::Stmt { s, .. } => stm::stmt_type(s),
         Obj::Param { .. } => vpiParameter,
         Obj::Range { .. } => vpiRange,
         Obj::Int(_) => vpiConstant,
@@ -1221,11 +1252,22 @@ fn strength_value(k: &mut Kernel, o: Obj, out: &mut SVpiValue) -> bool {
 }
 
 fn get_value(k: &mut Kernel, o: Obj, out: &mut SVpiValue) -> bool {
+    get_value_as(k, o, out, None)
+}
+
+/// get_value; with `at`, the object's value is that one (a value it had
+/// earlier in the time step: value-change callbacks)
+fn get_value_as(k: &mut Kernel, o: Obj, out: &mut SVpiValue, at: Option<V>) -> bool {
     if out.format == vpiStrengthVal {
         return strength_value(k, o, out);
     }
     let (x, w, s, real, string) = match obj_read(k, o) {
-        Some(r) => r,
+        Some(mut r) => {
+            if let Some(x) = at {
+                r.0 = x;
+            }
+            r
+        }
         None => {
             set_err(vpiError, "vpi_get_value: object has no value".into());
             return false;
@@ -1731,6 +1773,11 @@ fn fire(k: &mut Kernel, h: u64, one_shot: bool) {
 
 /// fire, for object `about` (callbacks registered without an object)
 fn fire_with(k: &mut Kernel, h: u64, one_shot: bool, about: Option<Obj>) {
+    fire_at(k, h, one_shot, about, None)
+}
+
+/// fire_with, the object having value `at` (see get_value_as)
+fn fire_at(k: &mut Kernel, h: u64, one_shot: bool, about: Option<Obj>, at: Option<V>) {
     let info = with(|s| {
         let id = cb_of(s, h)?;
         let c = &mut s.cbs[id as usize];
@@ -1776,7 +1823,7 @@ fn fire_with(k: &mut Kernel, h: u64, one_shot: bool, about: Option<Obj>) {
         if event {
             vv.format = vpiSuppressVal;
         } else if f != vpiSuppressVal {
-            get_value(k, o, &mut vv);
+            get_value_as(k, o, &mut vv, at);
         }
     }
     let mut data = SCbData {
@@ -1922,20 +1969,19 @@ fn dispatch_changes(k: &mut Kernel) {
         rounds += 1;
         if rounds > 100_000 {
             k.vpi_changes.clear();
+            k.vpi_vals.clear();
             break;
         }
-        let mut ch = std::mem::take(&mut k.vpi_changes);
-        ch.dedup();
+        // (each change of a watched element, with its value, in order:
+        // also a change that did not last, 38.36.1)
+        k.vpi_changes.clear();
+        let ch = std::mem::take(&mut k.vpi_vals);
         if !k.vpi_events.is_empty() || !k.vpi_forces.is_empty() {
             dispatch_events(k);
         }
-        let mut seen: Vec<u64> = Vec::new();
-        for (v, off) in ch {
+        for (v, off, x) in ch {
             let ids = with(|s| s.watch.get(&v).cloned().unwrap_or_default());
             for id in ids {
-                if seen.contains(&id) {
-                    continue;
-                }
                 let info = with(|s| cb_of(s, id).map(|c| &s.cbs[c as usize]).filter(|c| c.reason == cbValueChange).map(|c| (c.target, c.last.clone())));
                 let (target, last) = match info {
                     Some(x) => x,
@@ -1945,36 +1991,44 @@ fn dispatch_changes(k: &mut Kernel) {
                     Some(t) => t,
                     None => continue,
                 };
-                // element / bit callbacks: only changes of their element
-                let elem_ok = match target {
+                // element / bit callbacks: only changes of their element; the
+                // value of an element or a bit is the one it changed to
+                let (elem_ok, at) = match target {
                     Obj::Var { nv, depth, pre } => {
                         let var = with(|s| s.nvars[nv as usize].var);
                         let nd = k.d.vars[var as usize].udims.len();
                         if depth as usize >= nd {
-                            pre as usize == off || nd == 0
+                            (pre as usize == off || nd == 0, Some(x.clone()))
                         } else {
                             let span: u32 = k.d.vars[var as usize].udims[depth as usize..].iter().map(|(l, r)| dim_size(*l, *r)).product();
                             let first = pre as usize * span as usize;
-                            off >= first && off < first + span as usize
+                            (off >= first && off < first + span as usize, None)
                         }
                     }
-                    Obj::Bit { pre, .. } => pre as usize == off,
-                    _ => true,
+                    Obj::Bit { nv, pre, idx } => {
+                        let var = with(|s| s.nvars[nv as usize].var);
+                        let w = k.d.vars[var as usize].w;
+                        let at = bit_pos(&k.d, var, idx).map(|p| val::get_bits(&x, w, p, 1));
+                        (pre as usize == off, at)
+                    }
+                    _ => (true, None),
                 };
                 if !elem_ok {
                     continue;
                 }
-                let now = obj_read(k, target).map(|r| r.0);
+                let now = match &at {
+                    Some(a) => Some(a.clone()),
+                    None => obj_read(k, target).map(|r| r.0),
+                };
                 if now.is_some() && now == last {
                     continue;
                 }
-                seen.push(id);
                 with(|s| {
                     if let Some(c) = cb_of(s, id) {
                         s.cbs[c as usize].last = now;
                     }
                 });
-                fire(k, id, false);
+                fire_at(k, id, false, None, at);
                 if k.finished {
                     return;
                 }
@@ -2155,6 +2209,7 @@ fn children(s: &State, d: &Design, o: Option<Obj>, ty: i32) -> Option<Vec<Obj>> 
                         out.push(Obj::Scope(c));
                     }
                 }
+                vpiProcess => out = stm::processes(d, &sc.path),
                 vpiParameter => {
                     for k in 0..sc.params.len() {
                         out.push(Obj::Param { scope: i, i: k as u32 });
@@ -2253,6 +2308,7 @@ fn children(s: &State, d: &Design, o: Option<Obj>, ty: i32) -> Option<Vec<Obj>> 
         Some(Obj::ClassObj { c, .. } | Obj::ClassDefn(c)) if ty == vpiMethods => out = cls::methods(d, c),
         Some(Obj::ClassObj { h, c }) if ty == vpiConstraint => out = cls::constraints(d, c, h),
         Some(Obj::ClassDefn(c)) if ty == vpiConstraint => out = cls::constraints(d, c, 0),
+        Some(Obj::Stmt { s, o }) if ty == vpiStmt => out = stm::block_stmts(s, o)?,
         Some(Obj::Call(c)) if ty == vpiArgument => {
             let call = &s.calls[c as usize];
             for (i, a) in call.args.iter().enumerate() {
@@ -2309,16 +2365,50 @@ pub unsafe extern "C" fn vpi_register_cb(p: *mut SCbData) -> Handle {
     // and never called: statement callbacks need statement handles (which
     // are not exposed), errors are not reported through VPI, and the
     // simulator-specific reasons (>= 600) are not known
-    if matches!(reason, cbStmt | cbError | cbUnresolvedSystf) || !(1..=31).contains(&reason) {
+    if (reason == cbStmt && !matches!(target, Some(Obj::Stmt { .. }))) || reason == cbUnresolvedSystf || !(1..=31).contains(&reason) {
         let what = match reason {
-            cbStmt => "cbStmt: statement-level callbacks are not supported (statements are not exposed as VPI objects)",
-            cbError => "cbError is not supported",
+            cbStmt => "cbStmt needs a statement handle",
             cbUnresolvedSystf => "cbUnresolvedSystf is not supported (an unknown system task is an elaboration error)",
             _ => "unknown or unsupported callback reason",
         };
         set_err(vpiError, format!("vpi_register_cb: {} ({})", what, reason));
         eprintln!("error: vpi_register_cb: {} ({})", what, reason);
         return std::ptr::null_mut();
+    }
+    if reason == cbError {
+        return with(|s| {
+            let id = new_cb(s, reason, p, target, tt, vf, None, None);
+            let h = s.cbs[id as usize].handle;
+            s.err_cbs.push(h);
+            h as Handle
+        });
+    }
+    // statement callbacks: before each run of the statement (38.36.2);
+    // from now on the interpreter runs every process
+    if let (cbStmt, Some(Obj::Stmt { s: st, .. })) = (reason, target) {
+        let k = match k {
+            Some(k) => k,
+            None => {
+                set_err(vpiError, "vpi_register_cb: cbStmt before the start of simulation".into());
+                return std::ptr::null_mut();
+            }
+        };
+        let (nodes, pcs) = stm::sites(k, st);
+        if !k.vpi_stmt {
+            k.vpi_stmt = true;
+            k.jit_deopt_all();
+        }
+        return with(|s| {
+            let id = new_cb(s, reason, p, target, tt, vf, None, None);
+            let h = s.cbs[id as usize].handle;
+            for n in nodes {
+                s.stmt_cbs.entry(n).or_default().push(h);
+            }
+            for pc in pcs {
+                s.op_cbs.entry(pc).or_default().push(h);
+            }
+            h as Handle
+        });
     }
     let is_event = |o: Option<Obj>| -> bool {
         match (o, kernel()) {
@@ -2367,9 +2457,13 @@ pub unsafe extern "C" fn vpi_register_cb(p: *mut SCbData) -> Handle {
             k.vpi_watch.resize(k.d.vars.len(), 0);
         }
         k.vpi_watch[var as usize] += 1;
-        // compiled code reports writes of variables with bit 0 set
+        // compiled code reports writes of variables with bit 0 set; code
+        // that may change it more than once in a run is interpreted
         if let Some(f) = k.jit_flags.get_mut(var as usize) {
             *f |= 1;
+        }
+        if k.jit_on {
+            k.jit_deopt_glitch(var);
         }
         return with(|s| {
             let id = new_cb(s, reason, p, target, tt, vf, Some(var), last);
@@ -2452,6 +2546,18 @@ pub unsafe extern "C" fn vpi_remove_cb(h: Handle) -> i32 {
         let var = if counted { c.var } else { None };
         s.ev_cbs.retain(|x| *x != h as u64);
         s.force_cbs.retain(|x| *x != h as u64);
+        s.err_cbs.retain(|x| *x != h as u64);
+        if c.reason == cbStmt {
+            for m in [&mut s.stmt_cbs, &mut s.op_cbs] {
+                m.values_mut().for_each(|l| l.retain(|x| *x != h as u64));
+                m.retain(|_, l| !l.is_empty());
+            }
+            if s.stmt_cbs.is_empty() && s.op_cbs.is_empty() {
+                if let Some(k) = kernel() {
+                    k.vpi_stmt = false;
+                }
+            }
+        }
         if let Some(v) = var {
             if let Some(l) = s.watch.get_mut(&v) {
                 l.retain(|x| *x != h as u64);
@@ -2589,6 +2695,21 @@ pub unsafe extern "C" fn vpi_handle(ty: i32, r: Handle) -> Handle {
             (vpiClassObj, Obj::PropElem { h, c, idx, i }) => cls::elem_obj(kernel()?, h, c, idx, i),
             (vpiClassDefn | vpiParent, Obj::Method { c, .. } | Obj::Cons { c, h: 0, .. }) => Some(Obj::ClassDefn(c)),
             (vpiParent, Obj::Cons { c, h, .. }) => Some(Obj::ClassObj { h, c }),
+            // processes and statements
+            (vpiStmt, Obj::Proc(p)) => Some(stm::top(d, p)),
+            (vpiStmt, Obj::Scope(i)) => s.scopes[i as usize].func.map(|f| stm::top(d, OWN_FUNC | f)),
+            (vpiStmt | vpiElseStmt, Obj::Stmt { s: st, o }) => stm::sub_stmt(st, o, ty),
+            (vpiParent, Obj::Stmt { s: st, o }) => stm::parent(d, st, o).or(if o & OWN_FUNC == 0 { Some(Obj::Proc(o)) } else { None }),
+            (vpiScope | vpiModule, Obj::Proc(p) | Obj::Stmt { o: p, .. }) if p & OWN_FUNC == 0 => {
+                let mut sc = s.scope_by_path.get(stm::proc_scope(d, p)).copied();
+                while let Some(i) = sc {
+                    if ty == vpiScope || s.scopes[i as usize].inst.is_some() {
+                        break;
+                    }
+                    sc = s.scopes[i as usize].parent;
+                }
+                sc.map(Obj::Scope)
+            }
             (vpiClassDefn, Obj::Cons { c, .. }) => Some(Obj::ClassDefn(c)),
             (vpiModule, _) => {
                 let mut sc = match o {
@@ -2885,7 +3006,7 @@ pub unsafe extern "C" fn vpi_get(prop: i32, h: Handle) -> i32 {
                     Some((_, w, ..)) => w as i32,
                     None => vpiUndefined,
                 },
-                Obj::Scope(_) | Obj::Systf(_) | Obj::ClassObj { .. } | Obj::ClassDefn(_) | Obj::Method { .. } | Obj::Cons { .. } => vpiUndefined,
+                Obj::Scope(_) | Obj::Systf(_) | Obj::ClassObj { .. } | Obj::ClassDefn(_) | Obj::Method { .. } | Obj::Cons { .. } | Obj::Proc(_) | Obj::Stmt { .. } => vpiUndefined,
             },
             vpiVector | vpiScalar if matches!(o, Obj::Port { .. }) => match o {
                 Obj::Port { scope, i } => match port_var(s, &d, scope, i) {
@@ -3025,7 +3146,17 @@ pub unsafe extern "C" fn vpi_get(prop: i32, h: Handle) -> i32 {
                 Some(v) if d.vars[v as usize].is_net => vpiWire,
                 _ => vpiUndefined,
             },
+            vpiAlwaysType => match o {
+                Obj::Proc(p) => stm::always_type(&d, p),
+                _ => vpiUndefined,
+            },
+            vpiBlocking => match o {
+                Obj::Stmt { s: st, .. } => stm::blocking(st),
+                _ => vpiUndefined,
+            },
             vpiLineNo => match o {
+                Obj::Proc(p) => d.procs[p as usize].loc.line as i32,
+                Obj::Stmt { s: st, o: p } => stm::stmt_loc(&d, st, p).line as i32,
                 Obj::Var { .. } | Obj::Bit { .. } => var_of(o).map(|v| d.vars[v as usize].loc.line as i32).unwrap_or(0),
                 Obj::Scope(i) => s.scopes[i as usize].inst.map(|ii| d.insts[ii].loc.line as i32).unwrap_or(0),
                 Obj::Call(c) => s.calls[c as usize].loc.line as i32,
@@ -3102,6 +3233,8 @@ pub unsafe extern "C" fn vpi_get_str(prop: i32, h: Handle) -> *mut c_char {
                     Obj::Var { nv, .. } | Obj::Bit { nv, .. } => Some(d.vars[s.nvars[nv as usize].var as usize].loc),
                     Obj::Call(c) => Some(s.calls[c as usize].loc),
                     Obj::Port { scope, .. } => s.scopes[scope as usize].inst.map(|ii| d.insts[ii].loc),
+                    Obj::Proc(p) => Some(d.procs[p as usize].loc),
+                    Obj::Stmt { s: st, o: p } => Some(stm::stmt_loc(&d, st, p)),
                     _ => None,
                 };
                 loc.and_then(|l| d.files.get(l.file as usize).cloned())

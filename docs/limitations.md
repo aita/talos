@@ -153,11 +153,25 @@ which removes the regular-expression and backdoor helpers.
 - `vpi_put_value` with `vpiStrengthVal` writes the logic value and, for a
   net with strength, its strength; a variable is always strong. A write is
   overwritten by the net's drivers at their next change, as for any write.
-- Statement-level callbacks (`cbStmt`) need statement handles, which are not
-  exposed: `vpi_register_cb` refuses them (and `cbError`,
-  `cbUnresolvedSystf` and unknown reasons) with an error and returns NULL.
-  `cbValueChange` reports the value at the end of each process step, so a
-  glitch inside a single process step is not reported.
+- Processes (`vpiProcess` of a module: `vpiInitial`, `vpiAlways` with
+  `vpiAlwaysType`, `vpiFinal`) and their statements (`vpiStmt`, the
+  statements of a block, `vpiCondition` / `vpiElseStmt` ...) are exposed
+  with their type, file and line; `cbStmt` on a statement handle fires
+  before each execution of the statement. Once a `cbStmt` callback has been
+  registered, the whole design runs in the interpreter for the rest of the
+  run (compiled code has no statement boundaries); without one the JIT is
+  unchanged. The event control of an `always @(...)` is not a statement
+  object; the body of a task has line 0. `cbError` reports the errors of
+  VPI routines (those `vpi_chk_error` returns), not simulation errors.
+  `cbUnresolvedSystf` is refused: an unknown system task or function is an
+  error at elaboration, before a VPI module could define it.
+- `cbValueChange` reports every change of the object, also one that does
+  not last (a variable written twice in one process step), each with the
+  value it changed to. The callbacks run when the writing process
+  suspends, not inside the assignment, so `vpi_get_value` in the callback
+  reads the latest value; the callback's own `value` field is the one at
+  the change. While such a callback is registered, compiled code that may
+  write the watched variable more than once in one run is interpreted.
 - `vpiShortIntVal`, `vpiLongIntVal`, `vpiShortRealVal`, `vpiRawTwoStateVal`
   and `vpiRawFourStateVal` are accepted by `vpi_get_value` / `vpi_put_value`
   as an extension: IEEE 1800 defines them only for `vpi_get_value_array` /

@@ -34,6 +34,12 @@ pub struct Target {
 }
 
 pub trait Env {
+    /// a statement is about to run (VPI statement callbacks), when
+    /// `stmt_hook_on`
+    fn stmt_hook_on(&self) -> bool {
+        false
+    }
+    fn stmt_hook(&mut self, _s: &Stmt) {}
     fn var(&self, v: VarId) -> &Var;
     fn func(&self, f: FuncId) -> &Func;
     fn get(&mut self, v: VarId, off: usize) -> V;
@@ -1748,6 +1754,9 @@ impl<'a, E: Env> Ev<'a, E> {
     }
 
     pub fn exec(&mut self, s: &Stmt) -> R<Flow> {
+        if self.env.stmt_hook_on() {
+            self.env.stmt_hook(s);
+        }
         match s {
             Stmt::Line(l, s) => self.exec(s).map_err(|e| {
                 // the innermost source location of a run-time error

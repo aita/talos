@@ -103,6 +103,7 @@ impl<'a> Lower<'a> {
 
     /// lower a statement; jumps to labels not yet known are patched through `fix`
     fn stmt(&mut self, s: &Stmt, ctx: &Ctx, fix: &mut Vec<(usize, Label)>) {
+        ORIGINS.with(|o| o.borrow_mut().push((self.code.len(), s as *const Stmt)));
         if !self.timed(s) {
             let t = Self::targets(ctx);
             // labels in ctx that are still placeholders are resolved later via patch list
@@ -390,6 +391,10 @@ fn timing_reads(s: &Stmt, out: &mut Vec<Sens>, d: &Design) {
 const LABEL_BASE: usize = usize::MAX / 2;
 thread_local! {
     static LABELS: std::cell::RefCell<Vec<usize>> = std::cell::RefCell::new(Vec::new());
+    /// the statements of the design (processes, tasks) where thread code
+    /// starts each, by pc in the order lowered: the last one at a pc is the
+    /// statement an Op::Exec there runs a copy of (for VPI statement callbacks)
+    pub static ORIGINS: std::cell::RefCell<Vec<(usize, *const Stmt)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl Thread {
@@ -465,6 +470,7 @@ pub struct BlockMap {
 
 pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>, HashMap<FuncId, usize>, Vec<FnFork>, BlockMap) {
     LABELS.with(|l| l.borrow_mut().clear());
+    ORIGINS.with(|o| o.borrow_mut().clear());
     let mut lw = Lower { d, code: Vec::new(), rdepth: Vec::new(), depth: 0, blocks: Vec::new(), funcs: &d.funcs, task_entry: HashMap::new(), pending_tasks: Vec::new() };
     let mut fix = Vec::new();
     let mut entries = Vec::new();
@@ -510,8 +516,9 @@ pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>, HashMap<FuncId
         lw.task_entry.insert(f, e);
         let ret = lw.new_label();
         let ctx = Ctx { ret: Some(ret), ..Default::default() };
-        let body = d.funcs[f as usize].body.clone();
-        lw.stmt(&body, &ctx, &mut fix);
+        // (the body itself: ORIGINS keeps pointers to its statements)
+        let body = &d.funcs[f as usize].body;
+        lw.stmt(body, &ctx, &mut fix);
         lw.bind(ret);
         lw.emit(Op::Ret);
     }
@@ -909,12 +916,18 @@ pub struct Kernel {
     pub two_state: bool,
     /// VPI is attached (see vpi.rs): its callbacks run at the region hooks
     pub vpi_on: bool,
+    /// VPI statement callbacks (cbStmt) are registered: the interpreter
+    /// reports the statements it starts (Env::stmt_hook)
+    pub vpi_stmt: bool,
     /// VPI: per variable, the number of value-change callbacks on it
     /// (empty while no callback was ever registered)
     pub vpi_watch: Vec<u32>,
     /// VPI: changed elements of watched variables, reported at the next
     /// safe point (never while a process is half-way through a step)
     pub vpi_changes: Vec<(VarId, usize)>,
+    /// each change of a watched element with the value it changed to (a
+    /// change that does not last within a process step is reported too)
+    pub vpi_vals: Vec<(VarId, usize, V)>,
     /// event objects triggered and forces / releases (variable, release)
     /// since the last VPI dispatch (cbValueChange on named events, cbForce,
     /// cbRelease); each also queues a dummy entry in vpi_changes
@@ -950,6 +963,12 @@ pub trait JitHook {
     fn deopt(&mut self, k: &mut Kernel) {
         k.jit_deopt.clear();
     }
+    /// hand every compiled process back to the interpreter (VPI statement
+    /// callbacks)
+    fn deopt_all(&mut self, _k: &mut Kernel) {}
+    /// hand back the compiled code that may assign `v` more than once in a
+    /// run (a value-change callback must see each change)
+    fn deopt_glitch(&mut self, _k: &mut Kernel, _v: VarId) {}
 }
 
 #[derive(Default, Debug)]
@@ -1105,8 +1124,10 @@ impl Kernel {
             jit_err: None,
             two_state: opts.two_state,
             vpi_on: false,
+            vpi_stmt: false,
             vpi_watch: Vec::new(),
             vpi_changes: Vec::new(),
+            vpi_vals: Vec::new(),
             vpi_events: Vec::new(),
             vpi_forces: Vec::new(),
             vpi_forced: HashMap::new(),
@@ -1355,6 +1376,33 @@ impl Kernel {
         }
     }
 
+    /// the statement Op::Exec at `pc` runs a copy of (VPI statement callbacks)
+    pub fn exec_root(&self, pc: usize) -> Option<*const Stmt> {
+        match self.code.get(pc) {
+            Some(Op::Exec(s, _)) => Some(Rc::as_ptr(s)),
+            _ => None,
+        }
+    }
+
+    /// a value-change callback watches `v`: compiled code that may assign it
+    /// more than once in a run goes back to the interpreter, which reports
+    /// every change
+    pub fn jit_deopt_glitch(&mut self, v: VarId) {
+        if let Some(mut j) = self.jit.take() {
+            j.deopt_glitch(self, v);
+            self.jit = Some(j);
+        }
+    }
+
+    /// from now on the interpreter runs everything (VPI statement callbacks)
+    pub fn jit_deopt_all(&mut self) {
+        if let Some(mut j) = self.jit.take() {
+            j.deopt_all(self);
+            self.jit = Some(j);
+        }
+        self.jit_ops.iter_mut().for_each(|x| *x = false);
+    }
+
     /// run the thread code statement at `pc` compiled (see jit_ops); false if not compiled yet
     fn jit_run_op(&mut self, pc: usize) -> bool {
         match self.jit.take() {
@@ -1506,6 +1554,8 @@ impl Kernel {
         let vi = v as usize;
         if !self.vpi_watch.is_empty() && self.vpi_watch[vi] != 0 {
             self.vpi_changes.push((v, off));
+            let x = self.get(v, off);
+            self.vpi_vals.push((v, off, x));
         }
         if self.jit_flags[vi] & 8 != 0 {
             self.jit_start_waiters(vi, off);
@@ -2590,6 +2640,9 @@ impl Kernel {
             self.safe_point();
             if steps > 50_000_000 {
                 return Err(format!("{}: zero-delay loop (no time advance)", self.threads[tid as usize].name));
+            }
+            if self.vpi_stmt {
+                crate::vpi::op_stmt(self, pc);
             }
             match &code[pc] {
                 Op::Exec(s, ft) => {
@@ -4417,6 +4470,13 @@ struct ForceState {
 }
 
 impl Env for Kernel {
+    #[inline]
+    fn stmt_hook_on(&self) -> bool {
+        self.vpi_stmt
+    }
+    fn stmt_hook(&mut self, s: &Stmt) {
+        crate::vpi::exec_stmt(self, s);
+    }
     fn ref_set(&mut self, f: VarId, t: Option<(&Target, bool)>) -> Option<eval::RefState> {
         let prev = (self.meta_of(f), self.ref_tgt.get(&f).copied());
         let orig = *self.ref_orig.entry(f).or_insert(prev.0);
