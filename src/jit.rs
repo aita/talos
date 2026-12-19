@@ -1,7 +1,15 @@
 //! Cranelift JIT for statically scheduled processes (`talos run --jit`).
 //!
-//! Compiled code works in 2-state on the a-plane of the kernel's value slab
-//! (variables of at most 64 bits, one word per element) and writes b = 0.
+//! Compiled code works directly on the kernel's value slab (variables of at
+//! most 128 bits) with the interpreter's 4-state semantics: every value is a
+//! pair of a/b bit planes (see value.rs), operators follow eval.rs/value.rs
+//! (bitwise operators per bit, arithmetic and relational operators all-x on
+//! any x/z input, ?: with an unknown condition merges both arms, unknown or
+//! out-of-range indices read x and drop writes). The code generator tracks
+//! which b planes are statically zero (constants, 2-state variables), so
+//! known values cost what they cost in 2-state code. With --two-state the
+//! same generator treats every b plane as zero and the kernel strips x/z from
+//! the variables compiled code writes.
 //!
 //! * Combinational processes are compiled one function each. When the kernel
 //!   schedules one (an input changed), it runs natively and reports changed
@@ -38,8 +46,8 @@ pub struct Ctx {
     kernel: *mut Kernel,   // 8
     flags: *const u8,      // 16
     fmask: u64,            // 24: which jit_flags bits require rt_changed
-    shadow: *mut u64,      // 32: 2 words per variable: value, valid
-    log: *mut Vec<LogEnt>, // 40
+    shadow: *mut u64,      // 32: the running clock domain's shadow, SHADOW_STRIDE bytes per slot
+    log: *mut Vec<LogEnt>, // 40: the running clock domain's log
     time: u64,             // 48
 }
 const OFF_SLAB: i32 = 0;
@@ -54,7 +62,8 @@ struct LogEnt {
     var: VarId,
     off: u32,
     mask: u64,
-    val: u64,
+    a: u64,
+    b: u64,
 }
 
 fn mk(w: u32) -> i64 {
@@ -71,24 +80,26 @@ extern "C" fn rt_changed(ctx: *mut Ctx, var: i64, off: i64, old2: i64, new2: i64
     unsafe { (*(*ctx).kernel).jit_changed(var as VarId, off as usize, old2 as u64, new2 as u64) }
 }
 
-extern "C" fn rt_nba(ctx: *mut Ctx, var: i64, off: i64, mask: i64, x: i64) {
-    unsafe { (*(*ctx).kernel).jit_nba(var as VarId, off as usize, mask as u64, x as u64) }
+extern "C" fn rt_nba(ctx: *mut Ctx, var: i64, off: i64, mask: i64, a: i64, b: i64) {
+    unsafe { (*(*ctx).kernel).jit_nba(var as VarId, off as usize, mask as u64, a as u64, b as u64) }
 }
 
-extern "C" fn rt_log(ctx: *mut Ctx, var: i64, off: i64, mask: i64, x: i64) {
-    unsafe { (*(*ctx).log).push(LogEnt { var: var as VarId, off: off as u32, mask: mask as u64, val: x as u64 }) }
+extern "C" fn rt_log(ctx: *mut Ctx, var: i64, off: i64, mask: i64, a: i64, b: i64) {
+    unsafe { (*(*ctx).log).push(LogEnt { var: var as VarId, off: off as u32, mask: mask as u64, a: a as u64, b: b as u64 }) }
 }
 
 extern "C" fn rt_exec(ctx: *mut Ctx, st: i64) {
     unsafe { (*(*ctx).kernel).jit_exec(&*(st as *const Stmt)) }
 }
 
-/// a ** b in w bits; flags bit0: a signed, bit1: b signed
+/// a ** b in w bits; flags bit0: a signed, bit1: b signed, bits 8..: width of b
+/// (0 ** negative, x in 4-state, is handled by the caller)
 extern "C" fn rt_pow(a: i64, b: i64, w: i64, flags: i64) -> i64 {
     let w = w as u32;
+    let bw = (flags >> 8) as u32;
     let m = mk(w) as u64;
     let sa = if flags & 1 != 0 { val::sext(a as u64, w) } else { a };
-    let sb = if flags & 2 != 0 { val::sext(b as u64, w) } else { b };
+    let sb = if flags & 2 != 0 { val::sext(b as u64, bw) } else { b };
     if flags & 2 != 0 && sb < 0 {
         let r: i64 = match sa {
             1 => 1,
@@ -365,6 +376,26 @@ struct Helpers {
     pow: FuncRef,
 }
 
+/// A 4-state value in generated code: its a and b planes (see value.rs) as
+/// Cranelift values of the type for the expression width, bits above the
+/// width zero. `b: None` means the b plane is statically zero (the value is
+/// fully known): constants, 2-state variables and everything under
+/// --two-state then cost no more than in 2-state code.
+#[derive(Clone, Copy)]
+struct P {
+    a: Value,
+    b: Option<Value>,
+}
+
+impl P {
+    fn known(a: Value) -> P {
+        P { a, b: None }
+    }
+}
+
+/// SSA variables of a promoted element: a plane, b plane (4-state variables only)
+type Promo = (Variable, Option<Variable>);
+
 struct Cg<'a, 'b> {
     b: FunctionBuilder<'b>,
     d: &'a Design,
@@ -381,16 +412,64 @@ struct Cg<'a, 'b> {
     /// scalars used by this process, kept in SSA variables while it runs
     /// key: (variable, element); scalars use element 0, array elements are
     /// promoted only when every access in the compiled unit has a constant index
-    promoted: HashMap<(VarId, u32), Variable>,
+    promoted: HashMap<(VarId, u32), Promo>,
     /// promoted variables the process may assign (written back at the end)
     written: Vec<(VarId, u32)>,
+    /// 4-state code; false under --two-state, where b planes are never read
+    /// or written (the kernel keeps them zero for variables compiled code writes)
+    four: bool,
+    /// shadow slot of each scalar the clock domain assigns with <=
+    slots: HashMap<VarId, i64>,
+    /// fast path: promoted elements whose b plane is assumed zero (checked on entry
+    /// to the unit or to the body)
+    known: std::collections::HashSet<(VarId, u32)>,
+    /// whole-unit fast version: the b planes of known elements are zero in the slab
+    unit_fast: bool,
+    /// known elements the fast path assigned a possibly unknown value
+    /// (and whether it was the whole-unit fast version)
+    unknown: Vec<((VarId, u32), bool)>,
+    /// promoted elements not loaded on entry (see write_first)
+    wfirst: std::collections::HashSet<(VarId, u32)>,
 }
 
-/// bytes per shadow entry: value (2 words), valid flag, padding
-const SHADOW_STRIDE: i64 = 32;
+/// shadow entry layout (bytes): a plane, b plane, mask of the written bits
+/// (2 words each), valid flag, padding
+/// entries a unit skips its whole-unit fast version after the check failed
+const UNIT_RETRY: i64 = 64;
+const SHADOW_STRIDE: i64 = 64;
+const SH_B: i32 = 16;
+const SH_M: i32 = 32;
+const SH_VALID: i32 = 48;
 
 /// processes inlined into one aggregate function at most
 const JIT_CHUNK: usize = 32;
+
+/// the expression may call a function (whose body can have side effects)
+fn has_call(e: &Expr) -> bool {
+    match &e.k {
+        EK::Const(_) | EK::Var(_) => false,
+        EK::Elem(_, l) | EK::Concat(l) | EK::Sys(_, l) => l.iter().any(has_call),
+        EK::Slice { base, idx, .. } => has_call(base) || idx.as_ref().map_or(false, |i| has_call(i)),
+        EK::Un(_, a) | EK::Ext(a) | EK::Repl(_, a) => has_call(a),
+        EK::Bin(_, a, b) => has_call(a) || has_call(b),
+        EK::Cond(a, b, c) => has_call(a) || has_call(b) || has_call(c),
+        EK::Inside(a, items) => {
+            has_call(a)
+                || items.iter().any(|it| match it {
+                    InsideItem::Val(x) => has_call(x),
+                    InsideItem::Range(x, y) => has_call(x) || has_call(y),
+                })
+        }
+        _ => true,
+    }
+}
+
+/// bits of a w-bit value read from offset c of a bw-bit value that fall outside it
+fn oor_mask(w: u32, bw: u32, c: i64) -> i128 {
+    let lo = (-c).clamp(0, w as i64);
+    let hi = (bw as i64 - c).clamp(lo, w as i64);
+    mkw(w) & !(mkw(hi as u32) & !mkw(lo as u32))
+}
 
 impl<'a, 'b> Cg<'a, 'b> {
     fn fl() -> MemFlags {
@@ -431,6 +510,8 @@ impl<'a, 'b> Cg<'a, 'b> {
         if w <= 64 {
             if w >= 64 {
                 v
+            } else if let Some(c) = self.iconst_of(v) {
+                self.b.ins().iconst(I64, c & mk(w))
             } else {
                 self.b.ins().band_imm(v, mk(w))
             }
@@ -478,26 +559,29 @@ impl<'a, 'b> Cg<'a, 'b> {
             self.mask(v, to)
         }
     }
+    /// change the Cranelift type of a value from that of width `from` to that of width `to` (no masking)
+    fn retype(&mut self, v: Value, from: u32, to: u32) -> Value {
+        match (ty(from) == I128, ty(to) == I128) {
+            (true, false) => self.b.ins().ireduce(I64, v),
+            (false, true) => self.b.ins().uextend(I128, v),
+            _ => v,
+        }
+    }
     fn b2i(&mut self, c: Value) -> Value {
         self.b.ins().uextend(I64, c)
     }
     /// 1 if v (of width w) is nonzero
     fn nz(&mut self, v: Value, w: u32) -> Value {
-        let t = if w > 64 {
+        let t = self.nzf(v, w);
+        self.b2i(t)
+    }
+    /// flag (i8): v (of width w) is nonzero
+    fn nzf(&mut self, v: Value, w: u32) -> Value {
+        if w > 64 {
             let z = self.cw(w, 0);
             self.b.ins().icmp(IntCC::NotEqual, v, z)
         } else {
             self.b.ins().icmp_imm(IntCC::NotEqual, v, 0)
-        };
-        self.b2i(t)
-    }
-    /// a 64-bit value that is nonzero iff e is
-    fn truth(&mut self, e: &Expr) -> Value {
-        let v = self.e(e);
-        if e.w > 64 {
-            self.nz(v, e.w)
-        } else {
-            v
         }
     }
     fn popc(&mut self, v: Value, w: u32) -> Value {
@@ -565,15 +649,300 @@ impl<'a, 'b> Cg<'a, 'b> {
         let z = self.cw(w, 0);
         self.b.ins().select(big, z, res)
     }
-    fn to_i64(&mut self, e: &Expr) -> Value {
-        let v = self.e(e);
-        if e.s {
-            self.sext(v, e.w)
+
+    // ---------------------------------------------------------- 4-state helpers
+
+    /// variable v has a b plane in compiled code
+    fn has_b(&self, v: VarId) -> bool {
+        self.four && !self.d.vars[v as usize].two_state
+    }
+    /// byte offset of the b plane in a slab element of width w
+    fn boff(w: u32) -> i32 {
+        if w > 64 {
+            16
         } else {
-            v
+            8
         }
     }
-    /// (in range, element offset) of an array index list
+    /// the b plane of p as a value
+    fn bval(&mut self, p: P, w: u32) -> Value {
+        match p.b {
+            Some(b) => b,
+            None => self.cw(w, 0),
+        }
+    }
+    /// flag (i8): p has x/z bits; None if statically not
+    fn xf(&mut self, p: P, w: u32) -> Option<Value> {
+        match p.b {
+            Some(b) => Some(self.nzf(b, w)),
+            None => None,
+        }
+    }
+    /// x | y where None is a static zero
+    fn orf(&mut self, x: Option<Value>, y: Option<Value>) -> Option<Value> {
+        match (x, y) {
+            (Some(x), Some(y)) => Some(self.b.ins().bor(x, y)),
+            (x, None) => x,
+            (None, y) => y,
+        }
+    }
+    fn or_o(&mut self, x: Value, y: Option<Value>) -> Value {
+        match y {
+            Some(y) => self.b.ins().bor(x, y),
+            None => x,
+        }
+    }
+    /// x & !y
+    fn andn_o(&mut self, x: Value, y: Option<Value>) -> Value {
+        match y {
+            Some(y) => self.b.ins().band_not(x, y),
+            None => x,
+        }
+    }
+    /// all bits x (zero in 2-state code)
+    fn xall(&mut self, w: u32) -> P {
+        if self.four {
+            let m = self.cw(w, mkw(w));
+            P { a: m, b: Some(m) }
+        } else {
+            let z = self.cw(w, 0);
+            P::known(z)
+        }
+    }
+    /// p, or all x where the flag f (i8) is set
+    fn poison(&mut self, p: P, f: Option<Value>, w: u32) -> P {
+        match f {
+            None => p,
+            Some(f) => {
+                let m = self.cw(w, mkw(w));
+                let a = self.b.ins().select(f, m, p.a);
+                let pb = self.bval(p, w);
+                let b = self.b.ins().select(f, m, pb);
+                P { a, b: Some(b) }
+            }
+        }
+    }
+    fn fitp(&mut self, p: P, from: u32, to: u32, signed: bool) -> P {
+        let a = self.fit(p.a, from, to, signed);
+        let b = match p.b {
+            Some(b) => Some(self.fit(b, from, to, signed)),
+            None => None,
+        };
+        P { a, b }
+    }
+    /// apply a plane-wise operation to both planes
+    fn planes(&mut self, p: P, f: impl Fn(&mut Self, Value) -> Value) -> P {
+        let a = f(self, p.a);
+        let b = match p.b {
+            Some(b) => Some(f(self, b)),
+            None => None,
+        };
+        P { a, b }
+    }
+    /// x/z bits become 0 (stores into 2-state variables)
+    fn strip(&mut self, p: P) -> P {
+        P::known(self.andn_o(p.a, p.b))
+    }
+    fn select_p(&mut self, c: Value, x: P, y: P, w: u32) -> P {
+        let a = self.b.ins().select(c, x.a, y.a);
+        let b = if x.b.is_none() && y.b.is_none() {
+            None
+        } else {
+            let (xb, yb) = (self.bval(x, w), self.bval(y, w));
+            Some(self.b.ins().select(c, xb, yb))
+        };
+        P { a, b }
+    }
+    /// 1-bit result from flags (i8): `may1` = not known 0, `unk` = x (implies may1)
+    fn tri(&mut self, may1: Value, unk: Option<Value>) -> P {
+        let a = self.b2i(may1);
+        let b = match unk {
+            Some(u) => Some(self.b2i(u)),
+            None => None,
+        };
+        P { a, b }
+    }
+    /// logical value of p (width w): 1, 0 or x
+    fn truth_tri(&mut self, p: P, w: u32) -> P {
+        let t = self.andn_o(p.a, p.b);
+        let one = self.nzf(t, w);
+        match p.b {
+            None => self.tri(one, None),
+            Some(b) => {
+                let anyb = self.nzf(b, w);
+                let may1 = self.b.ins().bor(one, anyb);
+                let unk = self.b.ins().band_not(anyb, one);
+                self.tri(may1, Some(unk))
+            }
+        }
+    }
+    /// a value that is nonzero iff p (width w) is true (x/z is not true)
+    fn truth_p(&mut self, p: P, w: u32) -> Value {
+        let t = self.andn_o(p.a, p.b);
+        if w > 64 {
+            self.nz(t, w)
+        } else {
+            t
+        }
+    }
+    fn truth(&mut self, e: &Expr) -> Value {
+        let p = self.e(e);
+        self.truth_p(p, e.w)
+    }
+    /// logical negation of a 1-bit value (x stays x)
+    fn not1(&mut self, p: P) -> P {
+        let t = self.b.ins().bxor_imm(p.a, 1);
+        let a = self.or_o(t, p.b);
+        P { a, b: p.b }
+    }
+    fn and_p(&mut self, x: P, y: P) -> P {
+        if x.b.is_none() && y.b.is_none() {
+            return P::known(self.b.ins().band(x.a, y.a));
+        }
+        // not known 0 in both; unknown unless both known 1
+        let ox = self.or_o(x.a, x.b);
+        let oy = self.or_o(y.a, y.b);
+        let a = self.b.ins().band(ox, oy);
+        let ub = self.orf(x.b, y.b).unwrap();
+        let b = self.b.ins().band(a, ub);
+        P { a, b: Some(b) }
+    }
+    fn or_p(&mut self, x: P, y: P) -> P {
+        if x.b.is_none() && y.b.is_none() {
+            return P::known(self.b.ins().bor(x.a, y.a));
+        }
+        // not known 0 in either; unknown unless one is known 1
+        let nx = self.andn_o(x.a, x.b);
+        let ny = self.andn_o(y.a, y.b);
+        let one = self.b.ins().bor(nx, ny);
+        let ox = self.or_o(x.a, x.b);
+        let oy = self.or_o(y.a, y.b);
+        let a = self.b.ins().bor(ox, oy);
+        let b = self.b.ins().band_not(a, one);
+        P { a, b: Some(b) }
+    }
+    fn xor_p(&mut self, x: P, y: P, w: u32, inv: bool) -> P {
+        let t = self.b.ins().bxor(x.a, y.a);
+        let t = if inv {
+            let n = self.b.ins().bnot(t);
+            self.mask(n, w)
+        } else {
+            t
+        };
+        match self.orf(x.b, y.b) {
+            None => P::known(t),
+            Some(u) => P { a: self.b.ins().bor(t, u), b: Some(u) },
+        }
+    }
+    fn not_p(&mut self, x: P, w: u32) -> P {
+        let n = self.b.ins().bnot(x.a);
+        let n = self.or_o(n, x.b);
+        let a = self.mask(n, w);
+        P { a, b: x.b }
+    }
+    /// ?: with an unknown condition: bits known and equal in both arms are kept, others are x
+    fn merge_x(&mut self, x: P, y: P) -> P {
+        let d = self.b.ins().bxor(x.a, y.a);
+        let db = match (x.b, y.b) {
+            (Some(p), Some(q)) => Some(self.b.ins().bxor(p, q)),
+            (p, None) => p,
+            (None, q) => q,
+        };
+        let n = self.or_o(d, db);
+        let n = self.or_o(n, x.b);
+        let a = self.b.ins().bor(x.a, n);
+        P { a, b: Some(n) }
+    }
+    /// ==? (y's x/z bits are wildcards): 1-bit result
+    fn weq_p(&mut self, x: P, y: P, w: u32) -> P {
+        let t = self.b.ins().bxor(x.a, y.a);
+        let t = self.andn_o(t, x.b);
+        let t = self.andn_o(t, y.b);
+        let may1 = if w > 64 {
+            let z = self.cw(w, 0);
+            self.b.ins().icmp(IntCC::Equal, t, z)
+        } else {
+            self.b.ins().icmp_imm(IntCC::Equal, t, 0)
+        };
+        let unk = match x.b {
+            None => None,
+            Some(xb) => {
+                let u = self.andn_o(xb, y.b);
+                let uf = self.nzf(u, w);
+                Some(self.b.ins().band(may1, uf))
+            }
+        };
+        self.tri(may1, unk)
+    }
+
+    /// value of a promoted element
+    fn use_promo(&mut self, key: (VarId, u32)) -> P {
+        let pr = self.promoted[&key];
+        let a = self.b.use_var(pr.0);
+        let b = match pr.1 {
+            Some(v) if !self.known.contains(&key) => Some(self.b.use_var(v)),
+            _ => None,
+        };
+        P { a, b }
+    }
+    /// assign a promoted element (p has no b plane if the variable has none)
+    fn def_promo(&mut self, key: (VarId, u32), p: P) {
+        let pr = self.promoted[&key];
+        self.b.def_var(pr.0, p.a);
+        if self.known.contains(&key) && p.b.is_some() {
+            // the fast version assumed this element stays known
+            self.unknown.push((key, self.unit_fast));
+        }
+        if let Some(v) = pr.1 {
+            let w = self.d.vars[key.0 as usize].w;
+            let b = self.bval(p, w);
+            self.b.def_var(v, b);
+        }
+    }
+    /// merge v into promoted element key under mask m
+    fn merge_promo(&mut self, key: (VarId, u32), m: Value, v: P) {
+        let vw = self.d.vars[key.0 as usize].w;
+        let cur = self.use_promo(key);
+        let m = self.mask(m, vw);
+        let va = self.b.ins().band(v.a, m);
+        let a = self.merge(cur.a, m, va, vw);
+        let b = if cur.b.is_none() && v.b.is_none() {
+            None
+        } else {
+            let (cb, vb) = (self.bval(cur, vw), self.bval(v, vw));
+            let vb = self.b.ins().band(vb, m);
+            Some(self.merge(cb, m, vb, vw))
+        };
+        self.def_promo(key, P { a, b });
+    }
+    /// load the element of v at address ad
+    fn load_p(&mut self, v: VarId, ad: Value) -> P {
+        let w = self.d.vars[v as usize].w;
+        let a = self.load_w(w, ad, 0);
+        let b = if self.has_b(v) { Some(self.load_w(w, ad, Self::boff(w))) } else { None };
+        P { a, b }
+    }
+    /// constant value (x/z bits become 0 in 2-state code)
+    fn konst(&mut self, v: &val::V, w: u32) -> P {
+        let a = ((v.a_word(1) as u128) << 64 | v.a_word(0) as u128) as i128 & mkw(w);
+        let b = ((v.b_word(1) as u128) << 64 | v.b_word(0) as u128) as i128 & mkw(w);
+        if !self.four {
+            return P::known(self.cw(w, a & !b));
+        }
+        let av = self.cw(w, a);
+        let bv = if b != 0 { Some(self.cw(w, b)) } else { None };
+        P { a: av, b: bv }
+    }
+
+    // ---------------------------------------------------------- expressions
+
+    fn to_i64(&mut self, e: &Expr) -> (Value, Option<Value>) {
+        let p = self.e(e);
+        let v = if e.s { self.sext(p.a, e.w) } else { p.a };
+        let f = self.xf(p, e.w);
+        (v, f)
+    }
+    /// (in range and known, element offset) of an array index list
     fn elem_off(&mut self, v: VarId, idx: &[Expr]) -> (Value, Value) {
         let dims = self.d.vars[v as usize].udims.clone();
         let mut off = self.c(0);
@@ -581,9 +950,12 @@ impl<'a, 'b> Cg<'a, 'b> {
         for (k, (l, r)) in dims.iter().enumerate() {
             let size = ((l - r).unsigned_abs() + 1) as i64;
             let lo = *l.min(r);
-            let i = self.to_i64(&idx[k]);
+            let (i, xf) = self.to_i64(&idx[k]);
             let rel = self.b.ins().iadd_imm(i, -lo);
-            let inb = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, rel, size);
+            let mut inb = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, rel, size);
+            if let Some(f) = xf {
+                inb = self.b.ins().band_not(inb, f);
+            }
             ok = Some(match ok {
                 None => inb,
                 Some(o) => self.b.ins().band(o, inb),
@@ -596,179 +968,270 @@ impl<'a, 'b> Cg<'a, 'b> {
         let off = self.b.ins().select(ok, off, z);
         (ok, off)
     }
-    fn slice_off(&mut self, idx: Option<&Expr>, mul: i64, c: i64) -> Value {
+    /// bit offset of a slice and whether its index is unknown
+    fn slice_off(&mut self, idx: Option<&Expr>, mul: i64, c: i64) -> (Value, Option<Value>) {
         match idx {
-            None => self.c(c),
+            None => (self.c(c), None),
             Some(i) => {
-                let iv = self.to_i64(i);
+                let (iv, f) = self.to_i64(i);
                 let t = if mul == 1 { iv } else { self.b.ins().imul_imm(iv, mul) };
-                self.b.ins().iadd_imm(t, c)
+                (self.b.ins().iadd_imm(t, c), f)
             }
         }
     }
-    fn read_var(&mut self, v: VarId) -> Value {
-        if let Some(&pv) = self.promoted.get(&(v, 0)) {
-            return self.b.use_var(pv);
+    fn read_var(&mut self, v: VarId) -> P {
+        if self.promoted.contains_key(&(v, 0)) {
+            return self.use_promo((v, 0));
         }
-        let w = self.d.vars[v as usize].w;
         let a = self.word_addr(v, None);
-        self.load_w(w, a, 0)
+        self.load_p(v, a)
     }
 
-    fn e(&mut self, e: &Expr) -> Value {
+    fn e(&mut self, e: &Expr) -> P {
         let w = e.w;
         match &e.k {
-            EK::Const(v) => {
-                let lo = v.a_word(0) & !v.b_word(0);
-                let hi = if w > 64 { v.a_word(1) & !v.b_word(1) } else { 0 };
-                let x = ((hi as u128) << 64 | lo as u128) as i128 & mkw(w);
-                self.cw(w, x)
-            }
+            EK::Const(v) => self.konst(v, w),
             EK::Var(v) => self.read_var(*v),
             EK::Elem(v, idx) => {
                 let vw = self.d.vars[*v as usize].w;
                 if let Some(k) = const_elem(self.d, *v, idx) {
-                    if let Some(&pv) = self.promoted.get(&(*v, k)) {
-                        let x = self.b.use_var(pv);
-                        return self.fit(x, vw, w, false);
+                    if self.promoted.contains_key(&(*v, k)) {
+                        let x = self.use_promo((*v, k));
+                        return self.fitp(x, vw, w, false);
                     }
                 }
                 let (ok, off) = self.elem_off(*v, idx);
-                let a = self.word_addr(*v, Some(off));
-                let x = self.load_w(vw, a, 0);
-                let z = self.cw(vw, 0);
-                let x = self.b.ins().select(ok, x, z);
-                self.fit(x, vw, w, false)
+                let ad = self.word_addr(*v, Some(off));
+                let x = self.load_p(*v, ad);
+                // out of range or unknown index: x (0 for 2-state variables)
+                let x = match x.b {
+                    Some(xb) => {
+                        let m = self.cw(vw, mkw(vw));
+                        let a = self.b.ins().select(ok, x.a, m);
+                        let b = self.b.ins().select(ok, xb, m);
+                        P { a, b: Some(b) }
+                    }
+                    None => {
+                        let z = self.cw(vw, 0);
+                        P::known(self.b.ins().select(ok, x.a, z))
+                    }
+                };
+                self.fitp(x, vw, w, false)
             }
             EK::Slice { base, idx, mul, c } => {
-                let bw = base.w;
+                // shift in a type that holds both the base and the slice
+                let bw0 = base.w;
+                let bw = bw0.max(w);
                 let bv = self.e(base);
+                let bv = self.fitp(bv, bw0, bw, false);
                 let bits = Self::bits(bw) as i64;
-                let t = match idx {
+                let (t, valid, f) = match idx {
                     None => {
-                        if *c >= bits || *c <= -bits {
-                            self.cw(bw, 0)
-                        } else if *c >= 0 {
-                            self.shr_c(bv, *c as u32)
-                        } else {
-                            self.shl_c(bv, (-*c) as u32)
-                        }
+                        let c = *c;
+                        let t = self.planes(bv, |cg, x| {
+                            if c >= bits || c <= -bits {
+                                cg.cw(bw, 0)
+                            } else if c >= 0 {
+                                cg.shr_c(x, c as u32)
+                            } else {
+                                cg.shl_c(x, (-c) as u32)
+                            }
+                        });
+                        (t, None, None)
                     }
                     Some(i) => {
-                        let o = self.slice_off(Some(i), *mul, *c);
+                        let (o, f) = self.slice_off(Some(i), *mul, *c);
                         let no = self.b.ins().ineg(o);
-                        self.shift(bv, no, bw)
+                        let t = self.planes(bv, |cg, x| cg.shift(x, no, bw));
+                        // bits that come from inside the base
+                        let valid = if self.four {
+                            let m = self.cw(bw, mkw(bw0));
+                            Some(self.shift(m, no, bw))
+                        } else {
+                            None
+                        };
+                        (t, valid, f)
                     }
                 };
                 // change type to the slice width
-                let t = match (ty(bw) == I128, ty(w) == I128) {
-                    (true, false) => self.b.ins().ireduce(I64, t),
-                    (false, true) => self.b.ins().uextend(I128, t),
-                    _ => t,
+                let t = self.planes(t, |cg, x| {
+                    let x = cg.retype(x, bw, w);
+                    cg.mask(x, w)
+                });
+                // bits outside the base read as x
+                let oor = if !self.four {
+                    None
+                } else if let Some(vm) = valid {
+                    let vm = self.retype(vm, bw, w);
+                    let m = self.cw(w, mkw(w));
+                    Some(self.b.ins().band_not(m, vm))
+                } else {
+                    let m = oor_mask(w, bw0, *c);
+                    if m != 0 {
+                        Some(self.cw(w, m))
+                    } else {
+                        None
+                    }
                 };
-                self.mask(t, w)
+                let t = match oor {
+                    Some(o) => {
+                        let a = self.b.ins().bor(t.a, o);
+                        let b = self.or_o(o, t.b);
+                        P { a, b: Some(b) }
+                    }
+                    None => t,
+                };
+                self.poison(t, f, w)
             }
             EK::Un(op, a) => {
                 let av = self.e(a);
                 let aw = a.w;
                 match op {
                     UOp::Neg => {
-                        let t = self.b.ins().ineg(av);
-                        self.mask(t, w)
+                        let t = self.b.ins().ineg(av.a);
+                        let t = self.mask(t, w);
+                        let f = self.xf(av, aw);
+                        self.poison(P::known(t), f, w)
                     }
-                    UOp::Not => {
-                        let t = self.b.ins().bnot(av);
-                        self.mask(t, w)
-                    }
+                    UOp::Not => self.not_p(av, w),
                     UOp::RAnd | UOp::RNand => {
-                        let cc = if *op == UOp::RAnd { IntCC::Equal } else { IntCC::NotEqual };
+                        // 0 if a bit is known 0, else x if a bit is unknown
+                        let o = self.or_o(av.a, av.b);
                         let m = self.cw(aw, mkw(aw));
-                        let t = self.b.ins().icmp(cc, av, m);
-                        self.b2i(t)
+                        let may1 = self.b.ins().icmp(IntCC::Equal, o, m);
+                        let unk = match av.b {
+                            Some(b) => {
+                                let anyb = self.nzf(b, aw);
+                                Some(self.b.ins().band(may1, anyb))
+                            }
+                            None => None,
+                        };
+                        let r = self.tri(may1, unk);
+                        if *op == UOp::RNand {
+                            self.not1(r)
+                        } else {
+                            r
+                        }
                     }
-                    UOp::ROr => self.nz(av, aw),
+                    UOp::ROr => self.truth_tri(av, aw),
                     UOp::RNor | UOp::LNot => {
-                        let t = self.nz(av, aw);
-                        self.b.ins().bxor_imm(t, 1)
+                        let t = self.truth_tri(av, aw);
+                        self.not1(t)
                     }
-                    UOp::RXor => {
-                        let t = self.popc(av, aw);
-                        self.b.ins().band_imm(t, 1)
-                    }
-                    UOp::RXnor => {
-                        let t = self.popc(av, aw);
-                        let t = self.b.ins().bnot(t);
-                        self.b.ins().band_imm(t, 1)
+                    UOp::RXor | UOp::RXnor => {
+                        let t = self.popc(av.a, aw);
+                        let t = self.b.ins().band_imm(t, 1);
+                        let t = if *op == UOp::RXnor { self.b.ins().bxor_imm(t, 1) } else { t };
+                        let f = self.xf(av, aw);
+                        self.poison(P::known(t), f, 1)
                     }
                 }
             }
             EK::Bin(op, a, bb) => self.bin(*op, e, a, bb),
             EK::Cond(c, t, f) => {
-                let cv = self.truth(c);
+                if has_call(t) || has_call(f) {
+                    return self.cond_branch(e, c, t, f);
+                }
+                let cp = self.e(c);
                 let tv = self.e(t);
-                let tv = self.fit(tv, t.w, w, false);
+                let tv = self.fitp(tv, t.w, w, false);
                 let fv = self.e(f);
-                let fv = self.fit(fv, f.w, w, false);
-                self.b.ins().select(cv, tv, fv)
+                let fv = self.fitp(fv, f.w, w, false);
+                match cp.b {
+                    None => {
+                        let cv = self.truth_p(cp, c.w);
+                        self.select_p(cv, tv, fv, w)
+                    }
+                    Some(_) => {
+                        let ct = self.truth_tri(cp, c.w);
+                        let sel = self.select_p(ct.a, tv, fv, w);
+                        let m = self.merge_x(tv, fv);
+                        self.select_p(ct.b.unwrap(), m, sel, w)
+                    }
+                }
             }
             EK::Concat(parts) => {
-                let mut acc = self.cw(w, 0);
+                let mut acc = P::known(self.cw(w, 0));
                 for p in parts {
                     let pv = self.e(p);
-                    let pv = self.fit(pv, p.w, w, false);
-                    let t = if p.w >= Self::bits(w) { self.cw(w, 0) } else { self.shl_c(acc, p.w) };
-                    acc = self.b.ins().bor(t, pv);
+                    let pv = self.fitp(pv, p.w, w, false);
+                    acc = self.planes(acc, |cg, x| if p.w >= Self::bits(w) { cg.cw(w, 0) } else { cg.shl_c(x, p.w) });
+                    let a = self.b.ins().bor(acc.a, pv.a);
+                    let b = match (acc.b, pv.b) {
+                        (Some(x), Some(y)) => Some(self.b.ins().bor(x, y)),
+                        (x, None) => x,
+                        (None, y) => y,
+                    };
+                    acc = P { a, b };
                 }
                 acc
             }
             EK::Repl(n, a) => {
                 let av = self.e(a);
-                let av = self.fit(av, a.w, w, false);
-                let mut acc = self.cw(w, 0);
-                for _ in 0..*n {
-                    let t = if a.w >= Self::bits(w) { self.cw(w, 0) } else { self.shl_c(acc, a.w) };
-                    acc = self.b.ins().bor(t, av);
-                }
-                acc
+                let av = self.fitp(av, a.w, w, false);
+                let aw = a.w;
+                self.planes(av, |cg, x| {
+                    let mut acc = cg.cw(w, 0);
+                    for _ in 0..*n {
+                        let t = if aw >= Self::bits(w) { cg.cw(w, 0) } else { cg.shl_c(acc, aw) };
+                        acc = cg.b.ins().bor(t, x);
+                    }
+                    acc
+                })
             }
             EK::Ext(a) => {
                 let av = self.e(a);
-                self.fit(av, a.w, w, e.s)
+                self.fitp(av, a.w, w, e.s)
             }
             EK::Inside(a, items) => {
                 let av = self.e(a);
-                let mut acc = self.c(0);
+                let mut acc: Option<P> = None;
                 for it in items {
-                    let m = self.inside_item(av, a, it, true);
-                    acc = self.b.ins().bor(acc, m);
+                    let m = self.inside_item(av, a, it);
+                    acc = Some(match acc {
+                        None => m,
+                        Some(x) => self.or_p(x, m),
+                    });
                 }
-                acc
+                acc.unwrap_or_else(|| P::known(self.c(0)))
             }
             EK::Sys(n, args) => match n.as_str() {
                 "$time" | "$stime" => {
                     let t = self.b.ins().load(I64, Self::fl(), self.ctx, OFF_TIME);
                     let t = self.fit(t, 64, w, false);
-                    self.mask(t, w)
+                    P::known(self.mask(t, w))
                 }
                 "$__2state" => {
                     let x = self.e(&args[0]);
-                    self.fit(x, args[0].w, w, false)
+                    let x = self.strip(x);
+                    self.fitp(x, args[0].w, w, false)
                 }
-                "$isunknown" => self.c(0),
+                "$isunknown" => {
+                    let x = self.e(&args[0]);
+                    match self.xf(x, args[0].w) {
+                        Some(f) => P::known(self.b2i(f)),
+                        None => P::known(self.c(0)),
+                    }
+                }
                 "$countones" => {
                     let x = self.e(&args[0]);
-                    let p = self.b.ins().popcnt(x);
-                    self.fit(p, 64, w, false)
+                    let k = self.andn_o(x.a, x.b);
+                    let p = self.b.ins().popcnt(k);
+                    P::known(self.fit(p, 64, w, false))
                 }
                 "$onehot" | "$onehot0" => {
                     let x = self.e(&args[0]);
-                    let p = self.b.ins().popcnt(x);
+                    let p = self.b.ins().popcnt(x.a);
                     let cc = if n == "$onehot" { IntCC::Equal } else { IntCC::UnsignedLessThanOrEqual };
-                    let t = self.b.ins().icmp_imm(cc, p, 1);
-                    self.b2i(t)
+                    let mut t = self.b.ins().icmp_imm(cc, p, 1);
+                    if let Some(f) = self.xf(x, args[0].w) {
+                        t = self.b.ins().band_not(t, f);
+                    }
+                    P::known(self.b2i(t))
                 }
                 "$clog2" => {
-                    let x = self.e(&args[0]);
+                    let xp = self.e(&args[0]);
+                    let x = xp.a;
                     let x1 = self.b.ins().iadd_imm(x, -1);
                     let lz = self.b.ins().clz(x1);
                     let c64 = self.c(64);
@@ -776,26 +1239,34 @@ impl<'a, 'b> Cg<'a, 'b> {
                     let small = self.b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, x, 1);
                     let z = self.c(0);
                     let r = self.b.ins().select(small, z, r);
-                    self.fit(r, 64, w, false)
+                    let r = self.fit(r, 64, w, false);
+                    let f = self.xf(xp, args[0].w);
+                    self.poison(P::known(r), f, w)
                 }
                 _ => unreachable!(),
             },
             EK::Call(f, args) => {
-                let func = &self.d.funcs[*f as usize];
+                let d = self.d;
+                let func = &d.funcs[*f as usize];
                 let ins: Vec<VarId> = func.args.iter().map(|a| a.1).collect();
+                // all arguments first: one may call the same function
+                let mut vals = Vec::with_capacity(args.len());
                 for (k, x) in args.iter().enumerate() {
                     let v = self.e(x);
                     if let Some(&var) = ins.get(k) {
                         let vw = self.d.vars[var as usize].w;
-                        let v = self.fit(v, x.w, vw, x.s);
-                        if let Some(&pv) = self.promoted.get(&(var, 0)) {
-                            self.b.def_var(pv, v);
-                        } else {
-                            let a = self.word_addr(var, None);
-                            self.store_w(vw, v, a, 0);
-                            let z = self.cw(vw, 0);
-                            self.store_w(vw, z, a, if vw > 64 { 16 } else { 8 });
-                        }
+                        vals.push((var, self.fitp(v, x.w, vw, x.s)));
+                    }
+                }
+                for (var, v) in vals {
+                    self.set_local(var, v);
+                }
+                // automatic functions start with fresh locals
+                if func.automatic {
+                    for &l in &func.locals {
+                        let var = &d.vars[l as usize];
+                        let init = self.konst(&var.init, var.w);
+                        self.set_local(l, init);
                     }
                 }
                 let end = self.block();
@@ -811,39 +1282,142 @@ impl<'a, 'b> Cg<'a, 'b> {
                     Some(r) => {
                         let rw = self.d.vars[r as usize].w;
                         let x = self.read_var(r);
-                        self.fit(x, rw, w, false)
+                        self.fitp(x, rw, w, false)
                     }
-                    None => self.cw(w, 0),
+                    None => P::known(self.cw(w, 0)),
                 }
             }
             _ => unreachable!(),
         }
     }
 
-    fn bin(&mut self, op: BOp, e: &Expr, a: &Expr, bb: &Expr) -> Value {
+    /// set a function argument or local (no change notification)
+    fn set_local(&mut self, var: VarId, v: P) {
+        let vw = self.d.vars[var as usize].w;
+        let v = if self.has_b(var) { v } else { self.strip(v) };
+        if self.promoted.contains_key(&(var, 0)) {
+            self.def_promo((var, 0), v);
+        } else {
+            let a = self.word_addr(var, None);
+            self.store_w(vw, v.a, a, 0);
+            let b = self.bval(v, vw);
+            self.store_w(vw, b, a, Self::boff(vw));
+        }
+    }
+
+    /// ?: whose arms call functions: evaluate only the selected arm (both when the condition is unknown)
+    fn cond_branch(&mut self, e: &Expr, c: &Expr, t: &Expr, f: &Expr) -> P {
         let w = e.w;
+        let cp = self.e(c);
+        let ct = self.truth_tri(cp, c.w);
+        let (bt, bf, join) = (self.block(), self.block(), self.block());
+        self.b.append_block_param(join, ty(w));
+        self.b.append_block_param(join, ty(w));
+        match ct.b {
+            None => {
+                self.b.ins().brif(ct.a, bt, &[], bf, &[]);
+            }
+            Some(u) => {
+                let (bu, chk) = (self.block(), self.block());
+                self.b.ins().brif(u, bu, &[], chk, &[]);
+                self.b.switch_to_block(bu);
+                let tv = self.e(t);
+                let tv = self.fitp(tv, t.w, w, false);
+                let fv = self.e(f);
+                let fv = self.fitp(fv, f.w, w, false);
+                let m = self.merge_x(tv, fv);
+                let mb = self.bval(m, w);
+                self.b.ins().jump(join, &[m.a.into(), mb.into()]);
+                self.b.switch_to_block(chk);
+                self.b.ins().brif(ct.a, bt, &[], bf, &[]);
+            }
+        }
+        for (blk, x) in [(bt, t), (bf, f)] {
+            self.b.switch_to_block(blk);
+            let v = self.e(x);
+            let v = self.fitp(v, x.w, w, false);
+            let vb = self.bval(v, w);
+            self.b.ins().jump(join, &[v.a.into(), vb.into()]);
+        }
+        self.b.switch_to_block(join);
+        let ps = self.b.block_params(join).to_vec();
+        P { a: ps[0], b: if self.four { Some(ps[1]) } else { None } }
+    }
+
+    /// &&, ||, -> whose right operand calls a function: short-circuit evaluation
+    fn logic_sc(&mut self, op: BOp, a: &Expr, bb: &Expr) -> P {
+        let ap = self.e(a);
+        let x = self.truth_tri(ap, a.w);
+        let (skip, cont, join) = (self.block(), self.block(), self.block());
+        self.b.append_block_param(join, I64);
+        self.b.append_block_param(join, I64);
+        let (cond, sv) = match op {
+            // known 0 / known 1 / known 0 decides the result
+            BOp::LAnd => (self.b.ins().icmp_imm(IntCC::Equal, x.a, 0), 0),
+            BOp::LOr => {
+                let t = self.andn_o(x.a, x.b);
+                (self.b.ins().icmp_imm(IntCC::NotEqual, t, 0), 1)
+            }
+            _ => (self.b.ins().icmp_imm(IntCC::Equal, x.a, 0), 1),
+        };
+        self.b.ins().brif(cond, skip, &[], cont, &[]);
+        self.b.switch_to_block(skip);
+        let (s1, s0) = (self.c(sv), self.c(0));
+        self.b.ins().jump(join, &[s1.into(), s0.into()]);
+        self.b.switch_to_block(cont);
+        let bp = self.e(bb);
+        let y = self.truth_tri(bp, bb.w);
+        let r = match op {
+            BOp::LAnd => self.and_p(x, y),
+            BOp::LOr => self.or_p(x, y),
+            _ => {
+                let nx = self.not1(x);
+                self.or_p(nx, y)
+            }
+        };
+        let rb = self.bval(r, 1);
+        self.b.ins().jump(join, &[r.a.into(), rb.into()]);
+        self.b.switch_to_block(join);
+        let ps = self.b.block_params(join).to_vec();
+        P { a: ps[0], b: if self.four { Some(ps[1]) } else { None } }
+    }
+
+    fn bin(&mut self, op: BOp, e: &Expr, a: &Expr, bb: &Expr) -> P {
+        let w = e.w;
+        if matches!(op, BOp::LAnd | BOp::LOr | BOp::Impl) && has_call(bb) {
+            return self.logic_sc(op, a, bb);
+        }
         let av = self.e(a);
         let bv = self.e(bb);
         let (aw, bw) = (a.w, bb.w);
+        // any x/z bit in an operand
+        let fa = self.xf(av, aw);
+        let fb = self.xf(bv, bw);
         match op {
-            BOp::Add | BOp::Sub | BOp::Mul | BOp::And | BOp::Or | BOp::Xor | BOp::Xnor => {
-                let x = self.fit(av, aw, w, false);
-                let y = self.fit(bv, bw, w, false);
+            BOp::Add | BOp::Sub | BOp::Mul => {
+                let x = self.fit(av.a, aw, w, false);
+                let y = self.fit(bv.a, bw, w, false);
                 let t = match op {
                     BOp::Add => self.b.ins().iadd(x, y),
                     BOp::Sub => self.b.ins().isub(x, y),
-                    BOp::Mul => self.b.ins().imul(x, y),
-                    BOp::And => self.b.ins().band(x, y),
-                    BOp::Or => self.b.ins().bor(x, y),
-                    BOp::Xor => self.b.ins().bxor(x, y),
-                    _ => {
-                        let t = self.b.ins().bxor(x, y);
-                        self.b.ins().bnot(t)
-                    }
+                    _ => self.b.ins().imul(x, y),
                 };
-                self.mask(t, w)
+                let t = self.mask(t, w);
+                let f = self.orf(fa, fb);
+                self.poison(P::known(t), f, w)
+            }
+            BOp::And | BOp::Or | BOp::Xor | BOp::Xnor => {
+                let x = self.fitp(av, aw, w, false);
+                let y = self.fitp(bv, bw, w, false);
+                match op {
+                    BOp::And => self.and_p(x, y),
+                    BOp::Or => self.or_p(x, y),
+                    BOp::Xor => self.xor_p(x, y, w, false),
+                    _ => self.xor_p(x, y, w, true),
+                }
             }
             BOp::Div | BOp::Mod => {
+                let (av, bv) = (av.a, bv.a);
                 let zero = self.b.ins().icmp_imm(IntCC::Equal, bv, 0);
                 let one = self.c(1);
                 let dv = self.b.ins().select(zero, one, bv);
@@ -863,17 +1437,32 @@ impl<'a, 'b> Cg<'a, 'b> {
                 };
                 let r = self.mask(r, w);
                 let z = self.c(0);
-                self.b.ins().select(zero, z, r)
+                let r = self.b.ins().select(zero, z, r);
+                // division by zero gives x
+                let f = self.orf(fa, fb);
+                let f = if self.four { self.orf(f, Some(zero)) } else { f };
+                self.poison(P::known(r), f, w)
             }
             BOp::Pow => {
                 let ww = self.c(w as i64);
-                let fl = self.c((a.s as i64) | ((bb.s as i64) << 1));
-                let call = self.b.ins().call(self.h.pow, &[av, bv, ww, fl]);
-                self.b.inst_results(call)[0]
+                let fl = self.c((a.s as i64) | ((bb.s as i64) << 1) | ((bw as i64) << 8));
+                let call = self.b.ins().call(self.h.pow, &[av.a, bv.a, ww, fl]);
+                let r = self.b.inst_results(call)[0];
+                let mut f = self.orf(fa, fb);
+                if self.four && bb.s {
+                    // 0 ** negative is x
+                    let sb = self.sext(bv.a, bw);
+                    let neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, sb, 0);
+                    let za = self.b.ins().icmp_imm(IntCC::Equal, av.a, 0);
+                    let t = self.b.ins().band(neg, za);
+                    f = self.orf(f, Some(t));
+                }
+                self.poison(P::known(r), f, w)
             }
             BOp::Shl | BOp::Ashl | BOp::Shr | BOp::Ashr => {
-                let x = self.fit(av, aw, w, false);
+                let x = self.fitp(av, aw, w, false);
                 // shift amount as u64, saturated
+                let bv = bv.a;
                 let amt = if bw > 64 {
                     let hi = self.shr_c(bv, 64);
                     let hi = self.b.ins().ireduce(I64, hi);
@@ -884,106 +1473,242 @@ impl<'a, 'b> Cg<'a, 'b> {
                 } else {
                     bv
                 };
-                if op == BOp::Ashr && e.s {
+                let r = if op == BOp::Ashr && e.s {
                     let bits = Self::bits(w) as i64;
-                    let xs = self.sext(x, w);
                     let big = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, amt, bits - 1);
                     let cm = self.c(bits - 1);
                     let n = self.b.ins().select(big, cm, amt);
-                    let t = self.b.ins().sshr(xs, n);
-                    self.mask(t, w)
+                    self.planes(x, |cg, v| {
+                        let xs = cg.sext(v, w);
+                        let t = cg.b.ins().sshr(xs, n);
+                        cg.mask(t, w)
+                    })
                 } else {
                     let big = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, amt, w as i64);
-                    let t = if matches!(op, BOp::Shr | BOp::Ashr) { self.b.ins().ushr(x, amt) } else { self.b.ins().ishl(x, amt) };
-                    let t = self.mask(t, w);
-                    let z = self.cw(w, 0);
-                    self.b.ins().select(big, z, t)
-                }
+                    let right = matches!(op, BOp::Shr | BOp::Ashr);
+                    self.planes(x, |cg, v| {
+                        let t = if right { cg.b.ins().ushr(v, amt) } else { cg.b.ins().ishl(v, amt) };
+                        let t = cg.mask(t, w);
+                        let z = cg.cw(w, 0);
+                        cg.b.ins().select(big, z, t)
+                    })
+                };
+                // unknown shift amount: all x
+                self.poison(r, fb, w)
             }
             BOp::Eq | BOp::Ceq | BOp::Weq | BOp::Ne | BOp::Cne | BOp::Wne | BOp::Lt | BOp::Le | BOp::Gt | BOp::Ge => {
                 let ow = aw.max(bw);
                 let os = a.s && bb.s;
-                let mut x = self.fit(av, aw, ow, os);
-                let mut y = self.fit(bv, bw, ow, os);
-                if os {
-                    x = self.sext(x, ow);
-                    y = self.sext(y, ow);
-                }
-                let (sc, uc) = match op {
-                    BOp::Eq | BOp::Ceq | BOp::Weq => (IntCC::Equal, IntCC::Equal),
-                    BOp::Ne | BOp::Cne | BOp::Wne => (IntCC::NotEqual, IntCC::NotEqual),
-                    BOp::Lt => (IntCC::SignedLessThan, IntCC::UnsignedLessThan),
-                    BOp::Le => (IntCC::SignedLessThanOrEqual, IntCC::UnsignedLessThanOrEqual),
-                    BOp::Gt => (IntCC::SignedGreaterThan, IntCC::UnsignedGreaterThan),
-                    _ => (IntCC::SignedGreaterThanOrEqual, IntCC::UnsignedGreaterThanOrEqual),
-                };
-                let r = self.b.ins().icmp(if os { sc } else { uc }, x, y);
-                self.b2i(r)
-            }
-            BOp::LAnd | BOp::LOr | BOp::Impl | BOp::Equiv => {
-                let x = self.nz(av, aw);
-                let y = self.nz(bv, bw);
+                let x = self.fitp(av, aw, ow, os);
+                let y = self.fitp(bv, bw, ow, os);
                 match op {
-                    BOp::LAnd => self.b.ins().band(x, y),
-                    BOp::LOr => self.b.ins().bor(x, y),
-                    BOp::Impl => {
-                        let nx = self.b.ins().bxor_imm(x, 1);
-                        self.b.ins().bor(nx, y)
+                    BOp::Eq | BOp::Ne => {
+                        let r = match self.orf(x.b, y.b) {
+                            None => {
+                                let t = self.b.ins().icmp(IntCC::Equal, x.a, y.a);
+                                self.tri(t, None)
+                            }
+                            Some(ub) => {
+                                // a known differing bit decides 0; otherwise x/z bits make it x
+                                let d = self.b.ins().bxor(x.a, y.a);
+                                let d = self.b.ins().band_not(d, ub);
+                                let z = self.cw(ow, 0);
+                                let may1 = self.b.ins().icmp(IntCC::Equal, d, z);
+                                let anyb = self.nzf(ub, ow);
+                                let unk = self.b.ins().band(may1, anyb);
+                                self.tri(may1, Some(unk))
+                            }
+                        };
+                        if op == BOp::Ne {
+                            self.not1(r)
+                        } else {
+                            r
+                        }
+                    }
+                    BOp::Ceq | BOp::Cne => {
+                        let cc = if op == BOp::Ceq { IntCC::Equal } else { IntCC::NotEqual };
+                        let t = self.b.ins().icmp(cc, x.a, y.a);
+                        let t = if x.b.is_some() || y.b.is_some() {
+                            let (xb, yb) = (self.bval(x, ow), self.bval(y, ow));
+                            let t2 = self.b.ins().icmp(cc, xb, yb);
+                            if op == BOp::Ceq {
+                                self.b.ins().band(t, t2)
+                            } else {
+                                self.b.ins().bor(t, t2)
+                            }
+                        } else {
+                            t
+                        };
+                        P::known(self.b2i(t))
+                    }
+                    BOp::Weq | BOp::Wne => {
+                        let r = self.weq_p(x, y, ow);
+                        if op == BOp::Wne {
+                            self.not1(r)
+                        } else {
+                            r
+                        }
                     }
                     _ => {
-                        let t = self.b.ins().icmp(IntCC::Equal, x, y);
-                        self.b2i(t)
+                        let (mut xa, mut ya) = (x.a, y.a);
+                        if os {
+                            xa = self.sext(xa, ow);
+                            ya = self.sext(ya, ow);
+                        }
+                        let (sc, uc) = match op {
+                            BOp::Lt => (IntCC::SignedLessThan, IntCC::UnsignedLessThan),
+                            BOp::Le => (IntCC::SignedLessThanOrEqual, IntCC::UnsignedLessThanOrEqual),
+                            BOp::Gt => (IntCC::SignedGreaterThan, IntCC::UnsignedGreaterThan),
+                            _ => (IntCC::SignedGreaterThanOrEqual, IntCC::UnsignedGreaterThanOrEqual),
+                        };
+                        let r = self.b.ins().icmp(if os { sc } else { uc }, xa, ya);
+                        let r = self.b2i(r);
+                        let f = self.orf(fa, fb);
+                        self.poison(P::known(r), f, 1)
+                    }
+                }
+            }
+            BOp::LAnd | BOp::LOr | BOp::Impl | BOp::Equiv => {
+                let x = self.truth_tri(av, aw);
+                let y = self.truth_tri(bv, bw);
+                match op {
+                    BOp::LAnd => self.and_p(x, y),
+                    BOp::LOr => self.or_p(x, y),
+                    BOp::Impl => {
+                        let nx = self.not1(x);
+                        self.or_p(nx, y)
+                    }
+                    _ => self.xor_p(x, y, 1, true),
+                }
+            }
+        }
+    }
+
+    /// does `sv` (the value of `sel`) match an `inside` item: 1-bit result
+    fn inside_item(&mut self, sv: P, sel: &Expr, it: &InsideItem) -> P {
+        match it {
+            InsideItem::Val(x) => {
+                // ==? with the item's x/z bits as wildcards (also in 2-state code)
+                let y = match &x.k {
+                    EK::Const(v) => {
+                        let (ya, yb) = (v.a_word(0) & val::mask(x.w), v.b_word(0) & val::mask(x.w));
+                        let a = self.c(ya as i64);
+                        let b = if yb != 0 { Some(self.c(yb as i64)) } else { None };
+                        P { a, b }
+                    }
+                    _ => self.e(x),
+                };
+                self.weq_p(sv, y, 64)
+            }
+            InsideItem::Range(lo, hi) => {
+                let s = sel.s && lo.s && hi.s;
+                let ww = sel.w.max(lo.w).max(hi.w);
+                let l = self.e(lo);
+                let h = self.e(hi);
+                let (x, la, ha) = if s {
+                    let x = self.sext(sv.a, ww);
+                    let la = self.sext(l.a, ww);
+                    let ha = self.sext(h.a, ww);
+                    (x, la, ha)
+                } else {
+                    (sv.a, l.a, h.a)
+                };
+                let lt = if s { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan };
+                let below = self.b.ins().icmp(lt, x, la);
+                let above = self.b.ins().icmp(lt, ha, x);
+                let fx = self.xf(sv, sel.w);
+                let fl = self.xf(l, lo.w);
+                let fh = self.xf(h, hi.w);
+                let u1 = self.orf(fx, fl);
+                let u2 = self.orf(fh, fx);
+                match self.orf(u1, u2) {
+                    None => {
+                        let out = self.b.ins().bor(below, above);
+                        let may1 = self.b.ins().bxor_imm(out, 1);
+                        self.tri(may1, None)
+                    }
+                    Some(u) => {
+                        // a comparison with unknown operands is unknown, not false
+                        let k1 = self.andn_o(below, u1);
+                        let k2 = self.andn_o(above, u2);
+                        let out = self.b.ins().bor(k1, k2);
+                        let may1 = self.b.ins().bxor_imm(out, 1);
+                        let unk = self.b.ins().band(may1, u);
+                        self.tri(may1, Some(unk))
                     }
                 }
             }
         }
     }
 
-    /// does `sv` (the value of `sel`) match a case/inside item; `wild`: x/z bits
-    /// of constant items are wildcards
-    fn inside_item(&mut self, sv: Value, sel: &Expr, it: &InsideItem, wild: bool) -> Value {
-        match it {
-            InsideItem::Val(x) => self.match_val(sv, sel.w, x, if wild { 2 } else { 0 }),
-            InsideItem::Range(lo, hi) => {
-                let s = sel.s && lo.s && hi.s;
-                let l = self.e(lo);
-                let h = self.e(hi);
-                let (x, l, h) = if s {
-                    let x = self.sext(sv, sel.w);
-                    let l = self.sext(l, lo.w);
-                    let h = self.sext(h, hi.w);
-                    (x, l, h)
-                } else {
-                    (sv, l, h)
+    /// does the case selector `sv` match item `x`: i64 0/1.
+    /// kind: 0 = case (===), 1 = casez (z wild), 2 = casex (x and z wild), 3 = case inside (==?)
+    fn match_val(&mut self, sv: P, x: &Expr, kind: u8) -> Value {
+        let y = match &x.k {
+            EK::Const(v) => {
+                // constant item (x/z bits are wildcards also in 2-state code)
+                let (ya, yb) = (v.a_word(0) & val::mask(x.w), v.b_word(0) & val::mask(x.w));
+                match sv.b {
+                    None => {
+                        let dc = match kind {
+                            1 => yb & !ya,
+                            2 | 3 => yb,
+                            _ => 0,
+                        };
+                        if yb & !dc != 0 {
+                            return self.c(0);
+                        }
+                        let t = self.b.ins().band_imm(sv.a, !dc as i64);
+                        let r = self.b.ins().icmp_imm(IntCC::Equal, t, (ya & !dc) as i64);
+                        return self.b2i(r);
+                    }
+                    Some(_) => {
+                        let a = self.c(ya as i64);
+                        let b = if yb != 0 { Some(self.c(yb as i64)) } else { None };
+                        P { a, b }
+                    }
+                }
+            }
+            _ => self.e(x),
+        };
+        let d = self.b.ins().bxor(sv.a, y.a);
+        let t = match kind {
+            0 => {
+                let db = match (sv.b, y.b) {
+                    (Some(p), Some(q)) => Some(self.b.ins().bxor(p, q)),
+                    (p, None) => p,
+                    (None, q) => q,
                 };
-                let (ge, le) = if s { (IntCC::SignedGreaterThanOrEqual, IntCC::SignedLessThanOrEqual) } else { (IntCC::UnsignedGreaterThanOrEqual, IntCC::UnsignedLessThanOrEqual) };
-                let a = self.b.ins().icmp(ge, x, l);
-                let b = self.b.ins().icmp(le, x, h);
-                let t = self.b.ins().band(a, b);
-                self.b2i(t)
+                self.or_o(d, db)
             }
-        }
-    }
-
-    /// kind: 0 = case (x/z never match), 1 = casez (z wild), 2 = casex/inside (x and z wild)
-    fn match_val(&mut self, sv: Value, w: u32, x: &Expr, kind: u8) -> Value {
-        if let EK::Const(v) = &x.k {
-            let (a, b) = (v.a_word(0), v.b_word(0));
-            let dc = match kind {
-                1 => b & !a,
-                2 => b,
-                _ => 0,
-            };
-            let care = (mk(w) as u64) & !dc;
-            if b & care != 0 {
-                return self.c(0);
+            1 => {
+                let db = match (sv.b, y.b) {
+                    (Some(p), Some(q)) => Some(self.b.ins().bxor(p, q)),
+                    (p, None) => p,
+                    (None, q) => q,
+                };
+                let t = self.or_o(d, db);
+                let zs = match sv.b {
+                    Some(b) => Some(self.b.ins().band_not(b, sv.a)),
+                    None => None,
+                };
+                let zy = match y.b {
+                    Some(b) => Some(self.b.ins().band_not(b, y.a)),
+                    None => None,
+                };
+                let dc = self.orf(zs, zy);
+                self.andn_o(t, dc)
             }
-            let t = self.b.ins().band_imm(sv, care as i64);
-            let r = self.b.ins().icmp_imm(IntCC::Equal, t, (a & care) as i64);
-            return self.b2i(r);
-        }
-        let xv = self.e(x);
-        let r = self.b.ins().icmp(IntCC::Equal, sv, xv);
+            2 => {
+                let t = self.andn_o(d, sv.b);
+                self.andn_o(t, y.b)
+            }
+            _ => {
+                let t = self.or_o(d, sv.b);
+                self.andn_o(t, y.b)
+            }
+        };
+        let r = self.b.ins().icmp_imm(IntCC::Equal, t, 0);
         self.b2i(r)
     }
 
@@ -999,16 +1724,16 @@ impl<'a, 'b> Cg<'a, 'b> {
     }
 
     /// store value v of width vw into l
-    fn store(&mut self, l: &LV, v: Value, vw: u32, nba: bool) {
+    fn store(&mut self, l: &LV, v: P, vw: u32, nba: bool) {
         let lw = self.lv_width(l);
-        let v = self.fit(v, vw, lw, false);
+        let v = self.fitp(v, vw, lw, false);
         match l {
             LV::Concat(parts) => {
                 let mut pos = lw;
                 for (pl, pw) in parts {
                     pos -= pw;
-                    let t = if pos > 0 { self.shr_c(v, pos) } else { v };
-                    let t = self.fit(t, lw, *pw, false);
+                    let t = if pos > 0 { self.planes(v, |cg, x| cg.shr_c(x, pos)) } else { v };
+                    let t = self.fitp(t, lw, *pw, false);
                     self.store(pl, t, *pw, nba);
                 }
             }
@@ -1019,26 +1744,30 @@ impl<'a, 'b> Cg<'a, 'b> {
         }
     }
 
+    /// merge v into cur under mask m
+    fn merge(&mut self, cur: Value, m: Value, v: Value, w: u32) -> Value {
+        if w <= 64 && self.iconst_of(m).map_or(false, |c| (c as u64) & val::mask(w) == val::mask(w)) {
+            return v;
+        }
+        let kept = self.b.ins().band_not(cur, m);
+        self.b.ins().bor(kept, v)
+    }
+
     /// masked store: m and v have the type of the target's width
-    fn store_masked(&mut self, l: &LV, m: Value, v: Value, nba: bool) {
+    fn store_masked(&mut self, l: &LV, m: Value, v: P, nba: bool) {
         match l {
             LV::Var(x) => self.write(*x, None, m, v, nba),
             LV::Elem(x, idx) => {
                 if !nba {
                     if let Some(k) = const_elem(self.d, *x, idx) {
-                        if let Some(&pv) = self.promoted.get(&(*x, k)) {
-                            let vw = self.d.vars[*x as usize].w;
-                            let m = self.mask(m, vw);
-                            let v = self.b.ins().band(v, m);
-                            let cur = self.b.use_var(pv);
-                            let nm = self.b.ins().bnot(m);
-                            let kept = self.b.ins().band(cur, nm);
-                            let nv = self.b.ins().bor(kept, v);
-                            self.b.def_var(pv, nv);
+                        if self.promoted.contains_key(&(*x, k)) {
+                            let v = if self.has_b(*x) { v } else { self.strip(v) };
+                            self.merge_promo((*x, k), m, v);
                             return;
                         }
                     }
                 }
+                // out-of-range or unknown index: the write is dropped
                 let (ok, off) = self.elem_off(*x, idx);
                 let (then, cont) = (self.block(), self.block());
                 self.b.ins().brif(ok, then, &[], cont, &[]);
@@ -1048,14 +1777,30 @@ impl<'a, 'b> Cg<'a, 'b> {
                 self.b.switch_to_block(cont);
             }
             LV::Slice { base, idx, mul, c, w, bw } => {
-                let o = self.slice_off(idx.as_ref(), *mul, *c);
-                let m = self.mask(m, *w);
-                let m = self.fit(m, *w, *bw, false);
-                let v = self.fit(v, *w, *bw, false);
-                let m = self.shift(m, o, *bw);
-                let m = self.mask(m, *bw);
-                let v = self.shift(v, o, *bw);
-                self.store_masked(base, m, v, nba)
+                let (o, f) = self.slice_off(idx.as_ref(), *mul, *c);
+                // shift in a type that holds both the slice and the base
+                let (w, bw) = (*w, *bw);
+                let sw = w.max(bw);
+                let m = self.mask(m, w);
+                let m = self.fit(m, w, sw, false);
+                let v = self.fitp(v, w, sw, false);
+                let m = self.shift(m, o, sw);
+                let m = self.fit(m, sw, bw, false);
+                let m = self.mask(m, bw);
+                let v = self.planes(v, |cg, x| cg.shift(x, o, sw));
+                let v = self.fitp(v, sw, bw, false);
+                match f {
+                    None => self.store_masked(base, m, v, nba),
+                    Some(f) => {
+                        // unknown index: the write is dropped
+                        let (then, cont) = (self.block(), self.block());
+                        self.b.ins().brif(f, cont, &[], then, &[]);
+                        self.b.switch_to_block(then);
+                        self.store_masked(base, m, v, nba);
+                        self.b.ins().jump(cont, &[]);
+                        self.b.switch_to_block(cont);
+                    }
+                }
             }
             LV::Concat(_) => {
                 let w = self.lv_width(l);
@@ -1066,74 +1811,90 @@ impl<'a, 'b> Cg<'a, 'b> {
     }
 
     /// masked write of element `off` (None = scalar) of variable x
-    fn write(&mut self, x: VarId, off: Option<Value>, m: Value, v: Value, nba: bool) {
+    fn write(&mut self, x: VarId, off: Option<Value>, m: Value, v: P, nba: bool) {
         let vw = self.d.vars[x as usize].w;
+        let hb = self.has_b(x);
+        let v = if hb { v } else { self.strip(v) };
+        if !nba && off.is_none() && self.promoted.contains_key(&(x, 0)) {
+            self.merge_promo((x, 0), m, v);
+            return;
+        }
         let full = vw <= 64 && self.iconst_of(m).map_or(false, |c| (c as u64) & val::mask(vw) == val::mask(vw));
         let m = self.mask(m, vw);
-        let v = self.b.ins().band(v, m);
-        if !nba && off.is_none() {
-            if let Some(&pv) = self.promoted.get(&(x, 0)) {
-                let cur = self.b.use_var(pv);
-                let nm = self.b.ins().bnot(m);
-                let kept = self.b.ins().band(cur, nm);
-                let nv = self.b.ins().bor(kept, v);
-                self.b.def_var(pv, nv);
-                return;
-            }
-        }
+        let va = self.b.ins().band(v.a, m);
+        let vb = if hb {
+            let b = self.bval(v, vw);
+            Some(self.b.ins().band(b, m))
+        } else {
+            None
+        };
         let xv = self.c(x as i64);
         let offv = match off {
             Some(o) => o,
             None => self.c(0),
         };
-        if nba && !self.in_ff {
-            self.b.ins().call(self.h.nba, &[self.ctx, xv, offv, m, v]);
-            return;
-        }
-        if nba && off.is_some() {
-            self.b.ins().call(self.h.log, &[self.ctx, xv, offv, m, v]);
-            return;
-        }
-        if nba && full {
-            // whole-variable write in a clock domain: the shadow takes the value as is
-            let sh = self.b.ins().load(I64, Self::fl(), self.ctx, OFF_SHADOW);
-            let sh = self.b.ins().iadd_imm(sh, x as i64 * SHADOW_STRIDE);
-            self.store_w(vw, v, sh, 0);
-            let one = self.c(1);
-            self.b.ins().store(Self::fl(), one, sh, 16);
+        if nba && (!self.in_ff || off.is_some()) {
+            let bv = match vb {
+                Some(b) => b,
+                None => self.c(0),
+            };
+            let h = if self.in_ff { self.h.log } else { self.h.nba };
+            self.b.ins().call(h, &[self.ctx, xv, offv, m, va, bv]);
             return;
         }
         if nba {
-            // scalar in a clock domain: shadow copy, valid flag
+            // scalar in a clock domain: the shadow collects the written bits
+            // (value and mask); the commit merges them into the variable
             let sh = self.b.ins().load(I64, Self::fl(), self.ctx, OFF_SHADOW);
-            let sh = self.b.ins().iadd_imm(sh, x as i64 * SHADOW_STRIDE);
-            let valid = self.b.ins().load(I64, Self::fl(), sh, 16);
-            let shv = self.load_w(vw, sh, 0);
-            let a = self.word_addr(x, None);
-            let cur = self.load_w(vw, a, 0);
-            let cur = self.b.ins().select(valid, shv, cur);
-            let nm = self.b.ins().bnot(m);
-            let kept = self.b.ins().band(cur, nm);
-            let nv = self.b.ins().bor(kept, v);
-            self.store_w(vw, nv, sh, 0);
+            let sh = self.b.ins().iadd_imm(sh, self.slots[&x] * SHADOW_STRIDE);
+            if full {
+                // whole-variable write: the shadow takes the value as is
+                self.store_w(vw, va, sh, 0);
+                if let Some(vb) = vb {
+                    self.store_w(vw, vb, sh, SH_B);
+                }
+                self.store_w(vw, m, sh, SH_M);
+            } else {
+                // bits outside the mask are stale until the first write
+                let valid = self.b.ins().load(I64, Self::fl(), sh, SH_VALID);
+                let z = self.cw(vw, 0);
+                let shm = self.load_w(vw, sh, SH_M);
+                let shm = self.b.ins().select(valid, shm, z);
+                let sha = self.load_w(vw, sh, 0);
+                let na = self.merge(sha, m, va, vw);
+                self.store_w(vw, na, sh, 0);
+                if let Some(vb) = vb {
+                    let shb = self.load_w(vw, sh, SH_B);
+                    let nb = self.merge(shb, m, vb, vw);
+                    self.store_w(vw, nb, sh, SH_B);
+                }
+                let nm = self.b.ins().bor(shm, m);
+                self.store_w(vw, nm, sh, SH_M);
+            }
             let one = self.c(1);
-            self.b.ins().store(Self::fl(), one, sh, 16);
+            self.b.ins().store(Self::fl(), one, sh, SH_VALID);
             return;
         }
-        self.slab_write(x, off, offv, m, v)
+        self.slab_write(x, off, offv, m, va, vb)
     }
 
-    /// blocking masked write to the slab with change detection and notification.
-    /// The JIT runs only in 2-state mode, where the kernel guarantees that the
-    /// b plane of every variable is zero, so only the a plane is touched.
-    fn slab_write(&mut self, x: VarId, off: Option<Value>, offv: Value, m: Value, v: Value) {
+    /// blocking masked write to the slab with change detection and notification;
+    /// `vb` is the b plane for variables that have one (None: 2-state, the
+    /// kernel keeps the b plane zero)
+    fn slab_write(&mut self, x: VarId, off: Option<Value>, offv: Value, m: Value, va: Value, vb: Option<Value>) {
         let vw = self.d.vars[x as usize].w;
         let xv = self.c(x as i64);
         let a = self.word_addr(x, off);
         let oa = self.load_w(vw, a, 0);
-        let nm = self.b.ins().bnot(m);
-        let kept = self.b.ins().band(oa, nm);
-        let na = self.b.ins().bor(kept, v);
+        let na = self.merge(oa, m, va, vw);
+        let bb = match vb {
+            Some(vb) => {
+                let ob = self.load_w(vw, a, Self::boff(vw));
+                let nb = self.merge(ob, m, vb, vw);
+                Some((ob, nb))
+            }
+            None => None,
+        };
         let flags = self.b.ins().load(I64, Self::fl(), self.ctx, OFF_FLAGS);
         let f = self.b.ins().uload8(I64, Self::fl(), flags, x as i32);
         let fm = self.b.ins().load(I64, Self::fl(), self.ctx, OFF_FMASK);
@@ -1141,13 +1902,28 @@ impl<'a, 'b> Cg<'a, 'b> {
         let (watched, notify, cont) = (self.block(), self.block(), self.block());
         // unobserved variable (the common case): plain store
         self.store_w(vw, na, a, 0);
+        if let Some((_, nb)) = bb {
+            self.store_w(vw, nb, a, Self::boff(vw));
+        }
         self.b.ins().brif(t, watched, &[], cont, &[]);
         self.b.switch_to_block(watched);
-        let ch = self.b.ins().icmp(IntCC::NotEqual, na, oa);
+        let mut ch = self.b.ins().icmp(IntCC::NotEqual, na, oa);
+        if let Some((ob, nb)) = bb {
+            let c2 = self.b.ins().icmp(IntCC::NotEqual, nb, ob);
+            ch = self.b.ins().bor(ch, c2);
+        }
         self.b.ins().brif(ch, notify, &[], cont, &[]);
         self.b.switch_to_block(notify);
-        let old2 = self.lsb(oa, vw);
-        let new2 = self.lsb(na, vw);
+        let mut old2 = self.lsb(oa, vw);
+        let mut new2 = self.lsb(na, vw);
+        if let Some((ob, nb)) = bb {
+            let o = self.lsb(ob, vw);
+            let o = self.b.ins().ishl_imm(o, 1);
+            old2 = self.b.ins().bor(old2, o);
+            let n = self.lsb(nb, vw);
+            let n = self.b.ins().ishl_imm(n, 1);
+            new2 = self.b.ins().bor(new2, n);
+        }
         self.b.ins().call(self.h.changed, &[self.ctx, xv, offv, old2, new2]);
         self.b.ins().jump(cont, &[]);
         self.b.switch_to_block(cont);
@@ -1171,7 +1947,8 @@ impl<'a, 'b> Cg<'a, 'b> {
             match l {
                 LV::Var(v) => cg.promoted.contains_key(&(*v, 0)),
                 LV::Elem(v, i) => const_elem(cg.d, *v, i).map_or(false, |k| cg.promoted.contains_key(&(*v, k))),
-                LV::Slice { base, idx, .. } => lv_ok(cg, base) && idx.as_ref().map_or(true, pure),
+                // an unknown index drops the write: control flow
+                LV::Slice { base, idx, .. } => lv_ok(cg, base) && idx.as_ref().map_or(true, |i| pure(i) && (!cg.four || i.is_const())),
                 _ => false,
             }
         }
@@ -1207,26 +1984,41 @@ impl<'a, 'b> Cg<'a, 'b> {
     }
 
     fn load_promoted(&mut self) {
-        let mut l: Vec<((VarId, u32), Variable)> = self.promoted.iter().map(|(a, b)| (*a, *b)).collect();
-        l.sort_by_key(|x| x.0);
-        for ((v, k), pv) in l {
-            let w = self.d.vars[v as usize].w;
+        let mut l: Vec<(VarId, u32)> = self.promoted.keys().copied().collect();
+        l.sort_unstable();
+        for (v, k) in l {
+            if self.wfirst.contains(&(v, k)) {
+                let w = self.d.vars[v as usize].w;
+                let z = self.cw(w, 0);
+                self.def_promo((v, k), P { a: z, b: Some(z) });
+                continue;
+            }
             let off = if self.d.vars[v as usize].is_array() { Some(self.c(k as i64)) } else { None };
             let a = self.word_addr(v, off);
-            let x = self.load_w(w, a, 0);
-            self.b.def_var(pv, x);
+            let x = if self.known.contains(&(v, k)) {
+                let w = self.d.vars[v as usize].w;
+                P::known(self.load_w(w, a, 0))
+            } else {
+                self.load_p(v, a)
+            };
+            self.def_promo((v, k), x);
         }
     }
 
     fn flush_promoted(&mut self) {
-        let l: Vec<((VarId, u32), Variable)> = self.written.iter().filter_map(|v| self.promoted.get(v).map(|p| (*v, *p))).collect();
-        for ((v, k), pv) in l {
+        let l: Vec<(VarId, u32)> = self.written.iter().filter(|v| self.promoted.contains_key(v)).copied().collect();
+        for (v, k) in l {
             let w = self.d.vars[v as usize].w;
-            let x = self.b.use_var(pv);
+            let mut x = self.use_promo((v, k));
+            // (the b plane of an element known since entry is still zero in the slab)
+            let kept = self.unit_fast && self.known.contains(&(v, k)) && !self.wfirst.contains(&(v, k));
+            if x.b.is_none() && self.has_b(v) && !kept {
+                x.b = Some(self.cw(w, 0));
+            }
             let z = self.c(k as i64);
             let m = self.cw(w, -1);
             let off = if self.d.vars[v as usize].is_array() { Some(z) } else { None };
-            self.slab_write(v, off, z, m, x);
+            self.slab_write(v, off, z, m, x.a, x.b);
         }
     }
 
@@ -1257,18 +2049,18 @@ impl<'a, 'b> Cg<'a, 'b> {
                 self.assigned(b, &mut vars);
                 vars.sort_unstable();
                 vars.dedup();
-                let pvs: Vec<Variable> = vars.iter().map(|v| self.promoted[v]).collect();
-                let old: Vec<Value> = pvs.iter().map(|p| self.b.use_var(*p)).collect();
+                let old: Vec<P> = vars.iter().map(|v| self.use_promo(*v)).collect();
                 self.s(a);
-                let tv: Vec<Value> = pvs.iter().map(|p| self.b.use_var(*p)).collect();
-                for (p, o) in pvs.iter().zip(&old) {
-                    self.b.def_var(*p, *o);
+                let tv: Vec<P> = vars.iter().map(|v| self.use_promo(*v)).collect();
+                for (v, o) in vars.iter().zip(&old) {
+                    self.def_promo(*v, *o);
                 }
                 self.s(b);
-                for (k, p) in pvs.iter().enumerate() {
-                    let fv = self.b.use_var(*p);
-                    let x = self.b.ins().select(cv, tv[k], fv);
-                    self.b.def_var(*p, x);
+                for (k, v) in vars.iter().enumerate() {
+                    let fv = self.use_promo(*v);
+                    let w = self.d.vars[v.0 as usize].w;
+                    let x = self.select_p(cv, tv[k], fv, w);
+                    self.def_promo(*v, x);
                 }
             }
             Stmt::If(c, a, b) => {
@@ -1289,14 +2081,18 @@ impl<'a, 'b> Cg<'a, 'b> {
                 let k = match kind {
                     CaseKind::Case => 0,
                     CaseKind::Casez => 1,
-                    CaseKind::Casex | CaseKind::Inside => 2,
+                    CaseKind::Casex => 2,
+                    CaseKind::Inside => 3,
                 };
                 for (labels, body) in items {
                     let mut c = self.c(0);
                     for it in labels {
                         let m = match it {
-                            InsideItem::Val(x) => self.match_val(sv, sel.w, x, k),
-                            r => self.inside_item(sv, sel, r, true),
+                            InsideItem::Val(x) => self.match_val(sv, x, k),
+                            r => {
+                                let t = self.inside_item(sv, sel, r);
+                                self.andn_o(t.a, t.b)
+                            }
                         };
                         c = self.b.ins().bor(c, m);
                     }
@@ -1363,7 +2159,15 @@ impl<'a, 'b> Cg<'a, 'b> {
             }
             Stmt::Repeat(n, body) => {
                 let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let nv = self.to_i64(n);
+                let (nv, f) = self.to_i64(n);
+                // an unknown count runs the body zero times
+                let nv = match f {
+                    Some(f) => {
+                        let z = self.c(0);
+                        self.b.ins().select(f, z, nv)
+                    }
+                    None => nv,
+                };
                 self.b.ins().stack_store(I64, nv, slot, 0);
                 let (head, bb, cont, exit) = (self.block(), self.block(), self.block(), self.block());
                 self.b.ins().jump(head, &[]);
@@ -1416,10 +2220,16 @@ struct Domain {
     /// commits the shadow copies of the scalars the members assign with <=
     commit: Fun,
     pending: bool,
+    /// shadow copies of the scalars the members assign with <=, one slot each
+    shadow: Box<[u64]>,
+    /// non-blocking writes of array elements, in order
+    log: Box<Vec<LogEnt>>,
 }
 
 pub struct Jit {
     _module: JITModule,
+    /// state of the whole-unit fast versions (see agg in install)
+    _cells: Vec<Box<u64>>,
     nprocs: usize,
     first_domain: ProcId,
     procs: Vec<Option<Fun>>,
@@ -1427,8 +2237,6 @@ pub struct Jit {
     /// runs the compiled acyclic combinational processes in level order
     settle: Fun,
     ctx: Box<Ctx>,
-    _shadow: Box<[u64]>,
-    log: Box<Vec<LogEnt>>,
     pub report: Vec<String>,
 }
 
@@ -1439,6 +2247,12 @@ impl Jit {
         self.ctx.flags = k.jit_flags.as_ptr();
         self.ctx.fmask = fmask;
         self.ctx.time = k.time;
+    }
+    fn enter_domain(&mut self, k: &mut Kernel, d: usize) {
+        self.enter(k, 1);
+        let dom = &mut self.domains[d];
+        self.ctx.shadow = dom.shadow.as_mut_ptr();
+        self.ctx.log = &mut *dom.log as *mut Vec<LogEnt>;
     }
 }
 
@@ -1456,7 +2270,7 @@ impl crate::sim::JitHook for Jit {
             }
         } else {
             let d = (p - self.first_domain) as usize;
-            self.enter(k, 1);
+            self.enter_domain(k, d);
             k.skip_internal = true;
             (self.domains[d].run)(&mut *self.ctx);
             k.skip_internal = false;
@@ -1472,14 +2286,14 @@ impl crate::sim::JitHook for Jit {
         let d = dom as usize;
         self.domains[d].pending = false;
         k.skip_internal = true;
-        self.enter(k, 1);
+        self.enter_domain(k, d);
         (self.domains[d].commit)(&mut *self.ctx);
-        if !self.log.is_empty() {
-            for i in 0..self.log.len() {
-                let e = self.log[i];
-                k.jit_write(e.var, e.off as usize, e.mask, e.val);
+        let log = &mut self.domains[d].log;
+        if !log.is_empty() {
+            for e in log.iter() {
+                k.jit_write(e.var, e.off as usize, e.mask, e.a, e.b);
             }
-            self.log.clear();
+            log.clear();
         }
         k.skip_internal = false;
     }
@@ -1510,30 +2324,44 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             }
         }
     }
-    // clock domains: compiled processes sensitive to edges of scalars only
+    // clock domains: compiled processes sensitive to edges of scalars only.
+    // One domain per (signal, edge) and run of consecutive members among the
+    // signal's waiters: a process the domain cannot hold (interpreted, say)
+    // between two members starts a new domain, so non-blocking assignments
+    // are queued in the interpreter's order.
     let mut dom_key: Vec<(VarId, Edge)> = Vec::new();
     let mut dom_members: Vec<Vec<usize>> = Vec::new();
     let mut in_domain = vec![false; nprocs];
+    let mut keys: Vec<(VarId, Edge)> = Vec::new();
     for (i, p) in d.procs.iter().enumerate() {
-        if !ok[i] {
-            continue;
-        }
-        let sens = p.sens.as_ref().unwrap();
-        if !edge_only(&d, p) {
-            continue;
-        }
-        in_domain[i] = true;
-        for s in sens {
-            let key = (s.var, s.edge);
-            let di = match dom_key.iter().position(|x| *x == key) {
-                Some(x) => x,
-                None => {
-                    dom_key.push(key);
-                    dom_members.push(Vec::new());
-                    dom_key.len() - 1
+        if ok[i] && edge_only(&d, p) {
+            in_domain[i] = true;
+            for s in p.sens.as_ref().unwrap() {
+                if !keys.contains(&(s.var, s.edge)) {
+                    keys.push((s.var, s.edge));
                 }
-            };
-            dom_members[di].push(i);
+            }
+        }
+    }
+    for key in keys {
+        let mut cur: Vec<usize> = Vec::new();
+        for w in &k.static_waiters[key.0 as usize] {
+            if w.edge != key.1 && w.edge != Edge::Any {
+                continue;
+            }
+            let pi = w.proc as usize;
+            if pi < nprocs && in_domain[pi] && d.procs[pi].sens.as_ref().unwrap().iter().any(|s| (s.var, s.edge) == key) {
+                if !cur.contains(&pi) {
+                    cur.push(pi);
+                }
+            } else if !cur.is_empty() {
+                dom_key.push(key);
+                dom_members.push(std::mem::take(&mut cur));
+            }
+        }
+        if !cur.is_empty() {
+            dom_key.push(key);
+            dom_members.push(cur);
         }
     }
     let settled: Vec<bool> = (0..nprocs).map(|i| ok[i] && levels[i].is_some() && !cyclic[i]).collect();
@@ -1561,8 +2389,8 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         module.declare_function(name, Linkage::Import, &sig).unwrap()
     };
     let h_changed = decl(&mut module, "rt_changed", 5, false);
-    let h_nba = decl(&mut module, "rt_nba", 5, false);
-    let h_log = decl(&mut module, "rt_log", 5, false);
+    let h_nba = decl(&mut module, "rt_nba", 6, false);
+    let h_log = decl(&mut module, "rt_log", 6, false);
     let h_exec = decl(&mut module, "rt_exec", 2, false);
     let h_pow = decl(&mut module, "rt_pow", 4, true);
     let base: Vec<usize> = (0..d.vars.len()).map(|v| k.var_base(v as VarId).0).collect();
@@ -1570,9 +2398,252 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     // (calls into the interpreter flush and reload), so every scalar it uses
     // can live in an SSA variable; assigned ones are written back at the end
     let promotable: Vec<bool> = d.vars.iter().map(|v| !v.is_array() && var_ok(v)).collect();
+    // 4-state code unless the kernel runs in 2-state mode (--two-state)
+    let four = !k.two_state;
+    let has_b = |v: VarId| four && !d.vars[v as usize].two_state;
     let mut fctx = FunctionBuilderContext::new();
     let t_start = std::time::Instant::now();
     let timing = std::env::var("TALOS_JIT_TIME").is_ok();
+    // Compile a unit: the bodies of `calls` inlined in order, after committing
+    // the shadow slots of `commit` and calling `subs`.
+    // Fast paths: promoted elements are usually known (b plane zero). Code
+    // that treats a b plane as zero folds most of the 4-state work away at
+    // code generation time, so the unit holds three kinds of code:
+    // - a whole-unit fast version, taken on entry if the b planes of all
+    //   promoted elements are zero; it neither loads nor stores b planes. When
+    //   that check fails, the next UNIT_RETRY entries skip it (some elements
+    //   stay x for a long time, e.g. registers not yet written);
+    // - otherwise the general version, in which each body again has a fast
+    //   version, taken if the elements it refers to are known at that point,
+    //   and a general one.
+    // An element a fast version may assign an unknown value is excluded from
+    // that kind of fast version and the unit generated again.
+    let no_slots = HashMap::new();
+    // per unit: entries left before the whole-unit fast version is tried again
+    let mut cells: Vec<Box<u64>> = Vec::new();
+    let mut agg = |module: &mut JITModule, name: &str, calls: &[usize], commit: &[VarId], slots: &HashMap<VarId, i64>, in_ff: bool, subs: &[FuncId]| -> Result<FuncId, String> {
+        let bodies: Vec<&Stmt> = calls.iter().map(|&i| &d.procs[i].body).collect();
+        let (keys, written) = promo_keys(&d, &bodies, &promotable);
+        // (a system task call flushes all assigned elements: they must hold their values)
+        let wfirst = if bodies.iter().all(|b| no_sys(b)) { write_first(&d, &bodies, &keys) } else { Default::default() };
+        // fast version of each body: the promoted elements with a b plane it refers to
+        let cands: Vec<Vec<(VarId, u32)>> = bodies
+            .iter()
+            .map(|b| {
+                if !four || !harmless_sys(b) {
+                    return Vec::new();
+                }
+                let refs = stmt_refs(&d, b);
+                keys.iter().filter(|k| has_b(k.0) && refs.binary_search(&k.0).is_ok()).copied().collect()
+            })
+            .collect();
+        let body_wfirst: Vec<std::collections::HashSet<(VarId, u32)>> = bodies.iter().map(|b| write_first(&d, &[b], &keys)).collect();
+        // elements the fast versions may make unknown: per body, and for the whole unit
+        let mut excluded: std::collections::HashSet<(VarId, u32)> = Default::default();
+        let mut ex_unit: std::collections::HashSet<(VarId, u32)> = Default::default();
+        loop {
+            let mut cx = module.make_context();
+            cx.func.signature.params.push(AbiParam::new(I64));
+            let h = Helpers {
+                changed: module.declare_func_in_func(h_changed, &mut cx.func),
+                nba: module.declare_func_in_func(h_nba, &mut cx.func),
+                log: module.declare_func_in_func(h_log, &mut cx.func),
+                exec: module.declare_func_in_func(h_exec, &mut cx.func),
+                pow: module.declare_func_in_func(h_pow, &mut cx.func),
+            };
+            let sub_refs: Vec<FuncRef> = subs.iter().map(|f| module.declare_func_in_func(*f, &mut cx.func)).collect();
+            let unknown = {
+                let mut b = FunctionBuilder::new(&mut cx.func, &mut fctx);
+                let entry = b.create_block();
+                b.append_block_params_for_function_params(entry);
+                b.switch_to_block(entry);
+                let cp = b.block_params(entry)[0];
+                let slab = b.ins().load(I64, MemFlags::trusted(), cp, OFF_SLAB);
+                let promoted = declare_promoted(&mut b, &d, &keys, &has_b);
+                let mut cg = Cg {
+                    b,
+                    d: &d,
+                    base: &base,
+                    ctx: cp,
+                    slab,
+                    h,
+                    in_ff,
+                    loops: Vec::new(),
+                    rets: Vec::new(),
+                    promoted,
+                    written: written.clone(),
+                    four,
+                    slots: slots.clone(),
+                    known: Default::default(),
+                    unknown: Vec::new(),
+                    wfirst: wfirst.clone(),
+                    unit_fast: false,
+                };
+                for (slot, &v) in commit.iter().enumerate() {
+                    let vw = d.vars[v as usize].w;
+                    let sh = cg.b.ins().load(I64, Cg::fl(), cp, OFF_SHADOW);
+                    let sh = cg.b.ins().iadd_imm(sh, slot as i64 * SHADOW_STRIDE);
+                    let valid = cg.b.ins().load(I64, Cg::fl(), sh, SH_VALID);
+                    let (yes, next) = (cg.block(), cg.block());
+                    cg.b.ins().brif(valid, yes, &[], next, &[]);
+                    cg.b.switch_to_block(yes);
+                    let z = cg.c(0);
+                    cg.b.ins().store(Cg::fl(), z, sh, SH_VALID);
+                    let m = cg.load_w(vw, sh, SH_M);
+                    let x = cg.load_w(vw, sh, 0);
+                    let x = cg.b.ins().band(x, m);
+                    let xb = if cg.has_b(v) {
+                        let xb = cg.load_w(vw, sh, SH_B);
+                        Some(cg.b.ins().band(xb, m))
+                    } else {
+                        None
+                    };
+                    cg.slab_write(v, None, z, m, x, xb);
+                    cg.b.ins().jump(next, &[]);
+                    cg.b.switch_to_block(next);
+                }
+                for f in &sub_refs {
+                    cg.b.ins().call(*f, &[cp]);
+                }
+                if !bodies.is_empty() {
+                    // whole-unit fast version: every promoted element with a b plane known
+                    let uk: Vec<(VarId, u32)> = if four && bodies.iter().all(|b| harmless_sys(b)) {
+                        keys.iter().filter(|k| has_b(k.0) && !ex_unit.contains(k)).copied().collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if !uk.is_empty() {
+                        // a unit whose check failed skips it for the next entries
+                        // (elements stay unknown for a while, e.g. registers not yet written)
+                        cells.push(Box::new(0));
+                        let cell = cg.c(&**cells.last().unwrap() as *const u64 as i64);
+                        let left = cg.b.ins().load(I64, Cg::fl(), cell, 0);
+                        let (skip, check, general) = (cg.block(), cg.block(), cg.block());
+                        cg.b.ins().brif(left, skip, &[], check, &[]);
+                        cg.b.switch_to_block(skip);
+                        let l1 = cg.b.ins().iadd_imm(left, -1);
+                        cg.b.ins().store(Cg::fl(), l1, cell, 0);
+                        cg.b.ins().jump(general, &[]);
+                        cg.b.switch_to_block(check);
+                        let mut acc: Option<Value> = None;
+                        for &(v, kk) in uk.iter().filter(|k| !wfirst.contains(k)) {
+                            let w = d.vars[v as usize].w;
+                            let off = if d.vars[v as usize].is_array() { Some(cg.c(kk as i64)) } else { None };
+                            let ad = cg.word_addr(v, off);
+                            let bv = cg.load_w(w, ad, Cg::boff(w));
+                            let parts = if w > 64 {
+                                let (lo, hi) = cg.b.ins().isplit(bv);
+                                vec![lo, hi]
+                            } else {
+                                vec![bv]
+                            };
+                            for x in parts {
+                                acc = Some(match acc {
+                                    None => x,
+                                    Some(a) => cg.b.ins().bor(a, x),
+                                });
+                            }
+                        }
+                        // (with nothing to check, the general version is never taken)
+                        let acc = match acc {
+                            Some(a) => a,
+                            None => cg.c(0),
+                        };
+                        let (fast, failed) = (cg.block(), cg.block());
+                        cg.b.ins().brif(acc, failed, &[], fast, &[]);
+                        cg.b.switch_to_block(failed);
+                        let n = cg.c(UNIT_RETRY);
+                        cg.b.ins().store(Cg::fl(), n, cell, 0);
+                        cg.b.ins().jump(general, &[]);
+                        cg.b.switch_to_block(fast);
+                        cg.known = uk.iter().copied().collect();
+                        cg.unit_fast = true;
+                        cg.load_promoted();
+                        for body in &bodies {
+                            cg.s(body);
+                        }
+                        cg.flush_promoted();
+                        cg.known.clear();
+                        cg.unit_fast = false;
+                        cg.b.ins().return_(&[]);
+                        cg.b.switch_to_block(general);
+                    }
+                    // general version, with a fast version per body
+                    cg.load_promoted();
+                    for (bi, body) in bodies.iter().enumerate() {
+                        let kb: Vec<(VarId, u32)> = cands[bi].iter().filter(|k| !excluded.contains(k)).copied().collect();
+                        if kb.is_empty() {
+                            cg.s(body);
+                            continue;
+                        }
+                        // any x/z in the elements the fast version assumes known
+                        // (an element the body assigns before reading it needs no check)
+                        let mut acc: Option<Value> = None;
+                        for k in kb.iter().filter(|k| !body_wfirst[bi].contains(k)) {
+                            let bv = cg.b.use_var(cg.promoted[k].1.unwrap());
+                            let parts = if d.vars[k.0 as usize].w > 64 {
+                                let (lo, hi) = cg.b.ins().isplit(bv);
+                                vec![lo, hi]
+                            } else {
+                                vec![bv]
+                            };
+                            for x in parts {
+                                acc = Some(match acc {
+                                    None => x,
+                                    Some(a) => cg.b.ins().bor(a, x),
+                                });
+                            }
+                        }
+                        let end = cg.block();
+                        if let Some(acc) = acc {
+                            let (fast, slow) = (cg.block(), cg.block());
+                            cg.b.ins().brif(acc, slow, &[], fast, &[]);
+                            cg.b.switch_to_block(slow);
+                            cg.s(body);
+                            cg.b.ins().jump(end, &[]);
+                            cg.b.switch_to_block(fast);
+                        }
+                        cg.known = kb.iter().copied().collect();
+                        cg.s(body);
+                        cg.known.clear();
+                        cg.b.ins().jump(end, &[]);
+                        cg.b.switch_to_block(end);
+                    }
+                    cg.flush_promoted();
+                }
+                cg.b.ins().return_(&[]);
+                cg.b.seal_all_blocks();
+                let unknown = std::mem::take(&mut cg.unknown);
+                cg.b.finalize(module.isa().frontend_config());
+                unknown
+            };
+            if !unknown.is_empty() {
+                for (k, unit) in unknown {
+                    if unit {
+                        ex_unit.insert(k);
+                    } else {
+                        excluded.insert(k);
+                    }
+                }
+                module.clear_context(&mut cx);
+                continue;
+            }
+            let dump = std::env::var("TALOS_JIT_DUMP").map_or(false, |x| x == name);
+            if dump {
+                eprintln!("{}", cx.func.display());
+                cx.set_disasm(true);
+            }
+            let id = module.declare_function(name, Linkage::Local, &cx.func.signature).map_err(|e| e.to_string())?;
+            module.define_function(id, &mut cx).map_err(|e| format!("cranelift ({}): {:?}", name, e))?;
+            if dump {
+                if let Some(v) = cx.compiled_code().and_then(|c| c.vcode.clone()) {
+                    eprintln!("{}", v);
+                }
+            }
+            module.clear_context(&mut cx);
+            return Ok(id);
+        }
+    };
     let mut ids: HashMap<usize, FuncId> = HashMap::new();
     for i in 0..nprocs {
         if !ok[i] {
@@ -1583,125 +2654,31 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             report.push(format!("compiled: p{} {} line {} (clock domain)", i, d.procs[i].name, d.procs[i].loc.line));
             continue;
         }
-        let mut cx = module.make_context();
-        cx.func.signature.params.push(AbiParam::new(I64));
-        let h = Helpers {
-            changed: module.declare_func_in_func(h_changed, &mut cx.func),
-            nba: module.declare_func_in_func(h_nba, &mut cx.func),
-            log: module.declare_func_in_func(h_log, &mut cx.func),
-            exec: module.declare_func_in_func(h_exec, &mut cx.func),
-            pow: module.declare_func_in_func(h_pow, &mut cx.func),
-        };
-        {
-            let mut b = FunctionBuilder::new(&mut cx.func, &mut fctx);
-            let entry = b.create_block();
-            b.append_block_params_for_function_params(entry);
-            b.switch_to_block(entry);
-            let cp = b.block_params(entry)[0];
-            let slab = b.ins().load(I64, MemFlags::trusted(), cp, OFF_SLAB);
-            let (keys, written) = promo_keys(&d, &[&d.procs[i].body], &promotable);
-            let promoted: HashMap<(VarId, u32), Variable> = keys.iter().map(|k| (*k, b.declare_var(ty(d.vars[k.0 as usize].w)))).collect();
-            let mut cg = Cg { b, d: &d, base: &base, ctx: cp, slab, h, in_ff: in_domain[i], loops: Vec::new(), rets: Vec::new(), promoted, written };
-            cg.load_promoted();
-            cg.s(&d.procs[i].body);
-            cg.flush_promoted();
-            cg.b.ins().return_(&[]);
-            cg.b.seal_all_blocks();
-            cg.b.finalize(module.isa().frontend_config());
-        }
-        if std::env::var("TALOS_JIT_DUMP").map_or(false, |x| x == format!("p{}", i)) {
-            eprintln!("{}", cx.func.display());
-        }
-        let id = module.declare_function(&format!("p{}", i), Linkage::Local, &cx.func.signature).map_err(|e| e.to_string())?;
-        module.define_function(id, &mut cx).map_err(|e| format!("cranelift ({}): {:?}", d.procs[i].name, e))?;
-        module.clear_context(&mut cx);
+        let id = agg(&mut module, &format!("p{}", i), &[i], &[], &no_slots, false, &[])?;
         ids.insert(i, id);
-        report.push(format!("compiled: p{} {} line {}{}", i, d.procs[i].name, d.procs[i].loc.line, if in_domain[i] { " (clock domain)" } else { "" }));
+        report.push(format!("compiled: p{} {} line {}", i, d.procs[i].name, d.procs[i].loc.line));
     }
     // settle order
     let mut order: Vec<usize> = (0..nprocs).filter(|&i| settled[i]).collect();
     order.sort_by_key(|&i| levels[i].unwrap());
 
-    // aggregate functions: domain run (all members), domain commit (shadow ->
-    // slab), settle (all settled processes in level order)
-    // process bodies are inlined so values flow between processes in registers
-    let mut agg = |module: &mut JITModule, name: &str, calls: &[usize], commit: &[VarId], in_ff: bool, subs: &[FuncId]| -> Result<FuncId, String> {
-        let mut cx = module.make_context();
-        cx.func.signature.params.push(AbiParam::new(I64));
-        let h = Helpers {
-            changed: module.declare_func_in_func(h_changed, &mut cx.func),
-            nba: module.declare_func_in_func(h_nba, &mut cx.func),
-            log: module.declare_func_in_func(h_log, &mut cx.func),
-            exec: module.declare_func_in_func(h_exec, &mut cx.func),
-            pow: module.declare_func_in_func(h_pow, &mut cx.func),
-        };
-        let sub_refs: Vec<FuncRef> = subs.iter().map(|f| module.declare_func_in_func(*f, &mut cx.func)).collect();
-        {
-            let mut b = FunctionBuilder::new(&mut cx.func, &mut fctx);
-            let entry = b.create_block();
-            b.append_block_params_for_function_params(entry);
-            b.switch_to_block(entry);
-            let cp = b.block_params(entry)[0];
-            let slab = b.ins().load(I64, MemFlags::trusted(), cp, OFF_SLAB);
-            let bodies: Vec<&Stmt> = calls.iter().map(|&i| &d.procs[i].body).collect();
-            let (keys, written) = promo_keys(&d, &bodies, &promotable);
-            let promoted: HashMap<(VarId, u32), Variable> = keys.iter().map(|k| (*k, b.declare_var(ty(d.vars[k.0 as usize].w)))).collect();
-            let mut cg = Cg { b, d: &d, base: &base, ctx: cp, slab, h, in_ff, loops: Vec::new(), rets: Vec::new(), promoted, written };
-            for &v in commit {
-                let vw = d.vars[v as usize].w;
-                let sh = cg.b.ins().load(I64, Cg::fl(), cp, OFF_SHADOW);
-                let sh = cg.b.ins().iadd_imm(sh, v as i64 * SHADOW_STRIDE);
-                let valid = cg.b.ins().load(I64, Cg::fl(), sh, 16);
-                let (yes, next) = (cg.block(), cg.block());
-                cg.b.ins().brif(valid, yes, &[], next, &[]);
-                cg.b.switch_to_block(yes);
-                let z = cg.c(0);
-                cg.b.ins().store(Cg::fl(), z, sh, 16);
-                let x = cg.load_w(vw, sh, 0);
-                let m = cg.cw(vw, -1);
-                cg.slab_write(v, None, z, m, x);
-                cg.b.ins().jump(next, &[]);
-                cg.b.switch_to_block(next);
-            }
-            for f in &sub_refs {
-                cg.b.ins().call(*f, &[cp]);
-            }
-            if !bodies.is_empty() {
-                cg.load_promoted();
-                for body in &bodies {
-                    cg.s(body);
-                }
-                cg.flush_promoted();
-            }
-            cg.b.ins().return_(&[]);
-            cg.b.seal_all_blocks();
-            cg.b.finalize(module.isa().frontend_config());
-        }
-        if std::env::var("TALOS_JIT_DUMP").map_or(false, |x| x == name) {
-            eprintln!("{}", cx.func.display());
-        }
-        let id = module.declare_function(name, Linkage::Local, &cx.func.signature).map_err(|e| e.to_string())?;
-        module.define_function(id, &mut cx).map_err(|e| format!("cranelift ({}): {:?}", name, e))?;
-        module.clear_context(&mut cx);
-        Ok(id)
-    };
     if timing {
         eprintln!("jit: processes {:.3}s", t_start.elapsed().as_secs_f64());
     }
     // large units are split into chunks: Cranelift compile time grows faster
     // than linearly with function size
-    let mut chunked = |module: &mut JITModule, name: &str, calls: &[usize], commit: &[VarId], in_ff: bool| -> Result<FuncId, String> {
+    let mut chunked = |module: &mut JITModule, name: &str, calls: &[usize], commit: &[VarId], slots: &HashMap<VarId, i64>, in_ff: bool| -> Result<FuncId, String> {
         let jit_chunk = std::env::var("TALOS_JIT_CHUNK").ok().and_then(|x| x.parse().ok()).unwrap_or(JIT_CHUNK);
         if calls.len() <= jit_chunk {
-            return agg(module, name, calls, commit, in_ff, &[]);
+            return agg(module, name, calls, commit, slots, in_ff, &[]);
         }
         let mut subs = Vec::new();
         for (k, c) in calls.chunks(jit_chunk).enumerate() {
-            subs.push(agg(module, &format!("{}_{}", name, k), c, &[], in_ff, &[])?);
+            subs.push(agg(module, &format!("{}_{}", name, k), c, &[], slots, in_ff, &[])?);
         }
-        agg(module, name, &[], commit, in_ff, &subs)
+        agg(module, name, &[], commit, slots, in_ff, &subs)
     };
-    let settle_id = chunked(&mut module, "settle", &order, &[], false)?;
+    let settle_id = chunked(&mut module, "settle", &order, &[], &no_slots, false)?;
     if timing {
         eprintln!("jit: settle {:.3}s", t_start.elapsed().as_secs_f64());
     }
@@ -1717,9 +2694,10 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
                 }
             }
         }
-        let run = chunked(&mut module, &format!("d{}_run", di), &dom_members[di], &[], true)?;
-        let commit = chunked(&mut module, &format!("d{}_commit", di), &[], &nba_vars, false)?;
-        dom_ids.push((run, commit));
+        let slots: HashMap<VarId, i64> = nba_vars.iter().enumerate().map(|(k, v)| (*v, k as i64)).collect();
+        let run = chunked(&mut module, &format!("d{}_run", di), &dom_members[di], &[], &slots, true)?;
+        let commit = chunked(&mut module, &format!("d{}_commit", di), &[], &nba_vars, &slots, false)?;
+        dom_ids.push((run, commit, nba_vars.len()));
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
     if timing {
@@ -1734,8 +2712,13 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     let first_domain = k.jit_add_procs(dom_key.len());
     let mut domains = Vec::new();
     for (di, key) in dom_key.iter().enumerate() {
-        domains.push(Domain { run: get(&module, dom_ids[di].0), commit: get(&module, dom_ids[di].1), pending: false });
-        k.static_waiters[key.0 as usize].push(crate::sim::StaticWaiter { proc: first_domain + di as ProcId, edge: key.1, elem: None, internal: false });
+        let shadow = vec![0u64; dom_ids[di].2 * (SHADOW_STRIDE as usize / 8)].into_boxed_slice();
+        domains.push(Domain { run: get(&module, dom_ids[di].0), commit: get(&module, dom_ids[di].1), pending: false, shadow, log: Box::new(Vec::with_capacity(64)) });
+        // in place of its first member, so that its non-blocking assignments
+        // are queued where the interpreter would queue that member's
+        let ws = &mut k.static_waiters[key.0 as usize];
+        let at = ws.iter().position(|w| w.edge == key.1 && dom_members[di].contains(&(w.proc as usize))).unwrap_or(ws.len());
+        ws.insert(at, crate::sim::StaticWaiter { proc: first_domain + di as ProcId, edge: key.1, elem: None, internal: false });
     }
     for ws in k.static_waiters.iter_mut() {
         ws.retain(|w| (w.proc as usize) >= nprocs || !in_domain[w.proc as usize]);
@@ -1745,10 +2728,10 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             }
         }
     }
-    // compiled code keeps only the a plane of what it writes: the kernel must
+    // 2-state code keeps only the a plane of what it writes: the kernel must
     // never store x/z into those variables
     for i in 0..nprocs {
-        if ok[i] {
+        if ok[i] && !four {
             let mut wr = Vec::new();
             stmt_writes(&d.procs[i].body, &mut wr, &d);
             for w in wr {
@@ -1765,26 +2748,145 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     report.insert(
         0,
         format!(
-            "jit: {} of {} static processes compiled; {} clock domain(s), {} combinational processes settled",
+            "jit: {} of {} static processes compiled ({}); {} clock domain(s), {} combinational processes settled",
             ncomp,
             d.procs.iter().filter(|p| p.sens.is_some()).count(),
+            if four { "4-state" } else { "2-state" },
             domains.len(),
             nsettled
         ),
     );
-    let mut shadow = vec![0u64; d.vars.len() * (SHADOW_STRIDE as usize / 8)].into_boxed_slice();
-    let mut log = Box::new(Vec::with_capacity(64));
     let ctx = Box::new(Ctx {
         slab: std::ptr::null_mut(),
         kernel: std::ptr::null_mut(),
         flags: std::ptr::null(),
         fmask: 3,
-        shadow: shadow.as_mut_ptr(),
-        log: &mut *log as *mut Vec<LogEnt>,
+        shadow: std::ptr::null_mut(),
+        log: std::ptr::null_mut(),
         time: 0,
     });
-    k.jit = Some(Box::new(Jit { _module: module, nprocs, first_domain, procs, domains, settle, ctx, _shadow: shadow, log, report: Vec::new() }));
+    k.jit = Some(Box::new(Jit { _cells: cells, _module: module, nprocs, first_domain, procs, domains, settle, ctx, report: Vec::new() }));
     Ok(report)
+}
+
+/// SSA variables for the promoted elements of a compiled unit
+fn declare_promoted(b: &mut FunctionBuilder, d: &Design, keys: &[(VarId, u32)], has_b: &dyn Fn(VarId) -> bool) -> HashMap<(VarId, u32), Promo> {
+    keys.iter()
+        .map(|k| {
+            let t = ty(d.vars[k.0 as usize].w);
+            let a = b.declare_var(t);
+            let bv = if has_b(k.0) { Some(b.declare_var(t)) } else { None };
+            (*k, (a, bv))
+        })
+        .collect()
+}
+
+/// Promoted elements whose first access in the unit (bodies in order) is an
+/// unconditional assignment of the whole element: their value on entry is
+/// dead, so they need not be loaded (nor checked for x/z).
+fn write_first(d: &Design, bodies: &[&Stmt], keys: &[(VarId, u32)]) -> std::collections::HashSet<(VarId, u32)> {
+    fn flat<'s>(s: &'s Stmt, out: &mut Vec<&'s Stmt>) {
+        match s {
+            Stmt::Block(_, l) => l.iter().for_each(|x| flat(x, out)),
+            Stmt::Line(_, x) => flat(x, out),
+            _ => out.push(s),
+        }
+    }
+    let mut by_var: HashMap<VarId, Vec<(VarId, u32)>> = HashMap::new();
+    for k in keys {
+        by_var.entry(k.0).or_default().push(*k);
+    }
+    // true: written first, false: read (or possibly read) first
+    let mut first: HashMap<(VarId, u32), bool> = HashMap::new();
+    let mut read = |first: &mut HashMap<(VarId, u32), bool>, v: VarId, elem: Option<u32>| {
+        for k in by_var.get(&v).map(|l| l.as_slice()).unwrap_or(&[]) {
+            if elem.map_or(true, |e| e == k.1) {
+                first.entry(*k).or_insert(false);
+            }
+        }
+    };
+    for b in bodies {
+        let mut l = Vec::new();
+        flat(b, &mut l);
+        for st in l {
+            let target = match st {
+                Stmt::Assign(LV::Var(v), e) if !has_call(e) => Some((*v, 0)),
+                Stmt::Assign(LV::Elem(v, idx), e) if !has_call(e) => const_elem(d, *v, idx).map(|k| (*v, k)),
+                _ => None,
+            };
+            match (target, st) {
+                (Some(t), Stmt::Assign(_, e)) => {
+                    let mut r = Vec::new();
+                    expr_reads(e, &mut r, d);
+                    for s in r {
+                        read(&mut first, s.var, s.elem);
+                    }
+                    first.entry(t).or_insert(true);
+                }
+                _ => {
+                    for v in stmt_refs(d, st) {
+                        read(&mut first, v, None);
+                    }
+                }
+            }
+        }
+    }
+    first.into_iter().filter(|(_, w)| *w).map(|(k, _)| k).collect()
+}
+
+/// the statement calls no system task that could change variables (the
+/// fast path assumes promoted elements stay known across such calls)
+fn harmless_sys(s: &Stmt) -> bool {
+    match s {
+        Stmt::Sys(n, args, _, _) => {
+            let out = ["$display", "$write", "$strobe", "$monitor", "$fdisplay", "$fwrite"].iter().any(|p| n.starts_with(p))
+                || ["$finish", "$stop", "$error", "$warning", "$info", "$fatal", "$fflush"].contains(&n.as_str());
+            out && args.iter().all(|a| !matches!(a, SysArg::E(e) if has_call(e)))
+        }
+        Stmt::Block(_, l) => l.iter().all(harmless_sys),
+        Stmt::Line(_, x) | Stmt::While(_, x) | Stmt::DoWhile(x, _) | Stmt::Repeat(_, x) => harmless_sys(x),
+        Stmt::If(_, a, b) => harmless_sys(a) && harmless_sys(b),
+        Stmt::Case(_, _, items, def) => items.iter().all(|(_, b)| harmless_sys(b)) && harmless_sys(def),
+        Stmt::For(a, _, b, c) => harmless_sys(a) && harmless_sys(b) && harmless_sys(c),
+        _ => true,
+    }
+}
+
+/// the statement calls no system task
+fn no_sys(s: &Stmt) -> bool {
+    match s {
+        Stmt::Sys(..) => false,
+        Stmt::Block(_, l) => l.iter().all(no_sys),
+        Stmt::Line(_, x) | Stmt::While(_, x) | Stmt::DoWhile(x, _) | Stmt::Repeat(_, x) => no_sys(x),
+        Stmt::If(_, a, b) => no_sys(a) && no_sys(b),
+        Stmt::Case(_, _, items, def) => items.iter().all(|(_, b)| no_sys(b)) && no_sys(def),
+        Stmt::For(a, _, b, c) => no_sys(a) && no_sys(b) && no_sys(c),
+        _ => true,
+    }
+}
+
+/// targets of the blocking assignments of a statement (non-blocking
+/// assignments never change promoted elements)
+fn blocking_writes(s: &Stmt, out: &mut Vec<Sens>, d: &Design) {
+    match s {
+        Stmt::Assign(..) => stmt_writes(s, out, d),
+        Stmt::Block(_, l) => l.iter().for_each(|x| blocking_writes(x, out, d)),
+        Stmt::Line(_, x) | Stmt::While(_, x) | Stmt::DoWhile(x, _) | Stmt::Repeat(_, x) => blocking_writes(x, out, d),
+        Stmt::If(_, a, b) => {
+            blocking_writes(a, out, d);
+            blocking_writes(b, out, d)
+        }
+        Stmt::Case(_, _, items, def) => {
+            items.iter().for_each(|(_, b)| blocking_writes(b, out, d));
+            blocking_writes(def, out, d)
+        }
+        Stmt::For(a, _, b, c) => {
+            blocking_writes(a, out, d);
+            blocking_writes(b, out, d);
+            blocking_writes(c, out, d)
+        }
+        _ => {}
+    }
 }
 
 /// variables assigned with <= in a statement
@@ -2011,11 +3113,12 @@ fn stmt_refs(d: &Design, st: &Stmt) -> Vec<VarId> {
 
 /// promotion candidates of a compiled unit: scalars it references, and array
 /// elements when every access to that array in the unit uses a constant index;
-/// returns (keys, keys possibly written)
+/// returns (keys, keys possibly assigned with =, which are written back)
 fn promo_keys(d: &Design, bodies: &[&Stmt], promotable: &[bool]) -> (Vec<(VarId, u32)>, Vec<(VarId, u32)>) {
     let mut keys = Vec::new();
     let mut acc = Vec::new();
     let mut wr = Vec::new();
+    let mut bwr = Vec::new();
     for b in bodies {
         for v in stmt_refs(d, b) {
             if promotable[v as usize] {
@@ -2024,6 +3127,7 @@ fn promo_keys(d: &Design, bodies: &[&Stmt], promotable: &[bool]) -> (Vec<(VarId,
         }
         stmt_reads(b, &mut acc, d);
         stmt_writes(b, &mut wr, d);
+        blocking_writes(b, &mut bwr, d);
     }
     let mut dynamic: std::collections::HashSet<VarId> = std::collections::HashSet::new();
     let mut elems = Vec::new();
@@ -2042,7 +3146,7 @@ fn promo_keys(d: &Design, bodies: &[&Stmt], promotable: &[bool]) -> (Vec<(VarId,
     keys.extend(elems.into_iter().filter(|(v, _)| !dynamic.contains(v)));
     keys.sort_unstable();
     keys.dedup();
-    let mut written: Vec<(VarId, u32)> = wr
+    let mut written: Vec<(VarId, u32)> = bwr
         .iter()
         .map(|s| (s.var, if d.vars[s.var as usize].is_array() { s.elem.unwrap_or(u32::MAX) } else { 0 }))
         .filter(|k| keys.binary_search(k).is_ok())

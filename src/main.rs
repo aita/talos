@@ -40,8 +40,11 @@ options:
   -v FILE, -l FILE    library file
   +ARG                plusarg visible to $test$plusargs / $value$plusargs
   --stats             print kernel statistics and an assertion summary to stderr
-  --jit               compile static processes to native code (2-state:
-                      x/z initial values become 0, like Verilator)
+  --jit               compile static processes to native code (same 4-state
+                      results as the interpreter)
+  --two-state         with --jit: 2-state simulation, faster (x/z initial
+                      values and x/z written by compiled code become 0,
+                      like Verilator)
   --jit-report        with --jit: list what was compiled and why not
   -g*, -W*, -o FILE   accepted for iverilog compatibility and ignored
   --coverage          print a functional coverage report at the end
@@ -63,6 +66,7 @@ struct Opts {
     jit_report: bool,
     coverage: bool,
     coverage_file: Option<String>,
+    two_state: bool,
 }
 
 /// expand $(VAR) / ${VAR} from the environment
@@ -119,6 +123,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         jit_report: false,
         coverage: false,
         coverage_file: None,
+        two_state: false,
     };
     let mut args: Vec<String> = args.to_vec();
     let mut i = 0;
@@ -151,6 +156,8 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             o.coverage = true;
         } else if a == "--coverage-report" {
             o.coverage_file = Some(next()?);
+        } else if a == "--two-state" {
+            o.two_state = true;
         } else if a == "--stats" {
             o.stats = true;
         } else if a == "-f" || a == "-c" || a == "-F" {
@@ -318,7 +325,7 @@ fn main() {
                         0
                     } else {
                         let d = Rc::new(d);
-                        let mut k = sim::Kernel::new(d, sim::SimOptions { two_state: o.jit, max_time: o.max_time, plusargs: o.plusargs.clone() });
+                        let mut k = sim::Kernel::new(d, sim::SimOptions { two_state: o.two_state, max_time: o.max_time, plusargs: o.plusargs.clone() });
                         if o.jit {
                             match jit::install(&mut k) {
                                 Ok(rep) => {

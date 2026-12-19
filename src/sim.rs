@@ -512,7 +512,7 @@ pub struct Kernel {
     pub nba: Vec<Nba>,
     /// per-variable flags read by compiled code: bit0 = observed by something
     /// outside the JIT settle pass (wake-up required), bit1 = read by a settled
-    /// combinational process
+    /// combinational process, bit2 = written by 2-state compiled code
     pub jit_flags: Vec<u8>,
     /// set while the JIT reports changes from a clock domain or settle pass
     pub skip_internal: bool,
@@ -561,6 +561,8 @@ pub struct Kernel {
     seeds: [i32; 2],
     /// functional coverage runtime (None without covergroups)
     pub cover: Option<Box<crate::cover::Cover>>,
+    /// 2-state mode (--two-state): x/z initial values became 0
+    pub two_state: bool,
 }
 
 /// Interface for natively compiled static processes.
@@ -583,7 +585,7 @@ pub struct Stats {
 }
 
 pub struct SimOptions {
-    /// 2-state initialization: x/z initial values become 0 (used with the JIT)
+    /// 2-state initialization: x/z initial values become 0 (--two-state)
     pub two_state: bool,
     pub max_time: Option<u64>,
     pub plusargs: Vec<String>,
@@ -677,6 +679,7 @@ impl Kernel {
             force_poked: Vec::new(),
             seeds: [0, 0],
             cover: None,
+            two_state: opts.two_state,
             d,
         };
         for (pi, p) in k.d.procs.iter().enumerate() {
@@ -701,7 +704,7 @@ impl Kernel {
 
     /// a compiled process outside a clock domain made a non-blocking
     /// assignment of the bits in `mask` (contiguous) of element `off` of `v`
-    pub fn jit_nba(&mut self, v: VarId, off: usize, mask: u64, x: u64) {
+    pub fn jit_nba(&mut self, v: VarId, off: usize, mask: u64, a: u64, b: u64) {
         if mask == 0 {
             return;
         }
@@ -709,16 +712,16 @@ impl Kernel {
         let n = 64 - mask.leading_zeros() - lo;
         let w = self.d.vars[v as usize].w;
         let t = Target { var: v, off, lo: lo as i64, n, full: lo == 0 && n == w, valid: true, cel: None };
-        self.nba.push(Nba::W(t, V::from_u64(n, (x >> lo) & val::mask(n))));
+        self.nba.push(Nba::W(t, V::N((a >> lo) & val::mask(n), (b >> lo) & val::mask(n))));
     }
 
     /// masked write of a 1-word element (clock-domain commit); notifies on change
-    pub fn jit_write(&mut self, v: VarId, off: usize, mask: u64, x: u64) {
+    pub fn jit_write(&mut self, v: VarId, off: usize, mask: u64, a: u64, b: u64) {
         let m = &self.meta[v as usize];
         let o = m.base + off * m.stride;
         let (oa, ob) = (self.slab[o], self.slab[o + 1]);
-        let na = (oa & !mask) | (x & mask);
-        let nb = ob & !mask;
+        let na = (oa & !mask) | (a & mask);
+        let nb = (ob & !mask) | (b & mask);
         if na != oa || nb != ob {
             self.slab[o] = na;
             self.slab[o + 1] = nb;
@@ -2179,7 +2182,7 @@ impl Kernel {
         }
         let o = m.base + off * m.stride;
         let nw = m.nw;
-        // bit 2 of jit_flags: written by compiled code, which assumes a zero b plane
+        // bit 2 of jit_flags: written by 2-state compiled code (--two-state), which assumes a zero b plane
         let two = self.d.vars[v as usize].two_state || self.jit_flags[v as usize] & 4 != 0;
         let x = if two && x.has_xz() { x.two_state() } else { x };
         match x {
