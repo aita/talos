@@ -403,6 +403,20 @@ impl Elab {
 
     /// `p::n`: a class scope (static members, typedefs, parameters), `std::`, or a package
     pub(super) fn scoped_lookup(&mut self, sc: &ScopeRef, p: &str, n: &str, loc: Loc) -> R<Option<Sym>> {
+        if p == "local" {
+            // `local::n` in the inline constraints of `randomize() with`:
+            // the name in the scope of the call, past the object's members
+            // (18.7.1)
+            let mut s = Some(sc.clone());
+            while let Some(x) = s {
+                if x.borrow().tbl.contains_key("$with") {
+                    let parent = x.borrow().parent.clone();
+                    return Ok(parent.and_then(|p| lookup(&p, n)));
+                }
+                s = x.borrow().parent.clone();
+            }
+            return err(loc, "local:: is only allowed in the constraints of randomize() with");
+        }
         if p == "std" {
             if matches!(n, "mailbox" | "semaphore" | "process") {
                 return Ok(Some(Sym::Class(self.builtin_class(n, None))));
@@ -1468,6 +1482,8 @@ impl Elab {
                 }
             }
             w.tbl.insert("this".into(), Sym::Var(wv));
+            // marks the scope of inline constraints for `local::`
+            w.tbl.insert("$with".into(), Sym::Var(wv));
         }
         let mut vars = Vec::new();
         for a in args {
