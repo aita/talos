@@ -3,7 +3,11 @@
 //! A let is expanded where it is used: the actual arguments replace the
 //! formal arguments in a copy of the body (typed formals are cast to their
 //! type), and the result is elaborated in place of the let expression.
-//! Names in the body of a let declared in a package refer to the package.
+//! Names in the body that are not formal arguments are resolved in the
+//! scope of the declaration (11.12): those of a let declared in a package
+//! refer to the package; a name that a scope between the use and the
+//! declaration redeclares is bound, under a private alias, to the symbol
+//! it denotes where the let is declared.
 
 use super::*;
 
@@ -20,8 +24,8 @@ impl Elab {
     }
 
     /// the expansion of `e` if it is a let expression (a reference to or a
-    /// call of a let), None otherwise
-    pub(super) fn let_expand(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<Option<ast::Expr>> {
+    /// call of a let) and the scope to elaborate it in, None otherwise
+    pub(super) fn let_expand(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<Option<(ast::Expr, ScopeRef)>> {
         let (callee, args): (&ast::Expr, &[Option<ast::Expr>]) = match &e.k {
             AK::Id(_) | AK::Scoped(..) => (e, &[]),
             AK::Call(f, a) if matches!(f.k, AK::Id(_) | AK::Scoped(..)) => (f, a.as_slice()),
@@ -89,8 +93,42 @@ impl Elab {
             map.insert(p.name.clone(), a);
         }
         // names of a let declared in a package refer to the package
-        let pkg = dsc.upgrade().and_then(|ds| self.packages.iter().find(|(_, s)| Rc::ptr_eq(s, &ds)).map(|(n, s)| (n.clone(), s.clone())));
-        let body = elab_sva::map_ast(&d.body, &mut |x| match &x.k {
+        let ds = dsc.upgrade();
+        let pkg = ds.clone().and_then(|ds| self.packages.iter().find(|(_, s)| Rc::ptr_eq(s, &ds)).map(|(n, s)| (n.clone(), s.clone())));
+        // other names of a let declared in a module or block that a scope
+        // between the use and the declaration hides: aliases in a scope
+        // of their own
+        let mut aliases: Vec<(String, Sym)> = Vec::new();
+        let mut alias = |n: &str, func: bool| -> Option<String> {
+            let ds = ds.as_ref()?;
+            if pkg.is_some() {
+                return None;
+            }
+            let want = |x: &Sym| !func || matches!(x, Sym::Func(_));
+            let mut s = sc.clone();
+            let hidden = loop {
+                if Rc::ptr_eq(&s, ds) {
+                    break false;
+                }
+                if lookup_here(&s.borrow(), n, &want).is_some() {
+                    break true;
+                }
+                let p = s.borrow().parent.clone();
+                match p {
+                    Some(p) => s = p,
+                    None => break true,
+                }
+            };
+            if !hidden {
+                return None;
+            }
+            let sym = if func { lookup_func(ds, n) } else { lookup(ds, n) }?;
+            let an = format!("{}$let{}", n, aliases.len());
+            aliases.push((an.clone(), sym));
+            Some(an)
+        };
+        let body = map_callees(&d.body, &mut |n| alias(n, true))?;
+        let body = elab_sva::map_ast(&body, &mut |x| match &x.k {
             AK::Id(n) => {
                 if let Some(a) = map.get(n) {
                     return Ok(Some(a.clone()));
@@ -100,7 +138,7 @@ impl Elab {
                         return Ok(Some(ast::mk(AK::Scoped(pn.clone(), n.clone()), x.loc)));
                     }
                 }
-                Ok(None)
+                Ok(alias(n, false).map(|an| ast::mk(AK::Id(an), x.loc)))
             }
             _ => Ok(None),
         })?;
@@ -118,7 +156,14 @@ impl Elab {
             })?,
             None => body,
         };
-        Ok(Some(body))
+        if aliases.is_empty() {
+            return Ok(Some((body, sc.clone())));
+        }
+        let asc = new_scope(Some(sc), &sc.borrow().path.clone());
+        for (an, sym) in aliases {
+            asc.borrow_mut().tbl.insert(an, sym);
+        }
+        Ok(Some((body, asc)))
     }
 
     /// elaborate a let expression
@@ -128,6 +173,24 @@ impl Elab {
         self.let_depth -= 1;
         r
     }
+}
+
+/// `e` with the names of the functions it calls renamed by `f`
+fn map_callees(e: &ast::Expr, f: &mut dyn FnMut(&str) -> Option<String>) -> R<ast::Expr> {
+    elab_sva::map_ast(e, &mut |x| match &x.k {
+        AK::Call(fe, args) => {
+            let fe = match &fe.k {
+                AK::Id(n) => match f(n) {
+                    Some(an) => Box::new(ast::mk(AK::Id(an), fe.loc)),
+                    None => fe.clone(),
+                },
+                _ => fe.clone(),
+            };
+            let args = args.iter().map(|a| a.as_ref().map(|a| map_callees(a, &mut *f)).transpose()).collect::<R<_>>()?;
+            Ok(Some(ast::mk(AK::Call(fe, args), x.loc)))
+        }
+        _ => Ok(None),
+    })
 }
 
 fn a_loc(a: &ast::Expr, l: Loc) -> Loc {

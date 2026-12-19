@@ -1495,8 +1495,8 @@ impl Elab {
 
     pub fn expr(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<Expr> {
         let l = e.loc;
-        if let Some(x) = self.let_expand(sc, e)? {
-            return self.let_expr(sc, &x);
+        if let Some((x, lsc)) = self.let_expand(sc, e)? {
+            return self.let_expr(&lsc, &x);
         }
         if let AK::Binop(op, a, b) = &e.k {
             if let Some(x) = self.type_compare(sc, op, a, b, l)? {
