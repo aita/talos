@@ -154,6 +154,48 @@ fn const_props(c: &ClassDecl, f: &Func) -> R {
     Ok(())
 }
 
+/// the modport members visible through the interface port `pn` of module
+/// `m` that names no modport: those of a port with a modport of an
+/// instantiating module it is connected to (forwarded) by name
+fn inherited_modport<'a>(m: &Module, pn: &str, ifaces: &HashMap<&str, &'a Module>, mods: &HashMap<&str, &'a Module>, depth: usize) -> Option<HashMap<&'a str, &'static str>> {
+    if depth > 16 {
+        return None;
+    }
+    let idx = m.ports.iter().position(|p| p.name == pn)?;
+    for pm in mods.values() {
+        for it in &pm.items {
+            let Item::Inst(i) = it else { continue };
+            if i.mname != m.name {
+                continue;
+            }
+            let mut actual = None;
+            for (k, c) in i.conns.iter().enumerate() {
+                match c {
+                    Conn::Named(n, Some(e)) if n == pn => actual = Some(e),
+                    Conn::Positional(e) if k == idx => actual = Some(e),
+                    _ => {}
+                }
+            }
+            let Some(ExprKind::Id(an)) = actual.map(|e| &e.k) else { continue };
+            let Some(pp) = pm.ports.iter().find(|p| p.name == *an) else { continue };
+            let Some((iname, mp)) = &pp.iface else { continue };
+            let found = match mp {
+                Some(mp) => ifaces.get(iname.as_str()).and_then(|idef| {
+                    idef.items.iter().find_map(|it| match it {
+                        Item::Modport(v) => v.iter().find(|d| d.name == *mp).map(|d| d.ports.iter().map(|(n, k)| (n.as_str(), *k)).collect()),
+                        _ => None,
+                    })
+                }),
+                None => inherited_modport(pm, an, ifaces, mods, depth + 1),
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+    }
+    None
+}
+
 /// IEEE 1800-2017 25.3 - 25.5: an interface port names a declared
 /// interface (and one of its modports); the actual connected to it is an
 /// instance (or interface port) of that interface; through a modport, only
@@ -173,7 +215,9 @@ fn iface_ports(m: &Module, ifaces: &HashMap<&str, &Module>, mods: &HashMap<&str,
             return err(p.loc, format!("interface port {}: unknown interface type {}", p.name, iname));
         };
         let members = match mp {
-            None => None,
+            // a port without a modport connected to a port with one keeps
+            // its restriction (25.5)
+            None => inherited_modport(m, &p.name, ifaces, mods, 0),
             Some(mp) => {
                 let found = idef.items.iter().find_map(|it| match it {
                     Item::Modport(v) => v.iter().find(|d| d.name == *mp),
@@ -203,6 +247,11 @@ fn iface_ports(m: &Module, ifaces: &HashMap<&str, &Module>, mods: &HashMap<&str,
                 return;
             }
             if let ExprKind::Member(b, mem) = &x.k {
+                // an element of an interface port array: `bus[0].m`
+                let mut b = &**b;
+                while let ExprKind::Index(y, _) = &b.k {
+                    b = y;
+                }
                 if let ExprKind::Id(pn) = &b.k {
                     if local.contains(pn) {
                         return;

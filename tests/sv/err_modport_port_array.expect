@@ -1,0 +1,1 @@
+tests/sv/err_modport_port_array.sv:8: bus.value is an input of the modport of port bus and cannot be written

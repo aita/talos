@@ -1,0 +1,1 @@
+tests/sv/err_modport_forwarded.sv:9: interface member hidden is not listed in the modport of port bus
