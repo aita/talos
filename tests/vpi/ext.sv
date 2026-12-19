@@ -1,7 +1,8 @@
 // Design for the VPI test ext_vpi.c: the vpiShortIntVal / vpiLongIntVal /
 // vpiShortRealVal / vpiRawTwoStateVal / vpiRawFourStateVal formats and
 // vpi_get_value_array / vpi_put_value_array, vpi_put_value with
-// vpiStrengthVal, forcing elements of unpacked arrays, refused callbacks and
+// vpiStrengthVal, forcing elements of unpacked arrays (of nets also with
+// force statements), refused callbacks and
 // vpi_control(vpiReset).
 module top;
   logic [15:0] w16 = 16'h8001;
@@ -15,6 +16,9 @@ module top;
   logic [1:0] sv = 2'b00;
   wire (weak1, weak0) wk = 1'b1;
   tri1 [1:0] t2;
+  wire [7:0] nw [0:1];
+  assign nw[0] = 8'h01;
+  assign nw[1] = 8'h02;
   always #1 cnt <= cnt + 1;
   initial begin
     for (int i = 0; i < 4; i++) mem[i] = 8'h10 + i;
@@ -34,6 +38,13 @@ module top;
     #1 $display("released: mem %h %h %h %h", mem[0], mem[1], mem[2], mem[3]);
     mem[1] = 8'h88;
     #1 $display("rewritten: mem %h %h %h %h", mem[0], mem[1], mem[2], mem[3]);
+    force nw[1] = 8'hf0;
+    $ext_force_net;
+    #1 $display("net forced: %h %h", nw[0], nw[1]);
+    $ext_release_net;
+    #1 $display("vpi released: %h %h", nw[0], nw[1]);
+    release nw[1];
+    #1 $display("released: %h %h", nw[0], nw[1]);
     $ext_refuse;
     $finish;
   end

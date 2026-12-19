@@ -1,6 +1,7 @@
 /* C VPI test module for tests/vpi/ext.sv: value formats beyond Icarus
  * (short / long integers, raw vectors), vpi_get_value_array /
- * vpi_put_value_array, vpiStrengthVal writes, forced array elements,
+ * vpi_put_value_array, vpiStrengthVal writes, forced array elements (of
+ * variables, and of nets together with force statements),
  * refused callbacks and vpiReset. Compared with tests/vpi/ext.expect. */
 #include <stdio.h>
 #include <string.h>
@@ -172,6 +173,21 @@ static PLI_INT32 ext_release_elem(PLI_BYTE8 *ud) {
     return 0;
 }
 
+/* elements of an array of nets, one also forced by a force statement */
+static PLI_INT32 ext_force_net(PLI_BYTE8 *ud) {
+    (void)ud;
+    force_elem("top.nw[0]", "5a", 0);
+    return 0;
+}
+
+/* a VPI release leaves the element forced by the force statement */
+static PLI_INT32 ext_release_net(PLI_BYTE8 *ud) {
+    (void)ud;
+    force_elem("top.nw[0]", "00", 1);
+    force_elem("top.nw[1]", "00", 1);
+    return 0;
+}
+
 static PLI_INT32 dummy_cb(p_cb_data d) { (void)d; return 0; }
 
 static PLI_INT32 ext_refuse(PLI_BYTE8 *ud) {
@@ -194,7 +210,8 @@ static PLI_INT32 ext_refuse(PLI_BYTE8 *ud) {
 static void reg(void) {
     static struct { const char *n; PLI_INT32 (*f)(PLI_BYTE8 *); } t[] = {
         {"$ext_fmt", ext_fmt}, {"$ext_arrays", ext_arrays}, {"$ext_strength", ext_strength},
-        {"$ext_force_elem", ext_force_elem}, {"$ext_release_elem", ext_release_elem}, {"$ext_refuse", ext_refuse}};
+        {"$ext_force_elem", ext_force_elem}, {"$ext_release_elem", ext_release_elem}, {"$ext_refuse", ext_refuse},
+        {"$ext_force_net", ext_force_net}, {"$ext_release_net", ext_release_net}};
     for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) {
         s_vpi_systf_data tf;
         memset(&tf, 0, sizeof tf);

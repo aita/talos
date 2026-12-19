@@ -4384,7 +4384,8 @@ impl Kernel {
         let mut y = cur;
         if release {
             for i in a..b {
-                if ef.fbits[i] {
+                // (as for a variable: only what VPI forced, see vpi_force)
+                if ef.fbits[i] && matches!(ef.owner[i], Some((VPI_FORCE, _)) | None) {
                     ef.fbits[i] = false;
                     ef.owner[i] = None;
                     if reverts {

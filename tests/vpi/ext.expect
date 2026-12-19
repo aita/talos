@@ -18,6 +18,9 @@ sv=01
 forced: mem a0 ab 66 cd
 released: mem a0 ab 66 cd
 rewritten: mem a0 88 66 cd
+net forced: 5a f0
+vpi released: 01 f0
+released: 01 02
 error: vpi_register_cb: cbStmt needs a statement handle (2)
 warning: vpi_control(vpiReset): resetting the simulation is not supported
 cbStmt handle: refused
