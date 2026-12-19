@@ -3,14 +3,9 @@
 # Grouped by category; see "Known failures" in tests/ext/README.md.
 # A listed test that passes is reported as xpass (remove its line).
 
-# ==== Not implemented in Talos (94) ====
+# ==== Not implemented in Talos (71) ====
 always_comb_part_read  # always_comb sensitivity to selected bits (LRM 9.2.2.2.1 allows whole-longest-static-prefix; iverilog is finer)
 always_comb_part_write  # always_comb sensitivity to selected bits (LRM 9.2.2.2.1 allows whole-longest-static-prefix; iverilog is finer)
-array_of_packed_struct  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
-array_of_packed_struct2  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
-array_query_invalid_signedness  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
-bits4  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
-br_gh1001  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
 br_gh1554a  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 br_gh1706  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 countdrivers_bit_select_range  # $countdrivers / $fputc not implemented
@@ -19,8 +14,6 @@ force_concat_invalid_array  # force/release/deassign of variable bit selects and
 force_unknown_select  # force/release/deassign of variable bit selects and concatenations containing arrays or out-of-range selects
 function_escaped_name  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 module_no_port_mixed_instances  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
-module_port_array1  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
-module_port_array_init1  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
 parameter_named_empty  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 port_concat_coercion  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 port_concat_output_coercion  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
@@ -28,18 +21,11 @@ port_concat_unconnected  # syntax not parsed: interface ports without a type nam
 program3a  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 release_concat_invalid_array  # force/release/deassign of variable bit selects and concatenations containing arrays or out-of-range selects
 release_concat_unknown_select  # force/release/deassign of variable bit selects and concatenations containing arrays or out-of-range selects
-sv_and_or_xor_with  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
-sv_array_fixed_reduce  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
 sv_assertion_label_disable  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_assertion_label_scope  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_assign_pattern_typed  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
-sv_cast_darray_target  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
 sv_cast_type_dimension  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
-sv_class_darray_prop_locators  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
 sv_class_param_static_call  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
-sv_class_queue_prop_locators  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
-sv_darray_min_max_with  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
-sv_darray_sum_with  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
 sv_default_port_value1  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 sv_disabled_assert_attributes  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_enum_reference_order_relaxed  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
@@ -54,16 +40,9 @@ sv_interface_port_inherit_dimensions  # syntax not parsed: interface ports witho
 sv_interface_port_unmodported_basic  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 sv_module_port3  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 sv_module_port4  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
-sv_queue_find  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
-sv_queue_find_with  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
-sv_queue_min_max_with  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
-sv_queue_sum_with  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
-sv_real_with_reduction  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
 sv_soft_packed_union  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 sv_statement_label_disabled_assert  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_statement_label_loop_hierarchy  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
-sv_static_prop_with  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
-sv_str_real_agg_with  # array reduction/locator methods with a `with` clause, item.index and locator methods on class-property containers
 sv_task_call_instance_lookup  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_task_call_receiver_unit_order  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_type_identifier_assert_item_label  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
@@ -95,13 +74,10 @@ sv_wildcard_port_order  # scope/name-lookup rules: typedef names reused as ident
 sv_wildcard_port_order_relaxed  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_wildcard_port_position  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 timing_check_syntax  # timing check condition forms (clause 31.3) other than scalar-constant comparison not parsed
-vpi_array_pattern_prefix  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
 vpi_array_word_select_signedness  # $countdrivers / $fputc not implemented
-vpi_queue_pattern_prefix  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
 
-# ==== Known Talos bug (17) ====
+# ==== Known Talos bug (12) ====
 br_gh1549b  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
-br_gh1793e  # output argument of an automatic task bound to a string/dynamic-array/queue element with constant index is not written back
 br_gh1898g  # waiting on an event through a null class handle must be a diagnosed run-time error that does not stop the simulation (iverilog continues); Talos terminates with an error
 br_gh1981b  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
 inout_static_part  # bidirectional connection of a part-select inout port: neighbouring bits and release behaviour differ (z resolved as strong)
@@ -109,12 +85,8 @@ param-width  # elaboration/semantics bug (see test comment): initialised unpacke
 param_test3  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
 partsel_outside_const  # the select already reads xx; the test reads a net in an initial block at time 0, before its continuous assignment ran: initial-vs-continuous-assignment order at time 0 is nondeterministic (IEEE 1800 4.7)
 partsel_outside_expr  # the select already reads xx; the test reads a net in an initial block at time 0, before its continuous assignment ran: initial-vs-continuous-assignment order at time 0 is nondeterministic (IEEE 1800 4.7)
-queue_bounded_function  # bounded queue as function output argument does not truncate to the destination bound (IEEE 1800 7.10.5)
 real_feedback  # timeout: a combinational feedback loop through real arithmetic never settles (iverilog stops propagation when the value is stable); Talos oscillates
 sv_array_cassign10  # continuous assignment to an unpacked array does not preserve drive strength (we0/we1 become strong)
-sv_assoc_iter_width  # first()/last()/next()/prev() with an index variable wider or narrower than the index type (IEEE 1800 7.9.8) give the wrong key
-sv_func_output_args  # output/inout arguments of a static function: result is truncated (fd instead of fffd), width/sign adjustment of the actual is wrong (IEEE 1800 13.5)
-sv_lval_concat_class_property  # concatenated l-value with class properties (direct and nested) assigns the wrong bit slices (IEEE 1800 11.4.12)
 sv_net_decl_assign  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
 vlog95_port_alias_instance_nested  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
 
@@ -245,7 +217,7 @@ width_hdl_negative_threshold_fail  # unusual timing-check arguments (vector/sele
 width_hdl_notifier_fail  # unusual timing-check arguments (vector/selected/hierarchical terminals, negative limit, bad notifier/condition, delayed-bit terminals) must be a compile error in iverilog; Talos check accepts (some restrictions are iverilog policy beyond IEEE 1800 clause 31)
 width_hdl_vector_fail  # unusual timing-check arguments (vector/selected/hierarchical terminals, negative limit, bad notifier/condition, delayed-bit terminals) must be a compile error in iverilog; Talos check accepts (some restrictions are iverilog policy beyond IEEE 1800 clause 31)
 
-# ==== iverilog-specific behaviour or diagnostics (not required by IEEE 1800-2017) (68) ====
+# ==== iverilog-specific behaviour or diagnostics (not required by IEEE 1800-2017) (85) ====
 always4A  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
 always4B  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
 automatic_static_block_array  # iverilog expects an error: Verilog-vs-SystemVerilog generation checks (-g2005/-g2009 keyword or syntax rules), iverilog lexer quirk, or an iverilog limitation (automatic/static blocks, join_any loops); valid or implementation-defined per IEEE 1800
@@ -314,6 +286,23 @@ sv_vif_param_read_fail  # iverilog "sorry: not supported yet" rejection of code 
 sv_virtual_array_arg_fail  # iverilog "sorry: not supported yet" rejection of code that is valid per IEEE 1800 (or a limitation specific to iverilog); Talos accepts or implements it
 uarray_ca_fail  # iverilog "sorry: not supported yet" rejection of code that is valid per IEEE 1800 (or a limitation specific to iverilog); Talos accepts or implements it
 vcd_scalar_vector  # iverilog diagnostic/message text or preprocessor/iverilog-specific behaviour not required by the LRM (warning for trailing %, `line handling of __FILE__, $finish message line, VCD info line, $fmonitor output order; fmonitor tests also fail in iverilog master)
+array_of_objects  # iverilog "sorry: not supported yet" rejection of code that is valid per IEEE 1800 (or a limitation specific to iverilog); Talos accepts or implements it
+array_query_invalid_signedness  # expects `$left(a, 0) >>> 8 !== 32'bx` to be false: the unsigned operand 32'bx makes the shifted operand unsigned (IEEE 1800-2017 11.8.1, 11.8.2), so the shift is logical (Talos, Verilator 5.020 and iverilog 12 agree); Talos returns 'x for the dimensions out of range
+sv_and_or_xor_with  # uses a bare `index` in a with clause; IEEE 1800-2017 7.12.4 provides the iteration index only as item.index (Talos passes the test with item.index)
+sv_array_fixed_reduce  # uses a bare `index` in a with clause; IEEE 1800-2017 7.12.4 provides the iteration index only as item.index (Talos passes the test with item.index)
+sv_class_darray_prop_locators  # min()/max() with (expr) used as a filter; IEEE 1800-2017 7.12.1 returns the element whose with-expression value is the minimum/maximum (Verilator agrees with Talos)
+sv_class_queue_prop_locators  # min()/max() with (expr) used as a filter; IEEE 1800-2017 7.12.1 returns the element whose with-expression value is the minimum/maximum (Verilator agrees with Talos)
+sv_darray_min_max_with  # min()/max() with (expr) used as a filter; IEEE 1800-2017 7.12.1 returns the element whose with-expression value is the minimum/maximum (Verilator agrees with Talos)
+sv_darray_sum_with  # sum()/product() with a 1-bit with-expression expected to count the matches; IEEE 1800-2017 7.12.3 gives the result the type of the with expression (its example widens with int'(item)), as ivtest's own sv_array_fixed_reduce expects
+sv_queue_find  # locator method find(value) / find_first(value) with an argument and no with clause; IEEE 1800-2017 7.12.1 requires the with clause (Talos passes the rest of the test)
+sv_queue_find_with  # uses a bare `index` in a with clause; IEEE 1800-2017 7.12.4 provides the iteration index only as item.index (Talos passes the test with item.index)
+sv_queue_min_max_with  # min()/max() with (expr) used as a filter; IEEE 1800-2017 7.12.1 returns the element whose with-expression value is the minimum/maximum (Verilator agrees with Talos)
+sv_queue_sum_with  # sum()/product() with a 1-bit with-expression expected to count the matches; IEEE 1800-2017 7.12.3 gives the result the type of the with expression (its example widens with int'(item)), as ivtest's own sv_array_fixed_reduce expects
+sv_real_with_reduction  # sum()/product() with a 1-bit with-expression expected to count the matches; IEEE 1800-2017 7.12.3 gives the result the type of the with expression (its example widens with int'(item)), as ivtest's own sv_array_fixed_reduce expects; it also uses a bare `index`
+sv_static_prop_with  # locator method find(value) / find_first(value) with an argument and no with clause; IEEE 1800-2017 7.12.1 requires the with clause (Talos passes the rest of the test)
+sv_str_real_agg_with  # min()/max() with (expr) used as a filter; IEEE 1800-2017 7.12.1 returns the element whose with-expression value is the minimum/maximum (Verilator agrees with Talos)
+vpi_array_pattern_prefix  # %p of an empty dynamic array expected as `{}`; Talos, like Verilator, prints the assignment pattern `'{}` (IEEE 1800-2017 21.2.1.7)
+vpi_queue_pattern_prefix  # %p of an empty queue expected as `{}`; Talos, like Verilator, prints the assignment pattern `'{}` (IEEE 1800-2017 21.2.1.7)
 
 # ==== SDF annotation, INTERCONNECT and specify/timing checks (69) ====
 br_gh1248  # SDF INTERCONNECT / -ginterconnect net delays not implemented (also the "no specify paths" warning is emitted when only interconnect delays are present)
