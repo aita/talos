@@ -197,27 +197,35 @@ impl Elab {
                     _ => (0, Some(1)),
                 };
                 let r = self.tc_event(sc, tc.args.get(r_at).unwrap_or(&None), "reference", l)?;
+                // the opposite transitions of the reference event
+                let opp = crate::ast::TC_EDGES.iter().enumerate().fold(0u8, |m, (i, (a, b))| {
+                    if r.edges >> i & 1 == 1 {
+                        // a->b reversed: b->a
+                        match crate::ast::TC_EDGES.iter().position(|t| *t == (*b, *a)) {
+                            Some(j) => m | 1 << j,
+                            None => m,
+                        }
+                    } else {
+                        m
+                    }
+                });
                 let d = match d_at {
                     Some(i) => Some(self.tc_event(sc, tc.args.get(i).unwrap_or(&None), "data", l)?),
-                    None if kind == TcKind::Width => {
-                        // the pulse ends with the opposite transition of the reference signal
-                        let opp = crate::ast::TC_EDGES.iter().enumerate().fold(0u8, |m, (i, (a, b))| {
-                            if r.edges >> i & 1 == 1 {
-                                // a->b reversed: b->a
-                                match crate::ast::TC_EDGES.iter().position(|t| *t == (*b, *a)) {
-                                    Some(j) => m | 1 << j,
-                                    None => m,
-                                }
-                            } else {
-                                m
-                            }
-                        });
-                        Some(TcEv { edges: opp, e: r.e.clone(), cond: r.cond.clone(), port: r.port.clone() })
-                    }
+                    // the pulse ends with the opposite transition of the reference signal
+                    None if kind == TcKind::Width => Some(TcEv { edges: opp, e: r.e.clone(), cond: r.cond.clone(), port: r.port.clone() }),
                     None => None,
                 };
+                // $nochange: the window ends with the trailing edge
+                let trail = if kind == TcKind::NoChange {
+                    if r.edges != crate::ast::TC_POS && r.edges != crate::ast::TC_NEG {
+                        return err(l, "$nochange needs a posedge or negedge reference event");
+                    }
+                    Some(TcEv { edges: opp, e: r.e.clone(), cond: r.cond.clone(), port: r.port.clone() })
+                } else {
+                    None
+                };
                 let nlim = match kind {
-                    TcKind::SetupHold | TcKind::RecRem => 2,
+                    TcKind::SetupHold | TcKind::RecRem | TcKind::NoChange | TcKind::FullSkew => 2,
                     _ => 1,
                 };
                 let first_lim = if one { 1 } else { 2 };
@@ -243,14 +251,73 @@ impl Elab {
                     },
                     _ => None,
                 };
+                let arg_expr = |i: usize| match tc.args.get(i) {
+                    Some(Some(ast::TcArg::Expr(e))) => Some(e.clone()),
+                    Some(Some(ast::TcArg::Event(t))) if t.edges == crate::ast::TC_ANY && t.cond.is_none() => Some(t.e.clone()),
+                    _ => None,
+                };
+                let (mut event_based, mut remain_active, mut timer) = (false, false, None);
+                let (mut ts_cond, mut tc_cond) = (None, None);
+                match kind {
+                    TcKind::TimeSkew | TcKind::FullSkew => {
+                        if let Some(e) = arg_expr(next + 1) {
+                            event_based = self.const_int(sc, &e)? != 0;
+                        }
+                        if let Some(e) = arg_expr(next + 2) {
+                            remain_active = self.const_int(sc, &e)? != 0;
+                        }
+                        if !event_based {
+                            let t = Rc::new(Ty::bits(32, false, false));
+                            let tv = self.make_var(sc, &format!("{}$timer{}", &tc.name[1..], self.d.specify.checks.len()), &t, vec![], false, l);
+                            self.d.vars[tv as usize].init = V::zero(32);
+                            timer = Some(tv);
+                        }
+                    }
+                    TcKind::SetupHold | TcKind::RecRem => {
+                        if let Some(e) = arg_expr(next + 1) {
+                            ts_cond = Some(self_det(self.expr(sc, &e)?));
+                        }
+                        if let Some(e) = arg_expr(next + 2) {
+                            tc_cond = Some(self_det(self.expr(sc, &e)?));
+                        }
+                        // limits before / after the reference event
+                        let (bi, ai) = if kind == TcKind::SetupHold { (0, 1) } else { (1, 0) };
+                        // a negative limit that leaves no window becomes zero
+                        if limits[0] + limits[1] <= 0 {
+                            for x in limits.iter_mut() {
+                                *x = (*x).max(0);
+                            }
+                        }
+                        // delayed reference / data: the signals delayed so that the
+                        // limits for them are not negative (§31.9)
+                        let delays = [(-limits[bi]).max(0), (-limits[ai]).max(0)];
+                        for (j, (src, dl)) in [(&r.e, delays[0]), (&d.as_ref().unwrap().e, delays[1])].into_iter().enumerate() {
+                            let Some(t) = arg_expr(next + 3 + j) else { continue };
+                            self.implicit_net(sc, &t)?;
+                            let (lv, ty) = self.lval(sc, &t)?;
+                            let rhs = to_width(src.clone(), ty.w);
+                            if dl > 0 {
+                                self.delayed_init(&lv);
+                            }
+                            let mut lr = Vec::new();
+                            expr_reads(src, &mut lr, &self.d);
+                            let body = if dl == 0 { Stmt::Assign(lv, rhs) } else { Stmt::Nba(lv, rhs, Some(Timing::Delay(Expr::new(EK::Const(V::from_u64(64, dl as u64)), 64, false)))) };
+                            self.add_proc(Proc { kind: PK::Always, body, name: format!("{}.{}.delayed", inst, &tc.name[1..]), loc: l, sens: Some(normalize_sens(lr)), run_at_start: true });
+                        }
+                    }
+                    _ => {}
+                }
                 let mut sens = Vec::new();
                 expr_reads(&r.e, &mut sens, &self.d);
                 if let Some(d) = &d {
                     expr_reads(&d.e, &mut sens, &self.d);
                 }
+                if let Some(tv) = timer {
+                    sens.push(Sens { var: tv, edge: Edge::Any, elem: None });
+                }
                 let sens = normalize_sens(sens);
                 let id = self.d.specify.checks.len() as i64;
-                self.d.specify.checks.push(TCheck { kind, name: tc.name.clone(), inst: inst.clone(), cell: m.name.clone(), loc: l, r, d, limits, threshold, notifier });
+                self.d.specify.checks.push(TCheck { kind, name: tc.name.clone(), inst: inst.clone(), cell: m.name.clone(), loc: l, r, d, limits, threshold, notifier, trail, event_based, remain_active, timer, ts_cond, tc_cond });
                 let body = Stmt::Sys("$__sp_tchk".into(), vec![SysArg::E(Expr::int32(id))], Rc::from(inst.as_str()), l);
                 // runs at time 0 to record the initial values
                 self.add_proc(Proc { kind: PK::Always, body, name: format!("{}.{}", inst, &tc.name[1..]), loc: l, sens: Some(sens), run_at_start: true });

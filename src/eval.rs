@@ -46,6 +46,10 @@ pub trait Env {
     fn time(&self) -> u64 {
         0
     }
+    /// the hidden strength variable of a net with strength (for %v)
+    fn str_var(&self, _v: VarId) -> Option<VarId> {
+        None
+    }
     fn random(&mut self) -> u32 {
         0
     }
@@ -915,6 +919,30 @@ impl<'a, E: Env> Ev<'a, E> {
         Ok(V::from_i64(w, r))
     }
 
+    /// %v: the strength of each bit of a net (or a constant bit / part
+    /// select of one); other values are strong
+    fn fmt_strength(&mut self, x: &Expr, v: &V) -> String {
+        let n = x.w.max(1);
+        let src = match &x.k {
+            EK::Var(u) => Some((*u, 0)),
+            EK::Slice { base, idx: None, c, .. } if *c >= 0 => match base.k {
+                EK::Var(u) => Some((u, *c as u32)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((u, off)) = src {
+            if let Some(sv) = self.env.str_var(u) {
+                let sw = self.env.var(sv).w;
+                if off + n <= sw / 8 {
+                    let sx = self.env.get(sv, 0);
+                    return crate::switch::fmt_v_bits(&sx, sw, off, n);
+                }
+            }
+        }
+        crate::switch::fmt_v_value(v, n)
+    }
+
     /// $display-style formatting of an argument list
     pub fn format(&mut self, args: &[Expr], default_conv: char, scope: &str) -> R<String> {
         let mut out = String::new();
@@ -975,7 +1003,13 @@ impl<'a, E: Env> Ev<'a, E> {
                                         out.push_str(&crate::cont::fmt_p(&v, x.w, x.s, x.st, x.real));
                                         continue;
                                     }
-                                    let mut piece = if x.real && !matches!(conv, 'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 't' | 'T') {
+                                    let mut piece = if matches!(conv, 'v' | 'V') {
+                                        let s = self.fmt_strength(x, &v);
+                                        match width {
+                                            Some(n) if s.len() < n => format!("{:>n$}", s, n = n),
+                                            _ => s,
+                                        }
+                                    } else if x.real && !matches!(conv, 'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 't' | 'T') {
                                         let f = real_of(&v);
                                         match conv {
                                             'd' | 'D' => format!("{}", f.round() as i64),

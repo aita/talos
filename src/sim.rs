@@ -2405,6 +2405,25 @@ impl Kernel {
             "$monitor" | "$monitorb" | "$monitorh" | "$monitoro" => {
                 let a = self.display_args(args);
                 let watched: Vec<Expr> = a.iter().filter(|e| !(e.st && e.is_const()) && !matches!(&e.k, EK::Sys(n, _) if matches!(n.as_str(), "$time" | "$stime" | "$realtime" | "$__time" | "$__stime" | "$__realtime"))).cloned().collect();
+                // %v: a change of strength alone is a change, too
+                let mut watched = watched;
+                if a.iter().any(|e| eval::is_string_lit(e) && has_v_conv(&val::to_str(e.w, &eval_const(e)))) {
+                    let mut extra = Vec::new();
+                    for e in &watched {
+                        let u = match &e.k {
+                            EK::Var(u) => Some(*u),
+                            EK::Slice { base, idx: None, .. } => match base.k {
+                                EK::Var(u) => Some(u),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(sv) = u.and_then(|u| self.d.str_of.get(&u)) {
+                            extra.push(Expr::new(EK::Var(*sv), self.d.vars[*sv as usize].w, false));
+                        }
+                    }
+                    watched.extend(extra);
+                }
                 self.monitor = Some(Monitor { args: watched, fmt_args: a, scope: Rc::from(scope), conv, last: None });
             }
             "$monitoron" => self.monitor_on = true,
@@ -2638,6 +2657,32 @@ impl Kernel {
 
 
 /// a power of ten of a second as text: -9 -> "1ns", -8 -> "10ns"
+/// a format string with a %v conversion
+fn has_v_conv(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            i += 1;
+            while i < b.len() && (b[i] == b'-' || b[i] == b'.' || b[i].is_ascii_digit()) {
+                i += 1;
+            }
+            if i < b.len() && (b[i] == b'v' || b[i] == b'V') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn eval_const(e: &Expr) -> V {
+    match &e.k {
+        EK::Const(v) => v.clone(),
+        _ => V::zero(e.w.max(1)),
+    }
+}
+
 pub fn unit_str(e: i32) -> String {
     let base = e.div_euclid(3) * 3;
     let base = base.clamp(-15, 0);
@@ -2900,6 +2945,9 @@ struct ForceState {
 impl Env for Kernel {
     fn var(&self, v: VarId) -> &Var {
         &self.d.vars[v as usize]
+    }
+    fn str_var(&self, v: VarId) -> Option<VarId> {
+        self.d.str_of.get(&v).copied()
     }
     fn func(&self, f: FuncId) -> &Func {
         &self.d.funcs[f as usize]

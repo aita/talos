@@ -97,7 +97,9 @@ impl Elab {
                     _ => None,
                 };
                 let w = self.d.vars[v as usize].w;
-                self.d.switches.nets.push(SwNet { var: v, w, pull, drivers: vec![], island: isl });
+                let sv = self.str_var(v);
+                self.str_done.insert(v);
+                self.d.switches.nets.push(SwNet { var: v, w, pull, drivers: vec![], gates: vec![], sv, island: isl });
             }
         }
         for s in sws {
@@ -119,6 +121,10 @@ impl Elab {
             let ty = self.var_ty[m].clone();
             let w = net.w;
             for (k, &p) in drivers[m].iter().enumerate() {
+                if let Some(g) = self.gate_driver(p, m as VarId, w) {
+                    self.d.switches.nets[ni].gates.push(g);
+                    continue;
+                }
                 let id = self.d.vars.len() as VarId;
                 self.d.vars.push(Var {
                     name: format!("{}$drv{}", name, k),
@@ -150,6 +156,9 @@ impl Elab {
                 for (dv, _, _) in &self.d.switches.nets[ni as usize].drivers {
                     sens.push(Sens { var: *dv, edge: Edge::Any, elem: None });
                 }
+                for (gv, _) in &self.d.switches.nets[ni as usize].gates {
+                    sens.push(Sens { var: *gv, edge: Edge::Any, elem: None });
+                }
             }
             for &si in &isws {
                 if let Some(c) = &self.d.switches.sws[si as usize].ctl {
@@ -162,7 +171,14 @@ impl Elab {
                 let w = self.d.vars[v as usize].w;
                 handled[v as usize] = true;
                 self.d.four_state.push(v);
-                let body = Stmt::Assign(LV::Var(v), Expr::new(EK::Sys("$__sw_net".into(), vec![Expr::int32(ni as i64)]), w, false));
+                let sv = self.d.switches.nets[ni as usize].sv;
+                let body = Stmt::Block(
+                    None,
+                    vec![
+                        Stmt::Assign(LV::Var(sv), Expr::new(EK::Sys("$__sw_net".into(), vec![Expr::int32(ni as i64)]), 8 * w, false)),
+                        Stmt::Assign(LV::Var(v), Expr::new(EK::Sys("$__sw_val".into(), vec![Expr::new(EK::Var(sv), 8 * w, false)]), w, false)),
+                    ],
+                );
                 let name = format!("{}.switch", self.d.vars[v as usize].name);
                 let loc = self.d.vars[v as usize].loc;
                 self.add_proc(Proc { kind: PK::Assign, body, name, loc, sens: Some(sens.clone()), run_at_start: true });

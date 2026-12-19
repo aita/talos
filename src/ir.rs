@@ -612,6 +612,9 @@ pub struct Design {
     pub specify: crate::specify::SpecifyDesign,
     /// bidirectional switch networks
     pub switches: crate::switch::SwitchDesign,
+    /// nets with strength: net -> its hidden strength variable (8 bits per
+    /// bit, see switch::enc), for %v and MOS switches
+    pub str_of: std::collections::HashMap<VarId, VarId>,
 }
 
 /// declared type class of a variable (selects its VPI object type)

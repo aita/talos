@@ -14,7 +14,15 @@
 //! *Timing checks* are processes sensitive to their signals. The timestamp
 //! event of a check records a time, the timecheck event compares the
 //! interval with the limit; a violation prints a message and toggles the
-//! notifier (x->0, 0->1, 1->0, z stays z).
+//! notifier (x->0, 0->1, 1->0, z stays z). `$nochange` checks the data
+//! signal over the window between the reference edges (widened / narrowed
+//! by the offsets); `$timeskew` / `$fullskew` are event-based (like
+//! `$skew`, dormant after a violation unless remain_active_flag is set) or
+//! timer-based: a hidden variable written when the limit has elapsed wakes
+//! the check. `$setuphold` / `$recrem` take negative limits (the violation
+//! window moves to one side of the reference event), timestamp / timecheck
+//! conditions, and drive their delayed_reference / delayed_data nets with
+//! the signals delayed by the negative limits (§31.9).
 //!
 //! *SDF*: `$sdf_annotate(file [, scope])` reads IOPATH delays (the typical
 //! of min:typ:max triples, scaled by the SDF TIMESCALE) and the
@@ -106,6 +114,9 @@ pub enum TcKind {
     Width,
     Period,
     Skew,
+    NoChange,
+    TimeSkew,
+    FullSkew,
 }
 
 impl TcKind {
@@ -120,6 +131,9 @@ impl TcKind {
             "$width" => TcKind::Width,
             "$period" => TcKind::Period,
             "$skew" => TcKind::Skew,
+            "$nochange" => TcKind::NoChange,
+            "$timeskew" => TcKind::TimeSkew,
+            "$fullskew" => TcKind::FullSkew,
             _ => return None,
         })
     }
@@ -148,6 +162,17 @@ pub struct TCheck {
     pub limits: Vec<i64>,
     pub threshold: u64,
     pub notifier: Option<VarId>,
+    /// $nochange: the trailing edge of the reference signal
+    pub trail: Option<TcEv>,
+    /// $timeskew / $fullskew: event_based_flag, remain_active_flag
+    pub event_based: bool,
+    pub remain_active: bool,
+    /// $timeskew / $fullskew (timer-based): a hidden variable written when
+    /// a timer expires, which wakes the check
+    pub timer: Option<VarId>,
+    /// $setuphold / $recrem: timestamp and timecheck conditions
+    pub ts_cond: Option<Expr>,
+    pub tc_cond: Option<Expr>,
 }
 
 #[derive(Debug, Default)]
@@ -178,6 +203,22 @@ struct CheckRt {
     t_r: Option<u64>,
     t_d: Option<u64>,
     limits: Vec<i64>,
+    last_t: Option<V>,
+    /// $timeskew / $fullskew: a timestamp event of the reference (data)
+    /// waits for its timecheck event; timer expiry times
+    act_r: bool,
+    act_d: bool,
+    due_r: Option<u64>,
+    due_d: Option<u64>,
+    tmr_seq: u64,
+    tmr_seen: u64,
+    /// $nochange: inside the window (between the leading and trailing
+    /// edges), last edges, first data event in the window to decide at the
+    /// trailing edge (negative end offset)
+    in_win: bool,
+    t_lead: Option<u64>,
+    t_trail: Option<u64>,
+    pending: Option<u64>,
 }
 
 pub struct SpecRt {
@@ -331,20 +372,18 @@ fn tc_event(k: &mut Kernel, e: &TcEv, last: &mut Option<V>) -> Result<bool, Stri
 }
 
 fn violation(k: &mut Kernel, c: &TCheck, what: &str, t_stamp: u64, limit: i64) {
+    let op = match c.kind {
+        TcKind::Skew | TcKind::TimeSkew | TcKind::FullSkew => ">",
+        _ => "<",
+    };
+    let tail = format!("interval {} {} limit {}", fmt_time(k, k.time - t_stamp), op, fmt_time(k, limit.max(0) as u64));
+    violation_msg(k, c, what, &tail);
+}
+
+fn violation_msg(k: &mut Kernel, c: &TCheck, what: &str, tail: &str) {
     let file = k.d.files.get(c.loc.file as usize).cloned().unwrap_or_default();
     let now = k.time;
-    let msg = format!(
-        "{}:{}: Timing violation in {}: {}{} at {}: interval {} {} limit {}",
-        file,
-        c.loc.line,
-        c.inst,
-        c.name,
-        what,
-        fmt_time(k, now),
-        fmt_time(k, now - t_stamp),
-        if c.kind == TcKind::Skew { ">" } else { "<" },
-        fmt_time(k, limit.max(0) as u64)
-    );
+    let msg = format!("{}:{}: Timing violation in {}: {}{} at {}: {}", file, c.loc.line, c.inst, c.name, what, fmt_time(k, now), tail);
     let _ = writeln!(k.out, "{}", msg);
     if let Some(n) = c.notifier {
         let x = k.get(n, 0);
@@ -372,6 +411,10 @@ fn check(k: &mut Kernel, id: usize) -> Result<(), String> {
         let r_hit = tc_event(k, &c.r, &mut cr.last_r)?;
         let d_hit = match &c.d {
             Some(de) => tc_event(k, de, &mut cr.last_d)?,
+            None => false,
+        };
+        let t_hit = match &c.trail {
+            Some(te) => tc_event(k, te, &mut cr.last_t)?,
             None => false,
         };
         let lim = |i: usize| cr.limits.get(i).copied().unwrap_or(0);
@@ -404,45 +447,200 @@ fn check(k: &mut Kernel, id: usize) -> Result<(), String> {
             }
             TcKind::SetupHold | TcKind::RecRem => {
                 let (a, b) = if c.kind == TcKind::SetupHold { (" (setup)", " (hold)") } else { (" (recovery)", " (removal)") };
+                // timestamp / timecheck conditions
+                let ts = cond_true(k, &c.ts_cond)?;
+                let tc = cond_true(k, &c.tc_cond)?;
                 if c.kind == TcKind::SetupHold {
-                    // setup: data then reference; hold: reference then data
-                    if d_hit {
+                    // setup: data then reference; hold: reference then data.
+                    // A negative limit moves the violation window
+                    // (reference - setup, reference + hold) to one side.
+                    let (su, ho) = (lim(0), lim(1));
+                    if d_hit && ts {
                         cr.t_d = Some(now);
                     }
                     if r_hit {
-                        cr.t_r = Some(now);
-                        if let Some(t) = cr.t_d {
-                            if ((now - t) as i64) < lim(0) {
-                                violation(k, c, a, t, lim(0));
+                        if ts {
+                            cr.t_r = Some(now);
+                        }
+                        if let (Some(t), true) = (cr.t_d, tc) {
+                            let iv = (now - t) as i64;
+                            if iv < su && (ho >= 0 || iv > -ho) {
+                                violation(k, c, a, t, su);
                             }
                         }
                     }
-                    if d_hit {
+                    if d_hit && tc {
                         if let Some(t) = cr.t_r {
-                            if ((now - t) as i64) < lim(1) && !(r_hit && lim(0) > 0) {
-                                violation(k, c, b, t, lim(1));
+                            let iv = (now - t) as i64;
+                            if iv < ho && (su >= 0 || iv > -su) && !(r_hit && su > 0) {
+                                violation(k, c, b, t, ho);
                             }
                         }
                     }
                 } else {
                     // recovery: reference then data; removal: data then reference
-                    if r_hit {
+                    let (rec, rem) = (lim(0), lim(1));
+                    if r_hit && ts {
                         cr.t_r = Some(now);
                     }
                     if d_hit {
-                        cr.t_d = Some(now);
-                        if let Some(t) = cr.t_r {
-                            if ((now - t) as i64) < lim(0) {
-                                violation(k, c, a, t, lim(0));
+                        if ts {
+                            cr.t_d = Some(now);
+                        }
+                        if let (Some(t), true) = (cr.t_r, tc) {
+                            let iv = (now - t) as i64;
+                            if iv < rec && (rem >= 0 || iv > -rem) {
+                                violation(k, c, a, t, rec);
                             }
                         }
                     }
-                    if r_hit {
+                    if r_hit && tc {
                         if let Some(t) = cr.t_d {
-                            if ((now - t) as i64) < lim(1) && !(d_hit && lim(0) > 0) {
-                                violation(k, c, b, t, lim(1));
+                            let iv = (now - t) as i64;
+                            if iv < rem && (rec >= 0 || iv > -rec) && !(d_hit && rec > 0) {
+                                violation(k, c, b, t, rem);
                             }
                         }
+                    }
+                }
+            }
+            TcKind::NoChange => {
+                // violation: a data event inside (leading edge - start,
+                // trailing edge + end); edges first, so that a data event at
+                // an edge counts as just after it
+                let (st, en) = (lim(0), lim(1));
+                if r_hit {
+                    cr.in_win = true;
+                    cr.t_lead = Some(now);
+                    cr.t_trail = None;
+                    cr.pending = None;
+                    if let Some(td) = cr.t_d {
+                        if st > 0 && ((now - td) as i64) < st {
+                            violation_msg(k, c, "", &format!("data event at {} in the window", fmt_time(k, td)));
+                        }
+                    }
+                }
+                if t_hit && cr.in_win {
+                    cr.in_win = false;
+                    cr.t_trail = Some(now);
+                    if let Some(td) = cr.pending.take() {
+                        if (td as i64) < now as i64 + en {
+                            violation_msg(k, c, "", &format!("data event at {} in the window", fmt_time(k, td)));
+                        }
+                    }
+                }
+                if d_hit {
+                    cr.t_d = Some(now);
+                    let after_lead = cr.t_lead.map_or(false, |tl| (now - tl) as i64 > -st);
+                    if cr.in_win && after_lead {
+                        if en >= 0 {
+                            violation_msg(k, c, "", &format!("data event at {} in the window", fmt_time(k, now)));
+                        } else if cr.pending.is_none() {
+                            cr.pending = Some(now);
+                        }
+                    } else if let (false, Some(tt), true) = (cr.in_win, cr.t_trail, after_lead) {
+                        if (now as i64) < tt as i64 + en {
+                            violation_msg(k, c, "", &format!("data event at {} in the window", fmt_time(k, now)));
+                        }
+                    }
+                }
+            }
+            TcKind::TimeSkew | TcKind::FullSkew => {
+                let full = c.kind == TcKind::FullSkew;
+                let (l1, l2) = (lim(0), if full { lim(1) } else { 0 });
+                let timer = !c.event_based;
+                let woke = match c.timer {
+                    Some(tv) => {
+                        let x = k.get(tv, 0).lo();
+                        let w = x != cr.tmr_seen;
+                        cr.tmr_seen = x;
+                        w
+                    }
+                    None => false,
+                };
+                let eb = c.event_based;
+                let mut arm: Vec<u64> = Vec::new();
+                let (mut r_used, mut d_used) = (false, false);
+                if !full && r_hit {
+                    // a reference event starts a new skew interval
+                    cr.t_r = Some(now);
+                    cr.act_r = true;
+                    if !eb {
+                        cr.due_r = Some(now + l1.max(0) as u64);
+                        arm.push(now + l1.max(0) as u64);
+                    }
+                    r_used = true;
+                }
+                // timecheck events of pending timestamps
+                if full && r_hit && cr.act_d {
+                    r_used = true;
+                    let t = cr.t_d.unwrap_or(now);
+                    if eb && (now - t) as i64 > l2 {
+                        violation(k, c, "", t, l2);
+                        cr.act_d = c.remain_active;
+                    } else {
+                        cr.act_d = false;
+                    }
+                    cr.due_d = None;
+                }
+                if d_hit && cr.act_r {
+                    d_used = true;
+                    let t = cr.t_r.unwrap_or(now);
+                    if eb {
+                        if (now - t) as i64 > l1 {
+                            violation(k, c, "", t, l1);
+                            cr.act_r = c.remain_active;
+                        } else if full {
+                            cr.act_r = false;
+                        }
+                    } else {
+                        cr.act_r = false;
+                        cr.due_r = None;
+                    }
+                }
+                // $fullskew: either event starts an interval (both at once: none)
+                if full && r_hit && d_hit && !r_used && !d_used {
+                    r_used = true;
+                    d_used = true;
+                }
+                if full && r_hit && !r_used {
+                    cr.t_r = Some(now);
+                    cr.act_r = true;
+                    if !eb {
+                        cr.due_r = Some(now + l1.max(0) as u64);
+                        arm.push(now + l1.max(0) as u64);
+                    }
+                }
+                if full && d_hit && !d_used {
+                    cr.t_d = Some(now);
+                    cr.act_d = true;
+                    if !eb {
+                        cr.due_d = Some(now + l2.max(0) as u64);
+                        arm.push(now + l2.max(0) as u64);
+                    }
+                }
+                // expired timers: no timecheck event within the limit
+                for (due, t, l, which) in [(cr.due_r, cr.t_r, l1, 0), (cr.due_d, cr.t_d, l2, 1)] {
+                    if let (Some(du), Some(t)) = (due, t) {
+                        if du < now || (du == now && woke) {
+                            let tail = format!("interval {} >= limit {}", fmt_time(k, now - t), fmt_time(k, l.max(0) as u64));
+                            violation_msg(k, c, "", &tail);
+                            if which == 0 {
+                                cr.due_r = None;
+                                cr.act_r = false;
+                            } else {
+                                cr.due_d = None;
+                                cr.act_d = false;
+                            }
+                        }
+                    }
+                }
+                if let Some(tv) = c.timer {
+                    for at in arm {
+                        cr.tmr_seq += 1;
+                        let w = k.d.vars[tv as usize].w;
+                        let t = crate::eval::Target { var: tv, off: 0, lo: 0, n: w, full: true, valid: true, cel: None };
+                        k.vpi_schedule(at, t, V::from_u64(w, cr.tmr_seq));
                     }
                 }
             }

@@ -299,11 +299,16 @@ pub struct Elab {
     net_kind: HashMap<VarId, &'static str>,
     /// drive strengths of continuous assignments (by process index)
     drive_str: HashMap<usize, (u8, u8)>,
+    /// gate drivers with strength (bufif, notif, MOS switches) by process
+    /// index: (switch::gate_out code, data, control, strengths)
+    gate_str: HashMap<usize, (i64, Expr, Expr, i64)>,
     /// defparam overrides by hierarchical parameter name
     defparams: HashMap<String, OverrideVal>,
     used_defparams: std::collections::HashSet<String>,
     /// nets joined by `tran` switches
     trans: Vec<(VarId, VarId)>,
+    /// nets whose strength variable is written by a resolution process
+    str_done: std::collections::HashSet<VarId>,
     /// source files that are libraries (-v / -y): their modules are never tops
     pub lib_files: std::collections::HashSet<usize>,
     /// classes (index = class id)
@@ -488,9 +493,11 @@ impl Elab {
             prec: 0,
             net_kind: HashMap::new(),
             drive_str: HashMap::new(),
+            gate_str: HashMap::new(),
             defparams: HashMap::new(),
             used_defparams: Default::default(),
             trans: Vec::new(),
+            str_done: Default::default(),
             lib_files: Default::default(),
             classes: Vec::new(),
             extern_bodies: HashMap::new(),
@@ -4152,9 +4159,28 @@ impl Elab {
                     let st = drive.strength.unwrap_or((6, 6));
                     drive.strength = Some((st.0.min(5), st.1.min(5)));
                 }
+                let st = drive.strength.unwrap_or((6, 6));
+                let st = (st.0 as i64) | ((st.1 as i64) << 4);
                 for lv in &outs {
-                    for r in &rhs {
+                    for (ri, r) in rhs.iter().enumerate() {
                         self.cont_assign_drive(sc, lv.clone(), r.clone(), l, &drive)?;
+                        // the output strength of the gate depends on its inputs
+                        let g = match kind {
+                            "bufif1" => Some((0, 1)),
+                            "bufif0" => Some((1, 1)),
+                            "notif1" => Some((2, 1)),
+                            "notif0" => Some((3, 1)),
+                            "nmos" => Some((4, 1)),
+                            "pmos" => Some((5, 1)),
+                            "rnmos" => Some((6, 1)),
+                            "rpmos" => Some((7, 1)),
+                            "cmos" => Some((4 + ri as i64, 1 + ri)),
+                            "rcmos" => Some((6 + ri as i64, 1 + ri)),
+                            _ => None,
+                        };
+                        if let Some((code, ci)) = g {
+                            self.gate_str.insert(self.d.procs.len() - 1, (code, ins[0].clone(), ins[ci].clone(), st));
+                        }
                     }
                 }
             }
@@ -4270,7 +4296,7 @@ impl Elab {
     }
 
     fn resolve_nets_inner(&mut self) {
-        if !self.switches.is_empty() {
+        if !self.switches.is_empty() || !self.trans.is_empty() {
             // every switch (plain tran included) joins the switch networks
             for (a, b) in std::mem::take(&mut self.trans) {
                 let w = self.d.vars[a as usize].w;
@@ -4322,7 +4348,7 @@ impl Elab {
                 masks.push(m);
             }
             let overlap = (0..w as usize).any(|b| masks.iter().filter(|m| m[b]).count() > 1);
-            let strengths = ds.iter().any(|p| self.drive_str.contains_key(p));
+            let strengths = ds.iter().any(|p| self.drive_str.contains_key(p) || self.gate_str.contains_key(p));
             if code == 0 && !overlap && !strengths {
                 continue;
             }
@@ -4332,6 +4358,12 @@ impl Elab {
             let mut args = vec![Expr::int32(code), Expr::new(EK::Var(v as VarId), w, false)];
             let mut sens = Vec::new();
             for (k, &p) in ds.iter().enumerate() {
+                if let Some((g, pos)) = self.gate_driver(p, v as VarId, w) {
+                    args.push(Expr::int32(0x100 | ((pos as i64) << 9)));
+                    args.push(Expr::new(EK::Var(g), 8, false));
+                    sens.push(Sens { var: g, edge: Edge::Any, elem: None });
+                    continue;
+                }
                 let id = self.d.vars.len() as VarId;
                 self.d.vars.push(Var {
                     name: format!("{}$drv{}", name, k),
@@ -4361,9 +4393,139 @@ impl Elab {
                 self.d.four_state.push(s.var);
             }
             self.d.four_state.push(v as VarId);
-            let body = Stmt::Assign(LV::Var(v as VarId), Expr::new(EK::Sys("$__resolve".into(), args), w, false));
+            let sv = self.str_var(v as VarId);
+            self.str_done.insert(v as VarId);
+            let body = Stmt::Block(
+                None,
+                vec![
+                    Stmt::Assign(LV::Var(sv), Expr::new(EK::Sys("$__sw_res".into(), args), 8 * w, false)),
+                    Stmt::Assign(LV::Var(v as VarId), Expr::new(EK::Sys("$__sw_val".into(), vec![Expr::new(EK::Var(sv), 8 * w, false)]), w, false)),
+                ],
+            );
             self.add_proc(Proc { kind: PK::Assign, body, name: format!("{}.resolve", name), loc, sens: Some(sens), run_at_start: true });
         }
+        // nets whose strength is read (by MOS switches) but that have no
+        // resolution: strong (supply) values
+        let mut rest: Vec<(VarId, VarId)> = self.d.str_of.iter().filter(|(n, _)| !self.str_done.contains(n)).map(|(a, b)| (*a, *b)).collect();
+        rest.sort_unstable();
+        for (n, sv) in rest {
+            let w = self.d.vars[n as usize].w;
+            let s = match self.net_kind.get(&n).copied() {
+                Some("supply0" | "supply1") => 7,
+                _ => 6,
+            };
+            let body = Stmt::Assign(LV::Var(sv), Expr::new(EK::Sys("$__sw_strong".into(), vec![Expr::new(EK::Var(n), w, false), Expr::int32(s)]), 8 * w, false));
+            let name = format!("{}.strength", self.d.vars[n as usize].name);
+            let loc = self.d.vars[n as usize].loc;
+            self.add_proc(Proc { kind: PK::Assign, body, name, loc, sens: Some(vec![Sens { var: n, edge: Edge::Any, elem: None }]), run_at_start: true });
+        }
+    }
+
+    /// the hidden strength variable of net `v` (8 bits per bit, see switch::enc)
+    pub(super) fn str_var(&mut self, v: VarId) -> VarId {
+        if let Some(&s) = self.d.str_of.get(&v) {
+            return s;
+        }
+        let var = &self.d.vars[v as usize];
+        let w = var.w;
+        let id = self.d.vars.len() as VarId;
+        let nv = Var {
+            name: format!("{}$str", var.name),
+            w: 8 * w,
+            signed: false,
+            two_state: false,
+            kind: VKind::Logic,
+            udims: vec![],
+            is_net: false,
+            init: crate::switch::enc_vec(&vec![None; w as usize]),
+            arr_init: None,
+            enm: None,
+            loc: var.loc,
+            automatic: false,
+            fork_local: false,
+            ct: None,
+        };
+        self.d.vars.push(nv);
+        self.var_ty.push(Rc::new(Ty::bits(8 * w, false, false)));
+        self.d.four_state.push(id);
+        self.d.str_of.insert(v, id);
+        id
+    }
+
+    /// if process `p` is a gate with strength driving bit `pos` of net `v`:
+    /// turn it into a process computing the strength-encoded output into a
+    /// new 8-bit variable; returns (that variable, pos)
+    pub(super) fn gate_driver(&mut self, p: usize, v: VarId, w: u32) -> Option<(VarId, u32)> {
+        let (code, data, ctl, st) = self.gate_str.get(&p)?.clone();
+        let mut pos = None;
+        stmt_lvs(&self.d.procs[p].body, &mut |lv| {
+            if let Some(m) = lv_mask(lv, v, w) {
+                if let Some(b) = m.iter().position(|x| *x) {
+                    pos = Some(b as u32);
+                }
+            }
+        });
+        let pos = pos?;
+        let mut body = &self.d.procs[p].body;
+        while let Stmt::Line(_, b) = body {
+            body = b;
+        }
+        let timing = match body {
+            Stmt::Assign(..) => None,
+            Stmt::Nba(_, _, t) => t.clone(),
+            _ => return None,
+        };
+        let id = self.d.vars.len() as VarId;
+        let name = format!("{}$gate{}", self.d.vars[v as usize].name, p);
+        let loc = self.d.vars[v as usize].loc;
+        self.d.vars.push(Var {
+            name,
+            w: 8,
+            signed: false,
+            two_state: false,
+            kind: VKind::Logic,
+            udims: vec![],
+            is_net: false,
+            init: V::from_u64(8, 0x88),
+            arr_init: None,
+            enm: None,
+            loc,
+            automatic: false,
+            fork_local: false,
+            ct: None,
+        });
+        self.var_ty.push(Rc::new(Ty::bits(8, false, false)));
+        self.d.four_state.push(id);
+        let mut args = vec![Expr::int32(code), data.clone(), ctl, Expr::int32(st)];
+        if code >= 4 {
+            // a MOS switch passes the strength of a net
+            let src = match &data.k {
+                EK::Var(u) => Some((*u, 0)),
+                EK::Slice { base, idx: None, c, .. } if data.w == 1 && *c >= 0 => match base.k {
+                    EK::Var(u) => Some((u, *c as u32)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((u, bit)) = src {
+                if self.d.vars[u as usize].is_net && !self.d.vars[u as usize].is_array() {
+                    let sv = self.str_var(u);
+                    let sw = self.d.vars[sv as usize].w;
+                    args.push(Expr::new(EK::Var(sv), sw, false));
+                    args.push(Expr::int32(bit as i64));
+                }
+            }
+        }
+        let e = Expr::new(EK::Sys("$__sw_gate".into(), args), 8, false);
+        let nb = match timing {
+            None => Stmt::Assign(LV::Var(id), e),
+            Some(t) => Stmt::Nba(LV::Var(id), e, Some(t)),
+        };
+        let mut lr = Vec::new();
+        stmt_reads(&nb, &mut lr, &self.d);
+        self.d.procs[p].body = nb;
+        self.d.procs[p].sens = Some(normalize_sens(lr));
+        Some((id, pos))
     }
 }
 
