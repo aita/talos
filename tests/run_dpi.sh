@@ -45,6 +45,17 @@ endmodule
 SV
 (cd "$OUT" && timeout ${TEST_TIMEOUT:-20} $TALOS run $FLAGS missing.sv > missing.out 2>&1)
 if grep -q "no C function no_such_c_function" "$OUT/missing.out"; then ok missing; else bad missing; fi
+# library lookup: --sv-root with a bare NAME, libNAME.so, --sv-liblist
+# (comment lines), from another directory; same output as --sv-lib PATH
+if [ -f "$OUT/names.so" ]; then
+  mkdir -p "$OUT/root" && cp "$OUT/names.so" "$OUT/root/libnames2.so"
+  printf '# DPI libraries\n\n%s\n' "$OUT/names.so" > "$OUT/libs.txt"
+  for how in "--sv-root $OUT/root --sv-lib names2" "-sv_root $OUT/root -sv_lib libnames2.so" "--sv-liblist $OUT/libs.txt"; do
+    tag="lookup:${how%% *}"
+    (cd / && timeout ${TEST_TIMEOUT:-20} $TALOS run $FLAGS "$OLDPWD/tests/dpi/names.sv" $how > "$OUT/lookup.out" 2>&1)
+    if diff -q tests/dpi/names.expect "$OUT/lookup.out" > /dev/null; then ok "$tag"; else bad "$tag"; fi
+  done
+fi
 echo "DPI: $pass passed, $fail failed"
 for n in "${failed[@]}"; do
   echo "--- $n"
@@ -54,6 +65,7 @@ for n in "${failed[@]}"; do
     *"(header)") head -${DIFFN:-12} "$OUT/$b.hdr.err" ;;
     *"(verilator)") diff "$OUT/vl_$b/vl.out" "$OUT/vl_$b/talos.out" | head -${DIFFN:-12}; tail -3 "$OUT/vl_$b/build.log" ;;
     missing) cat "$OUT/missing.out" ;;
+    lookup*) diff tests/dpi/names.expect "$OUT/lookup.out" | head -${DIFFN:-12} ;;
     *) diff "tests/dpi/$b.expect" "$OUT/$b.out" | head -${DIFFN:-12} ;;
   esac
 done
