@@ -446,6 +446,8 @@ pub struct Design {
     /// variables that stay 4-state in 2-state (JIT) mode (sorted): resolved
     /// nets and their per-driver variables
     pub four_state: Vec<VarId>,
+    /// covergroups
+    pub cover: crate::cover::CoverDesign,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

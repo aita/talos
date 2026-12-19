@@ -22,6 +22,9 @@ pub const STR_W: u32 = 1024;
 #[path = "elab_sva.rs"]
 mod elab_sva;
 
+#[path = "elab_cover.rs"]
+mod elab_cover;
+
 #[derive(Debug)]
 pub struct ElabError {
     pub loc: Loc,
@@ -243,6 +246,8 @@ pub struct Elab {
     port_alias: HashMap<String, VarId>,
     /// concurrent assertion state (declarations, clocks, sampled functions)
     sva: elab_sva::SvaCtx,
+    /// covergroup types and handles
+    cover: elab_cover::CoverCtx,
     /// while elaborating the body of an automatic function or task: the
     /// variables created there (block locals, loop variables, temporaries)
     auto_locals: Option<Vec<VarId>>,
@@ -419,6 +424,7 @@ impl Elab {
             depth: 0,
             port_alias: HashMap::new(),
             sva: elab_sva::SvaCtx::default(),
+            cover: elab_cover::CoverCtx::default(),
             auto_locals: None,
             dollar: Vec::new(),
             prec: 0,
@@ -953,7 +959,10 @@ impl Elab {
                 let w = inner.w;
                 Expr::new(EK::Repl(k as u32, Box::new(inner)), (k as u32) * w, false)
             }
-            AK::Call(f, args) => self.call_expr(sc, f, args, l)?,
+            AK::Call(f, args) => match self.cover_static_call(sc, f, l)? {
+                Some(e) => e,
+                None => self.call_expr(sc, f, args, l)?,
+            },
             AK::MethodCall(obj, m, args) => self.method_call(sc, obj, m, args, l)?,
             AK::SysCall(name, args) => self.sysfunc(sc, l, name, args)?,
             AK::Cast(c, a) => {
@@ -1138,6 +1147,11 @@ impl Elab {
     }
 
     fn method_call_w(&mut self, sc: &ScopeRef, obj: &ast::Expr, m: &str, args: &[ast::Expr], with: Option<&ast::Expr>, l: Loc) -> R<Expr> {
+        if with.is_none() {
+            if let Some(e) = self.cover_method(sc, obj, m, args, l)? {
+                return Ok(e);
+            }
+        }
         // `item.index` inside a with clause
         if let (AK::Id(n), "index", true) = (&obj.k, m, args.is_empty()) {
             if let Some(Sym::Var(v)) = lookup(sc, &format!("{}.index", n)) {
@@ -1208,6 +1222,9 @@ impl Elab {
     }
 
     fn sysfunc(&mut self, sc: &ScopeRef, l: Loc, name: &str, args: &[Option<ast::Expr>]) -> R<Expr> {
+        if let Some(e) = self.cover_sysfunc(sc, name, args, l)? {
+            return Ok(e);
+        }
         let args_e: Vec<&ast::Expr> = args.iter().flatten().collect();
         let mut a = |el: &mut Elab| -> R<Vec<Expr>> {
             let mut out = Vec::new();
@@ -2044,6 +2061,10 @@ impl Elab {
                 };
                 let mut out = Vec::new();
                 for d in decls {
+                    if let Some(s) = self.cover_local_decl(&bsc, d)? {
+                        out.push(s);
+                        continue;
+                    }
                     let v = self.declare_local(&bsc, d)?;
                     if let Some(e) = &d.init {
                         let t = self.var_ty[v as usize].clone();
@@ -2067,6 +2088,11 @@ impl Elab {
                     }
                     let s = self.stream_assign(sc, *left, slice, items, rhs, *nb, l)?;
                     return Ok(Stmt::Line(l, Box::new(s)));
+                }
+                if !*nb && delay.is_none() {
+                    if let Some(s) = self.cover_assign(sc, lhs, rhs, l)? {
+                        return Ok(s);
+                    }
                 }
                 if let AK::Id(n) = &lhs.k {
                     if let Some(Sym::Var(v)) = lookup(sc, n) {
@@ -2422,6 +2448,9 @@ impl Elab {
         if matches!(name, "$assertoff" | "$asserton" | "$assertkill" | "$assertcontrol") {
             return self.sva_control_task(sc, name, args, l);
         }
+        if let Some(s) = self.cover_systask(sc, name, args, l)? {
+            return Ok(s);
+        }
         let mut a = Vec::new();
         for (k, x) in args.iter().enumerate() {
             match x {
@@ -2738,7 +2767,11 @@ impl Elab {
                         }
                     }
                 }
+                Item::Covergroup(cg) => self.cover_declare(sc, cg)?,
                 Item::Decl(d) => {
+                    if self.cover_decl(sc, d)? {
+                        continue;
+                    }
                     // "output [7:0] q; reg q;": take packed dims from the port declaration
                     let mut d = d.clone();
                     if let Some(p) = ports.get(&d.name) {
@@ -2905,6 +2938,7 @@ impl Elab {
                     self.add_proc(Proc { kind: PK::Final, body: b, name, loc: body.loc, sens: None, run_at_start: false });
                 }
                 Item::Ignored(what, l) => self.d.notes.push(format!("line {}: {} ignored", l.line, what)),
+                Item::Covergroup(cg) => self.cover_body(sc, cg)?,
                 Item::Assertion(a) => match self.sva_assert(sc, a) {
                     // unsupported assertion features: skip the assertion with a note
                     Err(e) if e.msg.contains("not supported") => self.d.notes.push(format!("line {}: concurrent assertion ignored: {}", e.loc.line, e.msg)),

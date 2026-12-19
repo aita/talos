@@ -347,6 +347,8 @@ pub enum Item {
     DefaultDisable(Expr, Loc),
     /// timeunit / timeprecision declaration (powers of ten of a second)
     TimeUnit(Option<i32>, Option<i32>),
+    /// covergroup declaration
+    Covergroup(std::rc::Rc<Covergroup>),
 }
 
 // ------------------------------------------------------------------ assertions (IEEE 1800-2017 §16)
@@ -425,6 +427,116 @@ pub struct PropDecl {
     pub is_seq: bool,
     pub args: Vec<PropArg>,
     pub body: PExpr,
+    pub loc: Loc,
+}
+
+// ------------------------------------------------------------------ functional coverage (IEEE 1800-2017 §19)
+
+/// sampling event of a covergroup
+#[derive(Debug, Clone)]
+pub enum CgEvent {
+    None,
+    /// `@(...)`
+    Clock(EventSpec),
+    /// `@@(begin name)` (true) / `@@(end name)` (false)
+    Block(bool, String),
+    /// `with function sample(args)`
+    Sample(Vec<FuncArg>),
+}
+
+/// `option.name = expr` / `type_option.name = expr`
+#[derive(Debug, Clone)]
+pub struct CgOption {
+    pub type_opt: bool,
+    pub name: String,
+    pub val: Expr,
+    pub loc: Loc,
+}
+
+/// one step of a transition: a value set with an optional repetition
+#[derive(Debug, Clone)]
+pub struct TransStep {
+    /// values and `ValRange`s (`$` = `Dollar`)
+    pub set: Vec<Expr>,
+    pub rep: Option<(RepKind, Expr, Option<Expr>)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum BinsSpec {
+    /// `{ value ranges }`
+    Values(Vec<Expr>),
+    Default,
+    DefaultSeq,
+    /// transition sets `(a => b), (c => d)`
+    Trans(Vec<Vec<TransStep>>),
+    /// `= coverpoint_name` (with a `with` clause)
+    Point(String),
+    /// `= expression` (set_covergroup_expression)
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub struct BinsDecl {
+    /// bins / ignore_bins / illegal_bins
+    pub kind: &'static str,
+    pub wildcard: bool,
+    pub name: String,
+    /// None: one bin; Some(None): `[]`; Some(Some(n)): `[n]`
+    pub arr: Option<Option<Expr>>,
+    pub spec: BinsSpec,
+    pub with: Option<Expr>,
+    pub iff: Option<Expr>,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone)]
+pub struct Coverpoint {
+    pub name: Option<String>,
+    pub dt: Option<DataType>,
+    pub e: Expr,
+    pub iff: Option<Expr>,
+    pub bins: Vec<BinsDecl>,
+    pub opts: Vec<CgOption>,
+    pub loc: Loc,
+}
+
+/// cross bin selection expression
+#[derive(Debug, Clone)]
+pub enum SelectExpr {
+    /// binsof(point[.bin]) [intersect {ranges}]
+    Binsof(String, Option<String>, Option<Vec<Expr>>, Loc),
+    Not(Box<SelectExpr>),
+    And(Box<SelectExpr>, Box<SelectExpr>),
+    Or(Box<SelectExpr>, Box<SelectExpr>),
+}
+
+#[derive(Debug, Clone)]
+pub struct CrossBins {
+    pub kind: &'static str,
+    pub name: String,
+    pub sel: SelectExpr,
+    pub iff: Option<Expr>,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone)]
+pub struct Cross {
+    pub name: Option<String>,
+    pub items: Vec<String>,
+    pub iff: Option<Expr>,
+    pub bins: Vec<CrossBins>,
+    pub opts: Vec<CgOption>,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone)]
+pub struct Covergroup {
+    pub name: String,
+    pub args: Vec<FuncArg>,
+    pub event: CgEvent,
+    pub opts: Vec<CgOption>,
+    pub points: Vec<Coverpoint>,
+    pub crosses: Vec<Cross>,
     pub loc: Loc,
 }
 

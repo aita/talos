@@ -559,6 +559,8 @@ pub struct Kernel {
     force_poked: Vec<VarId>,
     /// implicit seeds of $random and $urandom
     seeds: [i32; 2],
+    /// functional coverage runtime (None without covergroups)
+    pub cover: Option<Box<crate::cover::Cover>>,
 }
 
 /// Interface for natively compiled static processes.
@@ -674,6 +676,7 @@ impl Kernel {
             force_state: HashMap::new(),
             force_poked: Vec::new(),
             seeds: [0, 0],
+            cover: None,
             d,
         };
         for (pi, p) in k.d.procs.iter().enumerate() {
@@ -684,6 +687,7 @@ impl Kernel {
             }
         }
         k.sva = crate::sva::Sva::new(&mut k);
+        k.cover = crate::cover::Cover::new(&k);
         k
     }
 
@@ -1705,6 +1709,7 @@ impl Kernel {
         };
         match name {
             "$__sva_tick" | "$__sva_queue" | "$assertoff" | "$asserton" | "$assertkill" | "$assertcontrol" => return crate::sva::systask(self, name, args, scope),
+            "$__cg_tick" | "$__cg_opt" => return crate::cover::systask(self, name, args),
             "$display" | "$displayb" | "$displayh" | "$displayo" | "$write" | "$writeb" | "$writeh" | "$writeo" => {
                 let a = self.display_args(args);
                 let mut ev = Ev::new(self);
@@ -2689,6 +2694,7 @@ impl Env for Kernel {
                 Ok(ev.eval(&args[0])?.two_state())
             }
             n if n.starts_with("$__sva_") => crate::sva::sysfunc(self, n, args, w),
+            n if n.starts_with("$__cg_") => crate::cover::sysfunc(self, n, args, w),
             _ => Err(format!("unsupported system function {}", name)),
         }
     }

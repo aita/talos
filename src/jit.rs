@@ -332,6 +332,7 @@ impl<'a> Check<'a> {
                 self.narrow(c, "repeat count")?;
                 self.s(b, in_func)
             }
+            Stmt::Sys(n, ..) if n.starts_with("$__cg_") => Err("functional coverage".into()),
             Stmt::Sys(..) if !in_func => Ok(()),
             _ => Err("statement kind".into()),
         }

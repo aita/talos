@@ -1,0 +1,14 @@
+A 50.00 25.00 50.00
+ERROR: tests/sv/cov_misc.sv:46: illegal cross bin bad of cross xz hit in covergroup top.gbi
+B 37.50 75.00 100.00 25.00 16.67
+B 59.03
+B 63.33
+B 32.36
+D 75.00
+E 50.00
+E 100.00
+I 50.00
+I 50.00
+I 75.00
+reset 1
+I 0.00 D 0.00

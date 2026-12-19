@@ -1,0 +1,19 @@
+sent 5, coverage 83.33
+=== functional coverage report ===
+covergroup cg_send: 83.33% (instance: bus)
+  comment: bus requests
+  coverpoint cop: 100.00% (2/2 bins covered)
+    bin rd                2
+    bin wr                2
+    default other         1
+    illegal_bins inv      0
+  coverpoint clen: 100.00% (2/2 bins covered)
+    bin small      2
+    bin large      3
+  cross opxlen: 50.00% (2/4 bins covered)
+    bin <rd,small>      2
+    bin <rd,large>      0  (uncovered)
+    bin <wr,small>      0  (uncovered)
+    bin <wr,large>      2
+    uncovered bins: <rd,large> <wr,small>
+total coverage: 83.33%

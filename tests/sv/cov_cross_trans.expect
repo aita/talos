@@ -1,0 +1,3 @@
+cg 100.00 75.00 50.00 75.00
+ERROR: tests/sv/cov_cross_trans.sv:36: illegal bin bad of coverpoint w hit in covergroup top.c2 (value 15)
+cg2 85.71 50.00 67.86

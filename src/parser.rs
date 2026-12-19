@@ -16,6 +16,8 @@ type R<T> = Result<T, ParseError>;
 
 #[path = "parser_sva.rs"]
 mod sva;
+#[path = "parser_cover.rs"]
+mod cover;
 
 pub fn parse_number(loc: Loc, text: &str) -> R<Num> {
     let text: String = text.chars().filter(|c| *c != '_').collect();
@@ -394,7 +396,7 @@ impl Parser {
     fn at_type_start(&self) -> bool {
         match self.tok() {
             Tok::Kw(k) => TYPE_KWS.contains(k) || matches!(*k, "string" | "struct" | "union" | "enum" | "real"),
-            Tok::Id(s) => self.is_type_name(s) && !self.at_k(1, "(") || self.at_scoped_type(0),
+            Tok::Id(s) => self.is_type_name(s) && !self.at_k(1, "(") && !self.at_k(1, "::") || self.at_scoped_type(0),
             _ => false,
         }
     }
@@ -1844,14 +1846,7 @@ impl Parser {
             Tok::Id(ref s) if s == "property" || s == "sequence" => Ok(vec![self.sva_decl()?]),
             Tok::Id(ref s) if s == "clocking" => Ok(vec![self.sva_clocking()?]),
             Tok::Kw("default") if self.word_k(1, "clocking") || self.at_k(1, "disable") => Ok(vec![self.sva_clocking()?]),
-            Tok::Id(ref s) if s == "covergroup" => {
-                while !matches!(self.tok(), Tok::Id(s) if s == "endgroup") && !matches!(self.tok(), Tok::Eof) {
-                    self.adv();
-                }
-                self.adv();
-                self.end_label();
-                Ok(vec![Item::Ignored("covergroup", l)])
-            }
+            Tok::Id(ref s) if s == "covergroup" => Ok(vec![self.covergroup()?]),
             Tok::Op(";") => {
                 self.adv();
                 Ok(vec![])

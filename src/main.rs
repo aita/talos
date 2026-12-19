@@ -3,6 +3,7 @@
 mod ast;
 mod cont;
 mod dist;
+mod cover;
 mod elab;
 mod eval;
 mod fmt;
@@ -43,6 +44,8 @@ options:
                       x/z initial values become 0, like Verilator)
   --jit-report        with --jit: list what was compiled and why not
   -g*, -W*, -o FILE   accepted for iverilog compatibility and ignored
+  --coverage          print a functional coverage report at the end
+  --coverage-report F write the functional coverage report to file F
 ";
 
 struct Opts {
@@ -58,6 +61,8 @@ struct Opts {
     stats: bool,
     jit: bool,
     jit_report: bool,
+    coverage: bool,
+    coverage_file: Option<String>,
 }
 
 /// expand $(VAR) / ${VAR} from the environment
@@ -112,6 +117,8 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         stats: false,
         jit: false,
         jit_report: false,
+        coverage: false,
+        coverage_file: None,
     };
     let mut args: Vec<String> = args.to_vec();
     let mut i = 0;
@@ -140,6 +147,10 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         } else if a == "--jit-report" {
             o.jit = true;
             o.jit_report = true;
+        } else if a == "--coverage" {
+            o.coverage = true;
+        } else if a == "--coverage-report" {
+            o.coverage_file = Some(next()?);
         } else if a == "--stats" {
             o.stats = true;
         } else if a == "-f" || a == "-c" || a == "-F" {
@@ -324,6 +335,17 @@ fn main() {
                         let r = k.simulate();
                         use std::io::Write;
                         let _ = k.out.flush();
+                        if o.coverage || o.coverage_file.is_some() {
+                            let rep = cover::report(&k);
+                            if o.coverage {
+                                print!("{}", rep);
+                            }
+                            if let Some(f) = &o.coverage_file {
+                                if let Err(e) = std::fs::write(f, &rep) {
+                                    eprintln!("error: cannot write {}: {}", f, e);
+                                }
+                            }
+                        }
                         if o.stats {
                             eprintln!("time={} wall={:.3}s {:?}", k.time, t0.elapsed().as_secs_f64(), k.stats);
                             for l in sva::summary(&k) {
