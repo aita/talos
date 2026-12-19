@@ -1,0 +1,1 @@
+tests/sv/rand_pure_cons.sv:3: class D does not override the pure constraint c of class V

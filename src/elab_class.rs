@@ -161,6 +161,9 @@ impl Elab {
                         self.extern_bodies.insert((c.clone(), f.name.clone()), Rc::new(f.clone()));
                     }
                 }
+                Item::ExternCons(c, n, cons, _, _) => {
+                    self.extern_cons.insert((c.clone(), n.clone()), Rc::new(cons.clone()));
+                }
                 _ => {}
             }
         }
@@ -576,7 +579,7 @@ impl Elab {
         let mut statics = Vec::new();
         for it in &decl.items {
             match it {
-                ast::ClassItem::Prop(..) | ast::ClassItem::Constraint(..) | ast::ClassItem::Covergroup(_) if decl.is_iface => {
+                ast::ClassItem::Prop(..) | ast::ClassItem::Constraint(..) | ast::ClassItem::ConsProto(..) | ast::ClassItem::Covergroup(_) if decl.is_iface => {
                     let l = match it {
                         ast::ClassItem::Prop(d, ..) => d.loc,
                         _ => decl.loc,
@@ -678,6 +681,19 @@ impl Elab {
                 ast::ClassItem::Constraint(n, items, _, v) => {
                     cons.retain(|x: &(String, Rc<Vec<ast::Cons>>, u32)| x.0 != *n);
                     cons.push((n.clone(), Rc::new(items.clone()), c));
+                    set_vis(&mut vis, n, *v);
+                    scope.borrow_mut().tbl.insert(n.clone(), Sym::Cons(n.clone()));
+                }
+                ast::ClassItem::ConsProto(n, _, kind, v, _) => {
+                    // the body of a prototype is defined outside the class; an
+                    // implicit prototype without one, and a pure constraint
+                    // (which a derived class overrides), constrain nothing
+                    let items = match self.extern_cons.get(&(self.class_qual_name(c), n.clone())) {
+                        Some(b) if *kind != ast::CONS_PURE => b.clone(),
+                        _ => Rc::new(vec![]),
+                    };
+                    cons.retain(|x: &(String, Rc<Vec<ast::Cons>>, u32)| x.0 != *n);
+                    cons.push((n.clone(), items, c));
                     set_vis(&mut vis, n, *v);
                     scope.borrow_mut().tbl.insert(n.clone(), Sym::Cons(n.clone()));
                 }
@@ -1740,4 +1756,157 @@ impl Elab {
         self.d.classes = out;
         Ok(())
     }
+}
+
+// ------------------------------------------------------------ declaration checks of randomization
+
+use std::collections::HashSet;
+
+/// whether expression `e` refers to one of `names` (as a plain identifier)
+fn mentions(e: &ast::Expr, names: &HashSet<String>) -> bool {
+    let m = |x: &ast::Expr| mentions(x, names);
+    match &e.k {
+        AK::Id(n) => names.contains(n),
+        AK::Index(a, b) | AK::Binop(_, a, b) | AK::ValRange(a, b) => m(a) || m(b),
+        AK::Range(a, b, c) | AK::IdxRange(a, b, c, _) | AK::Cond(a, b, c) => m(a) || m(b) || m(c),
+        AK::Member(a, _) | AK::Unop(_, a) | AK::Cast(_, a) => m(a),
+        AK::Concat(v) => v.iter().any(m),
+        AK::Inside(a, v) => m(a) || v.iter().any(m),
+        _ => false,
+    }
+}
+
+fn cons_check(items: &[ast::Cons], randc: &HashSet<String>, cls: &str) -> R<()> {
+    for c in items {
+        match c {
+            ast::Cons::Soft(e) if mentions(e, randc) => {
+                return err(e.loc, format!("class {}: soft constraints may not be specified on randc variables", cls));
+            }
+            ast::Cons::Dist(e, _) if mentions(e, randc) => {
+                return err(e.loc, format!("class {}: a distribution may not be applied to a randc variable", cls));
+            }
+            ast::Cons::Before(a, b) => {
+                if let Some(e) = a.iter().chain(b.iter()).find(|e| mentions(e, randc)) {
+                    return err(e.loc, format!("class {}: randc variables are not allowed in solve-before constraints", cls));
+                }
+            }
+            ast::Cons::Impl(_, v) | ast::Cons::Foreach(_, _, v) => cons_check(v, randc, cls)?,
+            ast::Cons::If(_, a, b) => {
+                cons_check(a, randc, cls)?;
+                cons_check(b, randc, cls)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// checks of the class declarations of a scope that need no elaboration
+/// (done for every class, used or not): constraint prototypes and their
+/// out-of-class definitions (18.5.1), pure constraints (18.5.2), built-in
+/// methods that cannot be overridden (18.6.1, 18.8, 18.9) and constraints
+/// not allowed on randc variables (18.5.4, 18.5.10, 18.5.14)
+pub(super) fn check_rand_decls(items: &[Item]) -> R<()> {
+    // classes of the scope, nested ones by their qualified name
+    fn collect<'a>(prefix: &str, cd: &'a ast::ClassDecl, out: &mut Vec<(String, &'a ast::ClassDecl)>) {
+        let q = if prefix.is_empty() { cd.name.clone() } else { format!("{}::{}", prefix, cd.name) };
+        for it in &cd.items {
+            if let ast::ClassItem::Class(n) = it {
+                collect(&q, n, out);
+            }
+        }
+        out.push((q, cd));
+    }
+    let mut classes = Vec::new();
+    for it in items {
+        if let Item::Class(cd) = it {
+            collect("", cd, &mut classes);
+        }
+    }
+    let externs: Vec<(&String, &String, &Vec<ast::Cons>, Loc)> = items
+        .iter()
+        .filter_map(|it| match it {
+            Item::ExternCons(c, n, v, _, l) => Some((c, n, v, *l)),
+            _ => None,
+        })
+        .collect();
+    let find = |n: &str| classes.iter().find(|(q, _)| q == n).map(|x| x.1);
+    let base_name = |cd: &ast::ClassDecl| match cd.extends.as_ref().map(|t| &t.kind) {
+        Some(TypeKind::Named(None, b)) => Some(b.clone()),
+        _ => None,
+    };
+    for (c, n, _, l) in &externs {
+        if let Some(cd) = find(c) {
+            if !cd.items.iter().any(|it| matches!(it, ast::ClassItem::ConsProto(p, _, k, _, _) if p == *n && *k != ast::CONS_PURE)) {
+                return err(*l, format!("constraint {}::{} has no prototype in class {}", c, n, c));
+            }
+        }
+    }
+    for (q, cd) in &classes {
+        let mut randc = HashSet::new();
+        // randc properties of the class and of the base classes declared here
+        let mut k = Some(*cd);
+        let mut depth = 0;
+        while let Some(d) = k {
+            for it in &d.items {
+                if let ast::ClassItem::Prop(p, _, 2, _) = it {
+                    randc.insert(p.name.clone());
+                }
+            }
+            k = base_name(d).and_then(|b| find(&b));
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+        }
+        for it in &cd.items {
+            match it {
+                ast::ClassItem::Method(f, ..) if matches!(f.name.as_str(), "randomize" | "rand_mode" | "constraint_mode") => {
+                    return err(f.loc, format!("class {}: the built-in method {}() cannot be overridden", q, f.name));
+                }
+                ast::ClassItem::ConsProto(n, _, ast::CONS_EXTERN, _, l) if !externs.iter().any(|(c, x, _, _)| *c == q && *x == n) => {
+                    return err(*l, format!("extern constraint {}::{} has no definition", q, n));
+                }
+                ast::ClassItem::ConsProto(n, _, ast::CONS_PURE, _, l) if !cd.is_virtual => {
+                    return err(*l, format!("pure constraint {} in class {}, which is not virtual", n, q));
+                }
+                ast::ClassItem::Constraint(_, v, _, _) => cons_check(v, &randc, q)?,
+                _ => {}
+            }
+        }
+        for (c, _, v, _) in &externs {
+            if *c == q {
+                cons_check(v, &randc, q)?;
+            }
+        }
+        // a non-virtual class overrides every pure constraint it inherits
+        if !cd.is_virtual && !cd.is_iface {
+            let mut defined: HashSet<&str> = HashSet::new();
+            let mut k = Some(*cd);
+            let mut depth = 0;
+            while let Some(d) = k {
+                for it in &d.items {
+                    match it {
+                        ast::ClassItem::Constraint(n, ..) => {
+                            defined.insert(n);
+                        }
+                        ast::ClassItem::ConsProto(n, _, kind, _, l) => {
+                            if *kind != ast::CONS_PURE {
+                                defined.insert(n);
+                            } else if !defined.contains(n.as_str()) {
+                                return err(*l, format!("class {} does not override the pure constraint {} of class {}", q, n, d.name));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                k = base_name(d).and_then(|b| find(&b));
+                depth += 1;
+                if depth > 64 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }

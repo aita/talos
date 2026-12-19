@@ -1,0 +1,1 @@
+tests/sv/rand_builtin_override.sv:4: randomize is a built-in method and cannot be redefined (class A)

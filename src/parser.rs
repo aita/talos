@@ -2185,6 +2185,7 @@ impl Parser {
                 Ok(vec![Item::Final(self.stmt()?)])
             }
             Tok::Kw("function" | "task") => Ok(vec![Item::Func(self.func()?)]),
+            _ if self.word_k(0, "constraint") || self.at("static") && self.word_k(1, "constraint") => Ok(vec![self.extern_constraint()?]),
             Tok::Id(_) if self.id_kw(0, "class") || (self.id_kw(0, "virtual") && self.word_k(1, "class")) => Ok(vec![Item::Class(std::rc::Rc::new(self.class_decl()?))]),
             Tok::Kw("interface") if self.word_k(1, "class") => Ok(vec![Item::Class(std::rc::Rc::new(self.class_decl()?))]),
             Tok::Kw("generate") => {
@@ -3337,9 +3338,20 @@ impl Parser {
         }
         if self.word_k(0, "constraint") {
             self.adv();
+            let l = self.loc();
             let name = self.ident()?;
             if self.accept(";") {
-                return Ok(vec![]);
+                let kind = if is_pure {
+                    CONS_PURE
+                } else if is_extern {
+                    CONS_EXTERN
+                } else {
+                    CONS_IMPLICIT
+                };
+                return Ok(vec![ClassItem::ConsProto(name, is_static, kind, vis, l)]);
+            }
+            if is_pure || is_extern {
+                return self.err(format!("{} constraint {} must not have a body", if is_pure { "pure" } else { "extern" }, name));
             }
             let items = self.cons_block()?;
             return Ok(vec![ClassItem::Constraint(name, items, is_static, vis)]);
@@ -3354,6 +3366,30 @@ impl Parser {
             d.is_const |= is_const;
             ClassItem::Prop(d, is_static, rand, vis)
         }).collect())
+    }
+
+    /// out-of-class constraint block `[static] constraint C::name { ... }`
+    fn extern_constraint(&mut self) -> R<Item> {
+        let l = self.loc();
+        let is_static = self.accept("static");
+        self.adv(); // constraint
+        let mut cls = self.ident()?;
+        let outer_tparams = self.type_params.clone();
+        if let Some(t) = self.class_tparams.get(&cls) {
+            self.type_params.extend(t.iter().cloned());
+        }
+        self.expect("::")?;
+        let mut name = self.ident()?;
+        while self.accept("::") {
+            cls = format!("{}::{}", cls, name);
+            name = self.ident()?;
+        }
+        let items = self.cons_block();
+        self.type_params = outer_tparams;
+        let items = items?;
+        // an optional `;` after the block
+        let _ = self.accept(";");
+        Ok(Item::ExternCons(cls, name, items, is_static, l))
     }
 
     /// `{ constraint items }`

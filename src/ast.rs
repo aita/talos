@@ -127,6 +127,11 @@ pub struct ClassDecl {
     pub loc: Loc,
 }
 
+/// kinds of constraint prototypes (18.5.1, 18.5.2)
+pub const CONS_IMPLICIT: u8 = 0;
+pub const CONS_EXTERN: u8 = 1;
+pub const CONS_PURE: u8 = 2;
+
 /// member visibility: public, `protected` or `local`
 pub const VIS_PUBLIC: u8 = 0;
 pub const VIS_PROTECTED: u8 = 1;
@@ -140,6 +145,9 @@ pub enum ClassItem {
     Method(Func, bool, bool, bool, bool, u8),
     /// constraint block: name, items, static, visibility
     Constraint(String, Vec<Cons>, bool, u8),
+    /// constraint prototype `[extern | pure] constraint name;`: name, static,
+    /// kind (CONS_IMPLICIT / CONS_EXTERN / CONS_PURE), visibility, location
+    ConsProto(String, bool, u8, u8, Loc),
     Typedef(String, DataType, Vec<UDim>),
     Param(Param),
     /// a nested class
@@ -454,6 +462,9 @@ pub enum Item {
     /// covergroup declaration
     Covergroup(std::rc::Rc<Covergroup>),
     Class(std::rc::Rc<ClassDecl>),
+    /// out-of-class constraint block `[static] constraint C::name { ... }`:
+    /// class (qualified as `Outer::Inner`), name, items, static, location
+    ExternCons(String, String, Vec<Cons>, bool, Loc),
     /// specify block: module path delays and timing checks
     Specify(std::rc::Rc<Specify>),
     /// `import "DPI-C"` function or task

@@ -1,0 +1,1 @@
+tests/sv/rand_randc_soft.sv:6: class A: soft constraints may not be specified on randc variables

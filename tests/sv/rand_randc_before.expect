@@ -1,0 +1,1 @@
+tests/sv/rand_randc_before.sv:7: class A: randc variables are not allowed in solve-before constraints

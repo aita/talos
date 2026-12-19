@@ -432,6 +432,8 @@ pub struct Elab {
     classes: Vec<elab_class::ClassEl>,
     /// out-of-class method bodies: (class, method) -> definition
     extern_bodies: HashMap<(String, String), Rc<ast::Func>>,
+    /// out-of-class constraint blocks: (class, constraint) -> items
+    extern_cons: HashMap<(String, String), Rc<Vec<ast::Cons>>>,
     /// elaborated constraint blocks: (class, name)
     cons_cache: HashMap<(u32, String), Rc<Vec<RC>>>,
     /// built-in classes: (kind, element type key) -> class id
@@ -674,6 +676,7 @@ impl Elab {
             lib_files: Default::default(),
             classes: Vec::new(),
             extern_bodies: HashMap::new(),
+            extern_cons: HashMap::new(),
             cons_cache: HashMap::new(),
             builtins: HashMap::new(),
             cur_program: None,
@@ -4380,6 +4383,7 @@ impl Elab {
 
     fn elab_items(&mut self, sc: &ScopeRef, items: &[Item], ports: &HashMap<String, ast::Port>, ov: &mut HashMap<String, OverrideVal>) -> R<()> {
         self.declare_classes(sc, items)?;
+        elab_class::check_rand_decls(items)?;
         // phase A: declarations
         for it in items {
             match it {

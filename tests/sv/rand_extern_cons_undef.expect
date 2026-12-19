@@ -1,0 +1,1 @@
+tests/sv/rand_extern_cons_undef.sv:5: extern constraint A::c has no definition
