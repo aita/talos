@@ -3459,6 +3459,11 @@ pub unsafe extern "C" fn vpi_put_value(h: Handle, p: *mut SVpiValue, t: *mut SVp
         }
     };
     let full = lo == 0 && n == var.w;
+    if k.jit_on && !matches!(flag, vpiForceFlag | vpiReleaseFlag) {
+        // a deposit lasts until a driver of the variable runs again: the
+        // compiled settle pass must not run its writers when nothing changed
+        k.jit_deopt_deposit(v);
+    }
     match flag {
         vpiForceFlag | vpiReleaseFlag => {
             if var.is_array() {

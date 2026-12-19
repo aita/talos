@@ -5,6 +5,11 @@ module adder #(parameter W = 8) (input clk, input [W-1:0] a, input [W-1:0] b, ou
   always @(posedge clk) s <= a + b;
 endmodule
 
+module dep_count (input clk, input r, output reg [3:0] n);
+  initial n = 0;
+  always @(posedge clk) if (r === 1'b1) n <= n + 1;
+endmodule
+
 module dut #(parameter WIDTH = 8) (
   input clk,
   input rst,
@@ -31,6 +36,13 @@ module dut #(parameter WIDTH = 8) (
   assign comb_and = a & b;
   wire [WIDTH-1:0] a_buf;
   assign a_buf = a;
+  // a net driven by a constant (z) assignment, deposited by the test
+  // through the input port of a submodule it is connected to
+  wire [1:0] undriven;
+  wire dep_r;
+  assign dep_r = undriven[0];
+  wire [3:0] dep_n;
+  dep_count u_dep (.clk(clk), .r(dep_r), .n(dep_n));
   adder #(.W(WIDTH)) u_add (.clk(clk), .a(a), .b(b), .s(sum));
   always @(posedge clk) begin
     cycles <= cycles + 1;

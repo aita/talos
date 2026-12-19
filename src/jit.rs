@@ -3697,6 +3697,26 @@ impl crate::sim::JitHook for Jit {
         }
     }
 
+    /// a VPI deposit to `v`: if the settle pass writes `v`, it would write
+    /// it again after the next clock edge although none of the inputs of
+    /// the writer changed (the interpreter runs the writer only when an
+    /// input changes), so the settled processes go back to being woken by
+    /// their inputs
+    fn deopt_deposit(&mut self, k: &mut Kernel, v: VarId) {
+        if !self.settle_on {
+            return;
+        }
+        if self.writers.is_none() {
+            self.writers = Some(self.writers_map(k));
+        }
+        if self.writers.as_ref().unwrap().get(&v).is_some_and(|us| us.contains(&Unit::Settle)) {
+            self.unit_off(k, Unit::Settle);
+            for l in self.writers.as_mut().unwrap().values_mut() {
+                l.retain(|x| *x != Unit::Settle);
+            }
+        }
+    }
+
     fn deopt(&mut self, k: &mut Kernel) {
         let vars = std::mem::take(&mut k.jit_deopt);
         if self.writers.is_none() {

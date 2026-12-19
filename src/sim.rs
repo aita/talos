@@ -987,6 +987,8 @@ pub trait JitHook {
     /// hand back the compiled code that may assign `v` more than once in a
     /// run (a value-change callback must see each change)
     fn deopt_glitch(&mut self, _k: &mut Kernel, _v: VarId) {}
+    /// a VPI deposit to `v`: hand back the settle pass if it writes `v`
+    fn deopt_deposit(&mut self, _k: &mut Kernel, _v: VarId) {}
 }
 
 #[derive(Default, Debug)]
@@ -1444,6 +1446,14 @@ impl Kernel {
     pub fn jit_deopt_glitch(&mut self, v: VarId) {
         if let Some(mut j) = self.jit.take() {
             j.deopt_glitch(self, v);
+            self.jit = Some(j);
+        }
+    }
+
+    /// a VPI deposit to `v` (see Jit::deopt_deposit)
+    pub fn jit_deopt_deposit(&mut self, v: VarId) {
+        if let Some(mut j) = self.jit.take() {
+            j.deopt_deposit(self, v);
             self.jit = Some(j);
         }
     }

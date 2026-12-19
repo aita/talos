@@ -2,6 +2,7 @@
 
 import cocotb
 from cocotb.clock import Clock
+from cocotb.handle import Immediate
 from cocotb.triggers import ClockCycles, FallingEdge, ReadOnly, RisingEdge, Timer, ReadWrite
 
 
@@ -13,6 +14,26 @@ async def reset(dut):
     await ClockCycles(dut.clk, 2)
     dut.rst.value = 0
     await RisingEdge(dut.clk)
+
+
+@cocotb.test()
+async def test_deposit_on_assigned_net(dut):
+    """a value deposited on a net whose continuous assignment never changes
+    lasts until the assignment runs again (here: never), also with the
+    compiled settle pass that runs combinational logic after clock edges
+    (first: later tests make the JIT hand that pass back)"""
+    dut.clk.value = 0
+    await Timer(1, unit="ns")
+    dut.u_dep.r.value = Immediate(1)
+    start = int(dut.dep_n.value)
+    for _ in range(3):
+        await Timer(1, unit="ns")
+        dut.clk.value = 1
+        await Timer(1, unit="ns")
+        dut.clk.value = 0
+        assert dut.u_dep.r.value == 1
+    await ReadOnly()
+    assert int(dut.dep_n.value) == (start + 3) % 16
 
 
 @cocotb.test()
