@@ -1266,3 +1266,68 @@ pub fn comb_analysis(d: &Design) -> (Vec<Option<u32>>, Vec<bool>) {
     let cyclic = (0..n).map(|i| comb[i] && members[comp[i]].len() > 1).collect();
     (levels, cyclic)
 }
+
+/// Reads of `s` that may observe a value from before the statement started:
+/// reads of a variable after it has been fully assigned (by a blocking
+/// assignment on every path so far) are left out. This is what `@*` is
+/// sensitive to, as in iverilog: a loop index or temporary set before use
+/// does not wake the block, a variable read before its write does.
+pub fn stmt_reads_before_write(s: &Stmt, out: &mut Vec<Sens>, des: &Design) {
+    use std::collections::HashSet;
+    fn keep(rs: Vec<Sens>, def: &HashSet<VarId>, out: &mut Vec<Sens>) {
+        out.extend(rs.into_iter().filter(|r| !def.contains(&r.var)));
+    }
+    fn go(s: &Stmt, def: &mut HashSet<VarId>, out: &mut Vec<Sens>, des: &Design) {
+        match s {
+            Stmt::Block(_, l) => {
+                for x in l {
+                    go(x, def, out, des)
+                }
+            }
+            Stmt::Line(_, b) => go(b, def, out, des),
+            Stmt::Assign(lv, e) => {
+                let mut rs = Vec::new();
+                expr_reads(e, &mut rs, des);
+                lv_reads(lv, &mut rs, des);
+                keep(rs, def, out);
+                if let LV::Var(v) = lv {
+                    def.insert(*v);
+                }
+            }
+            Stmt::If(c, a, b) => {
+                let mut rs = Vec::new();
+                expr_reads(c, &mut rs, des);
+                keep(rs, def, out);
+                let mut da = def.clone();
+                go(a, &mut da, out, des);
+                let mut db = def.clone();
+                go(b, &mut db, out, des);
+                *def = da.intersection(&db).copied().collect();
+            }
+            Stmt::Case(..) | Stmt::While(..) | Stmt::DoWhile(..) | Stmt::Repeat(..) => {
+                // no definite writes are tracked through these
+                let mut rs = Vec::new();
+                stmt_reads(s, &mut rs, des);
+                keep(rs, def, out);
+            }
+            Stmt::For(a, c, b, body) => {
+                go(a, def, out, des);
+                let mut rs = Vec::new();
+                if let Some(c) = c {
+                    expr_reads(c, &mut rs, des);
+                }
+                keep(rs, def, out);
+                let mut d2 = def.clone();
+                go(body, &mut d2, out, des);
+                go(b, &mut d2, out, des);
+            }
+            _ => {
+                let mut rs = Vec::new();
+                stmt_reads(s, &mut rs, des);
+                keep(rs, def, out);
+            }
+        }
+    }
+    let _t = Trav::new();
+    go(s, &mut HashSet::new(), out, des)
+}

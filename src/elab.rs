@@ -2416,7 +2416,12 @@ impl Elab {
                 stmt_reads(&body, &mut reads, &self.d);
                 let mut writes = Vec::new();
                 stmt_writes(&body, &mut writes, &self.d);
-                let reads = normalize_sens(reads);
+                // only reads that can see a value from before the block ran: a loop
+                // index or temporary assigned before use is left out (as in iverilog),
+                // or two blocks sharing a loop index would wake each other forever
+                let mut early = Vec::new();
+                crate::ir::stmt_reads_before_write(&body, &mut early, &self.d);
+                let reads: Vec<Sens> = normalize_sens(reads).into_iter().filter(|s| early.iter().any(|r| r.var == s.var)).collect();
                 let terms = reads
                     .into_iter()
                     .map(|s| {
