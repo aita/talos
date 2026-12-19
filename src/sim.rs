@@ -16,6 +16,8 @@ use std::rc::Rc;
 
 #[path = "wave.rs"]
 mod wave;
+#[path = "dumpports.rs"]
+mod dumpports;
 
 pub type ProcId = u32;
 pub type ThreadId = u32;
@@ -831,6 +833,8 @@ pub struct Kernel {
     vcd: Option<wave::Wave>,
     /// variables selected by $dumpvars; the dump starts in the postponed region
     dump_sel: Option<wave::DumpSel>,
+    /// $dumpports files
+    port_dumps: Vec<dumpports::PortDump>,
     /// $dumplimit
     dump_limit: Option<u64>,
     /// --fst: dump files are written in the FST format
@@ -1042,6 +1046,7 @@ impl Kernel {
             plusargs: opts.plusargs,
             vcd: None,
             dump_sel: None,
+            port_dumps: Vec::new(),
             dump_limit: None,
             dump_fst: false,
             vcd_path: "dump.vcd".into(),
@@ -2103,6 +2108,9 @@ impl Kernel {
         }
         if self.vcd.is_some() || self.dump_sel.is_some() {
             self.vcd_dump();
+        }
+        if !self.port_dumps.is_empty() {
+            self.dumpports_step();
         }
         if self.sva.is_some() {
             crate::sva::preponed(self);
@@ -3365,6 +3373,8 @@ impl Kernel {
             }
             "$dumpvars" => self.dumpvars(args)?,
             "$dumpon" | "$dumpoff" | "$dumpall" | "$dumplimit" | "$dumpflush" => self.dump_control(name, args)?,
+            "$dumpports" => self.dumpports(args)?,
+            "$dumpportsoff" | "$dumpportson" | "$dumpportsall" | "$dumpportsflush" | "$dumpportslimit" => self.dumpports_control(name, args)?,
             "$timeformat" => {
                 let mut ev = Ev::new(self);
                 let mut vals = Vec::new();

@@ -475,5 +475,6 @@ impl Kernel {
         if let Some(mut w) = self.vcd.take() {
             w.close(self.time);
         }
+        self.dumpports_close();
     }
 }

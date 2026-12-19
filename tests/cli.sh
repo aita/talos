@@ -227,6 +227,91 @@ printf 'module p; wire \\a+b = 1; initial $display("t\\t\\\\ \\001 %%0d", \\a+b 
 $TALOS preprocess esc.sv -o esc_pp.sv > /dev/null 2>&1
 same "preprocess: escaped names and string escapes" $TALOS run esc.sv -- $TALOS run esc_pp.sv
 
+# ------------------------------------------------- $dumpports (EVCD, IEEE 1800-2017 21.7)
+cat > dp.sv <<'SV'
+module dut(input clk, input [3:0] d, output reg [3:0] q, inout io);
+  always @(posedge clk) q <= d;
+  assign io = q[0] ? 1'bz : 1'b0;
+endmodule
+module top;
+  reg clk = 0; reg [3:0] d = 4'b10x1;
+  wire [3:0] q; wire io;
+  dut u(.clk(clk), .d(d), .q(q), .io(io));
+  always #5 clk = ~clk;
+  initial begin
+    $dumpports(u, "dp.evcd");
+    #12 d = 4'h3;
+    #10 $dumpportsoff("dp.evcd");
+    #10 $dumpportson("dp.evcd");
+    #3 $dumpportsall;
+    #10 $finish;
+  end
+endmodule
+SV
+cat > dp.ref <<'EVCD'
+$timescale
+	1s
+$end
+$scope module top.u $end
+$var port 1 <0 clk $end
+$var port [3:0] <1 d $end
+$var port [3:0] <2 q $end
+$var port 1 <3 io $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpports
+pD 6 0 <0
+pUDNU 6 6 <1
+pXXXX 6 6 <2
+pF 0 0 <3
+$end
+p? 6 6 <3
+#5
+pU 0 6 <0
+pHLXH 6 6 <2
+pF 0 0 <3
+#10
+pD 6 0 <0
+#12
+pDDUU 6 6 <1
+#15
+pU 0 6 <0
+pLLHH 6 6 <2
+#20
+pD 6 0 <0
+#22
+$dumpportsoff
+pN 6 6 <0
+pNNNN 6 6 <1
+pXXXX 6 6 <2
+p? 6 6 <3
+$end
+#32
+$dumpportson
+pD 6 0 <0
+pDDUU 6 6 <1
+pLLHH 6 6 <2
+pF 0 0 <3
+$end
+#35
+$dumpportsall
+pU 0 6 <0
+pDDUU 6 6 <1
+pLLHH 6 6 <2
+pF 0 0 <3
+$end
+#40
+pD 6 0 <0
+$vcdclose #45 $end
+EVCD
+for m in --jit --no-jit; do
+  rm -f dp.evcd
+  $TALOS run $m dp.sv > /dev/null 2>&1
+  # the $date and $version sections vary
+  if [ -f dp.evcd ] && sed '1,/^\$version/d' dp.evcd | sed '1,/^\$end/d' | diff -q dp.ref - > /dev/null; then ok; else bad "\$dumpports $m"; fi
+done
+
 # ------------------------------------------------- preprocessor errors
 pp() { # NAME LINE MESSAGE SOURCE: talos check fails with FILE:LINE: MESSAGE
   printf '%s\n' "$4" > pp.sv
