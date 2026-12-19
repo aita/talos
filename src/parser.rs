@@ -14,6 +14,9 @@ pub struct ParseError {
 
 type R<T> = Result<T, ParseError>;
 
+#[path = "parser_sva.rs"]
+mod sva;
+
 pub fn parse_number(loc: Loc, text: &str) -> R<Num> {
     let text: String = text.chars().filter(|c| *c != '_').collect();
     let err = |m: String| ParseError { loc, msg: m };
@@ -410,6 +413,9 @@ impl Parser {
                         loop {
                             if self.at(",") || self.at(")") {
                                 args.push(None);
+                            } else if self.at("@") {
+                                // clocking event argument of a sampled-value function
+                                args.push(Some(self.sva_event_arg()?));
                             } else if self.at_type_start() && !self.is_value_id() {
                                 let dt = self.data_type()?;
                                 args.push(Some(mk(ExprKind::Type(Box::new(dt)), l)));
@@ -1015,6 +1021,10 @@ impl Parser {
             return Ok(match s.s {
                 StmtKind::Block(None, d, b) => Stmt { s: StmtKind::Block(Some(name), d, b), loc: s.loc },
                 StmtKind::Assert(..) => s,
+                StmtKind::ConcAssert(mut a) => {
+                    a.label = Some(name);
+                    Stmt { s: StmtKind::ConcAssert(a), loc: s.loc }
+                }
                 other => Stmt { s: StmtKind::Block(Some(name), vec![], vec![Stmt { s: other, loc: s.loc }]), loc: l },
             });
         }
@@ -1231,10 +1241,14 @@ impl Parser {
                 self.expect(";")?;
                 Ok(mks(StmtKind::Disable(n)))
             }
+            Tok::Kw("assert" | "assume" | "cover") if self.word_k(1, "property") || self.word_k(1, "sequence") => match self.sva_assertion()? {
+                Some(Item::Assertion(a)) => Ok(mks(StmtKind::ConcAssert(a))),
+                _ => Ok(mks(StmtKind::Null)),
+            },
             Tok::Kw(k @ ("assert" | "assume" | "cover")) => {
                 self.adv();
-                if self.at("property") || self.accept("final") || self.at("#") {
-                    return self.err("deferred/concurrent assertions in procedural code are not supported");
+                if self.accept("final") || self.at("#") {
+                    return self.err("deferred assertions are not supported");
                 }
                 self.expect("(")?;
                 let c = self.expr()?;
@@ -1584,24 +1598,17 @@ impl Parser {
                 self.expect(";")?;
                 Ok(vec![Item::Modport(String::new())])
             }
-            Tok::Kw("assert" | "assume" | "cover") | Tok::Id(_) if self.is_concurrent_assertion() => {
-                // skip concurrent assertion / property to ';' at depth 0
-                self.skip_to_semi()?;
-                Ok(vec![Item::Ignored("concurrent assertion", l)])
-            }
-            Tok::Kw("property" | "sequence" | "clocking" | "covergroup") => {
-                let end = match self.tok() {
-                    Tok::Kw("property") => "endproperty",
-                    Tok::Kw("sequence") => "endsequence",
-                    Tok::Kw("clocking") => "endclocking",
-                    _ => "endgroup",
-                };
-                while !matches!(self.tok(), Tok::Id(s) if s == end) && !matches!(self.tok(), Tok::Eof) {
+            Tok::Kw("assert" | "assume" | "cover") | Tok::Id(_) if self.sva_is_assertion() => Ok(self.sva_assertion()?.into_iter().collect()),
+            Tok::Id(ref s) if s == "property" || s == "sequence" => Ok(vec![self.sva_decl()?]),
+            Tok::Id(ref s) if s == "clocking" => Ok(vec![self.sva_clocking()?]),
+            Tok::Kw("default") if self.word_k(1, "clocking") || self.at_k(1, "disable") => Ok(vec![self.sva_clocking()?]),
+            Tok::Id(ref s) if s == "covergroup" => {
+                while !matches!(self.tok(), Tok::Id(s) if s == "endgroup") && !matches!(self.tok(), Tok::Eof) {
                     self.adv();
                 }
                 self.adv();
                 self.end_label();
-                Ok(vec![Item::Ignored("property", l)])
+                Ok(vec![Item::Ignored("covergroup", l)])
             }
             Tok::Op(";") => {
                 self.adv();
@@ -1617,15 +1624,6 @@ impl Parser {
             }
             _ => Ok(self.decl()?.into_iter().map(Item::Decl).collect()),
         }
-    }
-
-    fn is_concurrent_assertion(&self) -> bool {
-        // [label:] assert property ...
-        let mut k = 0;
-        if self.is_id(0) && self.at_k(1, ":") {
-            k = 2;
-        }
-        matches!(self.peek(k), Tok::Kw("assert" | "assume" | "cover")) && self.at_k(k + 1, "property")
     }
 
     fn skip_to_semi(&mut self) -> R<()> {

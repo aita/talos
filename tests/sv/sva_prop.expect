@@ -1,0 +1,51 @@
+5 p_snext ok
+ERROR: tests/sv/sva_prop.sv:34: Assertion failed: t.p_iff (started at time 15, failed at time 15)
+ERROR: tests/sv/sva_prop.sv:52: Assertion failed: t.p_fb (started at time 5, failed at time 15)
+ERROR: tests/sv/sva_prop.sv:26: Assertion failed: t.p_not (started at time 15, failed at time 25)
+ERROR: tests/sv/sva_prop.sv:34: Assertion failed: t.p_iff (started at time 25, failed at time 25)
+25 p_snext ok
+ERROR: tests/sv/sva_prop.sv:52: Assertion failed: t.p_fb (started at time 15, failed at time 25)
+25 c_always
+ERROR: tests/sv/sva_prop.sv:28: Assertion failed: t.p_and (started at time 25, failed at time 35)
+ERROR: tests/sv/sva_prop.sv:29: Assertion failed: t.p_or (started at time 25, failed at time 35)
+ERROR: tests/sv/sva_prop.sv:29: Assertion failed: t.p_or (started at time 35, failed at time 35)
+ERROR: tests/sv/sva_prop.sv:44: Assertion failed: t.p_always (started at time 15, failed at time 35)
+ERROR: tests/sv/sva_prop.sv:50: Assertion failed: t.p_snext (started at time 15, failed at time 35)
+35 p_snext ok
+ERROR: tests/sv/sva_prop.sv:52: Assertion failed: t.p_fb (started at time 35, failed at time 35)
+ERROR: tests/sv/sva_prop.sv:28: Assertion failed: t.p_and (started at time 45, failed at time 45)
+ERROR: tests/sv/sva_prop.sv:33: Assertion failed: t.p_impl (started at time 45, failed at time 45)
+ERROR: tests/sv/sva_prop.sv:49: Assertion failed: t.p_next (started at time 25, failed at time 45)
+ERROR: tests/sv/sva_prop.sv:52: Assertion failed: t.p_fb (started at time 45, failed at time 45)
+55 p_snext ok
+ERROR: tests/sv/sva_prop.sv:28: Assertion failed: t.p_and (started at time 55, failed at time 65)
+ERROR: tests/sv/sva_prop.sv:50: Assertion failed: t.p_snext (started at time 45, failed at time 65)
+65 p_snext ok
+ERROR: tests/sv/sva_prop.sv:52: Assertion failed: t.p_fb (started at time 55, failed at time 65)
+ERROR: tests/sv/sva_prop.sv:34: Assertion failed: t.p_iff (started at time 75, failed at time 75)
+ERROR: tests/sv/sva_prop.sv:46: Assertion failed: t.p_ev (started at time 45, failed at time 75)
+ERROR: tests/sv/sva_prop.sv:52: Assertion failed: t.p_fb (started at time 65, failed at time 75)
+75 c_always
+ERROR: tests/sv/sva_prop.sv:26: Assertion failed: t.p_not (started at time 75, failed at time 85)
+ERROR: tests/sv/sva_prop.sv:34: Assertion failed: t.p_iff (started at time 85, failed at time 85)
+85 p_snext ok
+ERROR: tests/sv/sva_prop.sv:52: Assertion failed: t.p_fb (started at time 75, failed at time 85)
+85 c_always
+ERROR: tests/sv/sva_prop.sv:28: Assertion failed: t.p_and (started at time 85, failed at time 95)
+ERROR: tests/sv/sva_prop.sv:29: Assertion failed: t.p_or (started at time 85, failed at time 95)
+ERROR: tests/sv/sva_prop.sv:29: Assertion failed: t.p_or (started at time 95, failed at time 95)
+ERROR: tests/sv/sva_prop.sv:44: Assertion failed: t.p_always (started at time 75, failed at time 95)
+ERROR: tests/sv/sva_prop.sv:50: Assertion failed: t.p_snext (started at time 75, failed at time 95)
+95 p_snext ok
+ERROR: tests/sv/sva_prop.sv:52: Assertion failed: t.p_fb (started at time 95, failed at time 95)
+ERROR: tests/sv/sva_prop.sv:34: Assertion failed: t.p_iff (started at time 105, failed at time 105)
+ERROR: tests/sv/sva_prop.sv:49: Assertion failed: t.p_next (started at time 85, failed at time 105)
+ERROR: tests/sv/sva_prop.sv:52: Assertion failed: t.p_fb (started at time 105, failed at time 105)
+ERROR: tests/sv/sva_prop.sv:29: Assertion failed: t.p_or (started at time 115, failed at time 115)
+ERROR: tests/sv/sva_prop.sv:31: Assertion failed: t.p_if (started at time 105, failed at time 115)
+ERROR: tests/sv/sva_prop.sv:44: Assertion failed: t.p_always (started at time 105, failed at time 115)
+115 p_snext ok
+ERROR: tests/sv/sva_prop.sv:52: Assertion failed: t.p_fb (started at time 115, failed at time 115)
+ERROR: tests/sv/sva_prop.sv:41: Assertion failed: t.p_s_until (started at time 95, pending strong obligation at end of simulation)
+ERROR: tests/sv/sva_prop.sv:50: Assertion failed: t.p_snext (started at time 105, pending strong obligation at end of simulation)
+ERROR: tests/sv/sva_prop.sv:54: Assertion failed: t.p_strong (started at time 105, pending strong obligation at end of simulation)

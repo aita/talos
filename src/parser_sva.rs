@@ -1,0 +1,543 @@
+//! Parsing of concurrent assertions, sequences and properties (IEEE 1800-2017 §16).
+//!
+//! A child module of `parser`: it extends `Parser` with the SVA grammar.
+//! Multi-character SVA operators (`##`, `|->`, `[*` ...) are not produced by
+//! the lexer, which keeps ordinary code unaffected; instead the tokens of an
+//! assertion or declaration are glued together before it is parsed.
+
+use super::*;
+
+/// property-level words that are identifiers (not keywords) for the lexer
+const SVA_WORDS: &[&str] = &[
+    "and", "not", "intersect", "within", "throughout", "first_match", "until", "s_until", "until_with",
+    "s_until_with", "implies", "nexttime", "s_nexttime", "s_always", "eventually", "s_eventually", "strong", "weak",
+];
+
+impl Parser {
+    /// identifier or keyword `s` at offset k
+    pub(super) fn word_k(&self, k: usize, s: &str) -> bool {
+        match self.peek(k) {
+            Tok::Id(x) => x == s,
+            Tok::Kw(x) | Tok::Op(x) => *x == s,
+            _ => false,
+        }
+    }
+
+    fn word(&self, s: &str) -> bool {
+        self.word_k(0, s)
+    }
+
+    fn accept_word(&mut self, s: &str) -> bool {
+        if self.word(s) {
+            self.adv();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_word(&mut self, s: &str) -> R<()> {
+        if self.accept_word(s) {
+            Ok(())
+        } else {
+            self.err(format!("expected '{}', got '{}'", s, tok_text(self.tok())))
+        }
+    }
+
+    /// Glue SVA operator tokens in toks[from..to); returns the new end.
+    fn sva_glue(&mut self, from: usize, mut to: usize) -> usize {
+        let pats: &[(&[&str], &'static str)] = &[
+            (&["[", "+", "]"], "[+]"),
+            (&["[", "->"], "[->"),
+            (&["[", "*"], "[*"),
+            (&["[", "="], "[="),
+            (&["|", "->"], "|->"),
+            (&["|=", ">"], "|=>"),
+            (&["#", "-", "#"], "#-#"),
+            (&["#", "=", "#"], "#=#"),
+            (&["#", "#"], "##"),
+        ];
+        let mut i = from;
+        while i < to {
+            for (seq, op) in pats {
+                let n = seq.len();
+                if i + n <= to && seq.iter().enumerate().all(|(k, s)| matches!(&self.toks[i + k].t, Tok::Op(o) if o == s)) {
+                    self.toks[i].t = Tok::Op(op);
+                    self.toks.drain(i + 1..i + n);
+                    to -= n - 1;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        to
+    }
+
+    /// index of the token after the parenthesized group starting at self.i
+    fn paren_end(&self) -> usize {
+        let mut depth = 0i32;
+        let mut j = self.i;
+        while j < self.toks.len() {
+            match &self.toks[j].t {
+                Tok::Op("(") => depth += 1,
+                Tok::Op(")") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return j + 1;
+                    }
+                }
+                Tok::Eof => return j,
+                _ => {}
+            }
+            j += 1;
+        }
+        j
+    }
+
+    /// `[label:] assert|assume|cover property|sequence ( spec ) action_block`
+    pub(super) fn sva_is_assertion(&self) -> bool {
+        let mut k = 0;
+        if self.is_id(0) && self.at_k(1, ":") {
+            k = 2;
+        }
+        (matches!(self.peek(k), Tok::Kw("assert" | "assume" | "cover")) && (self.word_k(k + 1, "property") || self.word_k(k + 1, "sequence")))
+            || (self.word_k(k, "restrict") && self.word_k(k + 1, "property"))
+    }
+
+    pub(super) fn sva_assertion(&mut self) -> R<Option<Item>> {
+        let l = self.loc();
+        let label = if self.is_id(0) && self.at_k(1, ":") {
+            let n = self.ident()?;
+            self.adv();
+            Some(n)
+        } else {
+            None
+        };
+        if self.accept_word("restrict") {
+            // restrict property: a constraint for formal tools; no effect in simulation
+            self.skip_to_semi()?;
+            return Ok(None);
+        }
+        let kind = match self.tok() {
+            Tok::Kw("assert") => "assert",
+            Tok::Kw("assume") => "assume",
+            _ => "cover",
+        };
+        self.adv();
+        if !self.accept_word("property") {
+            self.expect_word("sequence")?;
+        }
+        if !self.at("(") {
+            return self.err("expected '(' after property");
+        }
+        let end = self.paren_end();
+        self.sva_glue(self.i, end);
+        self.expect("(")?;
+        let prop = self.prop_spec()?;
+        self.expect(")")?;
+        let pass = if self.at("else") || self.at(";") { None } else { Some(self.stmt()?) };
+        if pass.is_none() {
+            let _ = self.accept(";");
+        }
+        let fail = if self.accept("else") { Some(self.stmt_or_null()?) } else { None };
+        Ok(Some(Item::Assertion(Box::new(ConcAssert { kind, label, prop, pass, fail, loc: l }))))
+    }
+
+    /// property / sequence declaration
+    pub(super) fn sva_decl(&mut self) -> R<Item> {
+        let l = self.loc();
+        let is_seq = self.word("sequence");
+        self.adv();
+        let endw = if is_seq { "endsequence" } else { "endproperty" };
+        // glue up to the end keyword
+        let mut j = self.i;
+        while j < self.toks.len() && !matches!(&self.toks[j].t, Tok::Id(s) if s == endw) && self.toks[j].t != Tok::Eof {
+            j += 1;
+        }
+        self.sva_glue(self.i, j);
+        let name = self.ident()?;
+        let mut args = Vec::new();
+        if self.accept("(") {
+            let mut last_kind = "untyped";
+            let mut last_ty: Option<DataType> = None;
+            while !self.at(")") {
+                let _ = self.accept_word("local");
+                let _ = self.accept("input");
+                let (kind, ty) = if let Some(k) = ["untyped", "sequence", "property", "event"].iter().find(|k| self.word(k)) {
+                    self.adv();
+                    (*k, None)
+                } else if self.is_id(0) && (self.at_k(1, ",") || self.at_k(1, ")") || self.at_k(1, "=") || self.at_k(1, "[")) {
+                    // no type: same as the previous formal
+                    (last_kind, last_ty.clone())
+                } else {
+                    ("data", Some(self.data_type()?))
+                };
+                last_kind = kind;
+                last_ty = ty.clone();
+                let n = self.ident()?;
+                let _ = self.udims()?;
+                let default = if self.accept("=") { Some(self.p_prop()?) } else { None };
+                args.push(PropArg { name: n, kind, ty, default });
+                if !self.accept(",") {
+                    break;
+                }
+            }
+            self.expect(")")?;
+        }
+        self.expect(";")?;
+        // local variable declarations are not supported
+        if self.is_decl_start() && !self.at("(") {
+            return self.err("local variables in sequences/properties are not supported");
+        }
+        let body = self.prop_spec()?;
+        let _ = self.accept(";");
+        self.expect_word(endw)?;
+        self.end_label();
+        Ok(Item::PropDecl(std::rc::Rc::new(PropDecl { name, is_seq, args, body, loc: l })))
+    }
+
+    /// `[default] clocking [name] @(ev); ... endclocking`, `default clocking name;`,
+    /// `default disable iff (e);`
+    pub(super) fn sva_clocking(&mut self) -> R<Item> {
+        let l = self.loc();
+        let default = self.accept("default");
+        if self.accept("disable") {
+            self.expect("iff")?;
+            self.expect("(")?;
+            let e = self.expr()?;
+            self.expect(")")?;
+            self.expect(";")?;
+            return Ok(Item::DefaultDisable(e, l));
+        }
+        self.expect_word("clocking")?;
+        let name = if self.is_id(0) { Some(self.ident()?) } else { None };
+        if default && self.accept(";") {
+            return Ok(Item::Clocking { name, ev: None, default, loc: l });
+        }
+        self.expect("@")?;
+        let ev = self.event_expr()?;
+        self.expect(";")?;
+        // clocking items (input/output skews, signals) are skipped
+        while !self.word("endclocking") {
+            if matches!(self.tok(), Tok::Eof) {
+                return self.err("missing endclocking");
+            }
+            self.adv();
+        }
+        self.adv();
+        self.end_label();
+        Ok(Item::Clocking { name, ev: Some(ev), default, loc: l })
+    }
+
+    /// `@(event)` as an argument of $past/$rose/...: encoded as
+    /// `$__clock($__posedge(e, iff), ...)`
+    pub(super) fn sva_event_arg(&mut self) -> R<Expr> {
+        let l = self.loc();
+        self.expect("@")?;
+        let terms = match self.event_expr()? {
+            EventSpec::Events(t) => t,
+            EventSpec::Star => return self.err("@* is not a clocking event"),
+        };
+        let enc = terms
+            .into_iter()
+            .map(|(edge, e, iff)| {
+                let n = match edge {
+                    Edge::Pos => "$__posedge",
+                    Edge::Neg => "$__negedge",
+                    Edge::Any => "$__edge",
+                };
+                Some(mk(ExprKind::SysCall(n.into(), vec![Some(e), iff]), l))
+            })
+            .collect();
+        Ok(mk(ExprKind::SysCall("$__clock".into(), enc), l))
+    }
+
+    // ---------------------------------------------------------------- property expressions
+
+    /// [clocking_event] [disable iff (e)] property_expr
+    fn prop_spec(&mut self) -> R<PExpr> {
+        if self.accept("@") {
+            let ev = self.event_expr()?;
+            let p = self.prop_spec()?;
+            return Ok(PExpr::Clocked(ev, Box::new(p)));
+        }
+        if self.at("disable") && self.at_k(1, "iff") {
+            self.i += 2;
+            self.expect("(")?;
+            let e = self.expr()?;
+            self.expect(")")?;
+            let p = self.p_prop()?;
+            return Ok(PExpr::DisableIff(e, Box::new(p)));
+        }
+        self.p_prop()
+    }
+
+    fn p_prop(&mut self) -> R<PExpr> {
+        let lhs = self.p_until()?;
+        for op in ["|->", "|=>", "#-#", "#=#"] {
+            if self.accept(op) {
+                let rhs = self.p_prop()?;
+                return Ok(PExpr::Bin(op, Box::new(lhs), Box::new(rhs)));
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn p_until(&mut self) -> R<PExpr> {
+        let lhs = self.p_iff()?;
+        for op in ["until", "s_until", "until_with", "s_until_with", "implies"] {
+            if self.accept_word(op) {
+                let rhs = self.p_until()?;
+                return Ok(PExpr::Bin(op, Box::new(lhs), Box::new(rhs)));
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn p_iff(&mut self) -> R<PExpr> {
+        let lhs = self.p_or()?;
+        if self.accept("iff") {
+            let rhs = self.p_iff()?;
+            return Ok(PExpr::Bin("iff", Box::new(lhs), Box::new(rhs)));
+        }
+        Ok(lhs)
+    }
+
+    fn p_or(&mut self) -> R<PExpr> {
+        let mut lhs = self.p_and()?;
+        while self.accept("or") {
+            let rhs = self.p_and()?;
+            lhs = PExpr::Bin("or", Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn p_and(&mut self) -> R<PExpr> {
+        let mut lhs = self.p_not()?;
+        while self.accept_word("and") {
+            let rhs = self.p_not()?;
+            lhs = PExpr::Bin("and", Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn p_not(&mut self) -> R<PExpr> {
+        if self.accept_word("not") {
+            let p = self.p_not()?;
+            return Ok(PExpr::Un("not", Box::new(p)));
+        }
+        for op in ["nexttime", "s_nexttime"] {
+            if self.accept_word(op) {
+                let r = if self.at("[") {
+                    self.adv();
+                    let n = self.expr()?;
+                    self.expect("]")?;
+                    Some(PRange { lo: n, hi: RangeHi::Same })
+                } else {
+                    None
+                };
+                let p = self.p_not()?;
+                return Ok(PExpr::Ranged(op, r, Box::new(p)));
+            }
+        }
+        self.p_intersect()
+    }
+
+    fn p_intersect(&mut self) -> R<PExpr> {
+        let mut lhs = self.p_within()?;
+        while self.accept_word("intersect") {
+            let rhs = self.p_within()?;
+            lhs = PExpr::Bin("intersect", Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn p_within(&mut self) -> R<PExpr> {
+        let mut lhs = self.p_thru()?;
+        while self.accept_word("within") {
+            let rhs = self.p_thru()?;
+            lhs = PExpr::Bin("within", Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn p_thru(&mut self) -> R<PExpr> {
+        let lhs = self.p_delay()?;
+        if self.accept_word("throughout") {
+            let rhs = self.p_thru()?;
+            return Ok(PExpr::Bin("throughout", Box::new(lhs), Box::new(rhs)));
+        }
+        Ok(lhs)
+    }
+
+    /// cycle delay range after `##`: n, (expr), [m:n], [m:$], [*], [+]
+    fn delay_range(&mut self) -> R<PRange> {
+        let l = self.loc();
+        let zero = || mk(ExprKind::Num(parse_number(l, "0").unwrap()), l);
+        let one = || mk(ExprKind::Num(parse_number(l, "1").unwrap()), l);
+        if self.accept("[*") {
+            self.expect("]")?;
+            return Ok(PRange { lo: zero(), hi: RangeHi::Inf });
+        }
+        if self.accept("[+]") {
+            return Ok(PRange { lo: one(), hi: RangeHi::Inf });
+        }
+        if self.accept("[") {
+            return self.range_tail();
+        }
+        let n = self.primary()?;
+        Ok(PRange { lo: n, hi: RangeHi::Same })
+    }
+
+    /// `lo [: hi|$] ]` (the opening bracket is consumed)
+    fn range_tail(&mut self) -> R<PRange> {
+        let lo = self.expr()?;
+        let hi = if self.accept(":") {
+            if self.accept("$") {
+                RangeHi::Inf
+            } else {
+                RangeHi::Val(self.expr()?)
+            }
+        } else {
+            RangeHi::Same
+        };
+        self.expect("]")?;
+        Ok(PRange { lo, hi })
+    }
+
+    fn p_delay(&mut self) -> R<PExpr> {
+        let mut lhs = if self.accept("##") {
+            let r = self.delay_range()?;
+            let rhs = self.p_rep()?;
+            PExpr::Delay(None, r, Box::new(rhs))
+        } else {
+            self.p_rep()?
+        };
+        while self.accept("##") {
+            let r = self.delay_range()?;
+            let rhs = self.p_rep()?;
+            lhs = PExpr::Delay(Some(Box::new(lhs)), r, Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn p_rep(&mut self) -> R<PExpr> {
+        let mut x = self.p_primary()?;
+        loop {
+            let l = self.loc();
+            if self.accept("[*") {
+                let r = if self.accept("]") {
+                    PRange { lo: mk(ExprKind::Num(parse_number(l, "0").unwrap()), l), hi: RangeHi::Inf }
+                } else {
+                    self.range_tail()?
+                };
+                x = PExpr::Rep(Box::new(x), RepKind::Consec, r);
+            } else if self.accept("[+]") {
+                x = PExpr::Rep(Box::new(x), RepKind::Consec, PRange { lo: mk(ExprKind::Num(parse_number(l, "1").unwrap()), l), hi: RangeHi::Inf });
+            } else if self.accept("[->") {
+                let r = self.range_tail()?;
+                x = PExpr::Rep(Box::new(x), RepKind::Goto, r);
+            } else if self.accept("[=") {
+                let r = self.range_tail()?;
+                x = PExpr::Rep(Box::new(x), RepKind::NonConsec, r);
+            } else {
+                return Ok(x);
+            }
+        }
+    }
+
+    fn ranged_prefix(&mut self, op: &'static str) -> R<PExpr> {
+        let r = if self.accept("[") { Some(self.range_tail()?) } else { None };
+        let p = self.p_prop()?;
+        Ok(PExpr::Ranged(op, r, Box::new(p)))
+    }
+
+    fn p_primary(&mut self) -> R<PExpr> {
+        let l = self.loc();
+        if self.at("(") {
+            // a parenthesized boolean expression (which may continue as an
+            // expression), or a parenthesized sequence / property
+            let save = self.i;
+            if let Ok(e) = self.expr() {
+                return Ok(PExpr::Bool(e));
+            }
+            self.i = save;
+            self.adv();
+            let p = self.prop_spec()?;
+            if self.at(",") {
+                return self.err("sequence match items are not supported");
+            }
+            self.expect(")")?;
+            return Ok(p);
+        }
+        if self.accept("always") {
+            return self.ranged_prefix("always");
+        }
+        for op in ["s_always", "eventually", "s_eventually"] {
+            if self.accept_word(op) {
+                return self.ranged_prefix(op);
+            }
+        }
+        if self.accept("if") {
+            self.expect("(")?;
+            let c = self.expr()?;
+            self.expect(")")?;
+            let t = self.p_prop()?;
+            let e = if self.accept("else") { Some(Box::new(self.p_prop()?)) } else { None };
+            return Ok(PExpr::If(c, Box::new(t), e));
+        }
+        if self.at("@") || (self.at("disable") && self.at_k(1, "iff")) {
+            return self.prop_spec();
+        }
+        for op in ["strong", "weak", "first_match"] {
+            if self.word(op) && self.at_k(1, "(") {
+                self.i += 2;
+                let p = self.p_prop()?;
+                if self.at(",") {
+                    return self.err("sequence match items are not supported");
+                }
+                self.expect(")")?;
+                return Ok(PExpr::Un(op, Box::new(p)));
+            }
+        }
+        if let Tok::Id(s) = self.tok() {
+            if SVA_WORDS.contains(&s.as_str()) {
+                return self.err(format!("unexpected '{}'", s));
+            }
+            // instance with named arguments: s(.a(x), .b(y))
+            if self.at_k(1, "(") && (self.at_k(2, ".") || self.at_k(2, ")")) || self.at_k(1, "(") && self.inst_needs_seq_args() {
+                let n = self.ident()?;
+                self.expect("(")?;
+                let mut args = Vec::new();
+                while !self.at(")") {
+                    if self.accept(".") {
+                        let an = self.ident()?;
+                        self.expect("(")?;
+                        let a = if self.at(")") { None } else { Some(self.p_prop()?) };
+                        self.expect(")")?;
+                        args.push((Some(an), a));
+                    } else if self.at(",") {
+                        args.push((None, None));
+                    } else {
+                        args.push((None, Some(self.p_prop()?)));
+                    }
+                    if !self.accept(",") {
+                        break;
+                    }
+                }
+                self.expect(")")?;
+                return Ok(PExpr::Inst(n, args, l));
+            }
+        }
+        Ok(PExpr::Bool(self.expr()?))
+    }
+
+    /// at `name(`: do the arguments fail to parse as expressions (i.e. are
+    /// they sequences)?
+    fn inst_needs_seq_args(&mut self) -> bool {
+        let save = self.i;
+        let ok = self.expr().is_ok();
+        self.i = save;
+        !ok
+    }
+}

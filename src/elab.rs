@@ -16,6 +16,9 @@ use std::rc::Rc;
 
 pub const STR_W: u32 = 1024;
 
+#[path = "elab_sva.rs"]
+mod elab_sva;
+
 #[derive(Debug)]
 pub struct ElabError {
     pub loc: Loc,
@@ -205,6 +208,8 @@ pub struct Elab {
     /// input ports of the module being elaborated that are connected to a
     /// whole variable: bound to that variable when the types match
     port_alias: HashMap<String, VarId>,
+    /// concurrent assertion state (declarations, clocks, sampled functions)
+    sva: elab_sva::SvaCtx,
 }
 
 fn bop_of(op: &str) -> Option<BOp> {
@@ -361,6 +366,7 @@ impl Elab {
             tmp_count: 0,
             depth: 0,
             port_alias: HashMap::new(),
+            sva: elab_sva::SvaCtx::default(),
         }
     }
 
@@ -1026,6 +1032,7 @@ impl Elab {
             }
             "$fopen" => Expr::new(EK::Sys(name.into(), a(self)?), 32, false),
             "$feof" | "$fgetc" | "$test$plusargs" | "$ferror" => Expr::new(EK::Sys(name.into(), a(self)?), 32, true),
+            "$rose" | "$fell" | "$stable" | "$changed" | "$past" | "$sampled" | "$__sva_triggered" => return self.sva_sysfunc(sc, l, name, args),
             "$value$plusargs" | "$fscanf" | "$sscanf" | "$fgets" => {
                 // first args are inputs, later ones are outputs: represent outputs as lvalue var ids
                 let mut out = Vec::new();
@@ -1925,6 +1932,13 @@ impl Elab {
                     _ => return err(l, "bad event trigger"),
                 }
             }
+            SK::ConcAssert(a) => match self.sva_proc_assert(sc, a) {
+                Err(e) if e.msg.contains("not supported") => {
+                    self.d.notes.push(format!("line {}: concurrent assertion ignored: {}", e.loc.line, e.msg));
+                    Stmt::Null
+                }
+                r => r?,
+            },
             SK::Assert(c, pass, fail, kind) => {
                 let c = self_det(self.expr(sc, c)?);
                 let pass = match pass {
@@ -1996,6 +2010,9 @@ impl Elab {
     }
 
     fn systask(&mut self, sc: &ScopeRef, name: &str, args: &[Option<ast::Expr>], l: Loc) -> R<Stmt> {
+        if matches!(name, "$assertoff" | "$asserton" | "$assertkill" | "$assertcontrol") {
+            return self.sva_control_task(sc, name, args, l);
+        }
         let mut a = Vec::new();
         for (k, x) in args.iter().enumerate() {
             match x {
@@ -2355,6 +2372,9 @@ impl Elab {
                     let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(f.clone()), scope: sc.clone(), id: None }));
                     self.declare(sc, &f.name, Sym::Func(fe), f.loc)?;
                 }
+                Item::PropDecl(pd) => self.sva_decl(sc, pd),
+                Item::Clocking { name, ev, default, loc } => self.sva_clocking(sc, name, ev, *default, *loc)?,
+                Item::DefaultDisable(e, _) => self.sva_default_disable(sc, e),
                 _ => {}
             }
         }
@@ -2434,6 +2454,11 @@ impl Elab {
                     self.add_proc(Proc { kind: PK::Final, body: b, name, loc: body.loc, sens: None, run_at_start: false });
                 }
                 Item::Ignored(what, l) => self.d.notes.push(format!("line {}: {} ignored", l.line, what)),
+                Item::Assertion(a) => match self.sva_assert(sc, a) {
+                    // unsupported assertion features: skip the assertion with a note
+                    Err(e) if e.msg.contains("not supported") => self.d.notes.push(format!("line {}: concurrent assertion ignored: {}", e.loc.line, e.msg)),
+                    r => r?,
+                },
                 _ => {}
             }
         }
@@ -2510,7 +2535,11 @@ impl Elab {
     }
 
     fn always(&mut self, sc: &ScopeRef, kind: &str, body: &ast::Stmt) -> R<()> {
-        let b = self.stmt(sc, body)?;
+        // the event control of a clocked always block clocks $past/$rose/... inside it
+        let prev_ev = std::mem::replace(&mut self.sva.proc_ev, elab_sva::proc_clock(body));
+        let b = self.stmt(sc, body);
+        self.sva.proc_ev = prev_ev;
+        let b = b?;
         let name = format!("{}.{}", sc.borrow().path, kind);
         let mut inner = &b;
         while let Stmt::Line(_, s) = inner {

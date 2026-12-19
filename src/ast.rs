@@ -180,6 +180,8 @@ pub enum StmtKind {
     Trigger(Expr),
     /// immediate assertion: expr, pass action, fail action, kind
     Assert(Expr, Option<Box<Stmt>>, Option<Box<Stmt>>, &'static str),
+    /// concurrent assertion in procedural code
+    ConcAssert(Box<ConcAssert>),
 }
 
 #[derive(Debug, Clone)]
@@ -297,8 +299,95 @@ pub enum Item {
     /// import pkg::name / pkg::*
     Import(String, Option<String>),
     Modport(String),
-    /// concurrent assertion: ignored with a note
+    /// unsupported construct: ignored with a note
     Ignored(&'static str, Loc),
+    /// concurrent assertion (assert/assume/cover property)
+    Assertion(Box<ConcAssert>),
+    /// property / sequence declaration
+    PropDecl(std::rc::Rc<PropDecl>),
+    /// clocking block (only its event is used) or `default clocking name;`
+    Clocking { name: Option<String>, ev: Option<EventSpec>, default: bool, loc: Loc },
+    /// default disable iff (expr);
+    DefaultDisable(Expr, Loc),
+}
+
+// ------------------------------------------------------------------ assertions (IEEE 1800-2017 §16)
+
+/// upper bound of a cycle-delay or repetition range
+#[derive(Debug, Clone)]
+pub enum RangeHi {
+    /// single value: [n]
+    Same,
+    Val(Expr),
+    /// $
+    Inf,
+}
+
+#[derive(Debug, Clone)]
+pub struct PRange {
+    pub lo: Expr,
+    pub hi: RangeHi,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepKind {
+    /// [*m:n]
+    Consec,
+    /// [->m:n]
+    Goto,
+    /// [=m:n]
+    NonConsec,
+}
+
+/// sequence or property expression
+#[derive(Debug, Clone)]
+pub enum PExpr {
+    Bool(Expr),
+    /// sequence/property instance: name, (named or positional) actual arguments
+    Inst(String, Vec<(Option<String>, Option<PExpr>)>, Loc),
+    Clocked(EventSpec, Box<PExpr>),
+    DisableIff(Expr, Box<PExpr>),
+    /// lhs (None: leading ##), delay range, rhs
+    Delay(Option<Box<PExpr>>, PRange, Box<PExpr>),
+    /// repetition: [*] [+] [->] [=]; None range = [*] i.e. [*0:$]
+    Rep(Box<PExpr>, RepKind, PRange),
+    /// binary operators: and or intersect within throughout |-> |=> #-# #=#
+    /// until s_until until_with s_until_with implies iff
+    Bin(&'static str, Box<PExpr>, Box<PExpr>),
+    /// not first_match strong weak
+    Un(&'static str, Box<PExpr>),
+    /// nexttime s_nexttime always s_always eventually s_eventually with an optional range
+    Ranged(&'static str, Option<PRange>, Box<PExpr>),
+    If(Expr, Box<PExpr>, Option<Box<PExpr>>),
+}
+
+#[derive(Debug, Clone)]
+pub struct ConcAssert {
+    /// assert / assume / cover
+    pub kind: &'static str,
+    pub label: Option<String>,
+    pub prop: PExpr,
+    pub pass: Option<Stmt>,
+    pub fail: Option<Stmt>,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone)]
+pub struct PropArg {
+    pub name: String,
+    /// untyped / sequence / property / event, or a data type
+    pub kind: &'static str,
+    pub ty: Option<DataType>,
+    pub default: Option<PExpr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PropDecl {
+    pub name: String,
+    pub is_seq: bool,
+    pub args: Vec<PropArg>,
+    pub body: PExpr,
+    pub loc: Loc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

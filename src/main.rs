@@ -9,6 +9,7 @@ mod jit;
 mod lexer;
 mod parser;
 mod sim;
+mod sva;
 mod value;
 
 use std::path::PathBuf;
@@ -27,7 +28,7 @@ options:
   -D NAME[=VAL]       define a macro
   -I DIR              include directory
   +ARG                plusarg visible to $test$plusargs / $value$plusargs
-  --stats             print kernel statistics to stderr
+  --stats             print kernel statistics and an assertion summary to stderr
   --jit               compile static processes to native code (2-state:
                       x/z initial values become 0, like Verilator)
   --jit-report        with --jit: list what was compiled and why not
@@ -139,6 +140,9 @@ fn main() {
                         let _ = k.out.flush();
                         if o.stats {
                             eprintln!("time={} wall={:.3}s {:?}", k.time, t0.elapsed().as_secs_f64(), k.stats);
+                            for l in sva::summary(&k) {
+                                eprintln!("{}", l);
+                            }
                         }
                         match r {
                             Ok(()) => 0,

@@ -505,6 +505,8 @@ pub struct Kernel {
     cur_thread: Option<ThreadId>,
     pub errors: u32,
     pub jit: Option<Box<dyn JitHook>>,
+    /// concurrent assertion runtime (None without assertions)
+    pub sva: Option<Box<crate::sva::Sva>>,
 }
 
 /// Interface for natively compiled static processes.
@@ -610,6 +612,7 @@ impl Kernel {
             cur_thread: None,
             errors: 0,
             jit: None,
+            sva: None,
             d,
         };
         for (pi, p) in k.d.procs.iter().enumerate() {
@@ -619,6 +622,7 @@ impl Kernel {
                 }
             }
         }
+        k.sva = crate::sva::Sva::new(&mut k);
         k
     }
 
@@ -925,6 +929,7 @@ impl Kernel {
                 }
             }
         }
+        crate::sva::finish(self)?;
         self.run_finals()?;
         if let Some(v) = &mut self.vcd {
             let _ = writeln!(v.out, "#{}", self.time);
@@ -1020,6 +1025,19 @@ impl Kernel {
                 }
                 continue;
             }
+            // Observed region: concurrent assertions; their action blocks may schedule more events
+            if self.sva.as_ref().map_or(false, |s| s.wants_observed()) {
+                crate::sva::observed(self)?;
+                if !self.to_check.is_empty() {
+                    self.check_waits();
+                }
+                if self.finished {
+                    return Ok(());
+                }
+                if !self.active.is_empty() || !self.inactive.is_empty() || !self.nba.is_empty() || self.comb_pending > 0 {
+                    continue;
+                }
+            }
             break;
         }
         self.postponed()
@@ -1055,6 +1073,9 @@ impl Kernel {
         }
         if self.vcd.is_some() {
             self.vcd_dump();
+        }
+        if self.sva.is_some() {
+            crate::sva::preponed(self);
         }
         Ok(())
     }
@@ -1407,6 +1428,7 @@ impl Kernel {
             _ => 'd',
         };
         match name {
+            "$__sva_tick" | "$__sva_queue" | "$assertoff" | "$asserton" | "$assertkill" | "$assertcontrol" => return crate::sva::systask(self, name, args, scope),
             "$display" | "$displayb" | "$displayh" | "$displayo" | "$write" | "$writeb" | "$writeh" | "$writeo" => {
                 let a = self.display_args(args);
                 let mut ev = Ev::new(self);
@@ -2003,6 +2025,7 @@ impl Env for Kernel {
                 let mut ev = Ev::new(self);
                 Ok(ev.eval(&args[0])?.two_state())
             }
+            n if n.starts_with("$__sva_") => crate::sva::sysfunc(self, n, args, w),
             _ => Err(format!("unsupported system function {}", name)),
         }
     }

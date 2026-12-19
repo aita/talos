@@ -1,0 +1,17 @@
+5 a_odd failed (v=0)
+35 a_two failed
+65 a_odd failed (v=6)
+85 a_odd failed (v=8)
+95 g[0] failed
+100 a_neg failed
+105 a_odd failed (v=10)
+115 a_two failed
+125 a_odd failed (v=12)
+125 a_iff failed
+135 g[1] failed
+145 a_odd failed (v=14)
+155 a_two failed
+155 c_seq
+165 a_odd failed (v=16)
+175 g[2] failed
+175 a_fin: finishing

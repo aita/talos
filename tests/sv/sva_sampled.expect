@@ -1,0 +1,17 @@
+5 q=0 past=0 past2=0 gated=0 rose=0 fell=0 stable=1 changed=0
+5 sampled x=0 y=0
+15 q=1 past=0 past2=0 gated=0 rose=1 fell=0 stable=1 changed=0
+15 sampled x=0 y=0
+25 q=2 past=1 past2=0 gated=0 rose=0 fell=1 stable=1 changed=1
+25 sampled x=1 y=0
+25 explicit clock: past=1 rose=0
+25 a_x failed (x sampled as 1)
+35 q=3 past=2 past2=1 gated=2 rose=1 fell=0 stable=1 changed=0
+35 sampled x=1 y=1
+35 a_x failed (x sampled as 1)
+45 q=4 past=3 past2=2 gated=2 rose=0 fell=1 stable=0 changed=1
+45 sampled x=0 y=1
+55 q=5 past=4 past2=3 gated=4 rose=1 fell=0 stable=1 changed=0
+55 sampled x=0 y=0
+65 q=6 past=5 past2=4 gated=4 rose=0 fell=1 stable=1 changed=1
+65 sampled x=0 y=0

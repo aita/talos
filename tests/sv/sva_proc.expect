@@ -1,0 +1,7 @@
+5 pass rose
+25 fail chk
+35 cover c2
+35 pass rose
+45 pass rose
+45 fail neg
+55 fail rose

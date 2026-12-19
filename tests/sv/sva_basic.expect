@@ -1,0 +1,30 @@
+5 a_pass ok
+15 a_pass ok
+ERROR: tests/sv/sva_basic.sv:43: Assertion failed: t.assert@43 (started at time 15, failed at time 25)
+25 cover: req then ack
+25 a_pass ok
+ERROR: tests/sv/sva_basic.sv:60: Assertion failed: t.u3.never_v (started at time 35, failed at time 35)
+35 a_pass ok
+45 a_pass ok
+ERROR: tests/sv/sva_basic.sv:60: Assertion failed: t.u5.never_v (started at time 55, failed at time 55)
+ERROR: tests/sv/sva_basic.sv:43: Assertion failed: t.assert@43 (started at time 45, failed at time 55)
+55 a_pass ok
+ERROR: tests/sv/sva_basic.sv:38: handshake: no ack for the request at 45
+65 a_pass ok
+75 cover: req then ack
+75 a_pass ok
+85 a_pass ok
+95 a_pass ok
+ERROR: tests/sv/sva_basic.sv:43: Assertion failed: t.assert@43 (started at time 95, failed at time 105)
+105 a_pass ok
+115 cover: req then ack
+115 a_pass ok
+125 a_pass ok
+135 a_pass ok
+145 a_pass ok
+155 a_pass ok
+165 a_pass ok
+ERROR: tests/sv/sva_basic.sv:51: Assertion failed: t.a_nz (started at time 165, failed at time 165)
+175 a_pass ok
+185 a_pass ok
+195 a_pass ok

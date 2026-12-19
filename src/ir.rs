@@ -295,6 +295,8 @@ pub struct Design {
     /// extra hierarchical names of variables (ports bound to the connected variable)
     pub aliases: Vec<(String, VarId)>,
     pub notes: Vec<String>,
+    /// concurrent assertions and sampled-value functions
+    pub sva: crate::sva::SvaDesign,
 }
 
 // ------------------------------------------------------------------ analysis helpers
