@@ -155,6 +155,8 @@ All notable changes to Talos are documented here. The format follows
   integral value).
 
 ### Fixed
+- A static task first called from an automatic function no longer loses its
+  arguments and variables when the function returns.
 - A bit or part select of a variable, or of a net of a user-defined nettype,
   is an error as the target of `force`/`release`, and any select is an
   error as the target of a procedural `assign`/`deassign` (IEEE 1800-2017

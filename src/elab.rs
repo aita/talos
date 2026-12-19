@@ -3803,6 +3803,10 @@ impl Elab {
             return self.dpi_import_ir(&di, def, fscope, fsc, id);
         }
         let (fscope, fsc) = (fscope.clone(), fsc.clone());
+        // the arguments and locals made below belong to this function, not
+        // to the automatic function whose body is being elaborated, if any
+        // (this one may be elaborated at its first call, from that body)
+        let outer_auto = self.auto_locals.take();
         // a method's first argument is the object handle `this`
         let mut args = Vec::new();
         if let (Some(c), false) = (mcls, mstatic) {
@@ -3881,6 +3885,7 @@ impl Elab {
         for v in ret.iter().chain(args.iter().map(|a| &a.1)).chain(locals.iter()) {
             self.d.vars[*v as usize].automatic = def.automatic;
         }
+        self.auto_locals = outer_auto;
         let saved_auto = if def.automatic { self.auto_locals.replace(Vec::new()) } else { self.auto_locals.take() };
         let saved_sauto = if def.automatic { self.static_autos.take() } else { self.static_autos.replace(Vec::new()) };
         // the body of a task is a named block (for `disable task`)
