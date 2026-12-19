@@ -6177,12 +6177,10 @@ impl Elab {
                         continue;
                     }
                     if let Some(e) = &d.init {
-                        if d.kind == DKind::Net && self.d.vars[v as usize].is_array() {
-                            self.array_cont_assign(sc, v, e, d.loc, &d.drive)?;
-                        } else if d.kind == DKind::Net {
-                            let t = self.var_ty[v as usize].clone();
-                            let r = self.assign_rhs(sc, &LV::Var(v), &t, e)?;
-                            self.cont_assign_drive(sc, LV::Var(v), r, d.loc, &d.drive)?;
+                        if d.kind == DKind::Net {
+                            // a net declaration assignment: elaborated with
+                            // the continuous assignments (phase C), it may
+                            // refer to instances declared below
                         } else if self.d.vars[v as usize].is_array() {
                             // constant array initializer
                             let s = self.array_assign(sc, v, e, false)?.unwrap();
@@ -6344,6 +6342,18 @@ impl Elab {
         for (pos, it) in items.iter().enumerate() {
             set_cut(Some(pos));
             match it {
+                Item::Decl(d) if d.kind == DKind::Net && d.init.is_some() => {
+                    let e = d.init.as_ref().unwrap();
+                    if let Some(Sym::Var(v)) = sc.borrow().tbl.get(&d.name).cloned() {
+                        if self.d.vars[v as usize].is_array() {
+                            self.array_cont_assign(sc, v, e, d.loc, &d.drive)?;
+                        } else {
+                            let t = self.var_ty[v as usize].clone();
+                            let r = self.assign_rhs(sc, &LV::Var(v), &t, e)?;
+                            self.cont_assign_drive(sc, LV::Var(v), r, d.loc, &d.drive)?;
+                        }
+                    }
+                }
                 Item::ContAssign(lhs, rhs, l, drive) => {
                     self.no_vif_member(sc, lhs)?;
                     self.no_vif_member(sc, rhs)?;
