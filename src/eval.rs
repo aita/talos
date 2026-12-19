@@ -778,8 +778,14 @@ impl<'a, E: Env> Ev<'a, E> {
                 let fall = ds.get(1).copied().unwrap_or(rise);
                 let off = ds.get(2).copied().unwrap_or(rise.min(fall));
                 let all_z = (0..xw).all(|i| x.bit(i) == (false, true));
+                // IEEE 1364-2005 6.1.3 / 1800-2017 10.3.3: a transition to 0
+                // takes the fall delay, to z the turn-off delay, and all other
+                // cases the rise delay. A scalar change to x takes the
+                // smallest delay, as for gates (1364-2005 7.14).
                 let d = if all_z {
                     off
+                } else if x.has_xz() && xw > 1 {
+                    rise
                 } else if x.has_xz() {
                     ds.iter().copied().min().unwrap_or(0)
                 } else if (0..xw).all(|i| !x.bit(i).0) {

@@ -52,7 +52,7 @@ Talos follows the standard):
     StX); they are cast to the net width
   - rise/fall/turn-off delays of vector nets (for a new value with some x
     or z bits IEEE 1364-2005 6.1.3 says rise, iverilog takes the longest
-    delay of the bits, Talos the shortest of all)
+    delay of the bits; Talos follows the LRM, tests/e2/vec_net_delay_xz.sv)
   - memories with a negative bound read with an unsigned variable index
     (iverilog wraps m[14] of m[-2:3] to m[-2])
   - $signed / $unsigned in drivers of nets with several drivers (iverilog
