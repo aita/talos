@@ -37,6 +37,12 @@
 //! * Everything else (testbench threads, processes with unsupported
 //!   constructs) stays with the interpreter. System tasks inside compiled
 //!   processes call back into the interpreter.
+//! * Compiled code never writes a variable the design forces (procedural
+//!   force / assign). A VPI force can hit any variable: it hands the compiled
+//!   code that may write the variable back to the interpreter for the rest of
+//!   the run (Jit::deopt: processes, clock domains, the settle pass, thread
+//!   statements), which then applies the force; nothing changes for runs
+//!   without VPI forces.
 
 use crate::ir::*;
 use crate::sim::{Kernel, Nba, Op, ProcId};
@@ -3182,6 +3188,24 @@ struct Domain {
     log: Box<Vec<LogEnt>>,
     /// non-blocking assignments of members run by the interpreter (see Lazy)
     inbox: Box<Vec<Nba>>,
+    /// handed back to the interpreter (a variable it writes was forced
+    /// through VPI, see Jit::deopt): the kernel runs the members
+    off: bool,
+    /// (when off) the variables the members write
+    writes: Vec<VarId>,
+}
+
+/// compiled code that writes a variable (see Jit::deopt)
+#[derive(Clone, Copy, PartialEq)]
+enum Unit {
+    /// a process outside clock domains, run by the kernel
+    Proc(usize),
+    /// the settle pass
+    Settle,
+    /// a clock domain
+    Domain(usize),
+    /// a thread code statement
+    Op(usize),
 }
 
 pub struct Jit {
@@ -3199,6 +3223,21 @@ pub struct Jit {
     /// thread code statements (Kernel::jit_ops), by pc: entries run by the
     /// interpreter, then the compiled function
     ops: Vec<(u32, Option<Fun>)>,
+    /// the settle pass runs (not after deopt took it away)
+    settle_on: bool,
+    /// the processes of the settle pass
+    settled: Vec<usize>,
+    /// clock domains: (signal, edge) and members
+    dom_key: Vec<(VarId, Edge)>,
+    dom_members: Vec<Vec<usize>>,
+    /// the kernel's waiters on the signals of clock domains before the JIT
+    /// took the members' places (see domain_off)
+    orig_waiters: HashMap<VarId, Vec<crate::sim::StaticWaiter>>,
+    /// per variable, the compiled code that may write it; built at the first
+    /// deopt (entries are removed once handled)
+    writers: Option<HashMap<VarId, Vec<Unit>>>,
+    /// per variable: written by some function or task
+    fn_written: Vec<bool>,
 }
 
 impl Jit {
@@ -3215,6 +3254,105 @@ impl Jit {
         self.ctx.shadow = dom.shadow.as_mut_ptr();
         self.ctx.log = &mut *dom.log as *mut Vec<LogEnt>;
         self.ctx.inbox = &mut *dom.inbox as *mut Vec<Nba>;
+    }
+}
+
+impl Jit {
+    /// after compiled code ran: a VPI force came while it ran (see
+    /// Kernel::jit_force_hit)
+    #[inline]
+    fn after(&mut self, k: &mut Kernel) {
+        if !k.jit_deopt.is_empty() || !k.jit_fix.is_empty() {
+            self.after_force(k);
+        }
+    }
+
+    #[cold]
+    fn after_force(&mut self, k: &mut Kernel) {
+        if !k.jit_deopt.is_empty() {
+            crate::sim::JitHook::deopt(self, k);
+        }
+        k.jit_force_fix();
+    }
+
+    /// the variables `st` may write, functions it calls included
+    fn writes_of(&self, d: &Design, st: &Stmt) -> Vec<VarId> {
+        let mut w = Vec::new();
+        stmt_writes(st, &mut w, d);
+        let mut out: Vec<VarId> = w.iter().map(|s| s.var).collect();
+        // (an over-approximation: any variable it refers to that a function writes)
+        out.extend(stmt_refs(d, st).into_iter().filter(|&v| self.fn_written[v as usize]));
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// per variable, the compiled code that may write it
+    fn writers_map(&mut self, k: &Kernel) -> HashMap<VarId, Vec<Unit>> {
+        let d = k.d.clone();
+        self.fn_written = vec![false; d.vars.len()];
+        for f in &d.funcs {
+            let mut w = Vec::new();
+            stmt_writes(&f.body, &mut w, &d);
+            for s in w {
+                self.fn_written[s.var as usize] = true;
+            }
+        }
+        let mut m: HashMap<VarId, Vec<Unit>> = HashMap::new();
+        let mut add = |vs: Vec<VarId>, u: Unit| {
+            for v in vs {
+                let e = m.entry(v).or_default();
+                if !e.contains(&u) {
+                    e.push(u);
+                }
+            }
+        };
+        for pi in 0..self.nprocs {
+            if self.procs[pi].is_some() {
+                add(self.writes_of(&d, &d.procs[pi].body), Unit::Proc(pi));
+            }
+        }
+        for &pi in &self.settled {
+            add(self.writes_of(&d, &d.procs[pi].body), Unit::Settle);
+        }
+        for (di, members) in self.dom_members.iter().enumerate() {
+            for &pi in members {
+                add(self.writes_of(&d, &d.procs[pi].body), Unit::Domain(di));
+            }
+        }
+        let code = k.jit_code();
+        for (pc, &on) in k.jit_ops.iter().enumerate() {
+            if let (true, Op::Exec(st, _)) = (on, &code[pc]) {
+                add(self.writes_of(&d, st), Unit::Op(pc));
+            }
+        }
+        m
+    }
+
+    /// hand clock domain `di` back to the interpreter: its members wait on
+    /// its signal again, in its place
+    fn domain_off(&mut self, k: &mut Kernel, di: usize) {
+        if self.domains[di].off {
+            return;
+        }
+        let d = k.d.clone();
+        let (var, edge) = self.dom_key[di];
+        let members = &self.dom_members[di];
+        let mine: Vec<crate::sim::StaticWaiter> = self.orig_waiters[&var].iter().filter(|w| w.edge == edge && members.contains(&(w.proc as usize))).cloned().collect();
+        let me = self.first_domain + di as ProcId;
+        let ws = &mut k.static_waiters[var as usize];
+        if let Some(at) = ws.iter().position(|w| w.proc == me) {
+            ws.splice(at..at + 1, mine);
+        }
+        let mut writes = Vec::new();
+        for &pi in members {
+            writes.extend(self.writes_of(&d, &d.procs[pi].body));
+        }
+        writes.sort_unstable();
+        writes.dedup();
+        let dom = &mut self.domains[di];
+        dom.off = true;
+        dom.writes = writes;
     }
 }
 
@@ -3240,9 +3378,17 @@ impl crate::sim::JitHook for Jit {
             };
             self.enter(k, 3);
             f(&mut *self.ctx);
+            self.after(k);
             true
         } else {
             let d = (p - self.first_domain) as usize;
+            if self.domains[d].off {
+                // (scheduled before it was handed back to the interpreter)
+                for &m in &self.dom_members[d] {
+                    k.jit_schedule(m as ProcId);
+                }
+                return true;
+            }
             self.enter_domain(k, d);
             k.skip_internal = true;
             (self.domains[d].run)(&mut *self.ctx);
@@ -3251,13 +3397,51 @@ impl crate::sim::JitHook for Jit {
                 self.domains[d].pending = true;
                 k.nba.push(Nba::Jit(d as u32));
             }
+            self.after(k);
             true
+        }
+    }
+
+    fn deopt(&mut self, k: &mut Kernel) {
+        let vars = std::mem::take(&mut k.jit_deopt);
+        if self.writers.is_none() {
+            self.writers = Some(self.writers_map(k));
+        }
+        for v in vars {
+            let Some(units) = self.writers.as_mut().unwrap().remove(&v) else { continue };
+            for u in units {
+                match u {
+                    Unit::Proc(pi) => self.procs[pi] = None,
+                    Unit::Op(pc) => k.jit_ops[pc] = false,
+                    Unit::Domain(di) => self.domain_off(k, di),
+                    Unit::Settle => {
+                        if self.settle_on {
+                            // the kernel wakes the settled processes (each
+                            // compiled on its own) when their inputs change
+                            self.settle_on = false;
+                            for (vi, ws) in k.static_waiters.iter_mut().enumerate() {
+                                for w in ws.iter_mut() {
+                                    if w.internal {
+                                        w.internal = false;
+                                        k.jit_flags[vi] |= 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
     fn commit(&mut self, k: &mut Kernel, dom: u32) {
         let d = dom as usize;
         self.domains[d].pending = false;
+        if self.domains[d].off {
+            // (queued before the domain was handed back to the interpreter:
+            // it may write forced variables)
+            k.jit_snapshot_forced(&self.domains[d].writes);
+        }
         k.skip_internal = true;
         self.enter_domain(k, d);
         (self.domains[d].commit)(&mut *self.ctx);
@@ -3273,13 +3457,17 @@ impl crate::sim::JitHook for Jit {
             k.jit_store_nba(inbox);
         }
         k.skip_internal = false;
+        self.after(k);
     }
 
     fn settle(&mut self, k: &mut Kernel) {
-        k.skip_internal = true;
-        self.enter(k, 1);
-        (self.settle)(&mut *self.ctx);
-        k.skip_internal = false;
+        if self.settle_on {
+            k.skip_internal = true;
+            self.enter(k, 1);
+            (self.settle)(&mut *self.ctx);
+            k.skip_internal = false;
+            self.after(k);
+        }
         for p in std::mem::take(&mut self.first_run) {
             k.jit_schedule(p);
         }
@@ -3303,6 +3491,7 @@ impl crate::sim::JitHook for Jit {
         };
         self.enter(k, 3);
         f(&mut *self.ctx);
+        self.after(k);
         true
     }
 }
@@ -3681,11 +3870,12 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     let nsettled = order.len();
 
     // kernel wiring
+    let orig_waiters: HashMap<VarId, Vec<crate::sim::StaticWaiter>> = dom_key.iter().map(|key| (key.0, k.static_waiters[key.0 as usize].clone())).collect();
     let first_domain = k.jit_add_procs(dom_key.len());
     let mut domains = Vec::new();
     for (di, key) in dom_key.iter().enumerate() {
         let shadow = vec![0u64; dom_ids[di].2 * (SHADOW_STRIDE as usize / 8)].into_boxed_slice();
-        domains.push(Domain { run: get(&module, dom_ids[di].0), commit: get(&module, dom_ids[di].1), pending: false, shadow, log: Box::new(Vec::with_capacity(64)), inbox: Box::new(Vec::new()) });
+        domains.push(Domain { run: get(&module, dom_ids[di].0), commit: get(&module, dom_ids[di].1), pending: false, shadow, log: Box::new(Vec::with_capacity(64)), inbox: Box::new(Vec::new()), off: false, writes: Vec::new() });
         // in place of its first member, so that its non-blocking assignments
         // are queued where the interpreter would queue that member's
         let ws = &mut k.static_waiters[key.0 as usize];
@@ -3761,7 +3951,8 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         inbox: std::ptr::null_mut(),
         lazy: &mut *lazy as *mut Lazy,
     });
-    k.jit = Some(Box::new(Jit { lazy, nprocs, first_domain, procs, domains, settle, first_run, ctx, ops }));
+    k.jit = Some(Box::new(Jit { lazy, nprocs, first_domain, procs, domains, settle, first_run, ctx, ops, settle_on: true, settled: order, dom_key, dom_members, orig_waiters, writers: None, fn_written: Vec::new() }));
+    k.jit_on = true;
     Ok(report)
 }
 

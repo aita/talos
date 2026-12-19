@@ -768,6 +768,18 @@ pub struct Kernel {
     pub skip_internal: bool,
     /// thread code statements (Op::Exec, by pc) the JIT may run (JitHook::exec)
     pub jit_ops: Vec<bool>,
+    /// variables forced through VPI whose compiled writers still have to be
+    /// handed back to the interpreter (JitHook::deopt)
+    pub jit_deopt: Vec<VarId>,
+    /// the JIT is installed (Kernel::jit is None while it runs)
+    pub jit_on: bool,
+    /// forced variables compiled code may have written directly (it was
+    /// running when the force came, or commits a clock domain handed back to
+    /// the interpreter), with their values before: see jit_force_fix
+    pub jit_fix: Vec<(VarId, V)>,
+    /// per variable: written by a continuous assignment (computed at the
+    /// first release, see released_bit)
+    cont_driven: Option<Vec<bool>>,
     future: BTreeMap<u64, Vec<Future>>,
     /// emptied event lists of past time slots, reused (no allocation per time slot)
     future_pool: Vec<Vec<Future>>,
@@ -886,6 +898,11 @@ pub trait JitHook {
     fn exec(&mut self, _k: &mut Kernel, _pc: usize) -> bool {
         false
     }
+    /// the variables of Kernel::jit_deopt were forced through VPI: hand
+    /// everything compiled that writes them back to the interpreter
+    fn deopt(&mut self, k: &mut Kernel) {
+        k.jit_deopt.clear();
+    }
 }
 
 #[derive(Default, Debug)]
@@ -977,6 +994,10 @@ impl Kernel {
             jit_started: Vec::new(),
             skip_internal: false,
             jit_ops: Vec::new(),
+            jit_deopt: Vec::new(),
+            jit_on: false,
+            jit_fix: Vec::new(),
+            cont_driven: None,
             future: BTreeMap::new(),
             future_pool: Vec::new(),
             nba_spare: Vec::new(),
@@ -1113,6 +1134,12 @@ impl Kernel {
     /// a compiled process changed element `off` of `v`; old/new are the LSB
     /// planes packed as a | b << 1
     pub fn jit_changed(&mut self, v: VarId, off: usize, old2: u64, new2: u64) {
+        // (compiled code writes no variable with forced bits but one forced
+        // through VPI while it ran, or in a clock domain commit already
+        // queued: jit_force_fix restores the forced value and reports what changed)
+        if self.forced[v as usize] {
+            return;
+        }
         self.notify(v, off, (old2 & 1 != 0, old2 & 2 != 0), (new2 & 1 != 0, new2 & 2 != 0));
     }
 
@@ -3572,7 +3599,7 @@ impl Kernel {
             self.force_state.insert(v, ForceState { fbits: vec![None; w as usize], abits: vec![None; w as usize], under });
             self.forced[v as usize] = true;
         }
-        let is_net = self.d.vars[v as usize].is_net;
+        let reverts = self.release_reverts(v);
         let cur = self.get(v, 0);
         let st = self.force_state.get_mut(&v).unwrap();
         let (lo, hi) = (t.lo.max(0) as usize, ((t.lo + t.n as i64) as usize).min(w as usize));
@@ -3581,7 +3608,7 @@ impl Kernel {
                 ForceKind::Force => st.fbits[b] = Some((k as u32, t.lo)),
                 ForceKind::Assign => st.abits[b] = Some((k as u32, t.lo)),
                 ForceKind::Release => {
-                    if st.fbits[b].take().is_some() && !is_net && st.abits[b].is_none() {
+                    if st.fbits[b].take().is_some() && !reverts && st.abits[b].is_none() {
                         // a released variable keeps its value until the next assignment
                         val::set_bits(&mut st.under, w, b as i64, 1, &val::get_bits(&cur, w, b as i64, 1));
                     }
@@ -3639,7 +3666,7 @@ impl Kernel {
             self.force_state.insert(v, ForceState { fbits: vec![None; w as usize], abits: vec![None; w as usize], under });
             self.forced[v as usize] = true;
         }
-        let is_net = self.d.vars[v as usize].is_net;
+        let reverts = self.release_reverts(v);
         let cur = self.get(v, 0);
         if !release {
             let fv = self.vpi_forced.entry(v).or_insert_with(|| V::zero(w));
@@ -3651,7 +3678,7 @@ impl Kernel {
             if release {
                 if matches!(st.fbits[i], Some((VPI_FORCE, _))) {
                     st.fbits[i] = None;
-                    if !is_net && st.abits[i].is_none() {
+                    if !reverts && st.abits[i].is_none() {
                         val::set_bits(&mut st.under, w, i as i64, 1, &val::get_bits(&cur, w, i as i64, 1));
                     }
                 }
@@ -3663,6 +3690,76 @@ impl Kernel {
         self.force_update(v);
         self.vpi_forces.push((v, release));
         self.vpi_changes.push((VarId::MAX, 0));
+        if !release && self.jit_on {
+            self.jit_force_hit(v);
+        }
+    }
+
+    /// whether released bits of `v` go back to the value of its driver at
+    /// once (a net, or a variable written by a continuous assignment) rather
+    /// than keeping their value until the next assignment (IEEE 1800-2017 10.6.2)
+    fn release_reverts(&mut self, v: VarId) -> bool {
+        if self.d.vars[v as usize].is_net {
+            return true;
+        }
+        if self.cont_driven.is_none() {
+            let mut cd = vec![false; self.d.vars.len()];
+            for p in &self.d.procs {
+                if p.kind == PK::Assign {
+                    let mut wr = Vec::new();
+                    stmt_writes(&p.body, &mut wr, &self.d);
+                    for w in wr {
+                        cd[w.var as usize] = true;
+                    }
+                }
+            }
+            self.cont_driven = Some(cd);
+        }
+        self.cont_driven.as_ref().unwrap()[v as usize]
+    }
+
+    /// `v` was forced through VPI: compiled code writes variables directly,
+    /// so the code that writes it goes back to the interpreter, which honours
+    /// forces (JitHook::deopt). While compiled code runs (the kernel does not
+    /// hold the JIT then) it may still write `v`: jit_force_fix undoes that
+    /// when it returns.
+    fn jit_force_hit(&mut self, v: VarId) {
+        self.jit_deopt.push(v);
+        match self.jit.take() {
+            Some(mut j) => {
+                j.deopt(self);
+                self.jit = Some(j);
+            }
+            None => self.jit_snapshot_forced(&[v]),
+        }
+    }
+
+    /// remember the values of the variables of `vars` that have forced bits,
+    /// before compiled code that may write them runs (see jit_force_fix)
+    pub fn jit_snapshot_forced(&mut self, vars: &[VarId]) {
+        for &v in vars {
+            if self.forced[v as usize] && !self.jit_fix.iter().any(|f| f.0 == v) {
+                let x = self.get(v, 0);
+                self.jit_fix.push((v, x));
+            }
+        }
+    }
+
+    /// compiled code has returned (see jit_snapshot_forced): what it wrote
+    /// into a forced variable becomes the underlying value, as for a write
+    /// by the interpreter (put_forced), and the forced bits are restored;
+    /// changes (of bits not forced) are reported now
+    pub fn jit_force_fix(&mut self) {
+        for (v, before) in std::mem::take(&mut self.jit_fix) {
+            let wrote = self.get(v, 0);
+            let m = &self.meta[v as usize];
+            let o = m.base;
+            for k in 0..m.nw {
+                self.slab[o + k] = before.a_word(k);
+                self.slab[o + m.nw + k] = before.b_word(k);
+            }
+            self.put_forced(v, wrote);
+        }
     }
 }
 
