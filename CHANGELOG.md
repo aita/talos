@@ -242,6 +242,12 @@ All notable changes to Talos are documented here. The format follows
   load firmware; it used to be a run-time error.
 - A delay written as a real number in exponent form (`#1e3`) is accepted
   (it was a syntax error).
+- VPI: a write scheduled by `vpi_put_value` (`vpiInertialDelay`, which
+  cocotb uses) is an update event of its own: the processes it wakes run
+  before the next scheduled write, and its value-change callbacks run once
+  the active region is empty. Inputs written by a cocotb test together
+  with a clock edge now reach `always @*` logic and continuous assignments
+  before the edge, as in iverilog (verilog-axis tests read `z` / `x`).
 
 ## [0.1.0] - 2026-12-17
 

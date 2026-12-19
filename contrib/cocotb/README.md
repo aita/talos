@@ -54,6 +54,11 @@ from Icarus Verilog (`iverilog-vpi --cflags`) or the IEEE header works.
   suppress formats; put flags `vpiNoDelay`, `vpiInertialDelay` (NBA region),
   `vpiTransportDelay`/`vpiPureTransportDelay` with a delay, `vpiForceFlag`
   and `vpiReleaseFlag`. Writes wake sensitive processes in both engines.
+  Each scheduled write (`vpiInertialDelay`, ...) is an update of its own:
+  the processes it wakes run before the next scheduled write is applied,
+  and its `cbValueChange` callbacks run once the active region is empty,
+  so inputs written together with a clock edge (as cocotb does) have
+  reached the logic they feed when the edge and its callbacks happen.
 - Misc: `vpi_get_time` (sim and scaled real time), `vpi_control`
   (`vpiStop` and `vpiFinish` end the simulation; `vpiReset` is refused), `vpi_chk_error`,
   `vpi_free_object`, `vpi_release_handle`, `vpi_compare_objects`,

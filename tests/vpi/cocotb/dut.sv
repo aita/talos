@@ -26,7 +26,11 @@ module dut #(parameter WIDTH = 8) (
   wire forced_w = en & rst;
   reg [15:0] lo_hi;
   always @(*) lo_hi = {a, b};
+  reg [15:0] lo_hi_q;
+  always @(posedge clk) lo_hi_q <= lo_hi;
   assign comb_and = a & b;
+  wire [WIDTH-1:0] a_buf;
+  assign a_buf = a;
   adder #(.W(WIDTH)) u_add (.clk(clk), .a(a), .b(b), .s(sum));
   always @(posedge clk) begin
     cycles <= cycles + 1;

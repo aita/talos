@@ -68,3 +68,35 @@ async def test_triggers(dut):
     await Edge(dut.clk)
     await ReadOnly()
     assert dut.clk.value == 0
+
+
+@cocotb.test()
+async def test_inputs_with_clock_edge(dut):
+    """inputs written together with a clock edge (writes scheduled with
+    vpiInertialDelay): at the edge, the inputs have reached the continuous
+    assignment copying them (a net copy propagates at once in iverilog)"""
+    dut.clk.value = 0
+    dut.a.value = 0
+    await Timer(1, unit="ns")
+    assert dut.a_buf.value == 0
+    dut.a.value = 0x0F
+    dut.clk.value = 1
+    await RisingEdge(dut.clk)
+    assert dut.a_buf.value == 0x0F
+
+
+@cocotb.test()
+async def test_comb_before_clock_edge(dut):
+    """inputs written before a clock edge in the same time step: each write
+    of vpi_put_value is an update of its own, so the always @* reading the
+    inputs runs before the flop reading its output is clocked"""
+    dut.clk.value = 0
+    dut.a.value = 0
+    dut.b.value = 0
+    await Timer(1, unit="ns")
+    dut.a.value = 0x12
+    dut.b.value = 0x34
+    dut.clk.value = 1
+    await RisingEdge(dut.clk)
+    await ReadOnly()
+    assert dut.lo_hi_q.value == 0x1234

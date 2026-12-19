@@ -724,6 +724,9 @@ fn vif_term(t: &EvTerm) -> Option<&[Expr]> {
 /// an entry of the NBA region
 pub enum Nba {
     W(Target, V),
+    /// a write scheduled by vpi_put_value: its value changes are reported to
+    /// VPI callbacks once the active region has run (Kernel::vpi_deferred)
+    Vpi(Target, V),
     /// commit the shadow state of JIT clock domain d
     Jit(u32),
     /// `->> e`: trigger the event object
@@ -734,6 +737,8 @@ enum Future {
     /// resume a thread (its generation: a killed thread's id may be reused)
     Wake(ThreadId, u32),
     Nba(Vec<(Target, V)>),
+    /// a delayed write of vpi_put_value (see Nba::Vpi)
+    VpiNba(Vec<(Target, V)>),
     /// `->> #d e`: trigger the event object in the NBA region
     Ev(u64),
     /// delayed update of a continuous assignment (process, generation)
@@ -938,6 +943,9 @@ pub struct Kernel {
     /// each change of a watched element with the value it changed to (a
     /// change that does not last within a process step is reported too)
     pub vpi_vals: Vec<(VarId, usize, V)>,
+    /// changes made by VPI callbacks (vpi_put_value), reported once the
+    /// active region has run what they woke (see crate::vpi::deferred)
+    pub vpi_deferred: Vec<(VarId, usize, V)>,
     /// event objects triggered and forces / releases (variable, release)
     /// since the last VPI dispatch (cbValueChange on named events, cbForce,
     /// cbRelease); each also queues a dummy entry in vpi_changes
@@ -1139,6 +1147,7 @@ impl Kernel {
             vpi_watch: Vec::new(),
             vpi_changes: Vec::new(),
             vpi_vals: Vec::new(),
+            vpi_deferred: Vec::new(),
             vpi_events: Vec::new(),
             vpi_forces: Vec::new(),
             vpi_forced: HashMap::new(),
@@ -1480,12 +1489,32 @@ impl Kernel {
         first
     }
 
-    /// VPI: schedule a write of `x` into target `t` in the NBA region of time `at`
-    pub fn vpi_schedule(&mut self, at: u64, t: Target, x: V) {
+    /// apply a write scheduled by vpi_put_value; its value changes wait in
+    /// vpi_deferred
+    fn vpi_store(&mut self, t: Target, x: V) {
+        let n = self.vpi_vals.len();
+        let mut ev = Ev::new(self);
+        ev.store(&t, x);
+        let ch = self.vpi_vals.split_off(n);
+        self.vpi_deferred.extend(ch);
+    }
+
+    /// schedule a plain write of `x` into target `t` in the NBA region of
+    /// time `at` (timing-check timers)
+    pub fn nba_schedule(&mut self, at: u64, t: Target, x: V) {
         if at <= self.time {
             self.nba.push(Nba::W(t, x));
         } else {
             self.future.entry(at).or_default().push(Future::Nba(vec![(t, x)]));
+        }
+    }
+
+    /// VPI: schedule a write of `x` into target `t` in the NBA region of time `at`
+    pub fn vpi_schedule(&mut self, at: u64, t: Target, x: V) {
+        if at <= self.time {
+            self.nba.push(Nba::Vpi(t, x));
+        } else {
+            self.future.entry(at).or_default().push(Future::VpiNba(vec![(t, x)]));
         }
     }
 
@@ -1901,6 +1930,7 @@ impl Kernel {
                         }
                     }
                     Future::Nba(ws) => self.nba.extend(ws.into_iter().map(|(t, x)| Nba::W(t, x))),
+                    Future::VpiNba(ws) => self.nba.extend(ws.into_iter().map(|(t, x)| Nba::Vpi(t, x))),
                     Future::Ev(h) => self.nba.push(Nba::Ev(h)),
                     Future::Assign(p, g, ws) => {
                         if self.ca_gen.get(&p) == Some(&g) {
@@ -1971,6 +2001,9 @@ impl Kernel {
                 } else {
                     woken.push(p);
                 }
+            } else if !self.vpi_deferred.is_empty() {
+                crate::vpi::deferred(self);
+                continue;
             } else {
                 return Ok(woken);
             }
@@ -2055,6 +2088,16 @@ impl Kernel {
                 }
                 continue;
             }
+            if !self.vpi_deferred.is_empty() {
+                crate::vpi::deferred(self);
+                if !self.to_check.is_empty() {
+                    self.check_waits();
+                }
+                if self.finished {
+                    return self.postponed();
+                }
+                continue;
+            }
             if !self.inactive.is_empty() {
                 std::mem::swap(&mut self.active, &mut self.inactive);
                 continue;
@@ -2062,6 +2105,14 @@ impl Kernel {
             if !self.nba.is_empty() {
                 let spare = std::mem::take(&mut self.nba_spare);
                 let mut ws = std::mem::replace(&mut self.nba, spare);
+                // a write scheduled by vpi_put_value is an update event of its
+                // own: the processes it wakes run before the later updates
+                // (as in iverilog), so inputs written before a clock edge by
+                // a test bench reach the logic they feed before the edge
+                let rest = match ws.iter().position(|it| matches!(it, Nba::Vpi(..))) {
+                    Some(p) if p + 1 < ws.len() => Some(ws.split_off(p + 1)),
+                    _ => None,
+                };
                 self.stats.nba += ws.len() as u64;
                 let mut committed = false;
                 for it in ws.drain(..) {
@@ -2070,6 +2121,7 @@ impl Kernel {
                             let mut ev = Ev::new(self);
                             ev.store(&t, x);
                         }
+                        Nba::Vpi(t, x) => self.vpi_store(t, x),
                         Nba::Jit(dom) => {
                             if let Some(mut j) = self.jit.take() {
                                 j.commit(self, dom);
@@ -2084,6 +2136,10 @@ impl Kernel {
                     }
                 }
                 self.nba_spare = ws;
+                if let Some(mut rest) = rest {
+                    rest.append(&mut self.nba);
+                    self.nba = rest;
+                }
                 if committed {
                     if let Some(mut j) = self.jit.take() {
                         j.settle(self);
@@ -2199,6 +2255,7 @@ impl Kernel {
                             let mut ev = Ev::new(self);
                             ev.store(&t, x);
                         }
+                        Nba::Vpi(t, x) => self.vpi_store(t, x),
                         Nba::Ev(h) => {
                             let mut ev = Ev::new(self);
                             ev.ev_fire(h)?;
@@ -3448,12 +3505,12 @@ impl Kernel {
             None => handle_vals(m, t.var, std::slice::from_ref(x)),
         };
         for n in &self.nba {
-            if let Nba::W(t, x) = n {
+            if let Nba::W(t, x) | Nba::Vpi(t, x) = n {
                 target(&mut m, t, x);
             }
         }
         for f in self.future.values().flatten() {
-            if let Future::Nba(ws) | Future::Assign(_, _, ws) = f {
+            if let Future::Nba(ws) | Future::VpiNba(ws) | Future::Assign(_, _, ws) = f {
                 for (t, x) in ws {
                     target(&mut m, t, x);
                 }

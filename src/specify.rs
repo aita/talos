@@ -840,7 +840,7 @@ fn check(k: &mut Kernel, id: usize) -> Result<(), String> {
                         cr.tmr_seq += 1;
                         let w = k.d.vars[tv as usize].w;
                         let t = crate::eval::Target { var: tv, off: 0, lo: 0, n: w, full: true, valid: true, cel: None };
-                        k.vpi_schedule(at, t, V::from_u64(w, cr.tmr_seq));
+                        k.nba_schedule(at, t, V::from_u64(w, cr.tmr_seq));
                     }
                 }
             }

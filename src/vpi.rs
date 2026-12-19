@@ -1973,6 +1973,21 @@ fn dispatch_events(k: &mut Kernel) {
     }
 }
 
+/// the active region has run what the writes scheduled by vpi_put_value
+/// (vpiInertialDelay, ...) woke: report their value changes (deferred by
+/// Kernel::vpi_store). A value written through VPI has then propagated
+/// through the continuous assignments reading it, as nets propagate at once
+/// in iverilog: a callback on the change of a clock written together with
+/// the inputs of the design (cocotb's writes) sees the inputs' effects.
+pub fn deferred(k: &mut Kernel) {
+    let _g = KGuard::new(k);
+    let mut ch = std::mem::take(&mut k.vpi_deferred);
+    ch.append(&mut k.vpi_vals);
+    k.vpi_vals = ch;
+    k.vpi_changes.push((VarId::MAX, 0));
+    dispatch_changes(k);
+}
+
 fn dispatch_changes(k: &mut Kernel) {
     let mut rounds = 0;
     if !k.vpi_events.is_empty() || !k.vpi_forces.is_empty() {
