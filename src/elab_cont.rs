@@ -1188,10 +1188,10 @@ impl Elab {
                 Tg::Cont(if ct.est { 8 } else { ct.ew.max(1) })
             } else if let Some(v) = self.whole_array(sc, base)? {
                 let var = &self.d.vars[v as usize];
-                if var.udims.len() != 1 {
-                    return err(x.loc, "streaming into a multi-dimensional unpacked array among several targets is not supported");
-                }
-                Tg::Fixed(var.w, var.elems() as u32)
+                // the elements of the first dimension (sub-arrays of a
+                // multi-dimensional array)
+                let n0 = dim_len(var.udims[0]) as u32;
+                Tg::Fixed(var.w * (var.elems() as u32 / n0.max(1)), n0)
             } else {
                 if matches!(x.k, AK::With(..)) {
                     return err(x.loc, "`with [range]` needs an unpacked array");
@@ -1238,11 +1238,41 @@ impl Elab {
                         _ => return err(r.loc, "bad range of a `with` stream item"),
                     };
                     match k {
-                        Tg::Cont(_) => {
-                            if !matches!(&lo.k, AK::Num(nn) if nn.a.bits() == 0 && nn.b.bits() == 0) {
-                                return err(r.loc, "`with [range]` on a dynamic array or queue target must start at index 0");
-                            }
+                        Tg::Cont(_) if matches!(&lo.k, AK::Num(nn) if nn.a.bits() == 0 && nn.b.bits() == 0) => {
+                            // the container takes exactly the elements of the range
                             take((**b).clone(), bin("*", cnt, num(*w as i64)))
+                        }
+                        Tg::Cont(_) => {
+                            // the container is resized to end with the range
+                            // (elements before it are kept), then its
+                            // elements in the range are unpacked one by one
+                            let (_, ct) = self.cont_arg(sc, b)?.unwrap();
+                            let info = ct.cont.clone().unwrap();
+                            let tmp = |me: &mut Self, pre: &str, t: &Rc<Ty>| {
+                                me.tmp_count += 1;
+                                let n = format!("{}{}", pre, me.tmp_count);
+                                let v = me.make_var(&bsc, &n, t, vec![], false, l);
+                                bsc.borrow_mut().tbl.insert(n.clone(), Sym::Var(v));
+                                n
+                            };
+                            let (lon, cn, kn) = (tmp(self, "$slo", &int_ty()), tmp(self, "$scnt", &int_ty()), tmp(self, "$sk", &int_ty()));
+                            let size = || ast::mk(AK::MethodCall(b.clone(), "size".into(), vec![]), l);
+                            let end = bin("+", id(&lon), id(&cn));
+                            let mut v = vec![st(SK::Assign(id(&lon), lo, false, None)), st(SK::Assign(id(&cn), cnt, false, None))];
+                            if matches!(info.ct.kind, CKind::Dyn) {
+                                let nw = ast::mk(AK::New(Box::new(end.clone()), Some(b.clone())), l);
+                                v.push(st(SK::Assign((**b).clone(), nw, false, None)));
+                            } else {
+                                let en = tmp(self, "$sel", &info.elem);
+                                v.push(st(SK::While(bin(">", size(), end.clone()), Box::new(st(SK::MethodCall((**b).clone(), "pop_back".into(), vec![]))))));
+                                v.push(st(SK::While(bin("<", size(), end.clone()), Box::new(st(SK::MethodCall((**b).clone(), "push_back".into(), vec![id(&en)]))))));
+                            }
+                            let el = ast::mk(AK::Index(b.clone(), Box::new(bin("+", id(&lon), id(&kn)))), l);
+                            let body = st(SK::Block(None, vec![], take(el, num(*w as i64))));
+                            let init = st(SK::Assign(id(&kn), num(0), false, None));
+                            let step = st(SK::IncDec(id(&kn), "++"));
+                            v.push(st(SK::For(vec![init], Some(bin("<", id(&kn), id(&cn))), vec![step], Box::new(body))));
+                            v
                         }
                         _ => {
                             // element by element: b[lo + k] for k < cnt
@@ -1250,8 +1280,29 @@ impl Elab {
                             let kn = format!("$sk{}", self.tmp_count);
                             let kv = self.make_var(&bsc, &kn, &int_ty(), vec![], false, l);
                             bsc.borrow_mut().tbl.insert(kn.clone(), Sym::Var(kv));
-                            let el = ast::mk(AK::Index(b.clone(), Box::new(bin("+", lo, id(&kn)))), l);
-                            let body = st(SK::Block(None, vec![], take(el, num(*w as i64))));
+                            let mut el = ast::mk(AK::Index(b.clone(), Box::new(bin("+", lo, id(&kn)))), l);
+                            // a sub-array of a multi-dimensional array: its
+                            // elements from the left index of each dimension
+                            let (inner, ew) = match self.whole_array(sc, b)? {
+                                Some(v) => (self.d.vars[v as usize].udims[1..].to_vec(), self.d.vars[v as usize].w),
+                                None => (vec![], *w),
+                            };
+                            let mut loops = Vec::new();
+                            for (a, z) in inner {
+                                self.tmp_count += 1;
+                                let jn = format!("$sj{}", self.tmp_count);
+                                let jv = self.make_var(&bsc, &jn, &int_ty(), vec![], false, l);
+                                bsc.borrow_mut().tbl.insert(jn.clone(), Sym::Var(jv));
+                                el = ast::mk(AK::Index(Box::new(el), Box::new(id(&jn))), l);
+                                loops.push((jn, a, z));
+                            }
+                            let mut body = st(SK::Block(None, vec![], take(el, num(ew as i64))));
+                            for (jn, a, z) in loops.into_iter().rev() {
+                                let init = st(SK::Assign(id(&jn), num(a), false, None));
+                                let (cmp, inc) = if a <= z { ("<=", "++") } else { (">=", "--") };
+                                let step = st(SK::IncDec(id(&jn), inc));
+                                body = st(SK::For(vec![init], Some(bin(cmp, id(&jn), num(z))), vec![step], Box::new(body)));
+                            }
                             let init = st(SK::Assign(id(&kn), num(0), false, None));
                             let step = st(SK::IncDec(id(&kn), "++"));
                             vec![st(SK::For(vec![init], Some(bin("<", id(&kn), cnt)), vec![step], Box::new(body)))]

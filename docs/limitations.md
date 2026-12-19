@@ -102,9 +102,10 @@ with a `note:`).
   `randc real` are not supported. The solver is not guaranteed to produce
   the same sequences as other simulators; randomization is deterministic
   for a given `--seed`.
-- **Streaming into several targets**: a `with [range]` item on a dynamic
-  array or queue must start at index 0, and a multi-dimensional unpacked
-  array can only be the sole target of a streaming assignment.
+- **Streaming unpack with `with [range]`** (11.4.14.4): a dynamic array or
+  queue target is resized to end with the range (`q with [2:3]` leaves
+  `q` with 4 elements, the first two kept); the standard only says that it
+  is resized to accommodate the range.
 - **`unique` / `priority` violations** (12.4.2, 12.5.3) are reported as
   warnings (`'unique if' statement violated ...`) when the process
   resumes or at the end of the time step, like deferred assertions, and the
