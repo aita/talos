@@ -444,20 +444,25 @@ fn path_update(k: &mut Kernel, id: usize) -> Result<bool, String> {
             return Ok(false);
         }
         rt.outs[id].pre_last = Some(pre.clone());
-        // active paths: conditions true; ifnone paths when no conditional path is active
+        // active paths: conditions true; an ifnone path when no conditional
+        // path between the same source and destination is active
         let mut active = Vec::new();
-        let mut any_cond = false;
+        let mut cond_srcs: Vec<usize> = Vec::new();
         for (pi, p) in po.paths.iter().enumerate() {
             if p.ifnone {
                 continue;
             }
             if cond_true(k, &p.cond)? {
-                any_cond |= p.cond.is_some();
+                if p.cond.is_some() {
+                    cond_srcs.push(pi);
+                }
                 active.push(pi);
             }
         }
-        if !any_cond {
-            active.extend(po.paths.iter().enumerate().filter(|(_, p)| p.ifnone).map(|(i, _)| i));
+        for (pi, p) in po.paths.iter().enumerate() {
+            if p.ifnone && !cond_srcs.iter().any(|&ci| po.paths[ci].srcs.iter().map(|s| &s.1).eq(p.srcs.iter().map(|s| &s.1))) {
+                active.push(pi);
+            }
         }
         // the most recently changed sources
         let latest = active.iter().filter_map(|&pi| rt.outs[id].src_last[pi].iter().filter_map(|s| s.1).max()).max();
