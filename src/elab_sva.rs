@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::ast::{ConcAssert, EventSpec, PExpr, PRange, PropDecl, RangeHi, RepKind};
-use crate::sva::{AKind, AssertDef, CallDef, MatchItem, PropE, SamplerDef, SeqE, INF, NOM};
+use crate::sva::{AKind, AssertDef, CallDef, HistDef, MatchItem, PropE, SamplerDef, SeqE, INF, NOM};
 use std::collections::{BTreeSet, HashSet};
 
 #[derive(Default)]
@@ -35,6 +35,10 @@ pub struct SvaCtx {
     lv: Vec<(String, VarId)>,
     lv_names: HashSet<String>,
     lv_count: u32,
+    /// sampled value functions of local variables not yet attached to their
+    /// assertion: expression, gating condition, history variables, the local
+    /// variables the expression reads
+    hist: Vec<(Expr, Option<Expr>, Vec<VarId>, Vec<VarId>)>,
 }
 
 /// boolean leaves of one assertion
@@ -83,8 +87,9 @@ fn lv_root(e: &ast::Expr) -> Option<&str> {
     }
 }
 
-/// the names a match item reads, and the local variable it assigns
-fn item_rw(st: &ast::Stmt) -> (Vec<String>, Option<String>) {
+/// the names a match item reads, and the local variable it assigns (`lvn`:
+/// the local variables)
+fn item_rw(st: &ast::Stmt, lvn: &HashSet<String>) -> (Vec<String>, Option<String>) {
     let mut r = Vec::new();
     let w = match &st.s {
         SK::Assign(lhs, rhs, ..) => {
@@ -115,7 +120,8 @@ fn item_rw(st: &ast::Stmt) -> (Vec<String>, Option<String>) {
             for a in args {
                 ast_ids(a, &mut r);
             }
-            None
+            // a method of a local variable (`q.push_back(x)`) modifies it
+            lv_root(o).filter(|n| lvn.contains(*n)).map(|n| n.to_string())
         }
         _ => None,
     };
@@ -150,32 +156,32 @@ fn wrap_init(p: PExpr, init: Vec<ast::Stmt>) -> PExpr {
 }
 
 /// local variables assigned anywhere in a sequence
-fn lv_assigned(p: &PExpr, out: &mut BTreeSet<String>) {
+fn lv_assigned(p: &PExpr, lvn: &HashSet<String>, out: &mut BTreeSet<String>) {
     match p {
         PExpr::Match(a, items) => {
-            lv_assigned(a, out);
-            out.extend(items.iter().filter_map(|i| item_rw(i).1));
+            lv_assigned(a, lvn, out);
+            out.extend(items.iter().filter_map(|i| item_rw(i, lvn).1));
         }
         PExpr::Init(items, a) => {
-            out.extend(items.iter().filter_map(|i| item_rw(i).1));
-            lv_assigned(a, out);
+            out.extend(items.iter().filter_map(|i| item_rw(i, lvn).1));
+            lv_assigned(a, lvn, out);
         }
         PExpr::Bool(_) | PExpr::Inst(..) => {}
-        PExpr::Clocked(_, x) | PExpr::DisableIff(_, x) | PExpr::Rep(x, ..) | PExpr::Un(_, x) | PExpr::Ranged(_, _, x) => lv_assigned(x, out),
+        PExpr::Clocked(_, x) | PExpr::DisableIff(_, x) | PExpr::Rep(x, ..) | PExpr::Un(_, x) | PExpr::Ranged(_, _, x) => lv_assigned(x, lvn, out),
         PExpr::Delay(l, _, x) => {
             if let Some(l) = l {
-                lv_assigned(l, out);
+                lv_assigned(l, lvn, out);
             }
-            lv_assigned(x, out);
+            lv_assigned(x, lvn, out);
         }
         PExpr::Bin(_, a, b) => {
-            lv_assigned(a, out);
-            lv_assigned(b, out);
+            lv_assigned(a, lvn, out);
+            lv_assigned(b, lvn, out);
         }
         PExpr::If(_, t, e) => {
-            lv_assigned(t, out);
+            lv_assigned(t, lvn, out);
             if let Some(e) = e {
-                lv_assigned(e, out);
+                lv_assigned(e, lvn, out);
             }
         }
     }
@@ -668,14 +674,34 @@ impl Elab {
         let v = self.declare_local(sc, &decl);
         (self.auto_locals, self.static_autos) = (sa, ss);
         let v = v?;
-        let var = &self.d.vars[v as usize];
-        let t = &self.var_ty[v as usize];
-        if var.is_array() || var.ct.is_some() || !var.evo.is_empty() || t.cls.is_some() || t.vif.is_some() {
-            return err(loc, format!("local variable {}: only integral, real and string types are supported", name));
+        if self.var_ty[v as usize].vif.is_some() {
+            return err(loc, format!("local variable {}: virtual interface types are not supported", name));
         }
         self.sva.lv.push((fresh.clone(), v));
         self.sva.lv_names.insert(fresh.clone());
         Ok(fresh)
+    }
+
+    /// the sampled value functions of local variables of the assertion
+    /// being finished (`self.sva.hist[h0..]`): their history variables
+    /// become local variables of the assertion, taken from the right
+    /// operand of an `and` / `intersect` with a variable they read
+    fn sva_take_hist(&mut self, h0: usize, cx: &mut Conv) -> Vec<HistDef> {
+        let pend: Vec<_> = self.sva.hist.drain(h0..).collect();
+        let mut out = Vec::new();
+        for (e, gate, slots, reads) in pend {
+            let first = cx.locals.len() as u32;
+            cx.locals.extend(&slots);
+            let idx: Vec<u32> = (first..first + slots.len() as u32).collect();
+            let rd: Vec<u32> = reads.iter().filter_map(|v| cx.locals.iter().position(|x| x == v)).map(|i| i as u32).collect();
+            for m in &mut cx.merges {
+                if m.iter().any(|i| rd.contains(i)) {
+                    m.extend(&idx);
+                }
+            }
+            out.push(HistDef { e, gate, slots: idx });
+        }
+        out
     }
 
     /// Conversion state for an assertion whose local variables are
@@ -719,7 +745,7 @@ impl Elab {
         };
         let items = |el: &Elab, list: &[ast::Stmt], st: &mut Flow2| -> R<()> {
             for it in list {
-                let (r, w) = item_rw(it);
+                let (r, w) = item_rw(it, &el.sva.lv_names);
                 if check {
                     for n in &r {
                         if cx.lv.contains_key(n) && !st.d.contains(n) {
@@ -785,8 +811,8 @@ impl Elab {
                 let (x, y) = (self.lv_flow(sc, a, st, cx, check)?, self.lv_flow(sc, b, st, cx, check)?);
                 let _ = op;
                 let (mut aa, mut ab) = (BTreeSet::new(), BTreeSet::new());
-                lv_assigned(a, &mut aa);
-                lv_assigned(b, &mut ab);
+                lv_assigned(a, &self.sva.lv_names, &mut aa);
+                lv_assigned(b, &self.sva.lv_names, &mut ab);
                 let mut blocked = &x.b | &y.b;
                 for n in aa.intersection(&ab) {
                     if x.d.contains(n) && y.d.contains(n) {
@@ -833,8 +859,8 @@ impl Elab {
             return Ok(NOM);
         }
         let (mut aa, mut ab) = (BTreeSet::new(), BTreeSet::new());
-        lv_assigned(a, &mut aa);
-        lv_assigned(b, &mut ab);
+        lv_assigned(a, &self.sva.lv_names, &mut aa);
+        lv_assigned(b, &self.sva.lv_names, &mut ab);
         let fa = self.lv_flow(sc, a, &Flow2::default(), cx, false)?;
         let mut take: Vec<u32> = ab.iter().filter(|n| !aa.contains(*n) || !fa.d.contains(*n)).filter_map(|n| cx.lv.get(n).copied()).collect();
         take.sort_unstable();
@@ -853,6 +879,12 @@ impl Elab {
                         Some(n) => return err(it.loc, format!("{}: a sequence match item can only assign a local variable", lv_user(n))),
                         None => return err(it.loc, "a sequence match item can only assign a local variable"),
                     }
+                    let st = self.stmt(sc, it)?;
+                    out.push(MatchItem::Assign(st));
+                }
+                // a method of a local variable (`q.push_back(x)`): it can
+                // only change the thread's own copy, at once
+                SK::MethodCall(o, ..) if lv_root(o).is_some_and(|n| cx.lv.contains_key(n)) => {
                     let st = self.stmt(sc, it)?;
                     out.push(MatchItem::Assign(st));
                 }
@@ -966,6 +998,7 @@ impl Elab {
         let path = sc.borrow().path.clone();
         let l = a.loc;
         let lv0 = self.sva.lv.len();
+        let h0 = self.sva.hist.len();
         let p = self.sva_expand(sc, &a.prop, 0)?;
         let (mut clk, mut dis) = (None, None);
         let body = Self::split_top(p, &mut clk, &mut dis);
@@ -1008,6 +1041,7 @@ impl Elab {
         self.sva.cur_clock = prev;
         self.sva.in_action = false;
         let (pass, fail) = actions?;
+        let hist = self.sva_take_hist(h0, &mut cx);
         let name = match &a.label {
             Some(n) => hname(sc, n),
             None => hname(sc, &format!("{}@{}", a.kind, l.line)),
@@ -1034,6 +1068,7 @@ impl Elab {
             blocks: cx.blocks,
             calls: cx.calls,
             merges: cx.merges,
+            hist,
         });
         Ok(self.d.sva.asserts.len() - 1)
     }
@@ -1135,6 +1170,7 @@ impl Elab {
             }
         }
         let lv0 = self.sva.lv.len();
+        let h0 = self.sva.hist.len();
         let p = self.sva_expand(sc, &inst, 0)?;
         let (mut clk, mut dis) = (None, None);
         let body = Self::split_top(p, &mut clk, &mut dis);
@@ -1154,6 +1190,7 @@ impl Elab {
             Some(s) => s,
             None => return err(l, "a sequence with only empty matches cannot be tracked"),
         };
+        let hist = self.sva_take_hist(h0, &mut cx);
         let id = self.d.sva.asserts.len() as u32;
         self.d.sva.asserts.push(AssertDef {
             kind: AKind::Track,
@@ -1172,6 +1209,7 @@ impl Elab {
             blocks: cx.blocks,
             calls: cx.calls,
             merges: cx.merges,
+            hist,
         });
         self.sva.trackers.insert(key, id);
         Ok(id)
@@ -1479,8 +1517,8 @@ impl Elab {
             Some(Some(e)) => e,
             _ => return err(l, format!("{} needs an argument", name)),
         };
-        if let Some(n) = args.iter().flatten().find_map(|a| self.reads_lv(a)) {
-            return err(l, format!("{} of local variable {}: sampled value functions of local variables are not supported", name, lv_user(&n)));
+        if args.iter().flatten().any(|a| self.reads_lv(a).is_some()) {
+            return self.sva_lv_sampler(sc, l, name, args);
         }
         let x = self.expr(sc, arg0)?;
         let x = if x.real { x } else { self_det(x) };
@@ -1554,6 +1592,100 @@ impl Elab {
                 r
             }
             _ => Expr::new(EK::Sys(format!("$__sva_{}", &name[1..]), vec![Expr::int32(id as i64), Expr::int32(shifted as i64)]), 1, false),
+        })
+    }
+
+    /// A sampled value function whose arguments read local variables
+    /// (16.10): the history of the expression is kept by each thread in
+    /// hidden local variables (see `sva::HistDef`), with the clock of the
+    /// assertion.
+    fn sva_lv_sampler(&mut self, sc: &ScopeRef, l: Loc, name: &str, args: &[Option<ast::Expr>]) -> R<Expr> {
+        let lvs = |el: &Elab, e: &ast::Expr| -> Vec<String> {
+            let mut ids = Vec::new();
+            ast_ids(e, &mut ids);
+            ids.retain(|n| el.sva.lv_names.contains(n));
+            ids
+        };
+        let n = args.iter().flatten().find_map(|a| lvs(self, a).into_iter().next()).unwrap_or_default();
+        let n = lv_user(&n).to_string();
+        if name == "$sampled" {
+            // the sampled value of a local variable is its current value (16.5.1)
+            let x = self.expr(sc, args[0].as_ref().unwrap())?;
+            return Ok(if x.real { x } else { self_det(x) });
+        }
+        if args.len() > 1 && matches!(args.last(), Some(Some(e)) if event_arg(e).is_some()) {
+            return err(l, format!("{} of local variable {} with a clocking event of its own: not supported", name, n));
+        }
+        if self.sva.cur_clock.is_none() || self.sva.in_action {
+            return err(l, format!("{} of local variable {} outside a sequence or property", name, n));
+        }
+        let arg0 = args[0].as_ref().unwrap();
+        let whole_array = match &arg0.k {
+            AK::Id(a) => self.sva.lv.iter().any(|(nm, v)| nm == a && self.d.vars[*v as usize].is_array()),
+            _ => false,
+        };
+        let x = if whole_array { None } else { Some(self.expr(sc, arg0)?) };
+        let x = match x {
+            Some(x) if x.ct.is_none() && x.cls.is_none() => x,
+            _ => return err(l, format!("{} of local variable {} of an unpacked array, container or class type: not supported", name, n)),
+        };
+        let x = if x.real { x } else { self_det(x) };
+        let (depth, gate) = if name == "$past" {
+            let k = match args.get(1) {
+                Some(Some(e)) => self.const_int(sc, e)?,
+                _ => 1,
+            };
+            if k < 1 {
+                return err(l, "$past: the number of ticks must be at least 1");
+            }
+            let gate = match args.get(2) {
+                Some(Some(g)) => Some(self_det(self.expr(sc, g)?)),
+                _ => None,
+            };
+            if args.len() > 3 {
+                return err(l, "$past: too many arguments");
+            }
+            (k as u32, gate)
+        } else {
+            if args.len() > 1 {
+                return err(l, format!("{}: too many arguments", name));
+            }
+            (1, None)
+        };
+        let t = if x.real {
+            self.resolve_type(sc, &ast::DataType { kind: TypeKind::Real, signed: None, packed: vec![], loc: l })?
+        } else if x.st {
+            self.resolve_type(sc, &ast::DataType { kind: TypeKind::String, signed: None, packed: vec![], loc: l })?
+        } else {
+            Rc::new(Ty::bits(x.w.max(1), x.s, false))
+        };
+        let mut slots = Vec::new();
+        for _ in 0..depth {
+            self.sva.lv_count += 1;
+            let hn = format!("{}$past$lv{}", n, self.sva.lv_count);
+            let (sa, ss) = (self.auto_locals.take(), self.static_autos.take());
+            let v = self.make_var(sc, &hn, &t, vec![], false, l);
+            (self.auto_locals, self.static_autos) = (sa, ss);
+            slots.push(v);
+        }
+        let mut reads: Vec<VarId> = Vec::new();
+        for a in args.iter().flatten() {
+            for nm in lvs(self, a) {
+                if let Some((_, v)) = self.sva.lv.iter().find(|x| x.0 == nm) {
+                    reads.push(*v);
+                }
+            }
+        }
+        let (prev, _) = self.var_expr(slots[depth as usize - 1]);
+        self.sva.hist.push((x.clone(), gate, slots, reads));
+        Ok(match name {
+            "$past" => {
+                let mut r = prev;
+                r.w = x.w;
+                r.s = x.s;
+                r
+            }
+            _ => Expr::new(EK::Sys(format!("$__sva_l{}", &name[1..]), vec![x, prev]), 1, false),
         })
     }
 

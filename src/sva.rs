@@ -32,6 +32,7 @@
 
 use crate::ast::Loc;
 use crate::eval::{Env, Ev, Flow, Target};
+use crate::heap::{Key, Obj};
 use crate::ir::*;
 use crate::sim::Kernel;
 use crate::value::{self as val, V};
@@ -187,6 +188,26 @@ pub struct AssertDef {
     /// per `and` / `intersect`: the local variables (indices into `locals`)
     /// whose value after the match comes from the right operand
     pub merges: Vec<Vec<u32>>,
+    /// sampled value functions of expressions reading local variables
+    pub hist: Vec<HistDef>,
+}
+
+/// A sampled value function (`$past`, `$rose`, ...) applied to an expression
+/// that reads local variables (16.10): the values the expression had at the
+/// previous clock ticks of the thread are kept in hidden local variables of
+/// the thread. At each tick a thread goes on to the next one, the value of
+/// the expression (with the thread's local variables as they are at the end
+/// of the tick and the sampled values of the tick) is shifted in, if the
+/// gating condition holds. Before the thread's first tick the history holds
+/// the value of the expression at time 0 with the local variables at their
+/// initial values.
+#[derive(Debug, Clone)]
+pub struct HistDef {
+    pub e: Expr,
+    pub gate: Option<Expr>,
+    /// the hidden variables (indices into `locals`) holding the values at
+    /// the previous tick, the one before, ...
+    pub slots: Vec<u32>,
 }
 
 /// history of a sampled expression at the ticks of a clock ($past, $rose ...)
@@ -307,6 +328,9 @@ trait SEval {
     /// run a block of match items on a valuation: the new valuation; the
     /// subroutine calls go to `calls`
     fn items(&mut self, blk: u32, vals: &[V], calls: &mut Vec<PendCall>) -> Vec<V>;
+    /// a thread goes on to the next tick: the valuation with the histories
+    /// of the sampled value functions of local variables shifted
+    fn advance(&mut self, vals: &[V]) -> Vec<V>;
 }
 
 #[derive(Default)]
@@ -332,6 +356,10 @@ struct Arena {
     s_memo_log: Vec<(u32, u32)>,
     p_memo_log: Vec<(u32, u32)>,
     has_calls: bool,
+    /// the assertion has sampled value functions of local variables:
+    /// valuations are advanced when a thread goes on to the next tick
+    has_hist: bool,
+    adv_memo: FxMap<u32, u32>,
     /// per-tick memo of steps with other valuations
     s_memo_v: FxMap<(u32, u32), (u32, u32, u32, u32)>,
     p_memo_v: FxMap<(u32, u32), (PR, u32, u32)>,
@@ -346,8 +374,8 @@ struct Arena {
 }
 
 impl Arena {
-    fn new(merges: Vec<Vec<u32>>, has_calls: bool) -> Arena {
-        let mut a = Arena { merges, has_calls, ..Default::default() };
+    fn new(merges: Vec<Vec<u32>>, has_calls: bool, has_hist: bool) -> Arena {
+        let mut a = Arena { merges, has_calls, has_hist, ..Default::default() };
         a.val(Vec::new());
         a.mset(Vec::new());
         a.mset(vec![0]);
@@ -602,6 +630,7 @@ impl Arena {
             self.p_memo_v.clear();
             self.items_memo.clear();
             self.leaf_v.clear();
+            self.adv_memo.clear();
         }
         self.log.clear();
     }
@@ -646,6 +675,26 @@ impl Arena {
         r
     }
 
+    /// the valuation of a thread with valuation v at the next tick
+    #[inline]
+    fn adv(&mut self, v: u32, ev: &mut dyn SEval) -> u32 {
+        if !self.has_hist || v == 0 {
+            return v;
+        }
+        self.adv_slow(v, ev)
+    }
+
+    fn adv_slow(&mut self, v: u32, ev: &mut dyn SEval) -> u32 {
+        if let Some(&r) = self.adv_memo.get(&v) {
+            return r;
+        }
+        let vals = self.vals[v as usize].clone();
+        let out = ev.advance(&vals);
+        let r = self.val(out);
+        self.adv_memo.insert(v, r);
+        r
+    }
+
     /// start b lo..hi ticks from now, with valuation v
     fn step_delay(&mut self, lo: u32, hi: u32, b: u32, v: u32, ev: &mut dyn SEval) -> (u32, u32) {
         let (mut r, mut m) = (DEAD, 0);
@@ -654,6 +703,7 @@ impl Arena {
         }
         if hi > 0 {
             let d = self.ms(S::Delay(lo.saturating_sub(1), dec(hi), b));
+            let v = self.adv(v, ev);
             let d = self.with(v, d);
             r = self.or2(r, d);
         }
@@ -756,11 +806,13 @@ impl Arena {
                 } else {
                     if rb != DEAD {
                         for &x in self.mlist(ma).iter() {
+                            let x = self.adv(x, ev);
                             res.push(self.ms(S::AndW(x, rb, mid, true)));
                         }
                     }
                     if ra != DEAD {
                         for &y in self.mlist(mb).iter() {
+                            let y = self.adv(y, ev);
                             res.push(self.ms(S::AndW(y, ra, mid, false)));
                         }
                     }
@@ -770,7 +822,12 @@ impl Arena {
             }
             S::AndW(x, rb, mid, left) => {
                 let (r, mb) = self.step_s(rb, 0, ev);
-                let res = if r == DEAD { DEAD } else { self.ms(S::AndW(x, r, mid, left)) };
+                let res = if r == DEAD {
+                    DEAD
+                } else {
+                    let x2 = self.adv(x, ev);
+                    self.ms(S::AndW(x2, r, mid, left))
+                };
                 let mut out = Vec::new();
                 for &y in self.mlist(mb).iter() {
                     out.push(if left { self.merge(x, y, mid) } else { self.merge(y, x, mid) });
@@ -803,6 +860,7 @@ impl Arena {
                         DEAD
                     } else {
                         let t = self.ms(S::ThruR(l, ra));
+                        let v = self.adv(v, ev);
                         self.with(v, t)
                     };
                     (r, ma)
@@ -827,6 +885,7 @@ impl Arena {
                     }
                     if let Some(n) = next {
                         for &x in self.mlist(ma).iter() {
+                            let x = self.adv(x, ev);
                             res.push(self.with(x, n));
                         }
                     }
@@ -933,7 +992,12 @@ impl Arena {
                     // the consequent starts with the valuation of each match
                     let mut cons: Option<PR> = None;
                     for &x in self.mlist(m).iter() {
-                        let c = if ov { self.step_p(p, x, ev) } else { PR::Pend(self.pwith(x, p)) };
+                        let c = if ov {
+                            self.step_p(p, x, ev)
+                        } else {
+                            let x = self.adv(x, ev);
+                            PR::Pend(self.pwith(x, p))
+                        };
                         cons = Some(match cons {
                             None => c,
                             Some(o) => self.and_r(o, c),
@@ -960,7 +1024,8 @@ impl Arena {
             P::Until(a, b, _strong, with) => {
                 let rq = self.step_p(b, v, ev);
                 let rp = self.step_p(a, v, ev);
-                let again = PR::Pend(self.pwith(v, id));
+                let va = self.adv(v, ev);
+                let again = PR::Pend(self.pwith(va, id));
                 if with {
                     let o = self.or_r(rq, again);
                     self.and_r(rp, o)
@@ -975,7 +1040,8 @@ impl Arena {
                     now
                 } else {
                     let n = self.mp(P::Always(lo.saturating_sub(1), dec(hi), a, strong));
-                    let rest = PR::Pend(self.pwith(v, n));
+                    let va = self.adv(v, ev);
+                    let rest = PR::Pend(self.pwith(va, n));
                     self.and_r(now, rest)
                 }
             }
@@ -985,7 +1051,8 @@ impl Arena {
                     now
                 } else {
                     let n = self.mp(P::Eventually(lo.saturating_sub(1), dec(hi), a, strong));
-                    let rest = PR::Pend(self.pwith(v, n));
+                    let va = self.adv(v, ev);
+                    let rest = PR::Pend(self.pwith(va, n));
                     self.or_r(now, rest)
                 }
             }
@@ -994,7 +1061,8 @@ impl Arena {
                     self.step_p(a, v, ev)
                 } else {
                     let x = self.mp(P::Next(n - 1, a, strong));
-                    PR::Pend(self.pwith(v, x))
+                    let va = self.adv(v, ev);
+                    PR::Pend(self.pwith(va, x))
                 }
             }
             P::With(w, x) => self.step_p(x, w, ev),
@@ -1042,7 +1110,7 @@ impl Arena {
     /// (sequence ids) and the valuations `vroots` into a fresh arena: terms
     /// with local variable values accumulate as the simulation runs.
     fn compact(&mut self, roots: &mut [&mut u32], sroots: &mut [&mut u32], vroots: &mut [&mut u32]) {
-        let mut n = Arena::new(std::mem::take(&mut self.merges), self.has_calls);
+        let mut n = Arena::new(std::mem::take(&mut self.merges), self.has_calls, self.has_hist);
         let mut cp = Copier { s: FxMap::default(), p: FxMap::default(), v: FxMap::default() };
         for r in roots.iter_mut() {
             **r = cp.p(self, &mut n, **r);
@@ -1181,6 +1249,8 @@ pub struct Sampled {
 pub struct Sva {
     sampled: Sampled,
     rts: Vec<ARt>,
+    /// per assertion: the layout of its valuations
+    lays: Vec<Layout>,
     ticked: Vec<bool>,
     any_tick: bool,
     /// assertion indices per clock, sequence trackers first
@@ -1243,6 +1313,12 @@ impl Sva {
         for e in &sd.extra_sampled {
             expr_reads(e, &mut reads, &d);
         }
+        for h in sd.asserts.iter().flat_map(|a| &a.hist) {
+            expr_reads(&h.e, &mut reads, &d);
+            if let Some(g) = &h.gate {
+                expr_reads(g, &mut reads, &d);
+            }
+        }
         // local variables hold valuations, not sampled values
         let mut lv = vec![false; d.vars.len()];
         for a in &sd.asserts {
@@ -1269,6 +1345,7 @@ impl Sva {
         let mut sva = Sva {
             sampled: Sampled { snap, hist: Vec::new(), trig: vec![None; sd.asserts.len()] },
             rts: Vec::new(),
+            lays: Vec::new(),
             ticked: vec![false; sd.clocks.len()],
             any_tick: false,
             by_clock: vec![Vec::new(); sd.clocks.len()],
@@ -1291,18 +1368,18 @@ impl Sva {
             sva.sampled.hist.push(std::iter::repeat(x).take(s.depth.max(1) as usize).collect());
             sva.samplers_by_clock[s.clock as usize].push(i);
         }
-        for (i, a) in sd.asserts.iter().enumerate() {
-            let mut arena = Arena::new(a.merges.clone(), !a.calls.is_empty());
+        for a in &sd.asserts {
+            let (lay, merges) = Layout::new(a, &d);
+            let mut arena = Arena::new(merges, !a.calls.is_empty(), !a.hist.is_empty());
             let root = arena.build_p(&a.prop);
             let track_root = match &a.prop {
                 PropE::Seq(s, _) if a.kind == AKind::Track => arena.build_s(s),
                 _ => DEAD,
             };
-            // unassigned local variables start with their type's default
-            let v0 = if a.locals.is_empty() { 0 } else { arena.val(a.locals.iter().map(|&v| d.vars[v as usize].init.clone()).collect()) };
+            // the initial valuation is set by `init_locals`
             let gc_at = arena.size() + 4096;
-            sva.rts.push(ARt { arena, root, attempts: Vec::new(), enabled: true, locked: false, pass_nv: true, pass_v: true, fail_on: true, counts: Counts::default(), track: DEAD, track_root, v0, gc_at });
-            let _ = i;
+            sva.rts.push(ARt { arena, root, attempts: Vec::new(), enabled: true, locked: false, pass_nv: true, pass_v: true, fail_on: true, counts: Counts::default(), track: DEAD, track_root, v0: 0, gc_at });
+            sva.lays.push(lay);
         }
         for kind_first in [true, false] {
             for (i, a) in sd.asserts.iter().enumerate() {
@@ -1316,6 +1393,19 @@ impl Sva {
 
     pub fn wants_observed(&self) -> bool {
         self.any_tick || self.watch_disable
+    }
+
+    /// the class-like objects referred to by the local variables of pending
+    /// threads (every valuation of the arenas: unreachable ones only keep
+    /// garbage alive until the next compaction)
+    pub fn gc_roots(&self, d: &Design, f: &mut dyn FnMut(u64)) {
+        for (rt, lay) in self.rts.iter().zip(&self.lays) {
+            if lay.handles {
+                for vals in &rt.arena.vals {
+                    lay.roots(d, vals, f);
+                }
+            }
+        }
     }
 
 }
@@ -1414,6 +1504,17 @@ impl<'a> Env for SEnv<'a> {
                 };
                 Ok(V::bool1(self.s.trig.get(id).copied().flatten() == Some(self.k.time)))
             }
+            // sampled value functions of local variables: current value, value at the previous tick
+            "$__sva_lrose" | "$__sva_lfell" | "$__sva_lstable" | "$__sva_lchanged" => {
+                let cur = Ev::new(&mut *self).eval(&args[0])?;
+                let prev = Ev::new(&mut *self).eval(&args[1])?;
+                Ok(V::bool1(match name {
+                    "$__sva_lrose" => cur.bit(0) == (true, false) && prev.bit(0) != (true, false),
+                    "$__sva_lfell" => cur.bit(0) == (false, false) && prev.bit(0) != (false, false),
+                    "$__sva_lstable" => val::ceq(args[0].w.max(1), &cur, &prev),
+                    _ => !val::ceq(args[0].w.max(1), &cur, &prev),
+                }))
+            }
             n if n.starts_with("$__sva_") => self.sampler(n, args, w),
             _ => self.k.sysfunc(name, args, w),
         }
@@ -1446,13 +1547,26 @@ struct AEval<'a> {
     k: &'a mut Kernel,
     s: &'a Sampled,
     def: &'a AssertDef,
+    lay: &'a Layout,
 }
 
 impl AEval<'_> {
     #[inline]
     fn load(&mut self, vals: &[V]) {
-        for (&v, x) in self.def.locals.iter().zip(vals) {
-            self.k.put(v, 0, x.clone());
+        if self.lay.plain {
+            for (&v, x) in self.def.locals.iter().zip(vals) {
+                self.k.put(v, 0, x.clone());
+            }
+        } else {
+            self.lay.load(self.k, vals);
+        }
+    }
+
+    fn store(&mut self) -> Vec<V> {
+        if self.lay.plain {
+            self.def.locals.iter().map(|&v| self.k.get(v, 0)).collect()
+        } else {
+            self.lay.store(self.k)
         }
     }
 
@@ -1489,11 +1603,350 @@ impl SEval for AEval<'_> {
                 }
             }
         }
-        def.locals.iter().map(|&v| self.k.get(v, 0)).collect()
+        self.store()
+    }
+
+    fn advance(&mut self, vals: &[V]) -> Vec<V> {
+        self.load(vals);
+        let mut out = vals.to_vec();
+        for (h, slots) in self.def.hist.iter().zip(&self.lay.hist) {
+            if let Some(g) = &h.gate {
+                if !self.eval(g).map(|x| truth(g, &x)).unwrap_or(false) {
+                    continue;
+                }
+            }
+            let x = self.eval(&h.e).unwrap_or_else(|_| V::xall(h.e.w.max(1)));
+            for k in (1..slots.len()).rev() {
+                out[slots[k] as usize] = vals[slots[k - 1] as usize].clone();
+            }
+            out[slots[0] as usize] = x;
+        }
+        out
+    }
+}
+
+// ------------------------------------------------------------------ valuations
+
+/// Where the values of a thread's local variables are kept in its valuation:
+/// one value per element of each local variable. Scalars, class handles and
+/// events are kept as they are; a container (which has value semantics) is
+/// kept as a self-contained encoding of its contents (see `enc_obj`), so
+/// that each thread has its own copy and valuations can be compared and
+/// hashed as values.
+struct Layout {
+    /// per slot: variable, element, container type
+    slots: Vec<(VarId, usize, Option<Rc<CTy>>)>,
+    /// one slot per local variable, none a container
+    plain: bool,
+    /// per sampled value function of local variables: its history slots
+    hist: Vec<Vec<u32>>,
+    /// some slot can hold a handle of a class-like object or contain one
+    handles: bool,
+}
+
+impl Layout {
+    /// the layout of an assertion's valuations and its merge descriptors
+    /// in slots
+    fn new(def: &AssertDef, d: &Design) -> (Layout, Vec<Vec<u32>>) {
+        let mut slots = Vec::new();
+        let mut first = Vec::new();
+        let mut handles = false;
+        for &v in &def.locals {
+            let var = &d.vars[v as usize];
+            first.push(slots.len() as u32);
+            handles |= var.kind == VKind::Handle || var.kind == VKind::Event || var.hh;
+            for e in 0..var.elems() {
+                slots.push((v, e, var.ct.clone()));
+            }
+        }
+        first.push(slots.len() as u32);
+        let plain = slots.len() == def.locals.len() && slots.iter().all(|s| s.2.is_none());
+        let hist = def.hist.iter().map(|h| h.slots.iter().map(|&i| first[i as usize]).collect()).collect();
+        let merges = def.merges.iter().map(|m| m.iter().flat_map(|&i| first[i as usize]..first[i as usize + 1]).collect()).collect();
+        (Layout { slots, plain, hist, handles }, merges)
+    }
+
+    fn load(&self, k: &mut Kernel, vals: &[V]) {
+        for ((v, e, ct), x) in self.slots.iter().zip(vals) {
+            match ct {
+                None => k.put(*v, *e, x.clone()),
+                Some(ct) => {
+                    let h = k.get(*v, *e).lo();
+                    let heap = k.heap();
+                    let o = match x {
+                        V::W(a, _) => dec_obj(heap, a, &mut 0, ct),
+                        _ => Obj::empty(ct),
+                    };
+                    if heap.slot_of(h).is_some() {
+                        heap.replace(h, o, ct);
+                    } else {
+                        let h = heap.alloc(o);
+                        k.put(*v, *e, V::N(h, 0));
+                    }
+                }
+            }
+        }
+    }
+
+    fn store(&self, k: &mut Kernel) -> Vec<V> {
+        self.slots
+            .iter()
+            .map(|(v, e, ct)| {
+                let x = k.get(*v, *e);
+                match ct {
+                    None => x,
+                    Some(ct) => enc_cont(k.heap(), x.lo(), ct),
+                }
+            })
+            .collect()
+    }
+
+    /// the class-like objects a valuation refers to
+    fn roots(&self, d: &Design, vals: &[V], f: &mut dyn FnMut(u64)) {
+        for ((v, _, ct), x) in self.slots.iter().zip(vals) {
+            let var = &d.vars[*v as usize];
+            match ct {
+                Some(ct) => {
+                    if let V::W(a, _) = x {
+                        enc_roots(a, &mut 0, ct, f);
+                    }
+                }
+                None if var.kind == VKind::Handle => f(x.lo()),
+                None if var.hh => crate::gc::any_handles(x, var.w, &mut *f),
+                None if var.kind == VKind::Event => crate::gc::ev_words(x, var.w, &mut *f),
+                None => {}
+            }
+        }
+    }
+}
+
+// The encoding of a container value: a sequence of words
+//   dynamic array / queue:  0, length, elements
+//   associative array:      1, length, has default, [default], (key, element)...
+//   element:                a nested container: its length in words and its
+//                           encoding (0 words: empty); otherwise a value:
+//                           its number of words * 2 (+1 for a wide value),
+//                           the a-plane and b-plane words
+//   key:                    0, low and high words of an integral key; or
+//                           1, the length in bytes and the bytes of a string
+// An empty container (no elements, no default) is encoded as V::N(0, 0),
+// any other as V::W(words, zeros).
+
+fn enc_val(x: &V, out: &mut Vec<u64>) {
+    match x {
+        V::N(a, b) => out.extend([2, *a, *b]),
+        V::W(a, b) => {
+            out.push(a.len() as u64 * 2 + 1);
+            out.extend(a.iter());
+            out.extend(b.iter());
+        }
+    }
+}
+
+fn dec_val(w: &[u64], p: &mut usize) -> V {
+    let t = w[*p];
+    let n = (t / 2) as usize;
+    let x = if t & 1 == 0 {
+        V::N(w[*p + 1], w[*p + 2])
+    } else {
+        V::W(w[*p + 1..*p + 1 + n].into(), w[*p + 1 + n..*p + 1 + 2 * n].into())
+    };
+    *p += 1 + 2 * n;
+    x
+}
+
+fn enc_elem(heap: &crate::heap::Heap, x: &V, ct: &CTy, out: &mut Vec<u64>) {
+    match &ct.econt {
+        Some(et) => {
+            let at = out.len();
+            out.push(0);
+            if let Some(o) = heap.get(x.lo()) {
+                enc_obj(heap, o, et, out);
+            }
+            out[at] = (out.len() - at - 1) as u64;
+        }
+        None => enc_val(x, out),
+    }
+}
+
+fn enc_obj(heap: &crate::heap::Heap, o: &Obj, ct: &CTy, out: &mut Vec<u64>) {
+    match o {
+        Obj::Seq(q) if !q.is_empty() => {
+            out.extend([0, q.len() as u64]);
+            for x in q {
+                enc_elem(heap, x, ct, out);
+            }
+        }
+        Obj::Map(m, dv) if !m.is_empty() || dv.is_some() => {
+            out.extend([1, m.len() as u64, dv.is_some() as u64]);
+            if let Some(dv) = dv {
+                enc_elem(heap, dv, ct, out);
+            }
+            for (key, x) in m {
+                match key {
+                    Key::Int(i) => out.extend([0, *i as u64, (*i >> 64) as u64]),
+                    Key::Str(st) => {
+                        out.extend([1, st.len() as u64]);
+                        out.extend(st.as_bytes().chunks(8).map(|c| c.iter().rev().fold(0u64, |a, &b| a << 8 | b as u64)));
+                    }
+                }
+                enc_elem(heap, x, ct, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// the encoding of the container behind handle h
+fn enc_cont(heap: &crate::heap::Heap, h: u64, ct: &CTy) -> V {
+    let mut out = Vec::new();
+    if let Some(o) = heap.get(h) {
+        enc_obj(heap, o, ct, &mut out);
+    }
+    if out.is_empty() {
+        V::N(0, 0)
+    } else {
+        let z = vec![0; out.len()];
+        V::W(out.into(), z.into())
+    }
+}
+
+fn dec_elem(heap: &mut crate::heap::Heap, w: &[u64], p: &mut usize, ct: &CTy) -> V {
+    match &ct.econt {
+        Some(et) => {
+            let n = w[*p] as usize;
+            *p += 1;
+            let end = *p + n;
+            let h = if n == 0 {
+                0
+            } else {
+                let o = dec_obj(heap, w, p, et);
+                heap.alloc(o)
+            };
+            *p = end;
+            V::N(h, 0)
+        }
+        None => dec_val(w, p),
+    }
+}
+
+/// a container object from its encoding (nested containers are allocated)
+fn dec_obj(heap: &mut crate::heap::Heap, w: &[u64], p: &mut usize, ct: &CTy) -> Obj {
+    let (tag, n) = (w[*p], w[*p + 1] as usize);
+    *p += 2;
+    if tag == 0 {
+        let mut q = VecDeque::with_capacity(n);
+        for _ in 0..n {
+            q.push_back(dec_elem(heap, w, p, ct));
+        }
+        return Obj::Seq(q);
+    }
+    let has_def = w[*p] != 0;
+    *p += 1;
+    let dv = if has_def { Some(dec_elem(heap, w, p, ct)) } else { None };
+    let mut m = std::collections::BTreeMap::new();
+    for _ in 0..n {
+        let key = if w[*p] == 0 {
+            let k = (w[*p + 1] as u128 | (w[*p + 2] as u128) << 64) as i128;
+            *p += 3;
+            Key::Int(k)
+        } else {
+            let len = w[*p + 1] as usize;
+            *p += 2;
+            let mut b = Vec::with_capacity(len);
+            for i in 0..len {
+                b.push((w[*p + i / 8] >> (8 * (i % 8))) as u8);
+            }
+            *p += len.div_ceil(8);
+            Key::Str(String::from_utf8_lossy(&b).into_owned())
+        };
+        m.insert(key, dec_elem(heap, w, p, ct));
+    }
+    Obj::Map(m, dv)
+}
+
+/// the class-like objects referred to by the elements of an encoded container
+fn enc_roots(w: &[u64], p: &mut usize, ct: &CTy, f: &mut dyn FnMut(u64)) {
+    let elem = |p: &mut usize, f: &mut dyn FnMut(u64)| match &ct.econt {
+        Some(et) => {
+            let n = w[*p] as usize;
+            *p += 1;
+            let end = *p + n;
+            if n > 0 {
+                enc_roots(w, p, et, f);
+            }
+            *p = end;
+        }
+        None => {
+            let x = dec_val(w, p);
+            if ct.ecls.is_some() || ct.eev {
+                f(x.lo());
+            } else if ct.ehh {
+                crate::gc::any_handles(&x, ct.ew, &mut *f);
+            }
+        }
+    };
+    let (tag, n) = (w[*p], w[*p + 1] as usize);
+    *p += 2;
+    if tag == 0 {
+        for _ in 0..n {
+            elem(p, f);
+        }
+        return;
+    }
+    let has_def = w[*p] != 0;
+    *p += 1;
+    if has_def {
+        elem(p, f);
+    }
+    for _ in 0..n {
+        if w[*p] == 0 {
+            if ct.kcls.is_some() {
+                f(w[*p + 1]);
+            }
+            *p += 3;
+        } else {
+            *p += 2 + (w[*p + 1] as usize).div_ceil(8);
+        }
+        elem(p, f);
     }
 }
 
 // ------------------------------------------------------------------ kernel hooks
+
+/// After the variables were initialized (event variables have their event
+/// objects): the initial valuation of every assertion with local variables.
+/// Unassigned local variables start with their type's default value (the
+/// initial value of the variable), containers empty; the histories of the
+/// sampled value functions of local variables start with the value of their
+/// expression at time 0.
+pub fn init_locals(k: &mut Kernel) {
+    let mut sva = match k.sva.take() {
+        Some(s) => s,
+        None => return,
+    };
+    let d = k.d.clone();
+    for (ai, def) in d.sva.asserts.iter().enumerate() {
+        if def.locals.is_empty() {
+            continue;
+        }
+        let Sva { sampled, rts, lays, .. } = &mut *sva;
+        let lay = &lays[ai];
+        let mut vals: Vec<V> = lay.slots.iter().map(|(v, e, ct)| if ct.is_some() { V::N(0, 0) } else { k.get(*v, *e) }).collect();
+        if !def.hist.is_empty() {
+            let mut ev = AEval { k, s: sampled, def, lay };
+            ev.load(&vals);
+            for (h, slots) in def.hist.iter().zip(&lay.hist) {
+                let x = ev.eval(&h.e).unwrap_or_else(|_| V::xall(h.e.w.max(1)));
+                for &sl in slots {
+                    vals[sl as usize] = x.clone();
+                }
+            }
+        }
+        rts[ai].v0 = rts[ai].arena.val(vals);
+    }
+    k.sva = Some(sva);
+}
 
 /// end of a time slot: the current values become the next slot's sampled values
 pub fn preponed(k: &mut Kernel) {
@@ -1759,10 +2212,10 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
                 }
                 continue;
             }
-            let Sva { sampled, rts, next, ix, queued, calls, .. } = &mut *sva;
+            let Sva { sampled, rts, lays, next, ix, queued, calls, .. } = &mut *sva;
             let rt = &mut rts[ai];
             rt.arena.new_tick(def.leaves.len());
-            let mut evf = AEval { k, s: sampled, def };
+            let mut evf = AEval { k, s: sampled, def, lay: &lays[ai] };
             // subroutine calls of match items made by the steps of `n`
             // attempts (the log entries from `lo` on)
             let take_calls = |rt: &mut ARt, calls: &mut Vec<(usize, u32, Rc<[V]>)>, lo: usize, n: usize| {

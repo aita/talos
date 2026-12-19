@@ -1,0 +1,1 @@
+tests/sv/err_sva_local_method.sv:9: local variable q is referenced before it is assigned (IEEE 1800-2017 16.10)

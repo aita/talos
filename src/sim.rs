@@ -1694,6 +1694,8 @@ impl Kernel {
                 }
             }
         }
+        // initial values of the local variables of assertions
+        crate::sva::init_locals(self);
         // static initializers first, then the continuous assignments (see
         // start_procs), then the other processes
         let first: Vec<usize> = self.d.static_init.iter().map(|x| *x as usize).collect();
@@ -3206,6 +3208,10 @@ impl Kernel {
         }
         if let Some(c) = &self.cover {
             c.gc_roots(&d, &mut |h, ct| m.root(h, ct));
+        }
+        // local variables of pending assertion threads
+        if let Some(s) = &self.sva {
+            s.gc_roots(&d, &mut |h| m.root(h, None));
         }
         let live = m.finish();
         let freed = self.heap.sweep(&live, &d.classes);

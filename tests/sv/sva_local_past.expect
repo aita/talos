@@ -1,0 +1,15 @@
+15 first: past(y)=xxxx past(n)=0 sampled(n)=7
+25 expr: past(x+i)=101
+25 rep: x=2 past=0
+35 past: x=111 past=11 past2=1
+35 fork: x=5 past=5
+35 fork: x=6 past=6
+35 attempts: x=10 past2=1
+35 gate: past=2 gated=1
+35 rep: x=5 past=2
+45 attempts: x=20 past2=2
+45 edges: rose, stable, fell, changed
+45 imp: x=3
+45 rep: x=9 past=5
+45 and: x=50 y=61 px=50 py=61
+55 s_acc: acc=12 past=7
