@@ -552,6 +552,41 @@ impl Lexer {
         Ok(())
     }
 
+    /// expand the uses of macros without arguments in a directive's text
+    fn expand_simple(&self, text: &str) -> String {
+        let mut cur = text.to_string();
+        for _ in 0..16 {
+            if !cur.contains('`') {
+                break;
+            }
+            let b = cur.as_bytes();
+            let mut out = String::new();
+            let mut q = 0;
+            while q < b.len() {
+                if b[q] == b'`' && b.get(q + 1).is_some_and(|&c| is_id_start(c)) {
+                    let mut e = q + 1;
+                    while e < b.len() && is_id_char(b[e]) {
+                        e += 1;
+                    }
+                    match self.defines.get(&cur[q + 1..e]) {
+                        Some(m) if m.params.is_none() => out.push_str(&m.body),
+                        _ => out.push_str(&cur[q..e]),
+                    }
+                    q = e;
+                } else {
+                    let ch = cur[q..].chars().next().unwrap();
+                    out.push(ch);
+                    q += ch.len_utf8();
+                }
+            }
+            if out == cur {
+                break;
+            }
+            cur = out;
+        }
+        cur
+    }
+
     fn directive(&mut self, st: &mut Scan) -> Result<(), LexError> {
         let j = st.ident_end(st.i + 1);
         let name = st.text(st.i + 1, j);
@@ -691,7 +726,8 @@ impl Lexer {
                 while st.i < st.src.len() && st.src[st.i] != b'\n' && !st.starts("//") {
                     st.i += 1;
                 }
-                let text = st.text(a, st.i);
+                // text macros in the directive's arguments are expanded
+                let text = self.expand_simple(&st.text(a, st.i));
                 let mut it = text.splitn(2, '/');
                 let u = it.next().and_then(time_exp);
                 let p = it.next().and_then(time_exp);
