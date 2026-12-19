@@ -1,0 +1,1 @@
+tests/sv/err_assign_var_partsel.sv:5: assign target cannot be a bit or part select of a variable

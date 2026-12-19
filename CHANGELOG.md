@@ -97,6 +97,10 @@ All notable changes to Talos are documented here. The format follows
   nothing to connect.
 
 ### Fixed
+- A bit or part select of a variable, or of a net of a user-defined nettype,
+  is an error as the target of `force`/`release`, and any select is an
+  error as the target of a procedural `assign`/`deassign` (IEEE 1800-2017
+  10.6.1, 10.6.2).
 - `string` values have no length limit (IEEE 1800-2017 6.16): strings longer
   than 2048 characters are no longer truncated in assignments, operators,
   methods, formatting, containers, class properties, DPI (`const char*`) and

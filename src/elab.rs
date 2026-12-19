@@ -8120,6 +8120,7 @@ impl Elab {
         let unknown = |e: &Expr| matches!(&e.k, EK::Const(c) if c.has_xz());
         let mut root = lv;
         let mut noop = false;
+        let selected = matches!(lv, LV::Slice { .. });
         while let LV::Slice { base, idx, .. } = root {
             match idx {
                 Some(i) if unknown(i) => noop = true,
@@ -8128,6 +8129,22 @@ impl Elab {
                 None => {}
             }
             root = base;
+        }
+        if selected {
+            // only nets of a built-in net type may be forced in part; a
+            // procedural continuous assignment never takes a select
+            // (IEEE 1800-2017 10.6.1, 10.6.2)
+            let rv = match root {
+                LV::Var(v) | LV::Elem(v, _) => Some(*v),
+                _ => None,
+            };
+            if let Some(v) = rv {
+                let udn = self.nettype_nets.iter().any(|(n, _)| *n == v);
+                if !matches!(kind, "force" | "release") || !self.d.vars[v as usize].is_net || udn {
+                    let what = if udn { "a net of a user-defined nettype" } else { "a variable" };
+                    return err(l, format!("{} target cannot be a bit or part select of {}", kind, what));
+                }
+            }
         }
         match root {
             LV::Var(v) if !self.d.vars[*v as usize].is_array() => Ok(if noop { None } else { Some(*v) }),

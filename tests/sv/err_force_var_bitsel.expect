@@ -1,0 +1,1 @@
+tests/sv/err_force_var_bitsel.sv:5: force target cannot be a bit or part select of a variable
