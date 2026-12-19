@@ -4,11 +4,18 @@ constants, constant-count loops, case/if, NBA clock domains, statements of
 threads) run in the interpreter and with --jit; outputs must be equal.
 
 usage: tests/fuzz_jit.py [N_SEEDS] [FIRST_SEED]   (env TALOS, FLAGS, KEEP)
+
+The reference is the interpreter (talos run); with REF_FLAGS (and REF_TALOS,
+another build, say) it is REF_TALOS run REF_FLAGS instead, e.g. to compare
+--jit --two-state against an earlier build:
+  REF_TALOS=old/talos REF_FLAGS="--jit --two-state" FLAGS="--jit --two-state" tests/fuzz_jit.py
 """
 import os, random, subprocess, sys, tempfile
 
 TALOS = os.environ.get("TALOS", "./target/release/talos")
 FLAGS = os.environ.get("FLAGS", "--jit").split()
+REF_TALOS = os.environ.get("REF_TALOS", TALOS)
+REF_FLAGS = os.environ.get("REF_FLAGS", "").split()
 
 
 def gen(rng):
@@ -76,10 +83,9 @@ def gen(rng):
         rd.append(n)
     out.append("  always @(posedge clk) mem[v0[2:0]] <= " + expr() + ";")
     out.append("  initial begin")
-    # (every clocked variable starts known: a JIT-settled always @* runs after
-    # each clock edge even when its inputs never changed from their initial
-    # x, while the interpreter never runs it - a known difference)
-    out += [f"    {n} = {w}'h{rng.getrandbits(min(w, 64)):x};" for n, w in vs[: nv // 2 + 1]]
+    # (some clocked variables start x and may stay x: a settled always @*
+    # whose inputs never change must not run, as in the interpreter)
+    out += [f"    {n} = {w}'h{rng.getrandbits(min(w, 64)):x};" for n, w in vs[: nv // 2 + 1] if rng.random() < 0.6]
     out.append(f"    repeat ({rng.randint(5, 40)}) begin")
     out.append("      #1 clk = 1; #1 clk = 0;")
     out.append(f"      {rng.choice(ff)} = {expr()};")
@@ -91,9 +97,9 @@ def gen(rng):
     return "\n".join(out) + "\n"
 
 
-def run(path, flags):
+def run(path, flags, talos=TALOS):
     try:
-        r = subprocess.run([TALOS, "run", *flags, path], capture_output=True, text=True, timeout=5)
+        r = subprocess.run([talos, "run", *flags, path], capture_output=True, text=True, timeout=5)
         return r.stdout + r.stderr
     except subprocess.TimeoutExpired:
         return "TIMEOUT"
@@ -108,7 +114,7 @@ def main():
         src = gen(random.Random(s))
         p = os.path.join(d, f"f{s}.sv")
         open(p, "w").write(src)
-        a = run(p, [])
+        a = run(p, REF_FLAGS, REF_TALOS)
         if a == "TIMEOUT" or "error" in a.lower():
             skipped += 1
             continue  # not a usable design (e.g. combinational loop)

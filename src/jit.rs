@@ -9,7 +9,9 @@
 //! which b planes are statically zero (constants, 2-state variables), so
 //! known values cost what they cost in 2-state code. With --two-state the
 //! same generator treats every b plane as zero and the kernel strips x/z from
-//! the variables compiled code writes.
+//! the variables compiled code writes; processes 2-state code cannot run (z
+//! constants, resolved nets) are compiled as 4-state code instead, with the
+//! interpreter's results (see install, xproc).
 //!
 //! * Combinational processes are compiled one function each. When the kernel
 //!   schedules one (an input changed), it runs natively and reports changed
@@ -21,7 +23,9 @@
 //!   and then *settles*: every compiled, acyclic combinational process runs
 //!   once in level order. Changes are reported to the kernel only for
 //!   variables observed by something outside the settle pass, so a synchronous
-//!   design runs a clock cycle with no kernel scheduling at all.
+//!   design runs a clock cycle with no kernel scheduling at all. An `always @*`
+//!   runs there only once an input has changed (Kernel::jit_started): the
+//!   interpreter never runs one whose inputs keep their initial values.
 //! * In 4-state code only the fast versions of the settle pass and clock
 //!   domains (all b planes zero) are compiled up front; general versions and
 //!   the functions of combinational processes the kernel runs are compiled
@@ -86,6 +90,10 @@ extern "C" fn rt_changed(ctx: *mut Ctx, var: i64, off: i64, old2: i64, new2: i64
     unsafe { (*(*ctx).kernel).jit_changed(var as VarId, off as usize, old2 as u64, new2 as u64) }
 }
 
+extern "C" fn rt_start(ctx: *mut Ctx, p: i64) {
+    unsafe { (*(*ctx).kernel).jit_mark_started(p as usize) }
+}
+
 extern "C" fn rt_nba(ctx: *mut Ctx, var: i64, off: i64, mask: i64, a: i64, b: i64) {
     unsafe { (*(*ctx).kernel).jit_nba(var as VarId, off as usize, mask as u64, a as u64, b as u64) }
 }
@@ -142,6 +150,10 @@ extern "C" fn rt_lazy(ctx: *mut Ctx, li: i64) {
         if e.interp && e.count <= lz.interp_limit {
             let k = &mut *(*ctx).kernel;
             for &p in &e.procs {
+                // (a guarded body: see Kernel::jit_started)
+                if k.jit_started[p] == 0 {
+                    continue;
+                }
                 let inbox = if e.dom.is_some() { Some(&mut *(*ctx).inbox) } else { None };
                 k.jit_interp(p as ProcId, inbox);
             }
@@ -598,11 +610,12 @@ fn lv_call_free(l: &LV) -> bool {
 }
 
 /// Why process `p` cannot be compiled (None if it can).
-fn check_proc(d: &Design, p: &Proc, four: bool) -> Option<String> {
+/// `domain`: an edge-triggered process may be a clock domain member
+fn check_proc(d: &Design, p: &Proc, four: bool, domain: bool) -> Option<String> {
     if p.sens.is_none() {
         return Some("not statically sensitive".into());
     }
-    let mut c = Check { d, calls: Vec::new(), edge: edge_only(d, p), four };
+    let mut c = Check { d, calls: Vec::new(), edge: domain && edge_only(d, p), four };
     c.s(&p.body, false).err()
 }
 
@@ -614,6 +627,7 @@ struct Helpers {
     log: FuncRef,
     exec: FuncRef,
     pow: FuncRef,
+    start: FuncRef,
 }
 
 /// A 4-state value in generated code: its a and b planes (see value.rs) as
@@ -678,16 +692,26 @@ struct Cg<'a, 'b> {
     fmask: i64,
     /// variables only ever assigned whole with <= (Gen::full_nba)
     full_nba: &'a [bool],
+    /// Gen::guards, Gen::ginputs
+    guards: &'a HashMap<*const Stmt, (i64, usize)>,
+    ginputs: &'a HashMap<VarId, Vec<Option<u32>>>,
+    /// promoted elements the unit assigns that are inputs of guarded bodies:
+    /// an I64 flag, nonzero once an assignment changed the element (the
+    /// interpreter would have woken their readers, even if a later
+    /// assignment restores the value)
+    dirty: HashMap<(VarId, u32), Variable>,
 }
 
 /// shadow entry layout (bytes): a plane, b plane, mask of the written bits
-/// (2 words each), valid flag, padding
+/// (2 words each), valid flag, dirty word (SH_DIRTY)
 /// entries a unit skips its whole-unit fast version after a failed check, at most
 const UNIT_RETRY: i64 = 64;
 const SHADOW_STRIDE: i64 = 64;
 const SH_B: i32 = 16;
 const SH_M: i32 = 32;
 const SH_VALID: i32 = 48;
+/// (inputs of guarded bodies only: see Cg::nba_dirty)
+const SH_DIRTY: i32 = 56;
 
 /// processes inlined into one aggregate function at most
 const JIT_CHUNK: usize = 32;
@@ -1289,6 +1313,24 @@ impl<'a, 'b> Cg<'a, 'b> {
     }
     /// assign a promoted element (p has no b plane if the variable has none)
     fn def_promo(&mut self, key: (VarId, u32), p: P) {
+        if let Some(&dv) = self.dirty.get(&key) {
+            let w = self.d.vars[key.0 as usize].w;
+            let cur = self.use_promo(key);
+            let mut ch = self.b.ins().icmp(IntCC::NotEqual, cur.a, p.a);
+            if self.promoted[&key].1.is_some() && (cur.b.is_some() || p.b.is_some()) {
+                let (ob, nb) = (self.bval(cur, w), self.bval(p, w));
+                let c2 = self.b.ins().icmp(IntCC::NotEqual, ob, nb);
+                ch = self.b.ins().bor(ch, c2);
+            }
+            let ch = self.b.ins().uextend(I64, ch);
+            let old = self.b.use_var(dv);
+            let n = self.b.ins().bor(old, ch);
+            self.b.def_var(dv, n);
+        }
+        self.def_promo_raw(key, p)
+    }
+    /// assign a promoted element without tracking changes (see Cg::dirty)
+    fn def_promo_raw(&mut self, key: (VarId, u32), p: P) {
         let pr = self.promoted[&key];
         self.b.def_var(pr.0, p.a);
         if self.known.contains(&key) && p.b.is_some() {
@@ -2248,6 +2290,9 @@ impl<'a, 'b> Cg<'a, 'b> {
             // scalar in a clock domain: the shadow collects the written bits
             // (value and mask); the commit merges them into the variable
             let sh = self.b.ins().iadd_imm(self.shadow, self.slots[&x] * SHADOW_STRIDE);
+            if self.ginputs.contains_key(&x) {
+                self.nba_dirty(x, sh, m, va, vb);
+            }
             if full {
                 // whole-variable write: the shadow takes the value as is
                 self.store_w(vw, va, sh, 0);
@@ -2282,10 +2327,58 @@ impl<'a, 'b> Cg<'a, 'b> {
         self.slab_write(x, off, offv, m, va, vb)
     }
 
+    /// a non-blocking assignment to the shadow slot `sh` of an input of a
+    /// guarded body (see Cg::dirty): the slot's dirty word notes whether it
+    /// changes the value the variable would have if the assignments so far
+    /// were committed (the interpreter commits them one by one, waking
+    /// readers on each change)
+    fn nba_dirty(&mut self, x: VarId, sh: Value, m: Value, va: Value, vb: Option<Value>) {
+        let vw = self.d.vars[x as usize].w;
+        // (only while some reader has not been woken: bit 3 of the flags)
+        let f = self.b.ins().uload8(I64, Self::fl(), self.flags, x as i32);
+        let t = self.b.ins().band_imm(f, 8);
+        let (track, done) = (self.block(), self.block());
+        self.b.ins().brif(t, track, &[], done, &[]);
+        self.b.switch_to_block(track);
+        let valid = self.b.ins().load(I64, Self::fl(), sh, SH_VALID);
+        let z = self.cw(vw, 0);
+        let shm = if self.full_nba[x as usize] { self.cw(vw, -1) } else { self.load_w(vw, sh, SH_M) };
+        let shm = self.b.ins().select(valid, shm, z);
+        let ad = self.word_addr(x, None);
+        let oa = self.load_w(vw, ad, 0);
+        // (shadow bits outside its mask are stale)
+        let sa = self.load_w(vw, sh, 0);
+        let sa = self.b.ins().band(sa, shm);
+        let pa = self.merge(oa, shm, sa, vw);
+        let na = self.merge(pa, m, va, vw);
+        let mut ch = self.b.ins().icmp(IntCC::NotEqual, pa, na);
+        if let Some(vb) = vb {
+            let ob = self.load_w(vw, ad, Self::boff(vw));
+            let sb = self.load_w(vw, sh, SH_B);
+            let sb = self.b.ins().band(sb, shm);
+            let pb = self.merge(ob, shm, sb, vw);
+            let nb = self.merge(pb, m, vb, vw);
+            let c2 = self.b.ins().icmp(IntCC::NotEqual, pb, nb);
+            ch = self.b.ins().bor(ch, c2);
+        }
+        let ch = self.b.ins().uextend(I64, ch);
+        let old = self.b.ins().load(I64, Self::fl(), sh, SH_DIRTY);
+        let n = self.b.ins().bor(old, ch);
+        self.b.ins().store(Self::fl(), n, sh, SH_DIRTY);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+    }
+
     /// blocking masked write to the slab with change detection and notification;
     /// `vb` is the b plane for variables that have one (None: 2-state, the
     /// kernel keeps the b plane zero)
     fn slab_write(&mut self, x: VarId, off: Option<Value>, offv: Value, m: Value, va: Value, vb: Option<Value>) {
+        self.slab_write_d(x, off, offv, m, va, vb, None)
+    }
+
+    /// slab_write; `dirty` (I64): notify even if the value is unchanged (see Cg::dirty)
+    #[allow(clippy::too_many_arguments)]
+    fn slab_write_d(&mut self, x: VarId, off: Option<Value>, offv: Value, m: Value, va: Value, vb: Option<Value>, dirty: Option<Value>) {
         let vw = self.d.vars[x as usize].w;
         let xv = self.c(x as i64);
         let a = self.word_addr(x, off);
@@ -2300,7 +2393,8 @@ impl<'a, 'b> Cg<'a, 'b> {
             None => None,
         };
         let f = self.b.ins().uload8(I64, Self::fl(), self.flags, x as i32);
-        let t = self.b.ins().band_imm(f, self.fmask);
+        // (bit 3: an input of a settled process not yet woken, see jit_started)
+        let t = self.b.ins().band_imm(f, self.fmask | 8);
         let (watched, notify, cont) = (self.block(), self.block(), self.block());
         // unobserved variable (the common case): plain store
         // (the stores also keep the new value computed here: in a branch
@@ -2315,6 +2409,10 @@ impl<'a, 'b> Cg<'a, 'b> {
         if let Some((ob, nb)) = bb {
             let c2 = self.b.ins().icmp(IntCC::NotEqual, nb, ob);
             ch = self.b.ins().bor(ch, c2);
+        }
+        if let Some(dv) = dirty {
+            let ch64 = self.b.ins().uextend(I64, ch);
+            ch = self.b.ins().bor(ch64, dv);
         }
         self.b.ins().brif(ch, notify, &[], cont, &[]);
         self.b.switch_to_block(notify);
@@ -2397,7 +2495,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                 // known one keeps the fast version valid)
                 let z = self.cw(w, 0);
                 let b = if self.known.contains(&(v, k)) { None } else { Some(z) };
-                self.def_promo((v, k), P { a: z, b });
+                self.def_promo_raw((v, k), P { a: z, b });
                 continue;
             }
             let off = if self.d.vars[v as usize].is_array() { Some(self.c(k as i64)) } else { None };
@@ -2408,7 +2506,11 @@ impl<'a, 'b> Cg<'a, 'b> {
             } else {
                 self.load_p(v, a)
             };
-            self.def_promo((v, k), x);
+            self.def_promo_raw((v, k), x);
+        }
+        let z = self.c(0);
+        for dv in self.dirty.values() {
+            self.b.def_var(*dv, z);
         }
     }
 
@@ -2425,13 +2527,48 @@ impl<'a, 'b> Cg<'a, 'b> {
             let z = self.c(k as i64);
             let m = self.cw(w, -1);
             let off = if self.d.vars[v as usize].is_array() { Some(z) } else { None };
-            self.slab_write(v, off, z, m, x.a, x.b);
+            let dirty = self.dirty.get(&(v, k)).map(|dv| self.b.use_var(*dv));
+            self.slab_write_d(v, off, z, m, x.a, x.b, dirty);
         }
     }
 
     // ---------------------------------------------------------- statements
 
     fn s(&mut self, s: &Stmt) {
+        // the body of an always @* that runs only once woken (see jit_started)
+        if let Some(&(at, pi)) = self.guards.get(&(s as *const Stmt)) {
+            let at = self.c(at);
+            let f = self.b.ins().uload8(I64, Self::fl(), at, 0);
+            let (check, start, run, end) = (self.block(), self.block(), self.block(), self.block());
+            self.b.ins().brif(f, run, &[], check, &[]);
+            self.b.switch_to_block(check);
+            // (an input an earlier body of this unit changed is still only in
+            // its promoted SSA variable, which reports the change at the end
+            // of the unit: see Cg::dirty)
+            let d = self.d;
+            let sens = d.procs[pi].sens.as_deref().unwrap_or(&[]);
+            let mut l: Vec<((VarId, u32), Variable)> = self.dirty.iter().filter(|(k, _)| sens.iter().any(|x| x.var == k.0 && x.elem.map_or(true, |e| e == k.1))).map(|(k, v)| (*k, *v)).collect();
+            l.sort_unstable_by_key(|x| x.0);
+            let mut ch = self.c(0);
+            for (_, dv) in l {
+                let x = self.b.use_var(dv);
+                ch = self.b.ins().bor(ch, x);
+            }
+            self.b.ins().brif(ch, start, &[], end, &[]);
+            self.b.switch_to_block(start);
+            let p = self.c(pi as i64);
+            self.b.ins().call(self.h.start, &[self.ctx, p]);
+            self.b.ins().jump(run, &[]);
+            self.b.switch_to_block(run);
+            self.s_body(s);
+            self.b.ins().jump(end, &[]);
+            self.b.switch_to_block(end);
+            return;
+        }
+        self.s_body(s)
+    }
+
+    fn s_body(&mut self, s: &Stmt) {
         match s {
             Stmt::Block(_, l) => {
                 for x in l {
@@ -2457,17 +2594,29 @@ impl<'a, 'b> Cg<'a, 'b> {
                 vars.sort_unstable();
                 vars.dedup();
                 let old: Vec<P> = vars.iter().map(|v| self.use_promo(*v)).collect();
+                // (change flags: of the arm taken)
+                let dvs: Vec<Variable> = vars.iter().filter_map(|v| self.dirty.get(v).copied()).collect();
+                let d0: Vec<Value> = dvs.iter().map(|dv| self.b.use_var(*dv)).collect();
                 self.s(a);
                 let tv: Vec<P> = vars.iter().map(|v| self.use_promo(*v)).collect();
+                let da: Vec<Value> = dvs.iter().map(|dv| self.b.use_var(*dv)).collect();
                 for (v, o) in vars.iter().zip(&old) {
-                    self.def_promo(*v, *o);
+                    self.def_promo_raw(*v, *o);
+                }
+                for (dv, x) in dvs.iter().zip(&d0) {
+                    self.b.def_var(*dv, *x);
                 }
                 self.s(b);
                 for (k, v) in vars.iter().enumerate() {
                     let fv = self.use_promo(*v);
                     let w = self.d.vars[v.0 as usize].w;
                     let x = self.select_p(cv, tv[k], fv, w);
-                    self.def_promo(*v, x);
+                    self.def_promo_raw(*v, x);
+                }
+                for (dv, x) in dvs.iter().zip(&da) {
+                    let fx = self.b.use_var(*dv);
+                    let n = self.b.ins().select(cv, *x, fx);
+                    self.b.def_var(*dv, n);
                 }
             }
             Stmt::If(c, a, b) => {
@@ -2646,7 +2795,7 @@ struct Gen {
     promotable: Vec<bool>,
     four: bool,
     /// rt_changed, rt_nba, rt_log, rt_exec, rt_pow, rt_lazy, rt_respec
-    hf: [FuncId; 7],
+    hf: [FuncId; 8],
     fctx: FunctionBuilderContext,
     /// state of the whole-unit fast versions (see Gen::unit)
     cells: Vec<Box<[u64; 2]>>,
@@ -2659,6 +2808,13 @@ struct Gen {
     full_nba: Vec<bool>,
     /// RESPEC_AFTER, or TALOS_JIT_RESPEC (testing)
     respec_after: i64,
+    /// bodies of settled always @* processes that run only once woken: the
+    /// address of their jit_started flag, and the process
+    guards: HashMap<*const Stmt, (i64, usize)>,
+    /// inputs of guarded bodies: variable, element (None: any)
+    ginputs: HashMap<VarId, Vec<Option<u32>>>,
+    /// Kernel::jit_flags
+    flags: *const u8,
 }
 
 impl Gen {
@@ -2690,6 +2846,8 @@ struct LazyEnt {
     /// clock domain of members (the function uses the domain's shadow slots)
     dom: Option<usize>,
     full: bool,
+    /// 4-state code (in 2-state mode: see install, xproc)
+    four: bool,
     /// may run with the interpreter until compiled
     interp: bool,
     /// entries without a compiled function
@@ -2742,6 +2900,8 @@ const MAX_RESPEC: u32 = 3;
 struct Lazy {
     module: JITModule,
     gen: Gen,
+    /// the kernel's mode: 4-state (not --two-state)
+    four: bool,
     /// entry point of each entry, 0 until compiled (read by generated code)
     table: Box<[u64]>,
     ents: Vec<LazyEnt>,
@@ -2768,6 +2928,7 @@ impl Lazy {
         let bodies: Vec<&Stmt> = e.procs.iter().map(|&i| &d.procs[i].body).collect();
         let none = HashMap::new();
         let slots = e.dom.map_or(&none, |d| &self.slots[d]);
+        self.gen.four = e.four;
         let id = self.gen.unit(&mut self.module, &if e.respecs == 0 { format!("l{}", li) } else { format!("l{}s{}", li, e.respecs) }, &bodies, &[], slots, e.dom.is_some(), &[], None, e.full, if e.full { 3 } else { 1 }, spec.as_ref()).unwrap_or_else(|e| panic!("jit: {}", e));
         self.module.finalize_definitions().unwrap_or_else(|e| panic!("jit: {}", e));
         self.gen.write_perfmap(&self.module);
@@ -2784,6 +2945,7 @@ impl Lazy {
     fn compile_stmt(&mut self, st: &Stmt, pc: usize) -> Fun {
         let t = std::time::Instant::now();
         let none = HashMap::new();
+        self.gen.four = self.four;
         let id = self.gen.unit(&mut self.module, &format!("op{}", pc), &[st], &[], &none, false, &[], None, true, 3, None).unwrap_or_else(|e| panic!("jit: {}", e));
         self.module.finalize_definitions().unwrap_or_else(|e| panic!("jit: {}", e));
         self.gen.write_perfmap(&self.module);
@@ -2853,6 +3015,9 @@ impl crate::sim::JitHook for Jit {
     fn run(&mut self, k: &mut Kernel, p: ProcId) -> bool {
         let pi = p as usize;
         if pi < self.nprocs {
+            if k.jit_started[pi] == 0 {
+                k.jit_mark_started(pi);
+            }
             let Some(li) = self.procs[pi] else { return false };
             let f = match self.lazy.table[li] {
                 0 => {
@@ -2938,16 +3103,72 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     let mut report = Vec::new();
     let nprocs = d.procs.len();
     let (levels, cyclic) = comb_analysis(&d);
-    // what compiles
-    let mut ok = vec![false; nprocs];
-    for (i, p) in d.procs.iter().enumerate() {
-        match check_proc(&d, p, !k.two_state) {
-            None => ok[i] = true,
-            Some(why) => {
-                if p.sens.is_some() {
-                    report.push(format!("interpreted: {} ({})", p.name, why))
+    // 4-state code unless the kernel runs in 2-state mode (--two-state)
+    let four = !k.two_state;
+    // statements of thread code (testbench clocks, say) compiled when run often
+    // (2-state code: no variable they refer to is ever assigned x/z)
+    let code = k.jit_code();
+    let mut op_pcs = Vec::new();
+    if std::env::var("TALOS_JIT_NOOPS").is_err() {
+        let xvars = if four { Vec::new() } else { xz_assigned(&d) };
+        for (pc, op) in code.iter().enumerate() {
+            if let Op::Exec(st, _) = op {
+                if thread_stmt_ok(&d, st, four) && (four || two_state_ok(&d, st, &xvars)) {
+                    op_pcs.push(pc);
                 }
             }
+        }
+    }
+    // what compiles
+    let mut ok = vec![false; nprocs];
+    let mut why_not = vec![None; nprocs];
+    for (i, p) in d.procs.iter().enumerate() {
+        match check_proc(&d, p, four, true) {
+            None => ok[i] = true,
+            Some(why) => why_not[i] = Some(why),
+        }
+    }
+    // 2-state mode: a process 2-state code cannot run (z constants, resolved
+    // nets) is compiled as 4-state code, outside clock domains, with the
+    // interpreter's semantics (its variables keep x/z, as when interpreted).
+    // Not if it assigns a variable 2-state code also assigns (whose b plane
+    // the kernel keeps zero).
+    let mut xproc = vec![false; nprocs];
+    if !four {
+        let mut two_wr = vec![false; d.vars.len()];
+        let mut mark = |st: &Stmt| {
+            let mut wr = Vec::new();
+            stmt_writes(st, &mut wr, &d);
+            for w in wr {
+                two_wr[w.var as usize] = true;
+            }
+        };
+        for i in 0..nprocs {
+            if ok[i] {
+                mark(&d.procs[i].body);
+            }
+        }
+        for &pc in &op_pcs {
+            if let Op::Exec(st, _) = &code[pc] {
+                mark(st);
+            }
+        }
+        for (i, p) in d.procs.iter().enumerate() {
+            if ok[i] || p.sens.is_none() || check_proc(&d, p, true, false).is_some() {
+                continue;
+            }
+            let mut wr = Vec::new();
+            stmt_writes(&p.body, &mut wr, &d);
+            if wr.iter().all(|w| !two_wr[w.var as usize]) {
+                ok[i] = true;
+                xproc[i] = true;
+                why_not[i] = None;
+            }
+        }
+    }
+    for (i, p) in d.procs.iter().enumerate() {
+        if let (Some(why), Some(_)) = (&why_not[i], &p.sens) {
+            report.push(format!("interpreted: {} ({})", p.name, why))
         }
     }
     // clock domains: compiled processes sensitive to edges of scalars only.
@@ -2960,7 +3181,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     let mut in_domain = vec![false; nprocs];
     let mut keys: Vec<(VarId, Edge)> = Vec::new();
     for (i, p) in d.procs.iter().enumerate() {
-        if ok[i] && edge_only(&d, p) {
+        if ok[i] && !xproc[i] && edge_only(&d, p) {
             in_domain[i] = true;
             for s in p.sens.as_ref().unwrap() {
                 if !keys.contains(&(s.var, s.edge)) {
@@ -2999,6 +3220,23 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         p.sens.as_ref().map_or(false, |sens| sens.iter().any(|s| !w.iter().any(|x| x.var == s.var)))
     };
     let settled: Vec<bool> = (0..nprocs).map(|i| ok[i] && levels[i].is_some() && !cyclic[i] && has_input(&d.procs[i])).collect();
+    // a settled always @* (which does not run at start) runs in the settle
+    // pass only once it has been woken: until one of its inputs changes the
+    // interpreter never runs it (see Kernel::jit_started). (Not 2-state code
+    // under --two-state: initial values are known there, so the first clock
+    // edges often change nothing, and running such a block after them is
+    // closer to 4-state simulation.)
+    k.jit_started = vec![1; nprocs];
+    let mut guards = HashMap::new();
+    for i in 0..nprocs {
+        if settled[i] && !d.procs[i].run_at_start && (four || xproc[i]) {
+            k.jit_started[i] = 0;
+            guards.insert(&d.procs[i].body as *const Stmt, (k.jit_started.as_ptr() as i64 + i as i64, i));
+            for s in d.procs[i].sens.as_ref().unwrap() {
+                k.jit_flags[s.var as usize] |= 8;
+            }
+        }
+    }
 
     // code generation
     let mut fb = settings::builder();
@@ -3013,6 +3251,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     jb.symbol("rt_pow", rt_pow as *const u8);
     jb.symbol("rt_lazy", rt_lazy as *const u8);
     jb.symbol("rt_respec", rt_respec as *const u8);
+    jb.symbol("rt_start", rt_start as *const u8);
     let mut module = JITModule::new(jb);
     let mut decl = |module: &mut JITModule, name: &str, nargs: usize, ret: bool| -> FuncId {
         let mut sig = module.make_signature();
@@ -3031,13 +3270,12 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     let h_pow = decl(&mut module, "rt_pow", 4, true);
     let h_lazy = decl(&mut module, "rt_lazy", 2, false);
     let h_respec = decl(&mut module, "rt_respec", 2, false);
+    let h_start = decl(&mut module, "rt_start", 2, false);
     let base: Vec<usize> = (0..d.vars.len()).map(|v| k.var_base(v as VarId).0).collect();
     // register promotion: no other code runs while a compiled process runs
     // (calls into the interpreter flush and reload), so every scalar it uses
     // can live in an SSA variable; assigned ones are written back at the end
     let promotable: Vec<bool> = d.vars.iter().map(|v| !v.is_array() && var_ok(v)).collect();
-    // 4-state code unless the kernel runs in 2-state mode (--two-state)
-    let four = !k.two_state;
     let t_start = std::time::Instant::now();
     let timing = std::env::var("TALOS_JIT_TIME").is_ok();
     let no_slots = HashMap::new();
@@ -3065,7 +3303,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     for i in 0..nprocs {
         if ok[i] && !in_domain[i] {
             proc_lazy.insert(i, ents.len());
-            ents.push(LazyEnt { procs: vec![i], dom: None, full: true, interp: true, count: 0, cell: Box::new([0, 0]), xprone: None, respecs: 0, samples: HashMap::new(), nsamples: 0 });
+            ents.push(LazyEnt { procs: vec![i], dom: None, full: true, four: four || xproc[i], interp: true, count: 0, cell: Box::new([0, 0]), xprone: None, respecs: 0, samples: HashMap::new(), nsamples: 0 });
         }
     }
     // members of a clock domain the interpreter may run
@@ -3095,7 +3333,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         base,
         promotable,
         four,
-        hf: [h_changed, h_nba, h_log, h_exec, h_pow, h_lazy, h_respec],
+        hf: [h_changed, h_nba, h_log, h_exec, h_pow, h_lazy, h_respec, h_start],
         fctx: FunctionBuilderContext::new(),
         cells: Vec::new(),
         table: table.as_mut_ptr(),
@@ -3111,6 +3349,17 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             }
             d.vars.iter().enumerate().map(|(i, v)| v.w <= 64 && !partial[i]).collect()
         },
+        flags: k.jit_flags.as_ptr(),
+        ginputs: {
+            let mut m: HashMap<VarId, Vec<Option<u32>>> = HashMap::new();
+            for &(_, pi) in guards.values() {
+                for s in d.procs[pi].sens.as_ref().unwrap() {
+                    m.entry(s.var).or_default().push(s.elem);
+                }
+            }
+            m
+        },
+        guards,
     };
     // 4-state code compiles the processes' own functions when first needed
     // (see Lazy); 2-state code has no fast versions and compiles them now
@@ -3124,15 +3373,16 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             report.push(format!("compiled: p{} {} line {} (clock domain)", i, d.procs[i].name, d.procs[i].loc.line));
             continue;
         }
-        if !four {
+        if !four && !xproc[i] {
             let id = gen.unit(&mut module, &format!("p{}", i), &[&d.procs[i].body], &[], &no_slots, false, &[], None, true, 3, None)?;
             ids.insert(i, id);
         }
-        report.push(format!("compiled: p{} {} line {}", i, d.procs[i].name, d.procs[i].loc.line));
+        report.push(format!("compiled: p{} {} line {}{}", i, d.procs[i].name, d.procs[i].loc.line, if xproc[i] { " (4-state code)" } else { "" }));
     }
     // settle order
+    // (2-state mode: 4-state processes after the others of their level)
     let mut order: Vec<usize> = (0..nprocs).filter(|&i| settled[i]).collect();
-    order.sort_by_key(|&i| levels[i].unwrap());
+    order.sort_by_key(|&i| (levels[i].unwrap(), xproc[i]));
 
     if timing {
         eprintln!("jit: processes {:.3}s", t_start.elapsed().as_secs_f64());
@@ -3141,12 +3391,14 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     // than linearly with function size
     // In 4-state code the general version of a unit is a lazy entry.
     let jit_chunk = std::env::var("TALOS_JIT_CHUNK").ok().and_then(|x| x.parse().ok()).unwrap_or(JIT_CHUNK);
-    let mut chunked = |gen: &mut Gen, module: &mut JITModule, name: &str, calls: &[usize], commit: &[VarId], dom: Option<usize>| -> Result<FuncId, String> {
+    // `ufour`: 4-state code (in 2-state mode, for processes in xproc)
+    let mut chunked = |gen: &mut Gen, module: &mut JITModule, name: &str, calls: &[usize], commit: &[VarId], dom: Option<usize>, ufour: bool| -> Result<FuncId, String> {
         let slots = dom.map_or(&no_slots, |d| &dom_slots[d]);
         let in_ff = dom.is_some() && !calls.is_empty();
+        gen.four = ufour;
         let mut unit = |gen: &mut Gen, module: &mut JITModule, name: &str, c: &[usize], commit: &[VarId], subs: &[FuncId]| {
-            let general = if four && !c.is_empty() {
-                ents.push(LazyEnt { procs: c.to_vec(), dom, full: false, interp: c.iter().all(|&i| interp_ok[i]), count: 0, cell: Box::new([0, 0]), xprone: None, respecs: 0, samples: HashMap::new(), nsamples: 0 });
+            let general = if ufour && !c.is_empty() {
+                ents.push(LazyEnt { procs: c.to_vec(), dom, full: false, four: ufour, interp: c.iter().all(|&i| interp_ok[i]), count: 0, cell: Box::new([0, 0]), xprone: None, respecs: 0, samples: HashMap::new(), nsamples: 0 });
                 Some(ents.len() - 1)
             } else {
                 None
@@ -3163,14 +3415,25 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         }
         unit(gen, module, name, &[], commit, &subs)
     };
-    let settle_id = chunked(&mut gen, &mut module, "settle", &order, &[], None)?;
+    // the settle pass: runs of processes compiled the same way
+    let settle_id = if order.iter().all(|&i| !xproc[i]) {
+        chunked(&mut gen, &mut module, "settle", &order, &[], None, four)?
+    } else {
+        let mut subs = Vec::new();
+        for (k, run) in order.chunk_by(|&a, &b| xproc[a] == xproc[b]).enumerate() {
+            subs.push(chunked(&mut gen, &mut module, &format!("settle_s{}", k), run, &[], None, four || xproc[run[0]])?);
+        }
+        gen.four = four;
+        gen.unit(&mut module, "settle", &[], &[], &no_slots, false, &subs, None, true, 1, None)?
+    };
+    gen.four = four;
     if timing {
         eprintln!("jit: settle {:.3}s", t_start.elapsed().as_secs_f64());
     }
     let mut dom_ids = Vec::new();
     for di in 0..dom_key.len() {
-        let run = chunked(&mut gen, &mut module, &format!("d{}_run", di), &dom_members[di], &[], Some(di))?;
-        let commit = chunked(&mut gen, &mut module, &format!("d{}_commit", di), &[], &dom_nba[di], Some(di))?;
+        let run = chunked(&mut gen, &mut module, &format!("d{}_run", di), &dom_members[di], &[], Some(di), four)?;
+        let commit = chunked(&mut gen, &mut module, &format!("d{}_commit", di), &[], &dom_nba[di], Some(di), four)?;
         dom_ids.push((run, commit, dom_nba[di].len()));
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
@@ -3209,7 +3472,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     // 2-state code keeps only the a plane of what it writes: the kernel must
     // never store x/z into those variables
     for i in 0..nprocs {
-        if ok[i] && !four {
+        if ok[i] && !four && !xproc[i] {
             let mut wr = Vec::new();
             stmt_writes(&d.procs[i].body, &mut wr, &d);
             for w in wr {
@@ -3222,26 +3485,18 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             k.jit_flags[v] |= if w.internal { 2 } else { 1 };
         }
     }
-    // statements of thread code (testbench clocks, say): compiled when run often
-    let code = k.jit_code();
+    // statements of thread code: compiled when run often
     let mut ops = Vec::new();
-    // (2-state code: variables some statement assigns x/z)
-    let xvars = if four { Vec::new() } else { xz_assigned(&d) };
-    let mut nops = 0;
+    let nops = op_pcs.len();
     if std::env::var("TALOS_JIT_NOOPS").is_err() {
         k.jit_ops = vec![false; code.len()];
-        for (pc, op) in code.iter().enumerate() {
-            if let Op::Exec(st, _) = op {
-                if thread_stmt_ok(&d, st, four) && (four || two_state_ok(&d, st, &xvars)) {
-                    k.jit_ops[pc] = true;
-                    nops += 1;
-                    if !four {
-                        let mut wr = Vec::new();
-                        stmt_writes(st, &mut wr, &d);
-                        for w in wr {
-                            k.jit_flags[w.var as usize] |= 4;
-                        }
-                    }
+        for &pc in &op_pcs {
+            k.jit_ops[pc] = true;
+            if let (false, Op::Exec(st, _)) = (four, &code[pc]) {
+                let mut wr = Vec::new();
+                stmt_writes(st, &mut wr, &d);
+                for w in wr {
+                    k.jit_flags[w.var as usize] |= 4;
                 }
             }
         }
@@ -3263,7 +3518,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         ),
     );
     assert!(ents.len() <= table.len());
-    let mut lazy = Box::new(Lazy { module, gen, table, ents, slots: dom_slots, interp_limit: std::env::var("TALOS_JIT_LAZY").ok().and_then(|x| x.parse().ok()).unwrap_or(LAZY_INTERP), time: 0.0, compiled: 0, timing });
+    let mut lazy = Box::new(Lazy { module, gen, four, table, ents, slots: dom_slots, interp_limit: std::env::var("TALOS_JIT_LAZY").ok().and_then(|x| x.parse().ok()).unwrap_or(LAZY_INTERP), time: 0.0, compiled: 0, timing });
     let ctx = Box::new(Ctx {
         slab: std::ptr::null_mut(),
         kernel: std::ptr::null_mut(),
@@ -3303,13 +3558,25 @@ impl Gen {
     fn unit(&mut self, module: &mut JITModule, name: &str, bodies: &[&Stmt], commit: &[VarId], slots: &HashMap<VarId, i64>, in_ff: bool, subs: &[FuncId], general: Option<usize>, fast: bool, fmask: i64, spec: Option<&Spec>) -> Result<FuncId, String> {
         let dr = self.d.clone();
         let d: &Design = &dr;
-        let Gen { base, promotable, four, hf, fctx, cells, table, perfmap, full_nba, respec_after, .. } = self;
+        let Gen { base, promotable, four, hf, fctx, cells, table, perfmap, full_nba, respec_after, guards, ginputs, flags: kflags, .. } = self;
+        // (a process once woken stays woken, and bit 3 of the flags never
+        // comes back: guards of woken processes, and change tracking for
+        // inputs only woken processes read, are dead code)
+        let guards_now: HashMap<*const Stmt, (i64, usize)> = guards.iter().filter(|(_, g)| unsafe { *(g.0 as *const u8) } == 0).map(|(k, g)| (*k, *g)).collect();
+        let ginputs_now: HashMap<VarId, Vec<Option<u32>>> = ginputs.iter().filter(|(v, _)| unsafe { *kflags.add(**v as usize) } & 8 != 0).map(|(v, l)| (*v, l.clone())).collect();
+        let (guards, ginputs) = (&guards_now, &ginputs_now);
         let respec_after = *respec_after;
         let four = *four;
         let has_b = |v: VarId| four && !d.vars[v as usize].two_state;
         let (keys, written) = promo_keys(&d, &bodies, &promotable);
         // (a system task call flushes all assigned elements: they must hold their values)
-        let wfirst = if bodies.iter().all(|b| no_sys(b)) { write_first(&d, &bodies, &keys) } else { Default::default() };
+        // (see Cg::dirty; their values on entry are needed)
+        let dirty_keys: Vec<(VarId, u32)> = written.iter().filter(|k| keys.contains(k) && ginputs.get(&k.0).map_or(false, |l| l.iter().any(|e| e.map_or(true, |e| e == k.1)))).copied().collect();
+        let no_guards = HashMap::new();
+        let (mut wfirst, wfirst_fast) = if bodies.iter().all(|b| no_sys(b)) { (write_first(&d, &bodies, &keys, guards), write_first(&d, &bodies, &keys, &no_guards)) } else { Default::default() };
+        wfirst.retain(|k| !dirty_keys.contains(k));
+        // flags of the guarded bodies of the unit (see Cg::dirty)
+        let unit_guards: Vec<i64> = bodies.iter().filter_map(|b| guards.get(&(*b as *const Stmt)).map(|g| g.0)).collect();
         // fast version of each body: the promoted elements with a b plane it refers to
         let cands: Vec<Vec<(VarId, u32)>> = bodies
             .iter()
@@ -3321,7 +3588,14 @@ impl Gen {
                 keys.iter().filter(|k| has_b(k.0) && refs.binary_search(&k.0).is_ok()).copied().collect()
             })
             .collect();
-        let body_wfirst: Vec<std::collections::HashSet<(VarId, u32)>> = bodies.iter().map(|b| write_first(&d, &[b], &keys)).collect();
+        let body_wfirst: Vec<std::collections::HashSet<(VarId, u32)>> = bodies
+            .iter()
+            .map(|b| {
+                let mut w = write_first(&d, &[b], &keys, guards);
+                w.retain(|k| !dirty_keys.contains(k));
+                w
+            })
+            .collect();
         // elements the fast versions may make unknown: per body, and for the whole unit
         let mut excluded: std::collections::HashSet<(VarId, u32)> = Default::default();
         let mut ex_unit: std::collections::HashSet<(VarId, u32)> = Default::default();
@@ -3334,6 +3608,7 @@ impl Gen {
                 log: module.declare_func_in_func(hf[2], &mut cx.func),
                 exec: module.declare_func_in_func(hf[3], &mut cx.func),
                 pow: module.declare_func_in_func(hf[4], &mut cx.func),
+                start: module.declare_func_in_func(hf[7], &mut cx.func),
             };
             let lazy_ref = module.declare_func_in_func(hf[5], &mut cx.func);
             let respec_ref = module.declare_func_in_func(hf[6], &mut cx.func);
@@ -3351,6 +3626,15 @@ impl Gen {
                 let cp = b.block_params(entry)[0];
                 let slab = b.ins().load(I64, MemFlags::trusted(), cp, OFF_SLAB);
                 let promoted = declare_promoted(&mut b, &d, &keys, &has_b);
+                let dirty: HashMap<(VarId, u32), Variable> = dirty_keys
+                    .iter()
+                    .map(|k| {
+                        let v = b.declare_var(I64);
+                        let z = b.ins().iconst(I64, 0);
+                        b.def_var(v, z);
+                        (*k, v)
+                    })
+                    .collect();
                 let flags = b.ins().load(I64, MemFlags::trusted(), cp, OFF_FLAGS);
                 let shadow = b.ins().load(I64, MemFlags::trusted(), cp, OFF_SHADOW);
                 let mut cg = Cg {
@@ -3375,6 +3659,9 @@ impl Gen {
                     shadow,
                     fmask,
                     full_nba: &full_nba[..],
+                    guards: &*guards,
+                    ginputs: &*ginputs,
+                    dirty,
                 };
                 for (slot, &v) in commit.iter().enumerate() {
                     let vw = d.vars[v as usize].w;
@@ -3395,7 +3682,14 @@ impl Gen {
                     } else {
                         None
                     };
-                    cg.slab_write(v, None, z, m, x, xb);
+                    let dirty = if ginputs.contains_key(&v) {
+                        let dv = cg.b.ins().load(I64, Cg::fl(), sh, SH_DIRTY);
+                        cg.b.ins().store(Cg::fl(), z, sh, SH_DIRTY);
+                        Some(dv)
+                    } else {
+                        None
+                    };
+                    cg.slab_write_d(v, None, z, m, x, xb, dirty);
                     cg.b.ins().jump(next, &[]);
                     cg.b.switch_to_block(next);
                 }
@@ -3444,6 +3738,30 @@ impl Gen {
                     let single = bodies.len() == 1 || semi.is_some();
                     if !uk.is_empty() {
                         let general = cg.block();
+                        if !unit_guards.is_empty() || !dirty_keys.is_empty() {
+                            // the whole-unit fast version neither tracks changes
+                            // of inputs of guarded bodies nor checks the guards:
+                            // only once every guarded body (anywhere) that reads
+                            // what the unit assigns, and every guarded body of
+                            // the unit, has been woken
+                            let mut acc = cg.c(0);
+                            for &at in &unit_guards {
+                                let a = cg.c(at);
+                                let f = cg.b.ins().uload8(I64, Cg::fl(), a, 0);
+                                let f = cg.b.ins().bxor_imm(f, 1);
+                                acc = cg.b.ins().bor(acc, f);
+                            }
+                            let mut vs: Vec<VarId> = dirty_keys.iter().map(|k| k.0).collect();
+                            vs.dedup();
+                            for v in vs {
+                                let f = cg.b.ins().uload8(I64, Cg::fl(), flags, v as i32);
+                                let f = cg.b.ins().band_imm(f, 8);
+                                acc = cg.b.ins().bor(acc, f);
+                            }
+                            let check = cg.block();
+                            cg.b.ins().brif(acc, general, &[], check, &[]);
+                            cg.b.switch_to_block(check);
+                        }
                         if !single {
                             // a unit whose check failed skips it for the next entries
                             // (elements stay unknown for a while, e.g. registers not yet written)
@@ -3460,7 +3778,7 @@ impl Gen {
                             cg.b.switch_to_block(check);
                         }
                         let mut acc: Option<Value> = None;
-                        for &(v, kk) in uk.iter().filter(|k| !wfirst.contains(k)) {
+                        for &(v, kk) in uk.iter().filter(|k| !wfirst_fast.contains(k)) {
                             let w = d.vars[v as usize].w;
                             let off = if d.vars[v as usize].is_array() { Some(cg.c(kk as i64)) } else { None };
                             let ad = cg.word_addr(v, off);
@@ -3507,6 +3825,9 @@ impl Gen {
                         }
                         cg.known = uk.iter().copied().collect();
                         cg.unit_fast = true;
+                        cg.wfirst = wfirst_fast.clone();
+                        let dirty = std::mem::take(&mut cg.dirty);
+                        cg.guards = &no_guards;
                         cg.load_promoted();
                         for body in bodies {
                             cg.s(body);
@@ -3514,6 +3835,9 @@ impl Gen {
                         cg.flush_promoted();
                         cg.known.clear();
                         cg.unit_fast = false;
+                        cg.wfirst = wfirst.clone();
+                        cg.dirty = dirty;
+                        cg.guards = &*guards;
                         cg.b.ins().return_(&[]);
                         cg.b.switch_to_block(general);
                     }
@@ -3630,7 +3954,7 @@ fn declare_promoted(b: &mut FunctionBuilder, d: &Design, keys: &[(VarId, u32)], 
 /// Promoted elements whose first access in the unit (bodies in order) is an
 /// unconditional assignment of the whole element: their value on entry is
 /// dead, so they need not be loaded (nor checked for x/z).
-fn write_first(d: &Design, bodies: &[&Stmt], keys: &[(VarId, u32)]) -> std::collections::HashSet<(VarId, u32)> {
+fn write_first(d: &Design, bodies: &[&Stmt], keys: &[(VarId, u32)], guards: &HashMap<*const Stmt, (i64, usize)>) -> std::collections::HashSet<(VarId, u32)> {
     fn flat<'s>(s: &'s Stmt, out: &mut Vec<&'s Stmt>) {
         match s {
             Stmt::Block(_, l) => l.iter().for_each(|x| flat(x, out)),
@@ -3652,6 +3976,13 @@ fn write_first(d: &Design, bodies: &[&Stmt], keys: &[(VarId, u32)]) -> std::coll
         }
     };
     for b in bodies {
+        if guards.contains_key(&(*b as *const Stmt)) {
+            // (a guarded body may not run: whatever it refers to may be read first)
+            for v in stmt_refs(d, b) {
+                read(&mut first, v, None);
+            }
+            continue;
+        }
         let mut l = Vec::new();
         flat(b, &mut l);
         for st in l {

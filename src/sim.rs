@@ -534,8 +534,14 @@ pub struct Kernel {
     pub nba: Vec<Nba>,
     /// per-variable flags read by compiled code: bit0 = observed by something
     /// outside the JIT settle pass (wake-up required), bit1 = read by a settled
-    /// combinational process, bit2 = written by 2-state compiled code
+    /// combinational process, bit2 = written by 2-state compiled code,
+    /// bit3 = read by a settled process that has not run yet (jit_started)
     pub jit_flags: Vec<u8>,
+    /// per process: whether a settled `always @*` (no run at start) has been
+    /// woken (an input changed) at least once; the JIT settle pass runs it
+    /// only then, like the interpreter. Allocated once by the JIT (compiled
+    /// code holds its address).
+    pub jit_started: Vec<u8>,
     /// set while the JIT reports changes from a clock domain or settle pass
     pub skip_internal: bool,
     /// thread code statements (Op::Exec, by pc) the JIT may run (JitHook::exec)
@@ -715,6 +721,7 @@ impl Kernel {
             inactive: VecDeque::new(),
             nba: Vec::new(),
             jit_flags: vec![0; nvars],
+            jit_started: Vec::new(),
             skip_internal: false,
             jit_ops: Vec::new(),
             future: BTreeMap::new(),
@@ -810,6 +817,43 @@ impl Kernel {
         self.nba.push(Nba::W(t, V::N((a >> lo) & val::mask(n), (b >> lo) & val::mask(n))));
     }
 
+    /// element `off` of variable `vi` changed: the settled processes waiting
+    /// on it that never ran are woken now (see jit_started), even while the
+    /// JIT runs (skip_internal)
+    #[cold]
+    fn jit_start_waiters(&mut self, vi: usize, off: usize) {
+        let n = self.static_waiters[vi].len();
+        for i in 0..n {
+            let w = &self.static_waiters[vi][i];
+            let p = w.proc as usize;
+            if p < self.jit_started.len() && self.jit_started[p] == 0 && w.edge == Edge::Any && w.elem.map_or(true, |e| e as usize == off) {
+                self.jit_mark_started(p);
+            }
+        }
+        self.jit_refresh_watch(vi);
+    }
+
+    /// settled process `p` has been woken (see jit_started); bit 3 of
+    /// jit_flags goes from the inputs no other such process waits on
+    #[cold]
+    pub fn jit_mark_started(&mut self, p: usize) {
+        if self.jit_started[p] != 0 {
+            return;
+        }
+        self.jit_started[p] = 1;
+        let d = self.d.clone();
+        for s in d.procs[p].sens.as_deref().unwrap_or(&[]) {
+            self.jit_refresh_watch(s.var as usize);
+        }
+    }
+
+    fn jit_refresh_watch(&mut self, vi: usize) {
+        let started = &self.jit_started;
+        if !self.static_waiters[vi].iter().any(|w| (w.proc as usize) < started.len() && started[w.proc as usize] == 0) {
+            self.jit_flags[vi] &= !8;
+        }
+    }
+
     /// masked write of a 1-word element (clock-domain commit); notifies on change
     pub fn jit_write(&mut self, v: VarId, off: usize, mask: u64, a: u64, b: u64) {
         let m = &self.meta[v as usize];
@@ -820,7 +864,7 @@ impl Kernel {
         if na != oa || nb != ob {
             self.slab[o] = na;
             self.slab[o + 1] = nb;
-            if self.jit_flags[v as usize] & 1 != 0 {
+            if self.jit_flags[v as usize] & 9 != 0 {
                 self.notify(v, off, (oa & 1 != 0, ob & 1 != 0), (na & 1 != 0, nb & 1 != 0));
             }
         }
@@ -1013,6 +1057,9 @@ impl Kernel {
         let vi = v as usize;
         if !self.vpi_watch.is_empty() && self.vpi_watch[vi] != 0 {
             self.vpi_changes.push((v, off));
+        }
+        if self.jit_flags[vi] & 8 != 0 {
+            self.jit_start_waiters(vi, off);
         }
         if !self.static_waiters[vi].is_empty() {
             let pos = is_posedge(old_lsb, new_lsb);
