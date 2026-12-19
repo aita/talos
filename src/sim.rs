@@ -538,7 +538,13 @@ pub struct Kernel {
     pub jit_flags: Vec<u8>,
     /// set while the JIT reports changes from a clock domain or settle pass
     pub skip_internal: bool,
+    /// thread code statements (Op::Exec, by pc) the JIT may run (JitHook::exec)
+    pub jit_ops: Vec<bool>,
     future: BTreeMap<u64, Vec<Future>>,
+    /// emptied event lists of past time slots, reused (no allocation per time slot)
+    future_pool: Vec<Vec<Future>>,
+    /// the emptied NBA queue, reused
+    nba_spare: Vec<Nba>,
     to_check: Vec<ThreadId>,
     pub time: u64,
     pub finished: bool,
@@ -624,6 +630,11 @@ pub trait JitHook {
     fn commit(&mut self, k: &mut Kernel, dom: u32);
     /// end of an NBA batch that contained commits: re-evaluate combinational logic
     fn settle(&mut self, k: &mut Kernel);
+    /// run the thread code statement at `pc` (marked in Kernel::jit_ops) if
+    /// it is compiled; false if the interpreter should run it
+    fn exec(&mut self, _k: &mut Kernel, _pc: usize) -> bool {
+        false
+    }
 }
 
 #[derive(Default, Debug)]
@@ -705,7 +716,10 @@ impl Kernel {
             nba: Vec::new(),
             jit_flags: vec![0; nvars],
             skip_internal: false,
+            jit_ops: Vec::new(),
             future: BTreeMap::new(),
+            future_pool: Vec::new(),
+            nba_spare: Vec::new(),
             to_check: Vec::new(),
             time: 0,
             finished: false,
@@ -859,6 +873,23 @@ impl Kernel {
                 ev.store(&t, x);
             }
         }
+    }
+
+    /// run the thread code statement at `pc` compiled (see jit_ops); false if not compiled yet
+    fn jit_run_op(&mut self, pc: usize) -> bool {
+        match self.jit.take() {
+            Some(mut j) => {
+                let done = j.exec(self, pc);
+                self.jit = Some(j);
+                done
+            }
+            None => false,
+        }
+    }
+
+    /// the thread code (statements of Op::Exec may be compiled, see jit_ops)
+    pub fn jit_code(&self) -> Rc<Vec<Op>> {
+        self.code.clone()
     }
 
     /// make room for `n` extra (pseudo-)processes run by the JIT; returns the first id
@@ -1199,14 +1230,14 @@ impl Kernel {
             let advanced = next != self.time;
             self.time = next;
             self.stats.time_slots += 1;
-            let evs = self.future.remove(&next).unwrap_or_default();
+            let mut evs = self.future.remove(&next).unwrap_or_default();
             if self.vpi_on {
                 crate::vpi::start_of_slot(self, advanced);
                 if self.finished {
                     break;
                 }
             }
-            for e in evs {
+            for e in evs.drain(..) {
                 match e {
                     Future::Wake(t) => {
                         if self.threads[t as usize].alive {
@@ -1224,6 +1255,7 @@ impl Kernel {
                     }
                 }
             }
+            self.future_pool.push(evs);
         }
         crate::sva::finish(self)?;
         self.run_finals()?;
@@ -1301,10 +1333,11 @@ impl Kernel {
                 continue;
             }
             if !self.nba.is_empty() {
-                let ws = std::mem::take(&mut self.nba);
+                let spare = std::mem::take(&mut self.nba_spare);
+                let mut ws = std::mem::replace(&mut self.nba, spare);
                 self.stats.nba += ws.len() as u64;
                 let mut committed = false;
-                for it in ws {
+                for it in ws.drain(..) {
                     match it {
                         Nba::W(t, x) => {
                             let mut ev = Ev::new(self);
@@ -1319,6 +1352,7 @@ impl Kernel {
                         }
                     }
                 }
+                self.nba_spare = ws;
                 if committed {
                     if let Some(mut j) = self.jit.take() {
                         j.settle(self);
@@ -1662,10 +1696,14 @@ impl Kernel {
             }
             match &code[pc] {
                 Op::Exec(s, ft) => {
-                    let mut ev = Ev::new(self);
-                    let fl = match ev.exec(s) {
-                        Ok(f) => f,
-                        Err(e) => return Err(format!("{}: {}", self.threads[tid as usize].name, e)),
+                    let fl = if self.jit_ops.get(pc).copied().unwrap_or(false) && self.jit_run_op(pc) {
+                        Flow::Normal
+                    } else {
+                        let mut ev = Ev::new(self);
+                        match ev.exec(s) {
+                            Ok(f) => f,
+                            Err(e) => return Err(format!("{}: {}", self.threads[tid as usize].name, e)),
+                        }
                     };
                     if !self.threads[tid as usize].alive {
                         // the thread killed itself (process::kill / disable fork of an ancestor)
@@ -1720,7 +1758,8 @@ impl Kernel {
                             self.inactive.push_back(Item::Thread(tid));
                         }
                     } else {
-                        self.future.entry(self.time + d).or_default().push(Future::Wake(tid));
+                        let pool = &mut self.future_pool;
+                        self.future.entry(self.time + d).or_insert_with(|| pool.pop().unwrap_or_default()).push(Future::Wake(tid));
                     }
                     self.stats.thread_steps += steps;
                     return Ok(());

@@ -31,7 +31,7 @@
 //!   processes call back into the interpreter.
 
 use crate::ir::*;
-use crate::sim::{Kernel, Nba, ProcId};
+use crate::sim::{Kernel, Nba, Op, ProcId};
 use crate::value as val;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{types::I128, types::I64, AbiParam, Type, Block, FuncRef, InstBuilder, MemFlagsData as MemFlags, StackSlotData, StackSlotKind, Value};
@@ -152,6 +152,71 @@ extern "C" fn rt_lazy(ctx: *mut Ctx, li: i64) {
     }
 }
 
+/// the general version of unit `li` asks for a specialization (see Spec)
+extern "C" fn rt_respec(ctx: *mut Ctx, li: i64) {
+    unsafe {
+        let lz = &mut *(*ctx).lazy;
+        let li = li as usize;
+        let e = &mut lz.ents[li];
+        let calls = e.cell[1];
+        e.cell[0] = 0;
+        e.cell[1] = 0;
+        if e.respecs >= MAX_RESPEC {
+            return;
+        }
+        if e.xprone.is_some() && calls > 8 * lz.gen.respec_after as u64 {
+            // the specialized check fails rarely: keep it
+            return;
+        }
+        // sample the promoted elements with x/z bits now
+        let d = lz.gen.d.clone();
+        let bodies: Vec<&Stmt> = e.procs.iter().map(|&i| &d.procs[i].body).collect();
+        let (keys, _) = promo_keys(&d, &bodies, &lz.gen.promotable);
+        let slab = (*ctx).slab;
+        let nb = keys.iter().filter(|k| !d.vars[k.0 as usize].two_state).count();
+        for (v, k) in keys {
+            let var = &d.vars[v as usize];
+            if var.two_state {
+                continue;
+            }
+            // (slab element: a plane then b plane, one or two words each)
+            let nw = if var.w > 64 { 2 } else { 1 };
+            let at = lz.gen.base[v as usize] + k as usize * 2 * nw + nw;
+            if (0..nw).any(|i| *slab.add(at + i) != 0) {
+                *e.samples.entry((v, k)).or_insert(0) += 1;
+            }
+        }
+        e.nsamples += 1;
+        if e.nsamples < SAMPLES {
+            return;
+        }
+        let mut xs = e.xprone.clone().unwrap_or_default();
+        let n0 = xs.len();
+        for (k, n) in e.samples.drain() {
+            if n * 2 >= e.nsamples {
+                xs.insert(k);
+            }
+        }
+        e.nsamples = 0;
+        e.respecs += 1;
+        if xs.len() == n0 && e.xprone.is_some() {
+            return;
+        }
+        if xs.len() * 4 > nb {
+            // unknown values everywhere: the general version is as good
+            e.respecs = MAX_RESPEC;
+            return;
+        }
+        if lz.timing {
+            let mut names: Vec<String> = xs.iter().map(|(v, k)| if d.vars[*v as usize].is_array() { format!("{}[{}]", d.vars[*v as usize].name, k) } else { d.vars[*v as usize].name.clone() }).collect();
+            names.sort();
+            eprintln!("jit: l{} specialized at time {}, unknown: {}", li, (*ctx).time, names.join(" "));
+        }
+        e.xprone = Some(xs);
+        lz.compile(li);
+    }
+}
+
 // ------------------------------------------------------------------ what can be compiled
 
 struct Check<'a> {
@@ -159,6 +224,8 @@ struct Check<'a> {
     calls: Vec<FuncId_>,
     /// the process is edge-triggered (its NBAs go to a clock domain's shadow)
     edge: bool,
+    /// 4-state code: z constants and the drivers of resolved nets compile
+    four: bool,
 }
 type FuncId_ = crate::ir::FuncId;
 
@@ -197,7 +264,7 @@ impl<'a> Check<'a> {
         }
         match &e.k {
             // z bits (tri-state drivers) need 4-state evaluation
-            EK::Const(c) if (0..e.w).any(|i| c.bit(i) == (false, true)) => Err("high-impedance constant".into()),
+            EK::Const(c) if !self.four && (0..e.w).any(|i| c.bit(i) == (false, true)) => Err("high-impedance constant".into()),
             EK::Const(_) => Ok(()),
             EK::Var(v) => {
                 let var = &self.d.vars[*v as usize];
@@ -281,7 +348,7 @@ impl<'a> Check<'a> {
         match l {
             LV::Var(v) => {
                 let var = &self.d.vars[*v as usize];
-                if var.is_array() || !var_ok(var) || self.d.is_forceable(*v) || self.d.is_four_state(*v) {
+                if var.is_array() || !var_ok(var) || self.d.is_forceable(*v) || (!self.four && self.d.is_four_state(*v)) {
                     return Err(format!("target {}", var.name));
                 }
                 if nba && var.w > 64 && !self.edge {
@@ -291,7 +358,7 @@ impl<'a> Check<'a> {
             }
             LV::Elem(v, idx) => {
                 let var = &self.d.vars[*v as usize];
-                if !var_ok(var) || idx.len() != var.udims.len() || self.d.is_forceable(*v) || self.d.is_four_state(*v) {
+                if !var_ok(var) || idx.len() != var.udims.len() || self.d.is_forceable(*v) || (!self.four && self.d.is_four_state(*v)) {
                     return Err(format!("target {}", var.name));
                 }
                 if nba && var.w > 64 {
@@ -384,12 +451,158 @@ fn edge_only(d: &Design, p: &Proc) -> bool {
     }
 }
 
+/// A statement of thread code that can be compiled (Jit::exec): assignments
+/// and their control flow (no loops, system tasks, calls or delays), to static
+/// variables.
+fn thread_stmt_ok(d: &Design, st: &Stmt, four: bool) -> bool {
+    fn shape(s: &Stmt) -> bool {
+        match s {
+            Stmt::Line(_, x) => shape(x),
+            Stmt::Block(_, l) => l.iter().all(shape),
+            Stmt::Null => true,
+            Stmt::Assign(l, e) | Stmt::Nba(l, e, None) => !has_call(e) && lv_call_free(l),
+            Stmt::If(c, a, b) => !has_call(c) && shape(a) && shape(b),
+            Stmt::Case(_, sel, items, def) => {
+                !has_call(sel)
+                    && shape(def)
+                    && items.iter().all(|(labels, b)| {
+                        shape(b)
+                            && labels.iter().all(|it| match it {
+                                InsideItem::Val(x) => !has_call(x),
+                                InsideItem::Range(x, y) => !has_call(x) && !has_call(y),
+                            })
+                    })
+            }
+            _ => false,
+        }
+    }
+    if !shape(st) {
+        return false;
+    }
+    let mut c = Check { d, calls: Vec::new(), edge: false, four };
+    if c.s(st, false).is_err() {
+        return false;
+    }
+    stmt_refs(d, st).iter().all(|&v| {
+        let var = &d.vars[v as usize];
+        !var.automatic && !var.fork_local
+    })
+}
+
+/// an expression that may hold x/z constants (or call a function that might)
+fn has_xz(e: &Expr) -> bool {
+    match &e.k {
+        EK::Const(c) => (0..e.w).any(|i| c.bit(i).1),
+        EK::Var(_) => false,
+        EK::Elem(_, l) | EK::Concat(l) | EK::Sys(_, l) => l.iter().any(has_xz),
+        EK::Slice { base, idx, .. } => has_xz(base) || idx.as_ref().map_or(false, |i| has_xz(i)),
+        EK::Un(_, a) | EK::Ext(a) | EK::Repl(_, a) => has_xz(a),
+        EK::Bin(_, a, b) => has_xz(a) || has_xz(b),
+        EK::Cond(a, b, c) => has_xz(a) || has_xz(b) || has_xz(c),
+        EK::Inside(a, items) => {
+            has_xz(a)
+                || items.iter().any(|it| match it {
+                    InsideItem::Val(x) => has_xz(x),
+                    InsideItem::Range(x, y) => has_xz(x) || has_xz(y),
+                })
+        }
+        _ => true,
+    }
+}
+
+/// per variable: some assignment (anywhere) may assign it x/z constants
+fn xz_assigned(d: &Design) -> Vec<bool> {
+    fn walk(s: &Stmt, d: &Design, out: &mut Vec<bool>) {
+        match s {
+            Stmt::Assign(_, e) | Stmt::Nba(_, e, _) => {
+                if has_xz(e) {
+                    let mut wr = Vec::new();
+                    stmt_writes(s, &mut wr, d);
+                    for w in wr {
+                        out[w.var as usize] = true;
+                    }
+                }
+            }
+            Stmt::Block(_, l) | Stmt::Fork(_, l) => l.iter().for_each(|x| walk(x, d, out)),
+            Stmt::Line(_, x) | Stmt::While(_, x) | Stmt::DoWhile(x, _) | Stmt::Repeat(_, x) | Stmt::Forever(x) | Stmt::Timed(_, x) | Stmt::Wait(_, x) => walk(x, d, out),
+            Stmt::If(_, a, b) => {
+                walk(a, d, out);
+                walk(b, d, out)
+            }
+            Stmt::Case(_, _, items, def) => {
+                items.iter().for_each(|(_, b)| walk(b, d, out));
+                walk(def, d, out)
+            }
+            Stmt::For(a, _, b, c) => {
+                walk(a, d, out);
+                walk(b, d, out);
+                walk(c, d, out)
+            }
+            // (outputs of task calls, say: whatever they assign)
+            Stmt::Task(..) | Stmt::VTask(..) | Stmt::Sys(..) => {
+                let mut wr = Vec::new();
+                stmt_writes(s, &mut wr, d);
+                for w in wr {
+                    out[w.var as usize] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = vec![false; d.vars.len()];
+    for p in &d.procs {
+        walk(&p.body, d, &mut out);
+    }
+    for f in &d.funcs {
+        walk(&f.body, d, &mut out);
+    }
+    out
+}
+
+/// 2-state code (which neither reads nor writes b planes) may run a thread
+/// statement: no x/z constants, and no variable it refers to is ever
+/// assigned x/z or is a resolved net
+fn two_state_ok(d: &Design, st: &Stmt, xvars: &[bool]) -> bool {
+    fn exprs_ok(s: &Stmt) -> bool {
+        match s {
+            Stmt::Line(_, x) => exprs_ok(x),
+            Stmt::Block(_, l) => l.iter().all(exprs_ok),
+            Stmt::Assign(_, e) | Stmt::Nba(_, e, None) => !has_xz(e),
+            Stmt::If(c, a, b) => !has_xz(c) && exprs_ok(a) && exprs_ok(b),
+            Stmt::Case(_, sel, items, def) => {
+                !has_xz(sel)
+                    && exprs_ok(def)
+                    && items.iter().all(|(labels, b)| {
+                        exprs_ok(b)
+                            && labels.iter().all(|it| match it {
+                                InsideItem::Val(x) => !has_xz(x),
+                                InsideItem::Range(x, y) => !has_xz(x) && !has_xz(y),
+                            })
+                    })
+            }
+            Stmt::Null => true,
+            _ => false,
+        }
+    }
+    exprs_ok(st) && stmt_refs(d, st).iter().all(|&v| !xvars[v as usize] && !d.is_four_state(v))
+}
+
+fn lv_call_free(l: &LV) -> bool {
+    match l {
+        LV::Var(_) => true,
+        LV::Elem(_, idx) => !idx.iter().any(has_call),
+        LV::Slice { base, idx, .. } => lv_call_free(base) && !idx.as_ref().map_or(false, has_call),
+        LV::Concat(p) => p.iter().all(|(x, _)| lv_call_free(x)),
+        _ => false,
+    }
+}
+
 /// Why process `p` cannot be compiled (None if it can).
-fn check_proc(d: &Design, p: &Proc) -> Option<String> {
+fn check_proc(d: &Design, p: &Proc, four: bool) -> Option<String> {
     if p.sens.is_none() {
         return Some("not statically sensitive".into());
     }
-    let mut c = Check { d, calls: Vec::new(), edge: edge_only(d, p) };
+    let mut c = Check { d, calls: Vec::new(), edge: edge_only(d, p), four };
     c.s(&p.body, false).err()
 }
 
@@ -457,6 +670,14 @@ struct Cg<'a, 'b> {
     unknown: Vec<((VarId, u32), bool)>,
     /// promoted elements not loaded on entry (see write_first)
     wfirst: std::collections::HashSet<(VarId, u32)>,
+    /// ctx.flags and ctx.shadow, loaded on entry (constant while compiled code runs)
+    flags: Value,
+    shadow: Value,
+    /// the jit_flags bits that require rt_changed: the ctx.fmask every caller
+    /// of this function passes (1 in units, 3 in process functions)
+    fmask: i64,
+    /// variables only ever assigned whole with <= (Gen::full_nba)
+    full_nba: &'a [bool],
 }
 
 /// shadow entry layout (bytes): a plane, b plane, mask of the written bits
@@ -489,6 +710,160 @@ fn has_call(e: &Expr) -> bool {
         }
         _ => true,
     }
+}
+
+// ------------------------------------------------------------------ loop unrolling
+
+/// iterations of a loop unrolled at most
+const UNROLL_MAX: u64 = 64;
+/// statements of an unrolled loop (iterations times body size) at most
+const UNROLL_BUDGET: u64 = 1024;
+
+/// The trip count of a for loop worth unrolling: the loop variable is a
+/// scalar set to a constant by `init`, changed only by `step` (by a
+/// constant), the condition depends only on it, and the body is small, has
+/// no function calls, and does not assign the variable.
+fn unroll_count(d: &Design, init: &Stmt, c: Option<&Expr>, step: &Stmt, body: &Stmt) -> Option<u64> {
+    fn strip(s: &Stmt) -> &Stmt {
+        match s {
+            Stmt::Line(_, x) => strip(x),
+            Stmt::Block(_, l) if l.len() == 1 => strip(&l[0]),
+            _ => s,
+        }
+    }
+    fn mask(w: u32) -> u128 {
+        if w >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << w) - 1
+        }
+    }
+    fn fit(v: u128, from: u32, to: u32, signed: bool) -> u128 {
+        if to <= from {
+            v & mask(to)
+        } else if signed && from > 0 && (v >> (from - 1)) & 1 != 0 {
+            v | (mask(to) & !mask(from))
+        } else {
+            v
+        }
+    }
+    // the value of e (masked to its width) with the loop variable at cur
+    fn ev(d: &Design, e: &Expr, var: VarId, cur: u128) -> Option<u128> {
+        if e.w == 0 || e.w > 64 {
+            return None;
+        }
+        Some(match &e.k {
+            EK::Const(c) => {
+                if (0..e.w).any(|i| c.bit(i).1) {
+                    return None;
+                }
+                (c.a_word(0) as u128) & mask(e.w)
+            }
+            EK::Var(v) if *v == var => cur & mask(e.w),
+            EK::Ext(a) => fit(ev(d, a, var, cur)?, a.w, e.w, e.s),
+            // (x/z to 0 for a 2-state target: these values are known)
+            EK::Sys(n, a) if n == "$__2state" && a.len() == 1 && a[0].w == e.w => ev(d, &a[0], var, cur)?,
+            EK::Bin(op, a, b) => {
+                let (x, y) = (ev(d, a, var, cur)?, ev(d, b, var, cur)?);
+                match op {
+                    BOp::Add | BOp::Sub => {
+                        let (x, y) = (fit(x, a.w, e.w, e.s), fit(y, b.w, e.w, e.s));
+                        (if *op == BOp::Add { x.wrapping_add(y) } else { x.wrapping_sub(y) }) & mask(e.w)
+                    }
+                    BOp::Lt | BOp::Le | BOp::Gt | BOp::Ge | BOp::Eq | BOp::Ne => {
+                        let ow = a.w.max(b.w);
+                        let os = a.s && b.s;
+                        let (x, y) = (fit(x, a.w, ow, os), fit(y, b.w, ow, os));
+                        let (x, y) = if os {
+                            let sh = 128 - ow;
+                            (((x << sh) as i128) >> sh, ((y << sh) as i128) >> sh)
+                        } else {
+                            (x as i128, y as i128)
+                        };
+                        let r = match op {
+                            BOp::Lt => x < y,
+                            BOp::Le => x <= y,
+                            BOp::Gt => x > y,
+                            BOp::Ge => x >= y,
+                            BOp::Eq => x == y,
+                            _ => x != y,
+                        };
+                        r as u128
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        })
+    }
+    // statements an unrolled body may hold (and their number)
+    fn size(s: &Stmt, var: VarId, d: &Design) -> Option<u64> {
+        fn lv_ok(l: &LV) -> bool {
+            match l {
+                LV::Var(_) => true,
+                LV::Elem(_, idx) => !idx.iter().any(has_call),
+                LV::Slice { base, idx, .. } => lv_ok(base) && !idx.as_ref().map_or(false, has_call),
+                LV::Concat(p) => p.iter().all(|(x, _)| lv_ok(x)),
+                _ => false,
+            }
+        }
+        Some(match s {
+            Stmt::Line(_, x) => size(x, var, d)?,
+            Stmt::Block(_, l) => l.iter().map(|x| size(x, var, d)).sum::<Option<u64>>()?,
+            Stmt::Null => 0,
+            Stmt::Assign(l, e) | Stmt::Nba(l, e, None) => {
+                if has_call(e) || !lv_ok(l) {
+                    return None;
+                }
+                1
+            }
+            Stmt::If(c, a, b) => {
+                if has_call(c) {
+                    return None;
+                }
+                1 + size(a, var, d)? + size(b, var, d)?
+            }
+            Stmt::Case(_, sel, items, def) => {
+                if has_call(sel) {
+                    return None;
+                }
+                let mut n = 1 + size(def, var, d)?;
+                for (labels, b) in items {
+                    for it in labels {
+                        match it {
+                            InsideItem::Val(x) if !has_call(x) => {}
+                            InsideItem::Range(x, y) if !has_call(x) && !has_call(y) => {}
+                            _ => return None,
+                        }
+                    }
+                    n += 1 + size(b, var, d)?;
+                }
+                n
+            }
+            _ => return None,
+        })
+    }
+    let (Stmt::Assign(LV::Var(var), e0), Some(c), Stmt::Assign(LV::Var(sv), se)) = (strip(init), c, strip(step)) else {
+        return None;
+    };
+    let vw = d.vars[*var as usize].w;
+    if sv != var || d.vars[*var as usize].is_array() || vw > 64 {
+        return None;
+    }
+    let bsize = size(body, *var, d)?;
+    let mut wr = Vec::new();
+    stmt_writes(body, &mut wr, d);
+    if wr.iter().any(|s| s.var == *var) {
+        return None;
+    }
+    let mut cur = fit(ev(d, e0, *var, 0)?, e0.w, vw, false);
+    for n in 0..=UNROLL_MAX {
+        if ev(d, c, *var, cur)? == 0 {
+            return if n * bsize.max(1) <= UNROLL_BUDGET { Some(n) } else { None };
+        }
+        cur = fit(ev(d, se, *var, cur)?, se.w, vw, false);
+    }
+    None
 }
 
 /// bits of a w-bit value read from offset c of a bw-bit value that fall outside it
@@ -1872,15 +2247,17 @@ impl<'a, 'b> Cg<'a, 'b> {
         if nba {
             // scalar in a clock domain: the shadow collects the written bits
             // (value and mask); the commit merges them into the variable
-            let sh = self.b.ins().load(I64, Self::fl(), self.ctx, OFF_SHADOW);
-            let sh = self.b.ins().iadd_imm(sh, self.slots[&x] * SHADOW_STRIDE);
+            let sh = self.b.ins().iadd_imm(self.shadow, self.slots[&x] * SHADOW_STRIDE);
             if full {
                 // whole-variable write: the shadow takes the value as is
                 self.store_w(vw, va, sh, 0);
                 if let Some(vb) = vb {
                     self.store_w(vw, vb, sh, SH_B);
                 }
-                self.store_w(vw, m, sh, SH_M);
+                // (the commit of a variable only ever assigned whole ignores the mask)
+                if !self.full_nba[x as usize] {
+                    self.store_w(vw, m, sh, SH_M);
+                }
             } else {
                 // bits outside the mask are stale until the first write
                 let valid = self.b.ins().load(I64, Self::fl(), sh, SH_VALID);
@@ -1922,12 +2299,12 @@ impl<'a, 'b> Cg<'a, 'b> {
             }
             None => None,
         };
-        let flags = self.b.ins().load(I64, Self::fl(), self.ctx, OFF_FLAGS);
-        let f = self.b.ins().uload8(I64, Self::fl(), flags, x as i32);
-        let fm = self.b.ins().load(I64, Self::fl(), self.ctx, OFF_FMASK);
-        let t = self.b.ins().band(f, fm);
+        let f = self.b.ins().uload8(I64, Self::fl(), self.flags, x as i32);
+        let t = self.b.ins().band_imm(f, self.fmask);
         let (watched, notify, cont) = (self.block(), self.block(), self.block());
         // unobserved variable (the common case): plain store
+        // (the stores also keep the new value computed here: in a branch
+        // Cranelift may compute it, and what it depends on, again in each arm)
         self.store_w(vw, na, a, 0);
         if let Some((_, nb)) = bb {
             self.store_w(vw, nb, a, Self::boff(vw));
@@ -2138,6 +2515,24 @@ impl<'a, 'b> Cg<'a, 'b> {
                 self.b.switch_to_block(end);
             }
             Stmt::For(init, c, step, body) => {
+                if let Some(n) = unroll_count(self.d, init, c.as_ref(), step, body) {
+                    // constant trip count: the body once per iteration, with
+                    // the loop variable a constant in each copy
+                    self.s(init);
+                    let exit = self.block();
+                    for _ in 0..n {
+                        let cont = self.block();
+                        self.loops.push((cont, exit));
+                        self.s(body);
+                        self.loops.pop();
+                        self.b.ins().jump(cont, &[]);
+                        self.b.switch_to_block(cont);
+                        self.s(step);
+                    }
+                    self.b.ins().jump(exit, &[]);
+                    self.b.switch_to_block(exit);
+                    return;
+                }
                 self.s(init);
                 let (head, bb, cont, exit) = (self.block(), self.block(), self.block(), self.block());
                 self.b.ins().jump(head, &[]);
@@ -2250,8 +2645,8 @@ struct Gen {
     base: Vec<usize>,
     promotable: Vec<bool>,
     four: bool,
-    /// rt_changed, rt_nba, rt_log, rt_exec, rt_pow, rt_lazy
-    hf: [FuncId; 6],
+    /// rt_changed, rt_nba, rt_log, rt_exec, rt_pow, rt_lazy, rt_respec
+    hf: [FuncId; 7],
     fctx: FunctionBuilderContext,
     /// state of the whole-unit fast versions (see Gen::unit)
     cells: Vec<Box<[u64; 2]>>,
@@ -2259,6 +2654,11 @@ struct Gen {
     table: *mut u64,
     /// TALOS_JIT_PERFMAP: functions defined but not yet listed in /tmp/perf-PID.map
     perfmap: Option<Vec<(FuncId, String, usize)>>,
+    /// per variable: every non-blocking assignment to it (anywhere) assigns it
+    /// whole, and it fits in a word: shadow slots need no mask
+    full_nba: Vec<bool>,
+    /// RESPEC_AFTER, or TALOS_JIT_RESPEC (testing)
+    respec_after: i64,
 }
 
 impl Gen {
@@ -2268,8 +2668,15 @@ impl Gen {
         if let Some(pm) = self.perfmap.as_mut() {
             let path = format!("/tmp/perf-{}.map", std::process::id());
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                // TALOS_JIT_PERFMAP=bin also writes each function's code to /tmp/jit-PID-NAME.bin
+                let bin = std::env::var("TALOS_JIT_PERFMAP").map_or(false, |x| x == "bin");
                 for (id, name, size) in pm.drain(..) {
-                    let _ = writeln!(f, "{:x} {:x} {}", module.get_finalized_function(id) as usize, size, name);
+                    let p = module.get_finalized_function(id);
+                    let _ = writeln!(f, "{:x} {:x} {}", p as usize, size, name);
+                    if bin {
+                        let code = unsafe { std::slice::from_raw_parts(p, size) };
+                        let _ = std::fs::write(format!("/tmp/jit-{}-{}.bin", std::process::id(), name), code);
+                    }
                 }
             }
         }
@@ -2287,7 +2694,39 @@ struct LazyEnt {
     interp: bool,
     /// entries without a compiled function
     count: u32,
+    /// general versions of units: counter read by the generated code, and
+    /// the elements of the last specialization (see Spec)
+    cell: Box<[u64; 2]>,
+    xprone: Option<std::collections::HashSet<(VarId, u32)>>,
+    respecs: u32,
+    /// samples taken (see Spec): how many times each element was unknown
+    samples: HashMap<(VarId, u32), u32>,
+    nsamples: u32,
 }
+
+/// Specialization of the general version of a unit (a lazy entry `li`) to
+/// the elements that stay unknown. The general version runs only while some
+/// promoted element of the unit has x/z bits: after reset that is usually
+/// over, but some designs keep a few registers unknown for a long time (never
+/// reset, or not written yet) and the whole unit would run its general code.
+/// So the general version samples the promoted elements that are unknown on
+/// every RESPEC_AFTER-th entry, and after SAMPLES samples it is compiled
+/// again with a fast version of its own, in which only the elements unknown
+/// in at least half the samples (`xprone`) carry b planes; the others are
+/// checked on entry. When that check fails often (on more than one entry in
+/// eight), samples taken on failures add elements the same way, up to
+/// MAX_RESPEC compilations.
+struct Spec {
+    li: usize,
+    /// counters: entries (no xprone) or failed checks, and entries (xprone)
+    cell: *mut u64,
+    xprone: Option<std::collections::HashSet<(VarId, u32)>>,
+}
+
+/// entries of a unit's general version before it is specialized (see Spec)
+const RESPEC_AFTER: i64 = 256;
+const SAMPLES: u32 = 4;
+const MAX_RESPEC: u32 = 3;
 
 /// Functions compiled when first needed. In 4-state code they are the
 /// general versions of the settle pass and clock domain units (Gen::unit):
@@ -2321,14 +2760,34 @@ const LAZY_INTERP: u32 = 16;
 impl Lazy {
     fn compile(&mut self, li: usize) -> Fun {
         let t = std::time::Instant::now();
+        let e = &mut self.ents[li];
+        // (Spec: only general versions of units)
+        let spec = if e.full { None } else { Some(Spec { li, cell: e.cell.as_mut_ptr(), xprone: e.xprone.clone() }) };
         let e = &self.ents[li];
+        let d = self.gen.d.clone();
+        let bodies: Vec<&Stmt> = e.procs.iter().map(|&i| &d.procs[i].body).collect();
         let none = HashMap::new();
         let slots = e.dom.map_or(&none, |d| &self.slots[d]);
-        let id = self.gen.unit(&mut self.module, &format!("l{}", li), &e.procs, &[], slots, e.dom.is_some(), &[], None, e.full).unwrap_or_else(|e| panic!("jit: {}", e));
+        let id = self.gen.unit(&mut self.module, &if e.respecs == 0 { format!("l{}", li) } else { format!("l{}s{}", li, e.respecs) }, &bodies, &[], slots, e.dom.is_some(), &[], None, e.full, if e.full { 3 } else { 1 }, spec.as_ref()).unwrap_or_else(|e| panic!("jit: {}", e));
         self.module.finalize_definitions().unwrap_or_else(|e| panic!("jit: {}", e));
         self.gen.write_perfmap(&self.module);
         let f = self.module.get_finalized_function(id);
         self.table[li] = f as u64;
+        self.time += t.elapsed().as_secs_f64();
+        self.compiled += 1;
+        unsafe { std::mem::transmute::<*const u8, Fun>(f) }
+    }
+}
+
+impl Lazy {
+    /// compile a statement of thread code (see Jit::exec)
+    fn compile_stmt(&mut self, st: &Stmt, pc: usize) -> Fun {
+        let t = std::time::Instant::now();
+        let none = HashMap::new();
+        let id = self.gen.unit(&mut self.module, &format!("op{}", pc), &[st], &[], &none, false, &[], None, true, 3, None).unwrap_or_else(|e| panic!("jit: {}", e));
+        self.module.finalize_definitions().unwrap_or_else(|e| panic!("jit: {}", e));
+        self.gen.write_perfmap(&self.module);
+        let f = self.module.get_finalized_function(id);
         self.time += t.elapsed().as_secs_f64();
         self.compiled += 1;
         unsafe { std::mem::transmute::<*const u8, Fun>(f) }
@@ -2368,6 +2827,9 @@ pub struct Jit {
     settle: Fun,
     ctx: Box<Ctx>,
     pub report: Vec<String>,
+    /// thread code statements (Kernel::jit_ops), by pc: entries run by the
+    /// interpreter, then the compiled function
+    ops: Vec<(u32, Option<Fun>)>,
 }
 
 impl Jit {
@@ -2447,6 +2909,27 @@ impl crate::sim::JitHook for Jit {
         (self.settle)(&mut *self.ctx);
         k.skip_internal = false;
     }
+
+    fn exec(&mut self, k: &mut Kernel, pc: usize) -> bool {
+        let f = match self.ops[pc] {
+            (_, Some(f)) => f,
+            (n, None) => {
+                // (statements that run only a few times are not worth compiling)
+                if n < self.lazy.interp_limit {
+                    self.ops[pc].0 += 1;
+                    return false;
+                }
+                let code = k.jit_code();
+                let Op::Exec(st, _) = &code[pc] else { unreachable!() };
+                let f = self.lazy.compile_stmt(st, pc);
+                self.ops[pc].1 = Some(f);
+                f
+            }
+        };
+        self.enter(k, 3);
+        f(&mut *self.ctx);
+        true
+    }
 }
 
 /// Compile what can be compiled and attach the JIT to the kernel.
@@ -2458,7 +2941,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     // what compiles
     let mut ok = vec![false; nprocs];
     for (i, p) in d.procs.iter().enumerate() {
-        match check_proc(&d, p) {
+        match check_proc(&d, p, !k.two_state) {
             None => ok[i] = true,
             Some(why) => {
                 if p.sens.is_some() {
@@ -2507,7 +2990,15 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             dom_members.push(cur);
         }
     }
-    let settled: Vec<bool> = (0..nprocs).map(|i| ok[i] && levels[i].is_some() && !cyclic[i]).collect();
+    // (a process sensitive to nothing but variables it writes itself runs in
+    // the interpreter only when another process writes those, so settling it
+    // after every clock edge would compute values the interpreter never does)
+    let has_input = |p: &Proc| {
+        let mut w = Vec::new();
+        stmt_writes(&p.body, &mut w, &d);
+        p.sens.as_ref().map_or(false, |sens| sens.iter().any(|s| !w.iter().any(|x| x.var == s.var)))
+    };
+    let settled: Vec<bool> = (0..nprocs).map(|i| ok[i] && levels[i].is_some() && !cyclic[i] && has_input(&d.procs[i])).collect();
 
     // code generation
     let mut fb = settings::builder();
@@ -2521,6 +3012,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     jb.symbol("rt_exec", rt_exec as *const u8);
     jb.symbol("rt_pow", rt_pow as *const u8);
     jb.symbol("rt_lazy", rt_lazy as *const u8);
+    jb.symbol("rt_respec", rt_respec as *const u8);
     let mut module = JITModule::new(jb);
     let mut decl = |module: &mut JITModule, name: &str, nargs: usize, ret: bool| -> FuncId {
         let mut sig = module.make_signature();
@@ -2538,6 +3030,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     let h_exec = decl(&mut module, "rt_exec", 2, false);
     let h_pow = decl(&mut module, "rt_pow", 4, true);
     let h_lazy = decl(&mut module, "rt_lazy", 2, false);
+    let h_respec = decl(&mut module, "rt_respec", 2, false);
     let base: Vec<usize> = (0..d.vars.len()).map(|v| k.var_base(v as VarId).0).collect();
     // register promotion: no other code runs while a compiled process runs
     // (calls into the interpreter flush and reload), so every scalar it uses
@@ -2572,7 +3065,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     for i in 0..nprocs {
         if ok[i] && !in_domain[i] {
             proc_lazy.insert(i, ents.len());
-            ents.push(LazyEnt { procs: vec![i], dom: None, full: true, interp: true, count: 0 });
+            ents.push(LazyEnt { procs: vec![i], dom: None, full: true, interp: true, count: 0, cell: Box::new([0, 0]), xprone: None, respecs: 0, samples: HashMap::new(), nsamples: 0 });
         }
     }
     // members of a clock domain the interpreter may run
@@ -2602,11 +3095,22 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         base,
         promotable,
         four,
-        hf: [h_changed, h_nba, h_log, h_exec, h_pow, h_lazy],
+        hf: [h_changed, h_nba, h_log, h_exec, h_pow, h_lazy, h_respec],
         fctx: FunctionBuilderContext::new(),
         cells: Vec::new(),
         table: table.as_mut_ptr(),
         perfmap: std::env::var("TALOS_JIT_PERFMAP").ok().map(|_| Vec::new()),
+        respec_after: std::env::var("TALOS_JIT_RESPEC").ok().and_then(|x| x.parse().ok()).unwrap_or(RESPEC_AFTER),
+        full_nba: {
+            let mut partial = vec![false; d.vars.len()];
+            for p in &d.procs {
+                partial_nba(&p.body, &mut partial);
+            }
+            for f in &d.funcs {
+                partial_nba(&f.body, &mut partial);
+            }
+            d.vars.iter().enumerate().map(|(i, v)| v.w <= 64 && !partial[i]).collect()
+        },
     };
     // 4-state code compiles the processes' own functions when first needed
     // (see Lazy); 2-state code has no fast versions and compiles them now
@@ -2621,7 +3125,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             continue;
         }
         if !four {
-            let id = gen.unit(&mut module, &format!("p{}", i), &[i], &[], &no_slots, false, &[], None, true)?;
+            let id = gen.unit(&mut module, &format!("p{}", i), &[&d.procs[i].body], &[], &no_slots, false, &[], None, true, 3, None)?;
             ids.insert(i, id);
         }
         report.push(format!("compiled: p{} {} line {}", i, d.procs[i].name, d.procs[i].loc.line));
@@ -2642,12 +3146,13 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         let in_ff = dom.is_some() && !calls.is_empty();
         let mut unit = |gen: &mut Gen, module: &mut JITModule, name: &str, c: &[usize], commit: &[VarId], subs: &[FuncId]| {
             let general = if four && !c.is_empty() {
-                ents.push(LazyEnt { procs: c.to_vec(), dom, full: false, interp: c.iter().all(|&i| interp_ok[i]), count: 0 });
+                ents.push(LazyEnt { procs: c.to_vec(), dom, full: false, interp: c.iter().all(|&i| interp_ok[i]), count: 0, cell: Box::new([0, 0]), xprone: None, respecs: 0, samples: HashMap::new(), nsamples: 0 });
                 Some(ents.len() - 1)
             } else {
                 None
             };
-            gen.unit(module, name, c, commit, slots, in_ff, subs, general, true)
+            let bodies: Vec<&Stmt> = c.iter().map(|&i| &d.procs[i].body).collect();
+            gen.unit(module, name, &bodies, commit, slots, in_ff, subs, general, true, 1, None)
         };
         if calls.len() <= jit_chunk {
             return unit(gen, module, name, calls, commit, &[]);
@@ -2717,6 +3222,34 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             k.jit_flags[v] |= if w.internal { 2 } else { 1 };
         }
     }
+    // statements of thread code (testbench clocks, say): compiled when run often
+    let code = k.jit_code();
+    let mut ops = Vec::new();
+    // (2-state code: variables some statement assigns x/z)
+    let xvars = if four { Vec::new() } else { xz_assigned(&d) };
+    let mut nops = 0;
+    if std::env::var("TALOS_JIT_NOOPS").is_err() {
+        k.jit_ops = vec![false; code.len()];
+        for (pc, op) in code.iter().enumerate() {
+            if let Op::Exec(st, _) = op {
+                if thread_stmt_ok(&d, st, four) && (four || two_state_ok(&d, st, &xvars)) {
+                    k.jit_ops[pc] = true;
+                    nops += 1;
+                    if !four {
+                        let mut wr = Vec::new();
+                        stmt_writes(st, &mut wr, &d);
+                        for w in wr {
+                            k.jit_flags[w.var as usize] |= 4;
+                        }
+                    }
+                }
+            }
+        }
+        ops = vec![(0, None); code.len()];
+    }
+    if nops > 0 {
+        report.push(format!("compiled when run often: {} statements of threads", nops));
+    }
     let ncomp = ok.iter().filter(|x| **x).count();
     report.insert(
         0,
@@ -2742,7 +3275,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         inbox: std::ptr::null_mut(),
         lazy: &mut *lazy as *mut Lazy,
     });
-    k.jit = Some(Box::new(Jit { lazy, nprocs, first_domain, procs, domains, settle, ctx, report: Vec::new() }));
+    k.jit = Some(Box::new(Jit { lazy, nprocs, first_domain, procs, domains, settle, ctx, report: Vec::new(), ops }));
     Ok(report)
 }
 
@@ -2767,13 +3300,13 @@ impl Gen {
     /// An element a fast version may assign an unknown value is excluded from
     /// that kind of fast version and the unit generated again.
     #[allow(clippy::too_many_arguments)]
-    fn unit(&mut self, module: &mut JITModule, name: &str, calls: &[usize], commit: &[VarId], slots: &HashMap<VarId, i64>, in_ff: bool, subs: &[FuncId], general: Option<usize>, fast: bool) -> Result<FuncId, String> {
+    fn unit(&mut self, module: &mut JITModule, name: &str, bodies: &[&Stmt], commit: &[VarId], slots: &HashMap<VarId, i64>, in_ff: bool, subs: &[FuncId], general: Option<usize>, fast: bool, fmask: i64, spec: Option<&Spec>) -> Result<FuncId, String> {
         let dr = self.d.clone();
         let d: &Design = &dr;
-        let Gen { base, promotable, four, hf, fctx, cells, table, perfmap, .. } = self;
+        let Gen { base, promotable, four, hf, fctx, cells, table, perfmap, full_nba, respec_after, .. } = self;
+        let respec_after = *respec_after;
         let four = *four;
         let has_b = |v: VarId| four && !d.vars[v as usize].two_state;
-        let bodies: Vec<&Stmt> = calls.iter().map(|&i| &d.procs[i].body).collect();
         let (keys, written) = promo_keys(&d, &bodies, &promotable);
         // (a system task call flushes all assigned elements: they must hold their values)
         let wfirst = if bodies.iter().all(|b| no_sys(b)) { write_first(&d, &bodies, &keys) } else { Default::default() };
@@ -2803,6 +3336,7 @@ impl Gen {
                 pow: module.declare_func_in_func(hf[4], &mut cx.func),
             };
             let lazy_ref = module.declare_func_in_func(hf[5], &mut cx.func);
+            let respec_ref = module.declare_func_in_func(hf[6], &mut cx.func);
             let sig_ref = {
                 let mut sig = module.make_signature();
                 sig.params.push(AbiParam::new(I64));
@@ -2817,6 +3351,8 @@ impl Gen {
                 let cp = b.block_params(entry)[0];
                 let slab = b.ins().load(I64, MemFlags::trusted(), cp, OFF_SLAB);
                 let promoted = declare_promoted(&mut b, &d, &keys, &has_b);
+                let flags = b.ins().load(I64, MemFlags::trusted(), cp, OFF_FLAGS);
+                let shadow = b.ins().load(I64, MemFlags::trusted(), cp, OFF_SHADOW);
                 let mut cg = Cg {
                     b,
                     d: &d,
@@ -2835,18 +3371,22 @@ impl Gen {
                     unknown: Vec::new(),
                     wfirst: wfirst.clone(),
                     unit_fast: false,
+                    flags,
+                    shadow,
+                    fmask,
+                    full_nba: &full_nba[..],
                 };
                 for (slot, &v) in commit.iter().enumerate() {
                     let vw = d.vars[v as usize].w;
-                    let sh = cg.b.ins().load(I64, Cg::fl(), cp, OFF_SHADOW);
-                    let sh = cg.b.ins().iadd_imm(sh, slot as i64 * SHADOW_STRIDE);
+                    let sh = cg.b.ins().iadd_imm(shadow, slot as i64 * SHADOW_STRIDE);
                     let valid = cg.b.ins().load(I64, Cg::fl(), sh, SH_VALID);
                     let (yes, next) = (cg.block(), cg.block());
                     cg.b.ins().brif(valid, yes, &[], next, &[]);
                     cg.b.switch_to_block(yes);
                     let z = cg.c(0);
                     cg.b.ins().store(Cg::fl(), z, sh, SH_VALID);
-                    let m = cg.load_w(vw, sh, SH_M);
+                    // (a variable only ever assigned whole has no mask in its slot)
+                    let m = if full_nba[v as usize] { cg.cw(vw, -1) } else { cg.load_w(vw, sh, SH_M) };
                     let x = cg.load_w(vw, sh, 0);
                     let x = cg.b.ins().band(x, m);
                     let xb = if cg.has_b(v) {
@@ -2863,15 +3403,45 @@ impl Gen {
                     cg.b.ins().call(*f, &[cp]);
                 }
                 if !bodies.is_empty() {
-                    // whole-unit fast version: every promoted element with a b plane known
-                    let uk: Vec<(VarId, u32)> = if fast && four && bodies.iter().all(|b| harmless_sys(b)) {
-                        keys.iter().filter(|k| has_b(k.0) && !ex_unit.contains(k)).copied().collect()
+                    // the general version of a unit counts its entries (or its
+                    // failed checks, once specialized) and asks for a
+                    // specialized version (see Spec)
+                    let count_respec = |cg: &mut Cg, sp: &Spec| {
+                        let cell = cg.c(sp.cell as i64);
+                        let n = cg.b.ins().load(I64, Cg::fl(), cell, 0);
+                        let n = cg.b.ins().iadd_imm(n, 1);
+                        cg.b.ins().store(Cg::fl(), n, cell, 0);
+                        let due = cg.b.ins().icmp_imm(IntCC::Equal, n, respec_after);
+                        let (call, next) = (cg.block(), cg.block());
+                        cg.b.ins().brif(due, call, &[], next, &[]);
+                        cg.b.switch_to_block(call);
+                        let li = cg.c(sp.li as i64);
+                        cg.b.ins().call(respec_ref, &[cp, li]);
+                        cg.b.ins().jump(next, &[]);
+                        cg.b.switch_to_block(next);
+                    };
+                    let semi = spec.and_then(|sp| sp.xprone.as_ref());
+                    match (spec, semi) {
+                        (Some(sp), None) => count_respec(&mut cg, sp),
+                        (Some(sp), Some(_)) => {
+                            let cell = cg.c(sp.cell as i64);
+                            let n = cg.b.ins().load(I64, Cg::fl(), cell, 8);
+                            let n = cg.b.ins().iadd_imm(n, 1);
+                            cg.b.ins().store(Cg::fl(), n, cell, 8);
+                        }
+                        _ => {}
+                    }
+                    // whole-unit fast version: every promoted element with a b
+                    // plane known (in a specialized general version, all but
+                    // the elements that were found unknown)
+                    let uk: Vec<(VarId, u32)> = if (fast || semi.is_some()) && four && bodies.iter().all(|b| harmless_sys(b)) {
+                        keys.iter().filter(|k| has_b(k.0) && !ex_unit.contains(k) && !semi.map_or(false, |x| x.contains(k))).copied().collect()
                     } else {
                         Vec::new()
                     };
                     // a single body is checked on every entry: its general
                     // version then has no fast version of its own
-                    let single = bodies.len() == 1;
+                    let single = bodies.len() == 1 || semi.is_some();
                     if !uk.is_empty() {
                         let general = cg.block();
                         if !single {
@@ -2916,6 +3486,9 @@ impl Gen {
                         let (fast, failed) = (cg.block(), cg.block());
                         cg.b.ins().brif(acc, failed, &[], fast, &[]);
                         cg.b.switch_to_block(failed);
+                        if let Some(sp) = spec {
+                            count_respec(&mut cg, sp);
+                        }
                         if !single {
                             let cell = cg.c(cells.last().unwrap().as_ptr() as i64);
                             let n = cg.b.ins().load(I64, Cg::fl(), cell, 8);
@@ -2935,7 +3508,7 @@ impl Gen {
                         cg.known = uk.iter().copied().collect();
                         cg.unit_fast = true;
                         cg.load_promoted();
-                        for body in &bodies {
+                        for body in bodies {
                             cg.s(body);
                         }
                         cg.flush_promoted();
@@ -2963,7 +3536,7 @@ impl Gen {
                         cg.load_promoted();
                         for (bi, body) in bodies.iter().enumerate() {
                             // (a single body whose whole-unit check failed has no use for one)
-                            let kb: Vec<(VarId, u32)> = if single && (!uk.is_empty() || !fast) { Vec::new() } else { cands[bi].iter().filter(|k| !excluded.contains(k)).copied().collect() };
+                            let kb: Vec<(VarId, u32)> = if bodies.len() == 1 && (!uk.is_empty() || !fast) { Vec::new() } else { cands[bi].iter().filter(|k| !excluded.contains(k)).copied().collect() };
                             if kb.is_empty() {
                                 cg.s(body);
                                 continue;
@@ -3189,6 +3762,37 @@ fn nba_targets(s: &Stmt, out: &mut Vec<VarId>) {
             nba_targets(a, out);
             nba_targets(b, out);
             nba_targets(c, out)
+        }
+        _ => {}
+    }
+}
+
+/// mark the variables a non-blocking assignment in s assigns only in part
+fn partial_nba(s: &Stmt, out: &mut [bool]) {
+    match s {
+        Stmt::Nba(l, _, _) => {
+            if !matches!(l, LV::Var(_)) {
+                let mut w = Vec::new();
+                nba_targets(s, &mut w);
+                for v in w {
+                    out[v as usize] = true;
+                }
+            }
+        }
+        Stmt::Block(_, l) | Stmt::Fork(_, l) => l.iter().for_each(|x| partial_nba(x, out)),
+        Stmt::Line(_, x) | Stmt::While(_, x) | Stmt::DoWhile(x, _) | Stmt::Repeat(_, x) | Stmt::Forever(x) | Stmt::Timed(_, x) | Stmt::Wait(_, x) => partial_nba(x, out),
+        Stmt::If(_, a, b) => {
+            partial_nba(a, out);
+            partial_nba(b, out)
+        }
+        Stmt::Case(_, _, items, def) => {
+            items.iter().for_each(|(_, b)| partial_nba(b, out));
+            partial_nba(def, out)
+        }
+        Stmt::For(a, _, b, c) => {
+            partial_nba(a, out);
+            partial_nba(b, out);
+            partial_nba(c, out)
         }
         _ => {}
     }
