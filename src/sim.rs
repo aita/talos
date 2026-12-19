@@ -1291,6 +1291,25 @@ impl Kernel {
     }
 
     fn run_proc(&mut self, p: ProcId) -> Result<(), String> {
+        // An always process is not waiting on its event control while its body
+        // runs, so its own blocking writes must not wake it again (otherwise
+        // e.g. a loop variable read in an `always @*` body retriggers it
+        // forever). Marking it scheduled for the duration of the run makes
+        // schedule_proc ignore such self-notifications. Continuous assignments
+        // keep re-evaluating on their own changes; JIT pseudo-processes (ids
+        // past the design's processes) are left alone.
+        let guard = self.d.procs.get(p as usize).map_or(false, |x| x.kind != PK::Assign);
+        if guard {
+            self.proc_scheduled[p as usize] = true;
+        }
+        let r = self.run_proc_body(p);
+        if guard {
+            self.proc_scheduled[p as usize] = false;
+        }
+        r
+    }
+
+    fn run_proc_body(&mut self, p: ProcId) -> Result<(), String> {
         self.stats.proc_runs += 1;
         if let Some(mut j) = self.jit.take() {
             let done = j.run(self, p);

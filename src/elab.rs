@@ -3229,8 +3229,10 @@ impl Elab {
             let all = normalize_sens(all);
             let mut writes = Vec::new();
             stmt_writes(&b, &mut writes, &self.d);
-            let sens: Vec<Sens> = all.iter().filter(|s| !writes.iter().any(|w| w.var == s.var)).cloned().collect();
-            let sens = if sens.is_empty() { all } else { sens };
+            // variables written in the block (loop variables, intermediates)
+            // are not part of the implicit sensitivity (IEEE 1800 9.2.2.2);
+            // with no other reads the block runs once at time zero only
+            let sens: Vec<Sens> = all.into_iter().filter(|s| !writes.iter().any(|w| w.var == s.var)).collect();
             self.add_proc(Proc { kind: if kind == "always_comb" { PK::Comb } else { PK::Latch }, body: b, name, loc: body.loc, sens: Some(sens), run_at_start: true });
             return Ok(());
         }
