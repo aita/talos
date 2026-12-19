@@ -3922,8 +3922,7 @@ impl Kernel {
                 self.slab[o] = a;
                 self.slab[o + 1] = b;
                 if oa ^ a == 1 << 63 && oa << 1 == 0 && ob == b && self.d.vars[v as usize].kind == VKind::Real {
-                    // 0.0 and -0.0 are equal real values: no update event
-                    return;
+                    return self.notify_zero_sign(v, off);
                 }
                 self.notify(v, off, ((oa & 1) != 0, (ob & 1) != 0), ((a & 1) != 0, (b & 1) != 0));
             }
@@ -3942,6 +3941,26 @@ impl Kernel {
                     let (a0, b0) = (self.slab[o], self.slab[o + nw]);
                     self.notify(v, off, ((oa0 & 1) != 0, (ob0 & 1) != 0), ((a0 & 1) != 0, (b0 & 1) != 0));
                 }
+            }
+        }
+    }
+
+    /// A real variable changed between 0.0 and -0.0: equal values, so no
+    /// update event (event controls do not wake, as in iverilog and
+    /// Verilator), but the continuous assignments reading it propagate the
+    /// new sign; the assignment that wrote it is not run again, so feedback
+    /// through a negation settles.
+    #[cold]
+    fn notify_zero_sign(&mut self, v: VarId, off: usize) {
+        let vi = v as usize;
+        for i in 0..self.static_waiters[vi].len() {
+            let w = &self.static_waiters[vi][i];
+            if (w.internal && self.skip_internal) || w.elem.map_or(false, |e| e as usize != off) {
+                continue;
+            }
+            let p = w.proc;
+            if Some(p) != self.cur_proc && self.d.procs.get(p as usize).map_or(false, |x| x.kind == PK::Assign) {
+                self.schedule_proc(p);
             }
         }
     }

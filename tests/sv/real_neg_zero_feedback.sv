@@ -1,6 +1,7 @@
-// A real value changing between 0.0 and -0.0 is not a value change (the
-// values compare equal): no update event, so feedback through a negation
-// settles; the sign of zero is still stored
+// A real variable changing between 0.0 and -0.0 keeps equal values: event
+// controls do not wake (as in iverilog and Verilator), continuous
+// assignments reading it propagate the new sign, and the assignment that
+// wrote it does not run again, so feedback through a negation settles
 module test;
   real a, b, c, d;
   assign a = -a;
