@@ -2997,6 +2997,11 @@ impl Elab {
     fn ev_terms(&mut self, sc: &ScopeRef, evs: &[(ast::Edge, ast::Expr, Option<ast::Expr>)]) -> R<Vec<EvTerm>> {
         let mut out = Vec::new();
         for (edge, x, iff) in evs {
+            if let Some(t) = self.sva_seq_event(sc, x)? {
+                // @seq: the end point of a named sequence (9.4.2.4)
+                out.push(t);
+                continue;
+            }
             let e = match self.event_expr(sc, x) {
                 // an event: wait for a trigger of the event object it refers to
                 Some(h) => Expr::new(EK::Sys("$__ev_state".into(), vec![h]), 64, false),

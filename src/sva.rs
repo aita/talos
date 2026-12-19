@@ -145,7 +145,8 @@ pub struct AssertDef {
     pub fail: Option<Stmt>,
     /// in procedural code: attempts start only when the statement was executed
     pub procedural: bool,
-    /// `expect`: set to 1 when the attempt completes (the waiting process resumes)
+    /// `expect`: set to 1 when the attempt completes (the waiting process
+    /// resumes); a tracked sequence: incremented at each match (`@seq`)
     pub done: Option<VarId>,
 }
 
@@ -1088,6 +1089,9 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
                 rt.track = rt.arena.or2(r1, r2);
                 if m1 || m2 {
                     sampled.trig[ai] = Some(now);
+                    if def.done.is_some() {
+                        actions.push(Action { a: ai, start: now, out: Outcome::Pass(true) });
+                    }
                 }
                 continue;
             }
@@ -1206,7 +1210,13 @@ fn run_actions(k: &mut Kernel, actions: &[Action]) -> Result<(), String> {
         let def = &d.sva.asserts[a.a];
         if let Some(v) = def.done {
             let w = d.vars[v as usize].w;
-            Ev::new(k).exec(&Stmt::Assign(LV::Var(v), Expr::konst(w, false, V::from_u64(w, 1))))?;
+            let ve = Expr::new(EK::Var(v), w, false);
+            let one = Expr::konst(w, false, V::from_u64(w, 1));
+            let nv = if def.kind == AKind::Track { Expr::new(EK::Bin(BOp::Add, Box::new(ve), Box::new(one)), w, false) } else { one };
+            Ev::new(k).exec(&Stmt::Assign(LV::Var(v), nv))?;
+        }
+        if def.kind == AKind::Track {
+            continue;
         }
         let st = match (&a.out, def.kind) {
             (Outcome::Pass(nv), AKind::Cover) => {

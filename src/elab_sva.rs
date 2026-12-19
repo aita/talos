@@ -555,6 +555,38 @@ impl Elab {
         Ok(st)
     }
 
+    /// An event control on a named sequence (`@seq`, `@(seq(args))`): a term
+    /// on a counter that the sequence's tracker increments at each match.
+    pub(super) fn sva_seq_event(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Option<EvTerm>> {
+        let path = sc.borrow().path.clone();
+        let inst = match &x.k {
+            AK::Id(n) if lookup(sc, n).is_none() => match self.find_decl(&path, n) {
+                Some(d) if d.is_seq => PExpr::Inst(n.clone(), vec![], x.loc),
+                _ => return Ok(None),
+            },
+            AK::Call(f, args) => match &f.k {
+                AK::Id(n) if lookup(sc, n).is_none() => match self.find_decl(&path, n) {
+                    Some(d) if d.is_seq => PExpr::Inst(n.clone(), args.iter().map(|a| (None, a.clone().map(PExpr::Bool))).collect(), x.loc),
+                    _ => return Ok(None),
+                },
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let id = self.sva_tracker(sc, inst, x.loc)? as usize;
+        let v = match self.d.sva.asserts[id].done {
+            Some(v) => v,
+            None => {
+                let tt = Rc::new(Ty::bits(32, false, true));
+                let v = self.make_var(sc, &format!("$seq_ev{}", id), &tt, vec![], false, x.loc);
+                self.d.sva.asserts[id].done = Some(v);
+                v
+            }
+        };
+        let (e, _) = self.var_expr(v);
+        Ok(Some(EvTerm { edge: Edge::Any, e, iff: None }))
+    }
+
     /// a sequence instance whose `.triggered` is read: tracked by its own runtime entry
     fn sva_tracker(&mut self, sc: &ScopeRef, inst: PExpr, l: Loc) -> R<u32> {
         let path = sc.borrow().path.clone();
