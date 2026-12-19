@@ -1,5 +1,6 @@
 /* C VPI test module for tests/vpi/cls.sv: class variables (vpiClassVar),
- * class objects (vpiClassObj), their properties and definitions. Compared
+ * class objects (vpiClassObj), their properties and definitions, and a
+ * string variable longer than 2048 characters. Compared
  * with tests/vpi/cls.expect (Icarus has no class objects in VPI). */
 #include <stdio.h>
 #include <string.h>
@@ -114,8 +115,28 @@ static PLI_INT32 cls_poke(PLI_BYTE8 *ud) {
     return 0;
 }
 
+/* strings of any length: read top.long_s, write a 100000-character string */
+static PLI_INT32 cls_long(PLI_BYTE8 *ud) {
+    static char buf[100001];
+    vpiHandle h = vpi_handle_by_name("top.long_s", NULL);
+    s_vpi_value v;
+    size_t n;
+    (void)ud;
+    v.format = vpiStringVal;
+    vpi_get_value(h, &v);
+    n = strlen(v.value.str);
+    printf("long_s: size %d len %d tail %s\n", vpi_get(vpiSize, h), (int)n, v.value.str + n - 3);
+    memset(buf, 'v', 100000);
+    buf[99999] = '!';
+    buf[100000] = 0;
+    v.format = vpiStringVal;
+    v.value.str = buf;
+    vpi_put_value(h, &v, NULL, vpiNoDelay);
+    return 0;
+}
+
 static void reg(void) {
-    static struct { const char *n; PLI_INT32 (*f)(PLI_BYTE8 *); } t[] = {{"$cls_show", cls_show}, {"$cls_poke", cls_poke}};
+    static struct { const char *n; PLI_INT32 (*f)(PLI_BYTE8 *); } t[] = {{"$cls_show", cls_show}, {"$cls_poke", cls_poke}, {"$cls_long", cls_long}};
     for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) {
         s_vpi_systf_data tf;
         memset(&tf, 0, sizeof tf);

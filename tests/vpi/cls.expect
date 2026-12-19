@@ -2,6 +2,7 @@ top variable head: vpiClassVar
 top variable tail: vpiClassVar
 top variable none: vpiClassVar
 top variable plain: vpiIntVar
+top variable long_s: vpiStringVar
 head: type vpiClassObj class Node (vpiClassDefn)
   vpiReg id size 32: 0000002a
   vpiStringVar tag size 4: head
@@ -18,3 +19,5 @@ none: null
 plain: null
 sv: head.id=42 tag=head data=a5 weight=1.5
 sv: head.id=99 tag=poked data=a5 weight=1.5 tail.data=ee
+long_s: size 5000 len 5000 tail 999
+sv: long_s len=100000 vv!

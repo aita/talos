@@ -1,0 +1,27 @@
+v32=656c6c6f ello
+v64=00000068656c6c6f
+t=ABCD len=4
+t=[A] len=1
+cast=abc
+b=e 111
+eq lit 1 1 1
+rel 1 1 1 0
+cond [hello] [other]
+cond2 [hello!]
+inside 1 0
+case hello
+fmt hello|     hello|hello   |5
+P=param LONGP=param-param-param CP.len=3000 Q=param
+enum BLUE 4
+enum2 BLUE/RED
+empty [] 0 1
+repl ababab 6
+repl2 xx
+itoa -1234
+hextoa ff
+bintoa 101
+atoi 42 atohex 42abc
+atoreal 32.5
+icompare 0 compare 0
+putc AzC z
+substr [zC] []

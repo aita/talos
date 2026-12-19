@@ -1,0 +1,16 @@
+a.len=3000 first=<0000-abc> last=<0299-abc> sum=848667024
+a[2999]=> a[1500]=<
+b.len=6000 yxyxy
+big.len=100000 sum=21296464
+big tail=0123456789
+eq=0 ne=1 lt=1 gt=0 cmp=1
+prefix lt=1 len=100001
+upper same=1
+upper BABABZ 4001
+lower bababz
+fmt len=3002 abc>]
+fmt2 len=100004 89:9
+xyxyxyxyxy
+sformat len=6000
+atoi=12345
+vec=23456789
