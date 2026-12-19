@@ -1,0 +1,158 @@
+# Tests
+
+One entry point runs every suite, classifies each test result against the
+expected-failure lists and exits non-zero on anything unexpected:
+
+```sh
+tests/regress.sh                 # = cargo xtask regress quick
+tests/regress.sh full -j 4       # 4 suites at a time
+tests/regress.sh full --only e2,sv
+tests/regress.sh ext             # needs SV_TESTS and/or IVTEST
+tests/regress.sh --list          # suites, tiers, expected-failure files
+```
+
+`tests/regress.sh` is a one-line wrapper around `cargo xtask regress`
+(`.cargo/config.toml` defines the alias; the code is in `xtask/`, a
+workspace member that uses only the Rust standard library and is not built
+by a plain `cargo build` at the root). The individual scripts below still
+work on their own.
+
+## Tiers and suites
+
+Every run first does `cargo build --release --workspace` and fails on any
+compiler or cargo warning (`--no-build` skips this step).
+
+| tier    | suites |
+|---------|--------|
+| `quick` (default) | `cargo-test`, `cli`, `e1`, `e1-jit`, `e2`, `e2-jit`, `dpi`, `dpi-jit`, `sv` |
+| `full`  | quick + `e1-two-state`, `e2-two-state`, `dpi-two-state`, `vpi`, `fst`, `covdb`, `uvm`, `mips-jit`, `fuzz-jit`, `fuzz-ref` |
+| `ext`   | `sv-tests`, `ivtest` |
+| `all`   | full + ext |
+
+| suite | runs | needs |
+|-------|------|-------|
+| `cargo-test` | `cargo test --release` (tests/cli.rs and unit tests) | - |
+| `cli` | `tests/cli.sh`: commands, options, error messages, exit codes | - |
+| `e1`, `e1-jit`, `e1-two-state` | `tests/run_e1.sh` with `FLAGS` = none, `--jit`, `--jit --two-state` | iverilog, vvp |
+| `e2`, `e2-jit`, `e2-two-state` | `tests/run_e2.sh`, same modes | iverilog, vvp |
+| `dpi`, `dpi-jit`, `dpi-two-state` | `tests/run_dpi.sh`, same modes | cc |
+| `sv` | `tests/run_sv.sh`: interpreter and `--jit` | iverilog, vvp |
+| `vpi` | `tests/run_vpi.sh`: C VPI modules, cocotb | cc; vpi_user.h (iverilog dev files) and cocotb, else those parts are skipped (noted) |
+| `fst` | `tests/run_fst.sh`: FST vs VCD dumps | fst2vcd (GTKWave), python3 |
+| `covdb` | `tests/run_cov_db.sh`: coverage database save/merge/load/report | - |
+| `uvm` | `tests/run_uvm.sh` | `UVM_HOME` (uvm-core 2020.3.1 checkout) |
+| `mips-jit` | `examples/mips/run.sh` with `TALOS_FLAGS=--jit` | iverilog, vvp, python3, clang, ld.lld, llvm-objdump, cc; Verilator optional |
+| `fuzz-jit` | `tests/fuzz_jit.py`, seeds 1..200, JIT vs interpreter | python3 |
+| `fuzz-ref` | `tests/fuzz_ref.py`, seeds 0..199, iverilog vs talos (4-state and 2-state designs) | python3, iverilog, vvp |
+| `sv-tests` | `tests/ext/run_sv_tests.py` | python3, sv-tests checkout (`SV_TESTS` or `--sv-tests`) |
+| `ivtest` | `tests/ext/run_ivtest.py` | python3, ivtest directory (`IVTEST` or `--ivtest`) |
+
+A suite whose tools or inputs are missing is reported as `skipped` with the
+missing items named; that does not fail the run. The fuzzers use fixed seed
+ranges, so a run is reproducible; run the scripts directly for other seeds.
+See [ext/README.md](ext/README.md) for the external suites.
+
+Options: `--only A,B` (a name also selects its mode variants in the tier:
+`--only e2` in `full` runs `e2`, `e2-jit`, `e2-two-state`), `-j N` (suites
+in parallel; the external runners always use all CPUs), `--json FILE`,
+`--keep` (keep the work directory), `-v` (print each suite's output),
+`--talos BIN`, `--uvm-home D`, `--sv-tests D`, `--ivtest D`.
+
+## Results
+
+Each suite runs in its own temporary directory (its `OUT`, `TMPDIR`, log),
+removed at the end unless `--keep` is given. Each test is classified:
+
+- **pass**
+- **fail**: failed and not in the expected-failure list; fails the run
+- **xfail**: failed and listed in the expected-failure list
+- **xpass**: listed as expected to fail but passed (newly passing); reported
+  with a suggestion to remove the line, does not fail the run
+- **skip**: parts the suite skipped (missing optional tools, sv-tests and
+  ivtest tests the runners do not apply)
+
+The run exits 1 on an unexpected failure, a build warning or a failed
+build; 2 on a usage error; 0 otherwise. The final table lists the counts
+per suite and the unexpected failures with the first lines of their diff;
+`--json FILE` writes the same (all counts, and for each unexpected failure
+its name and first diff lines).
+
+Per-test results come from the scripts: with `RESULTS=FILE` in the
+environment, `run_e1.sh`, `run_e2.sh`, `run_sv.sh`, `run_dpi.sh`,
+`run_vpi.sh`, `run_uvm.sh` and `run_fst.sh` append one `PASS name` or
+`FAIL name` line per test to FILE (their normal output is unchanged). Test
+names: E1/E2/FST `NAME`; SV `NAME.int`, `NAME.jit`; UVM `NAME.mode` or
+`NAME.TEST.mode`; DPI `NAME`, `NAME:header`, `NAME:cc`, `NAME:verilator`,
+`missing`; VPI the tags of `run_vpi.sh` (`basic`, `basic--jit`, ...,
+`cocotb--jit-trust1`); sv-tests and ivtest the `test` column of their CSV.
+
+## Expected failures
+
+`tests/expected/SUITE.txt` lists the tests of a suite that are known to
+fail; the `--jit --two-state` suites use `two-state-e1.txt`,
+`two-state-e2.txt` and `two-state-dpi.txt`, the external suites
+`sv-tests.txt` and `ivtest.txt` (`--list` shows the file of each suite).
+One test per line, a reason after `#`; blank lines and `#` lines are
+comments:
+
+```
+# x-dependent tests
+xz_logic         # x/z operands of logic operators print 0 in 2-state
+memory_rw_clock  # reads an unwritten memory word
+```
+
+Matching is by exact test name. When a listed test passes, the run says so
+(remove the line); a listed test that did not run at all is reported as a
+stale entry. A list containing the line `# status: placeholder` has not
+been filled in yet: the suite's failures are reported as informational and
+do not affect the exit status (the same holds for an external suite without
+a list). `sv-tests.txt` and `ivtest.txt` are placeholders for now.
+
+## Adding tests
+
+- **E1** (`tests/e1/NAME.sv`): plain Verilog. The reference is the output of
+  `iverilog -g2012` + `vvp -n` (without `$finish called` / `VCD info`
+  lines), or `tests/e1/NAME.expect` if it exists (for behaviour iverilog
+  gets wrong or lacks). Talos's stdout and stderr together must equal it;
+  20 s timeout.
+- **E2** (`tests/e2/NAME.sv`): iverilog-compatibility features, same rules
+  as E1; `tests/e2/NAME.args` holds extra command-line options given to both
+  iverilog and talos (e.g. `-y lib`, `-f NAME.f`, `-g2005`).
+- **SV** (`tests/sv/NAME.sv`): SystemVerilog features, run in the
+  interpreter and with `--jit`. Reference: `tests/sv/NAME.expect`, else
+  iverilog. Extra talos options: a `// talos-flags: ...` line in the test.
+- **DPI** (`tests/dpi/NAME.sv` + `NAME.c` + `NAME.expect`): the C file is
+  built into a shared library (`cc -shared -fPIC -Icontrib/dpi`) and loaded
+  with `--sv-lib`; the prototypes from `talos check --dpi-header` must
+  compile with the C file; stdout must equal `NAME.expect`. With
+  `VERILATOR=1` the test is also compared with Verilator unless its first
+  line says `talos-only`.
+- **UVM** (`tests/uvm/NAME.sv`): compared with `NAME.expect`, or with
+  `NAME.TEST.expect` for each test named in a `// uvm-tests: T1 T2` line
+  (run with `+UVM_TESTNAME=T`); interpreter and `--jit`. Paths below
+  `UVM_HOME` print as `$UVM_HOME`, `note:` lines are dropped.
+- **FST** (`tests/fst/NAME.sv`): must write `dump.vcd` (`$dumpfile` /
+  `$dumpvars`); the VCD and the FST (`--fst`, read back with `fst2vcd`) must
+  hold the same value changes.
+- **VPI**, **COVDB**: fixed tests in `tests/vpi/` and `tests/covdb/`; extend
+  the C modules / cocotb tests (`tests/vpi/cocotb/`) and their `.expect`
+  files, or the reference text in `run_cov_db.sh`.
+- **CLI**: an `expect NAME CODE PATTERN CMD...` or `same NAME CMD1 -- CMD2`
+  line in `tests/cli.sh`; Rust tests of the command line go in
+  `tests/cli.rs` (`cargo test`, no external tools).
+- **MIPS**: programs in `examples/mips/progs/*.s` (with an expected-output
+  model in `golden.py`) or `examples/mips/c/*.c`; see `examples/mips`.
+
+After adding a test, run `tests/regress.sh` (or the suite alone, e.g.
+`tests/regress.sh --only sv`). If it fails in `--jit --two-state` only
+because its reference output shows x or z values, add it to the matching
+`tests/expected/two-state-*.txt` with the reason.
+
+## Tool requirements
+
+Rust (the version in `Cargo.toml`), bash, python3 (3.8+, standard library;
+cocotb for the VPI cocotb tests), Icarus Verilog 12 (`iverilog`, `vvp`, and
+`vpi_user.h` for the C VPI test), a C compiler (`cc`), GTKWave's `fst2vcd`,
+clang + ld.lld + llvm-objdump with the MIPS target (MIPS C programs);
+optional: Verilator 5.020, a uvm-core checkout (`UVM_HOME`), sv-tests and
+ivtest checkouts.

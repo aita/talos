@@ -159,6 +159,18 @@ against iverilog/Verilator) is in [examples/mips](examples/mips).
 
 ## Tests
 
+`tests/regress.sh` (= `cargo xtask regress`) runs the suites below in tiers
+and checks the results against the expected-failure lists in
+`tests/expected/`; it exits non-zero on any unexpected failure or build
+warning. See [tests/README.md](tests/README.md) for the suites, tiers and
+how to add tests.
+
+```
+tests/regress.sh                # quick: build, cargo test, CLI, E1/E2/DPI/SV
+tests/regress.sh full -j 4      # + 2-state, VPI, FST, coverage DB, UVM, MIPS, fuzzers
+tests/regress.sh ext            # sv-tests and ivtest (SV_TESTS, IVTEST)
+```
+
 All test scripts are in `tests/` and are run from anywhere; they use
 `target/release/talos` (override with `TALOS=...`) and write their artifacts
 to `$OUT` (a directory below `/tmp` by default).
@@ -176,8 +188,9 @@ UVM_HOME=/path/to/uvm-core bash tests/run_uvm.sh
 ```
 
 The suites run the default engine (the JIT); `FLAGS="--no-jit"` or
-`FLAGS="--two-state"` runs the E1/E2/DPI suites in those modes (some tests that rely on x/z initial values are expected to
-differ under `--two-state`). Required tools: iverilog 12 (E1, E2, SV
+`FLAGS="--two-state"` runs the E1/E2/DPI suites in those modes (tests that
+rely on x/z values are expected to differ under `--two-state`; they are
+listed in `tests/expected/two-state-*.txt`). Required tools: iverilog 12 (E1, E2, SV
 suites), a C compiler; optional: Verilator 5.020 (`VERILATOR=1` in
 `run_dpi.sh`, `examples/mips`), cocotb (VPI test), and a checkout of
 [uvm-core](https://github.com/accellera-official/uvm-core) for `UVM_HOME`.
