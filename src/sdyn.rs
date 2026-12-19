@@ -60,6 +60,8 @@ pub enum D {
     A(u32, u32, Box<D>),
     /// plain value: width, real
     L(u32, bool),
+    /// string (a handle, see strs.rs): width
+    Str(u32),
     /// container member
     C(Rc<CTy>),
 }
@@ -144,7 +146,11 @@ fn parse(p: &mut &[u8]) -> D {
             eat(p);
             let n = p.iter().take_while(|c| c.is_ascii_lowercase()).count();
             let real = p[..n].contains(&b'r');
+            let st = p[..n].contains(&b't');
             *p = &p[n..];
+            if st {
+                return D::Str(w);
+            }
             D::L(w, real)
         }
     }
@@ -208,7 +214,7 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
                 r
             }
-            D::T(lw) | D::L(lw, false) => {
+            D::T(lw) | D::L(lw, false) | D::Str(lw) => {
                 let (x, y) = (val::get_bits(a, w, lo as i64, *lw), val::get_bits(b, w, lo as i64, *lw));
                 if case {
                     Some(val::ceq(*lw, &x, &y))
@@ -373,6 +379,22 @@ fn de_bits(inp: &mut &[u8], x: &mut V, w: u32, lo: u32, lw: u32) {
     val::set_bits(x, w, lo as i64, lw, &v);
 }
 
+/// a string by its contents (a key must not hold a handle the collector
+/// does not see)
+fn ser_str(h: u64, out: &mut Vec<u8>) {
+    crate::strs::with(h, |b| {
+        out.extend((b.len() as u32).to_be_bytes());
+        out.extend(b);
+    });
+}
+
+fn de_str(inp: &mut &[u8]) -> V {
+    let len = (take_u32(inp) as usize).min(inp.len());
+    let v = crate::strs::val(&inp[..len]);
+    *inp = &inp[len..];
+    v
+}
+
 fn take_u32(inp: &mut &[u8]) -> u32 {
     let mut n = 0u32;
     for _ in 0..4 {
@@ -389,6 +411,10 @@ fn ser(heap: &crate::heap::Heap, d: &D, x: &V, w: u32, lo: u32, out: &mut Vec<u8
         D::S(fields) => fields.iter().all(|(off, f)| ser(heap, f, x, w, lo + off, out)),
         D::A(n, ew, e) => (0..*n).all(|k| ser(heap, e, x, w, lo + k * ew, out)),
         D::T(lw) | D::L(lw, _) => ser_bits(x, w, lo, *lw, out),
+        D::Str(lw) => {
+            ser_str(val::get_bits(x, w, lo as i64, *lw).lo(), out);
+            true
+        }
         D::C(ct) => {
             let h = val::get_bits(x, w, lo as i64, 64).lo();
             ser_obj(heap, h, ct, out)
@@ -421,6 +447,10 @@ fn ser_obj(heap: &crate::heap::Heap, h: u64, ct: &CTy, out: &mut Vec<u8>) -> boo
         let ok = match (&ct.econt, &ed) {
             (Some(et), _) => ser_obj(heap, x.lo(), et, out),
             (None, Some(d)) => ser(heap, d, &x, ct.ew, 0, out),
+            _ if ct.est => {
+                ser_str(x.lo(), out);
+                true
+            }
             _ => ser_bits(&x, ct.ew, 0, ct.ew, out),
         };
         if !ok {
@@ -436,6 +466,10 @@ fn de(heap: &mut crate::heap::Heap, d: &D, inp: &mut &[u8], x: &mut V, w: u32, l
         D::S(fields) => fields.iter().for_each(|(off, f)| de(heap, f, inp, x, w, lo + off)),
         D::A(n, ew, e) => (0..*n).for_each(|k| de(heap, e, inp, x, w, lo + k * ew)),
         D::T(lw) | D::L(lw, _) => de_bits(inp, x, w, lo, *lw),
+        D::Str(lw) => {
+            let v = de_str(inp);
+            val::set_bits(x, w, lo as i64, *lw, &v);
+        }
         D::C(ct) => {
             let o = de_obj(heap, ct, inp);
             let h = heap.alloc_managed(o, ct);
@@ -476,6 +510,7 @@ fn de_obj(heap: &mut crate::heap::Heap, ct: &CTy, inp: &mut &[u8]) -> Obj {
                 x = V::N(heap.alloc(inner), 0);
             }
             (None, Some(d)) => de(heap, d, inp, &mut x, ct.ew, 0),
+            _ if ct.est => x = de_str(inp),
             _ => de_bits(inp, &mut x, ct.ew, 0, ct.ew),
         }
         match &mut o {
