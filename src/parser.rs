@@ -517,7 +517,7 @@ impl Parser {
             }
         };
         // width cast N'(e)
-        if matches!(e.k, ExprKind::Num(_)) && self.at("'") && self.at_k(1, "(") {
+        if self.at("'") && self.at_k(1, "(") {
             self.i += 2;
             let x = self.expr()?;
             self.expect(")")?;

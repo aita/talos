@@ -744,6 +744,20 @@ impl Elab {
                         let ta = if ta.real { to_width(ta, w as u32) } else { self_det(ta) };
                         Expr::new(EK::Ext(Box::new(ta)), w as u32, s)
                     }
+                    ast::Cast::Type(dt) if matches!(&dt.kind, TypeKind::Named(None, n) if !matches!(lookup(sc, n), Some(Sym::Type(_)))) => {
+                        // N'(e) with N a parameter or constant: width cast
+                        let n = match &dt.kind {
+                            TypeKind::Named(_, n) => n.clone(),
+                            _ => unreachable!(),
+                        };
+                        let w = self.const_int(sc, &ast::mk(AK::Id(n), l))?;
+                        if w <= 0 {
+                            return err(l, "bad cast width");
+                        }
+                        let s = ta.s;
+                        let ta = if ta.real { to_width(ta, w as u32) } else { self_det(ta) };
+                        Expr::new(EK::Ext(Box::new(ta)), w as u32, s)
+                    }
                     ast::Cast::Type(dt) => {
                         let t = self.resolve_type(sc, dt)?;
                         if t.kind == VKind::Real {
