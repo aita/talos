@@ -738,6 +738,8 @@ enum Future {
     Ev(u64),
     /// delayed update of a continuous assignment (process, generation)
     Assign(ProcId, u32, Vec<(Target, V)>),
+    /// scheduled transitions of a delay node (specify_path.rs)
+    Spec(u32),
 }
 
 struct VarMeta {
@@ -1908,7 +1910,12 @@ impl Kernel {
                             }
                         }
                     }
+                    Future::Spec(n) => crate::specify_path::fire(self, n as usize)?,
                 }
+            }
+            // waits on expressions of the variables written above
+            if !self.to_check.is_empty() {
+                self.check_waits();
             }
             self.future_pool.push(evs);
         }
@@ -3548,7 +3555,7 @@ impl Kernel {
         match name {
             "$__sva_tick" | "$__sva_queue" | "$assertcontrol" => return crate::sva::systask(self, name, args, scope, loc),
             "$__cg_tick" | "$__cg_tick_site" | "$__cg_tick_obj" | "$__cg_opt" => return crate::cover::systask(self, name, args),
-            "$__sp_tchk" | "$sdf_annotate" => return crate::specify::systask(self, name, args, scope),
+            "$__sp_tchk" | "$__sp_node" | "$sdf_annotate" => return crate::specify::systask(self, name, args, scope),
             "$__dpi" | "$__dpi_co_start" | "$__dpi_co_args" | "$__dpi_co_resume" => return crate::dpi::systask(self, name, args),
             "$display" | "$displayb" | "$displayh" | "$displayo" | "$write" | "$writeb" | "$writeh" | "$writeo" => {
                 let a = self.display_args(args);
@@ -5174,7 +5181,6 @@ impl Env for Kernel {
             }
             n if n.starts_with("$__sva_") => crate::sva::sysfunc(self, n, args, w),
             n if n.starts_with("$__cg_") => crate::cover::sysfunc(self, n, args, w),
-            n if n.starts_with("$__sp_") => crate::specify::sysfunc(self, n, args, w),
             n if n.starts_with("$__sw_") => crate::switch::sysfunc(self, n, args, w),
             "$__h_proc_self" => {
                 self.procs_used = true;
@@ -5399,6 +5405,11 @@ impl Env for Kernel {
 }
 
 impl Kernel {
+    /// wake delay node `n` (specify_path.rs) at time `t`
+    pub fn schedule_spec(&mut self, t: u64, n: u32) {
+        self.future.entry(t).or_default().push(Future::Spec(n));
+    }
+
     /// run the whole simulation
     pub fn simulate(&mut self) -> Result<(), String> {
         // the strings made so far (constants of the design) are permanent
@@ -5432,14 +5443,9 @@ impl Kernel {
 }
 
 /// a continuous assignment evaluated before the procedures start (see
-/// Kernel::start_rest); not the module path delay processes of specify
-/// blocks: an $sdf_annotate at the start of an initial procedure applies
-/// to the first update of a path output
+/// Kernel::start_rest)
 fn early_assign(p: &Proc) -> bool {
-    if p.kind != PK::Assign {
-        return false;
-    }
-    !matches!(&p.body, Stmt::If(c, ..) if matches!(&c.k, EK::Sys(n, _) if n == "$__sp_path"))
+    p.kind == PK::Assign
 }
 
 fn expr_as_lv(e: &Expr) -> Option<LV> {

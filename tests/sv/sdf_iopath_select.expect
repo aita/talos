@@ -1,0 +1,14 @@
+SDF ERROR: tests/sv/sdf_iopath_select.sdf:10: Unable to match ModPath S -> Z[1] in top.u1
+SDF ERROR: tests/sv/sdf_iopath_select.sdf:11: Unable to match ModPath A[1] -> Z[0] in top.u1
+SDF ERROR: tests/sv/sdf_iopath_select.sdf:12: Module u0 in top is not a nand; it is a bits.
+SDF ERROR: tests/sv/sdf_iopath_select.sdf:14: Unable to find u9 in scope top.
+0 z0=xx z1=xx
+2 z0=0x z1=xx
+6 z0=00 z1=x0
+11 z0=00 z1=00
+52 z0=10 z1=00
+55 z0=11 z1=01
+60 z0=11 z1=11
+103 z0=01 z1=11
+106 z0=00 z1=10
+121 z0=00 z1=00

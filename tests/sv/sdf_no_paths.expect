@@ -1,2 +1,3 @@
-SDF WARNING: tests/sv/sdf_cond.sdf: the design has no specify paths or timing checks to annotate
+SDF ERROR: tests/sv/sdf_cond.sdf:3: Unable to find u0 in scope top.
+SDF ERROR: tests/sv/sdf_cond.sdf:8: Unable to find u1 in scope top.
 y=1

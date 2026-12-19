@@ -26,6 +26,8 @@ mod elab_sva;
 mod elab_cover;
 #[path = "elab_specify.rs"]
 mod elab_specify;
+#[path = "elab_sdf.rs"]
+mod elab_sdf;
 #[path = "elab_switch.rs"]
 mod elab_switch;
 #[path = "elab_port.rs"]
@@ -568,6 +570,11 @@ pub struct Elab {
     /// hierarchical name (for upward subroutine lookup and hierarchical
     /// references into named blocks)
     path_scopes: HashMap<String, ScopeRef>,
+    /// module (definition) name of each instance path, recorded when its
+    /// elaboration starts (upward references by module name, 23.8)
+    inst_defs: HashMap<String, String>,
+    /// SDF annotation support (elab_sdf.rs)
+    sdf: elab_sdf::SdfElab,
     /// modules, programs and interfaces declared inside another module:
     /// their instances see the names of the instantiating scope
     nested_units: std::collections::HashSet<String>,
@@ -910,6 +917,8 @@ impl Elab {
             vif_of_path: HashMap::new(),
             inst_arr: HashMap::new(),
             path_scopes: HashMap::new(),
+            inst_defs: HashMap::new(),
+            sdf: Default::default(),
             nested_units: Default::default(),
             block_autos: Default::default(),
             relaxed_order: false,
@@ -6256,6 +6265,7 @@ impl Elab {
         }
         sc.borrow_mut().ts = m.ts.unwrap_or((0, 0));
         self.d.time_units.push((sc.borrow().path.clone(), sc.borrow().ts));
+        self.inst_defs.insert(sc.borrow().path.clone(), m.name.clone());
         if m.kind == UnitKind::Interface {
             let l = self.vif_insts.entry(m.name.clone()).or_default();
             l.push(sc.clone());
@@ -6387,6 +6397,7 @@ impl Elab {
             }
         }
         self.record_inst(m, sc, &all_params, &out);
+        self.sdf_ports(sc, &out);
         self.depth -= 1;
         Ok(out)
     }
@@ -7221,6 +7232,7 @@ impl Elab {
         let csc = new_scope(if self.nested_units.contains(&i.mname) { Some(sc) } else { None }, &hname(sc, &i.iname));
         sc.borrow_mut().tbl.insert(i.iname.clone(), Sym::Scope(csc.clone()));
         self.path_scopes.insert(csc.borrow().path.clone(), csc.clone());
+        self.sdf_note_inst(sc, &csc, &i.iname);
         // interface ports: resolve connections to interface scopes first
         let mut ifp = HashMap::new();
         let mut conns: Vec<(String, Option<ast::Expr>)> = Vec::new();
@@ -7315,7 +7327,10 @@ impl Elab {
         let mut alias = HashMap::new();
         for (n, e) in &conns {
             if let Some(Some(pv)) = e.as_ref().map(|e| self.whole_var(sc, e)) {
-                alias.insert(n.clone(), pv);
+                // an SDF load port keeps its own net (and a delay node)
+                if !self.sdf_load(&csc, n) {
+                    alias.insert(n.clone(), pv);
+                }
             }
         }
         let saved = std::mem::replace(&mut self.port_alias, alias);
@@ -7384,8 +7399,14 @@ impl Elab {
                 }
                 let t = self.var_ty[pv as usize].clone();
                 let r = self.assign_rhs(sc, &LV::Var(pv), &t, &e)?;
-                self.cont_assign(&csc, LV::Var(pv), r, i.loc);
-                self.note_input_conn(sc, &e, pv);
+                let load = self.sdf_load(&csc, &pname);
+                match self.sdf_input(&csc, &pname, pv, &r, load, i.loc) {
+                    Some(h) => self.cont_assign(&csc, LV::Var(h), r, i.loc),
+                    None => {
+                        self.cont_assign(&csc, LV::Var(pv), r, i.loc);
+                        self.note_input_conn(sc, &e, pv);
+                    }
+                }
             } else {
                 if d == "output" {
                     self.output_enum_check(sc, &csc, &m, &pname, &e, i)?;
@@ -7397,10 +7418,12 @@ impl Elab {
                     continue;
                 }
                 let (lv, t) = self.lval_implicit(sc, &e, i.loc)?;
-                let (pe, _) = self.var_expr(pv);
+                let load = d == "output" && self.sdf_load(&csc, &pname);
+                let h = self.sdf_output(&csc, &pname, pv, &lv, load, i.loc);
+                let (pe, _) = self.var_expr(h.unwrap_or(pv));
                 let r = if t.kind == VKind::Real { to_real(pe) } else { elab_str::to_target(pe, t.kind == VKind::Str, t.w) };
                 self.cont_assign(sc, lv.clone(), r, i.loc);
-                if d == "output" {
+                if d == "output" && h.is_none() {
                     self.note_port_conn(pv, &lv, false);
                 }
             }
@@ -7650,7 +7673,9 @@ impl Elab {
         // one simulation tick: the finest precision of all modules
         self.prec = mods.iter().map(|m| m.ts.unwrap_or((0, 0)).1).min().unwrap_or(0);
         self.d.precision = self.prec;
+        self.d.specify.precision = self.prec;
         self.d.specify.enabled = self.specify;
+        self.sdf_prescan(&mods);
         let mods: Vec<Module> = mods;
         // packages and the compilation-unit items ($unit, one module per run
         // of items between packages) in source order; the $unit scope exists

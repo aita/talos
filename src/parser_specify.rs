@@ -29,16 +29,38 @@ impl Parser {
             self.expect("]")?;
         }
         let mut out = Vec::new();
+        let mut sp = Specify::default();
         loop {
-            // PATHPULSE$ specparams may have a (reject, error) value list
-            let mut p = self.param_assign(None, true, false)?;
-            p.spec = true;
-            out.push(Item::Param(p));
+            // PATHPULSE$ specparams have a (reject [, error]) value list
+            if matches!(self.tok(), Tok::Id(n) if n.starts_with("PATHPULSE$")) && matches!(self.peek(1), Tok::Op("=")) {
+                let n = match self.tok() {
+                    Tok::Id(n) => n.clone(),
+                    _ => unreachable!(),
+                };
+                self.adv();
+                self.adv();
+                let (r, e) = if self.accept("(") {
+                    let r = self.sp_mintypmax()?;
+                    let e = if self.accept(",") { Some(self.sp_mintypmax()?) } else { None };
+                    self.expect(")")?;
+                    (r, e)
+                } else {
+                    (self.sp_mintypmax()?, None)
+                };
+                sp.pulses.push((n["PATHPULSE$".len()..].to_string(), r, e));
+            } else {
+                let mut p = self.param_assign(None, true, false)?;
+                p.spec = true;
+                out.push(Item::Param(p));
+            }
             if !self.accept(",") {
                 break;
             }
         }
         self.expect(";")?;
+        if !sp.pulses.is_empty() {
+            out.push(Item::Specify(Rc::new(sp)));
+        }
         Ok(out)
     }
 
@@ -94,10 +116,17 @@ impl Parser {
             }
             if self.sp_word(0, "specparam") {
                 out.extend(self.specparams()?);
-            } else if ["showcancelled", "noshowcancelled", "pulsestyle_onevent", "pulsestyle_ondetect"].iter().any(|w| self.sp_word(0, w)) {
-                while !self.accept(";") {
-                    self.adv();
+            } else if let Some(w) = ["showcancelled", "noshowcancelled", "pulsestyle_onevent", "pulsestyle_ondetect"].iter().find(|w| self.sp_word(0, w)) {
+                self.adv();
+                let mut outs = Vec::new();
+                loop {
+                    outs.push(self.expr()?);
+                    if !self.accept(",") {
+                        break;
+                    }
                 }
+                self.expect(";")?;
+                sp.styles.push((w.to_string(), outs));
             } else if let Tok::Sys(n) = self.tok().clone() {
                 let tl = self.loc();
                 self.adv();

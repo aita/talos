@@ -23,7 +23,10 @@ mod parser;
 mod scan;
 mod sdyn;
 mod sim;
+mod sdf;
+mod sdf_annotate;
 mod specify;
+mod specify_path;
 mod strs;
 mod switch;
 mod sva;
@@ -168,6 +171,7 @@ fn load(o: &Opts) -> Result<ir::Design, String> {
     }
     el.elaborate(mods, o.top.as_deref(), names.clone())
         .map_err(|e| format!("{}:{}: {}", names.get(e.loc.file as usize).cloned().unwrap_or_default(), e.loc.line, e.msg))?;
+    el.d.specify.mtm = o.mtm as usize;
     Ok(el.d)
 }
 

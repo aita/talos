@@ -1,15 +1,13 @@
 //! Specify blocks (IEEE 1800-2017 §30, §31): module path delays, timing
 //! checks with notifiers, and SDF back-annotation (`$sdf_annotate`).
 //!
-//! Like iverilog, specify blocks are ignored unless enabled (`-gspecify` or
-//! `--specify`).
+//! Specify blocks are simulated by default (`--no-specify` ignores them,
+//! as iverilog does without -gspecify).
 //!
-//! *Path delays.* The drivers of a module output with paths are redirected
-//! to a hidden net (`out$path`); a process sensitive to that net and to the
-//! path sources copies it to the output with the delay of the path from the
-//! most recently changed source (several at once: the smallest delay),
-//! chosen by the transition (0->1, 1->0, ->z, x transitions per §30.5.2),
-//! with inertial (pulse-rejecting) semantics as iverilog applies them.
+//! *Path delays* (specify_path.rs): the drivers of a module output with
+//! paths are redirected to a hidden net (`out$path`); a delay node copies
+//! it to the output bit by bit with the delay of the path from the most
+//! recently changed source, with pulse filtering.
 //!
 //! *Timing checks* are processes sensitive to their signals. The timestamp
 //! event of a check records a time, the timecheck event compares the
@@ -24,72 +22,45 @@
 //! conditions, and drive their delayed_reference / delayed_data nets with
 //! the signals delayed by the negative limits (§31.9).
 //!
-//! *SDF*: `$sdf_annotate(file [, scope])` reads IOPATH delays (the typical
-//! of min:typ:max triples, scaled by the SDF TIMESCALE) and the
-//! SETUP / HOLD / SETUPHOLD / RECOVERY / REMOVAL / RECREM / WIDTH / PERIOD /
-//! SKEW timing checks, and replaces the values of the matching paths and
-//! checks of the named cell instances (`*`: every instance of the cell type).
+//! *SDF* (sdf.rs, sdf_annotate.rs): `$sdf_annotate(file [, scope [, ...,
+//! mtm_spec]])` sets the delays of paths, ports and interconnects and the
+//! limits of timing checks.
 
 use crate::eval::{Env, Ev, Flow};
 use crate::ir::*;
 use crate::sim::Kernel;
+use crate::specify_path::{bit4, Delays12, Pulse};
 use crate::value::V;
 use std::io::Write;
 
-/// delays of the six transitions 0->1, 1->0, 0->z, z->1, 1->z, z->0 (ticks)
-pub type Delays6 = [u64; 6];
+/// a bit or part select of a port (declared indices)
+pub type Sel = crate::sdf::Sel;
 
-/// expand 1, 2, 3, 6 (or 12: the first six) delay values (§30.5.1)
-pub fn expand(d: &[u64]) -> Delays6 {
-    match d.len() {
-        0 => [0; 6],
-        1 => [d[0]; 6],
-        2 => [d[0], d[1], d[0], d[0], d[1], d[1]],
-        3 => [d[0], d[1], d[2], d[0], d[2], d[1]],
-        _ => [d[0], d[1], d[2], d[3], d[4], d[5]],
-    }
-}
-
-/// delay of a transition between 4-state values (0, 1, 2 = x, 3 = z)
-fn trans_delay(d: &Delays6, from: u8, to: u8) -> u64 {
-    let [r, f, rz, zr, fz, zf] = *d;
-    match (from, to) {
-        (a, b) if a == b => 0,
-        (0, 1) => r,
-        (1, 0) => f,
-        (0, 3) => rz,
-        (3, 1) => zr,
-        (1, 3) => fz,
-        (3, 0) => zf,
-        (0, 2) => r.min(rz),
-        (1, 2) => f.min(fz),
-        (3, 2) => zr.min(zf),
-        (2, 0) => f.max(zf),
-        (2, 1) => r.max(zr),
-        _ => fz.max(rz),
-    }
-}
-
-fn bit4(x: &V, i: u32) -> u8 {
-    match x.bit(i) {
-        (false, false) => 0,
-        (true, false) => 1,
-        (true, true) => 2,
-        (false, true) => 3,
-    }
+/// a source terminal of a module path: the expression, the port name and
+/// its select (for SDF)
+#[derive(Debug, Clone)]
+pub struct PathSrc {
+    pub e: Expr,
+    pub name: String,
+    pub sel: Sel,
 }
 
 #[derive(Debug, Clone)]
 pub struct PathDesc {
-    /// source signals with their port names (SDF) and the edge of an
-    /// edge-sensitive path
-    pub srcs: Vec<(Expr, String)>,
+    pub srcs: Vec<PathSrc>,
     pub edge: Edge,
     pub cond: Option<Expr>,
     /// canonical text of the condition, to match SDF COND entries
     pub cond_key: Option<String>,
     pub ifnone: bool,
-    pub delays: Delays6,
+    pub delays: Delays12,
+    /// PATHPULSE$ limits
+    pub pulse: Option<Pulse>,
+    /// `=>`: source bit i reaches the i-th destination bit
+    pub parallel: bool,
+    /// the select of the destination port and its bits in the output
+    pub dst_sel: Sel,
+    pub dst_bits: Vec<u32>,
 }
 
 /// canonical form of a literal: its value in binary without leading zeros
@@ -237,17 +208,138 @@ pub fn sdf_cond_key(text: &str) -> Option<String> {
     Some(k)
 }
 
+/// the delayed nets of the timing checks of one instance (§31.9) whose
+/// delays are variables, computed again after SDF annotation
+#[derive(Debug, Clone)]
+pub struct DGroup {
+    pub inst: String,
+    /// per $setuphold / $recrem: reference node, data node, the check
+    pub checks: Vec<(usize, usize, crate::ast::Loc)>,
+    /// per node: the variable holding its delay in ticks
+    pub vars: Vec<Option<VarId>>,
+}
+
+/// the smallest non-negative delays x with, per constraint (r, d, lo, hi),
+/// lo <= x[r] - x[d] <= hi; None if there are none
+fn solve_delays(n: usize, cons: &[(usize, usize, i64, i64)]) -> Option<Vec<i64>> {
+    let mut x = vec![0i64; n];
+    for _ in 0..=n + 1 {
+        let mut changed = false;
+        for &(r, d, lo, hi) in cons {
+            if x[r] < x[d] + lo {
+                x[r] = x[d] + lo;
+                changed = true;
+            }
+            if x[d] < x[r] - hi {
+                x[d] = x[r] - hi;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Some(x);
+        }
+    }
+    None
+}
+
+/// the delays of the delayed nets of `n` nodes for checks (reference
+/// node, data node) with limits (before, after) the reference event; true
+/// if a negative limit had to be set to zero (§31.9)
+pub fn delayed_delays(n: usize, pairs: &[(usize, usize)], mut lims: Vec<(i64, i64)>) -> (Vec<i64>, bool) {
+    let cons = |lims: &[(i64, i64)], strict: bool| -> Vec<(usize, usize, i64, i64)> {
+        pairs
+            .iter()
+            .zip(lims)
+            .map(|(c, &(s, h))| {
+                let adj = |neg: bool| if strict && neg { 1 } else { 0 };
+                (c.0, c.1, -s + adj(s < 0), h - adj(h < 0))
+            })
+            .collect()
+    };
+    let mut relaxed = false;
+    loop {
+        if let Some(x) = solve_delays(n, &cons(&lims, true)) {
+            return (x, relaxed);
+        }
+        if let Some(x) = solve_delays(n, &cons(&lims, false)) {
+            return (x, relaxed);
+        }
+        // the negative limit closest to zero becomes zero
+        let mut best: Option<(usize, usize)> = None;
+        for (i, (s, h)) in lims.iter().enumerate() {
+            for (j, x) in [*s, *h].into_iter().enumerate() {
+                if x < 0 && best.map_or(true, |(bi, bj)| x > [lims[bi].0, lims[bi].1][bj]) {
+                    best = Some((i, j));
+                }
+            }
+        }
+        match best {
+            Some((i, 0)) => lims[i].0 = 0,
+            Some((i, _)) => lims[i].1 = 0,
+            None => return (vec![0; n], relaxed),
+        }
+        relaxed = true;
+    }
+}
+
+/// the limits (before, after the reference event) of a $setuphold /
+/// $recrem check as the delayed nets use them
+pub fn check_window(kind: TcKind, l: &[i64]) -> (i64, i64) {
+    let mut lim = [l.first().copied().unwrap_or(0), l.get(1).copied().unwrap_or(0)];
+    if lim[0] + lim[1] <= 0 {
+        lim = [lim[0].max(0), lim[1].max(0)];
+    }
+    if kind == TcKind::SetupHold {
+        (lim[0], lim[1])
+    } else {
+        (lim[1], lim[0])
+    }
+}
+
+/// after SDF annotation: the delays of the delayed nets from the
+/// annotated limits
+pub fn retime_delayed(k: &mut Kernel) -> Result<(), String> {
+    let d = k.d.clone();
+    let sp = &d.specify;
+    for g in &sp.dgroups {
+        let mut pairs = Vec::new();
+        let mut lims = Vec::new();
+        for &(r, dn, loc) in &g.checks {
+            let Some(ci) = sp.checks.iter().position(|c| c.inst == g.inst && c.loc == loc) else { continue };
+            let l = match &k.specify {
+                Some(rt) => rt.checks[ci].limits.clone(),
+                None => sp.checks[ci].limits.clone(),
+            };
+            pairs.push((r, dn));
+            lims.push(check_window(sp.checks[ci].kind, &l));
+        }
+        let (dl, relaxed) = delayed_delays(g.vars.len(), &pairs, lims);
+        if relaxed {
+            let _ = writeln!(k.out, "SDF WARNING: {}: negative timing check limits are inconsistent: one was set to zero", g.inst);
+        }
+        for (v, x) in g.vars.iter().zip(dl) {
+            if let Some(v) = *v {
+                let mut ev = Ev::new(k);
+                ev.assign_val(&LV::Var(v), V::from_u64(64, x as u64), 64)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// a module output with path delays
 #[derive(Debug, Clone)]
 pub struct PathOut {
-    pub out: VarId,
-    /// the hidden net driven by the module's logic
-    pub pre: VarId,
     pub name: String,
-    /// instance path and module name (for SDF)
-    pub inst: String,
-    pub cell: String,
+    /// the instance (SpecifyDesign::insts) if SDF annotation is possible
+    pub sinst: Option<usize>,
     pub paths: Vec<PathDesc>,
+    /// per output bit: the paths that reach it
+    pub bit_paths: Vec<Vec<usize>>,
+    /// pulsestyle_ondetect
+    pub ondetect: bool,
+    /// the time precision of the module (SDF rounding)
+    pub prec: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +385,10 @@ pub struct TcEv {
     pub e: Expr,
     pub cond: Option<Expr>,
     pub port: String,
+    /// the select of the port (declared indices) and the canonical text of
+    /// the condition (SDF)
+    pub sel: Sel,
+    pub cond_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -300,7 +396,6 @@ pub struct TCheck {
     pub kind: TcKind,
     pub name: String,
     pub inst: String,
-    pub cell: String,
     pub loc: crate::ast::Loc,
     /// reference event; data event (none for $width / $period)
     pub r: TcEv,
@@ -320,38 +415,78 @@ pub struct TCheck {
     /// $setuphold / $recrem: timestamp and timecheck conditions
     pub ts_cond: Option<Expr>,
     pub tc_cond: Option<Expr>,
+    /// the instance (SpecifyDesign::insts) if SDF annotation is possible;
+    /// the time precision of the module
+    pub sinst: Option<usize>,
+    pub prec: i32,
+}
+
+/// a port of an instance, for SDF PORT / INTERCONNECT entries
+#[derive(Debug, Clone)]
+pub struct SdfPort {
+    pub name: String,
+    pub var: VarId,
+    /// "input", "output", "inout", ...
+    pub dir: &'static str,
+    /// declared range (left, right) of the port
+    pub range: (i64, i64),
+    /// the delay node of the port (into the instance for an input, out of
+    /// it for an output)
+    pub node: Option<usize>,
+    /// per bit (lsb first): the net bit outside the instance the port is
+    /// connected to (None: not a plain net bit)
+    pub outer: Vec<Option<(VarId, u32)>>,
+}
+
+/// an instance, for SDF annotation
+#[derive(Debug, Clone)]
+pub struct SdfInst {
+    /// the instance names from the top (escaped names are one component)
+    pub comps: Vec<String>,
+    pub path: String,
+    /// module name (SDF CELLTYPE)
+    pub cell: String,
+    /// time precision of the module
+    pub prec: i32,
+    pub ports: Vec<SdfPort>,
 }
 
 #[derive(Debug, Default)]
 pub struct SpecifyDesign {
     pub outs: Vec<PathOut>,
     pub checks: Vec<TCheck>,
+    pub nodes: Vec<crate::specify_path::DelayNode>,
+    /// instances (recorded when the design calls $sdf_annotate)
+    pub insts: Vec<SdfInst>,
     /// global time precision of the design (for SDF scaling)
     pub precision: i32,
-    /// specify blocks were elaborated (-gspecify)
+    /// specify blocks were elaborated (not --no-specify)
     pub enabled: bool,
+    /// the default min:typ:max selection of SDF values (0, 1, 2)
+    pub mtm: usize,
+    pub dgroups: Vec<DGroup>,
+}
+
+impl SdfPort {
+    /// the bit offset (lsb = 0) of a declared index
+    pub fn bit_of(&self, i: i64) -> Option<u32> {
+        let (l, r) = self.range;
+        let off = if l >= r { i - r } else { r - i };
+        let w = (l - r).abs() + 1;
+        (0..w).contains(&off).then_some(off as u32)
+    }
 }
 
 // ------------------------------------------------------------------ runtime
 
 #[derive(Default)]
-struct OutRt {
-    /// last values and change times of the sources, per path
-    src_last: Vec<Vec<(Option<V>, Option<u64>)>>,
-    pre_last: Option<V>,
-    delays: Vec<Delays6>,
-    /// delay of the pending update
-    next: u64,
-}
-
-#[derive(Default)]
-struct CheckRt {
+pub(crate) struct CheckRt {
     last_r: Option<V>,
     last_d: Option<V>,
     /// times of the last reference / data events
     t_r: Option<u64>,
     t_d: Option<u64>,
-    limits: Vec<i64>,
+    pub(crate) limits: Vec<i64>,
     last_t: Option<V>,
     /// $timeskew / $fullskew: a timestamp event of the reference (data)
     /// waits for its timecheck event; timer expiry times
@@ -371,19 +506,21 @@ struct CheckRt {
 }
 
 pub struct SpecRt {
-    outs: Vec<OutRt>,
-    checks: Vec<CheckRt>,
+    pub(crate) outs: Vec<crate::specify_path::OutRt>,
+    pub(crate) checks: Vec<CheckRt>,
+    pub(crate) nodes: Vec<crate::specify_path::NodeRt>,
 }
 
 impl SpecRt {
     pub fn new(d: &Design) -> Option<Box<SpecRt>> {
         let s = &d.specify;
-        if s.outs.is_empty() && s.checks.is_empty() {
+        if s.outs.is_empty() && s.checks.is_empty() && s.nodes.is_empty() && s.insts.is_empty() {
             return None;
         }
         Some(Box::new(SpecRt {
-            outs: s.outs.iter().map(|o| OutRt { src_last: o.paths.iter().map(|p| vec![(None, None); p.srcs.len()]).collect(), delays: o.paths.iter().map(|p| p.delays).collect(), ..Default::default() }).collect(),
+            outs: s.outs.iter().map(crate::specify_path::OutRt::new).collect(),
             checks: s.checks.iter().map(|c| CheckRt { limits: c.limits.clone(), ..Default::default() }).collect(),
+            nodes: s.nodes.iter().map(|n| crate::specify_path::NodeRt::new(n.w, matches!(n.kind, crate::specify_path::NodeKind::Port))).collect(),
         }))
     }
 }
@@ -404,96 +541,6 @@ fn cond_true(k: &mut Kernel, c: &Option<Expr>) -> Result<bool, String> {
         None => true,
         Some(c) => ev(k, c)?.truth() != Some(false),
     })
-}
-
-fn edge_hit(edge: Edge, old: &V, new: &V) -> bool {
-    let (o, n) = (bit4(old, 0), bit4(new, 0));
-    let (o, n) = (o.min(2), n.min(2));
-    match edge {
-        Edge::Any => true,
-        Edge::Pos => (o == 0 && n != 0) || (o == 2 && n == 1),
-        Edge::Neg => (o == 1 && n != 1) || (o == 2 && n == 0),
-    }
-}
-
-/// `$__sp_path(k)`: the hidden net of output k (or a source) changed;
-/// true if the output must be updated, with the delay for `$__sp_pathd(k)`
-fn path_update(k: &mut Kernel, id: usize) -> Result<bool, String> {
-    let d = k.d.clone();
-    let po = &d.specify.outs[id];
-    let mut rt = k.specify.take().ok_or("no specify state")?;
-    let r = (|| -> Result<bool, String> {
-        let now = k.time;
-        // source changes
-        for (pi, p) in po.paths.iter().enumerate() {
-            for (si, (e, _)) in p.srcs.iter().enumerate() {
-                let x = ev(k, e)?;
-                let slot = &mut rt.outs[id].src_last[pi][si];
-                // the first evaluation (time 0) counts as a change
-                let changed = match &slot.0 {
-                    None => true,
-                    Some(o) => !crate::value::ceq(e.w.max(1), o, &x) && edge_hit(p.edge, o, &x),
-                };
-                if changed {
-                    slot.1 = Some(now);
-                }
-                slot.0 = Some(x);
-            }
-        }
-        let pre = ev(k, &Expr::new(EK::Var(po.pre), d.vars[po.pre as usize].w, false))?;
-        let w = d.vars[po.out as usize].w.max(1);
-        if rt.outs[id].pre_last.as_ref().map_or(false, |o| crate::value::ceq(w, o, &pre)) {
-            return Ok(false);
-        }
-        rt.outs[id].pre_last = Some(pre.clone());
-        // active paths: conditions true; an ifnone path when no conditional
-        // path between the same source and destination is active
-        let mut active = Vec::new();
-        let mut cond_srcs: Vec<usize> = Vec::new();
-        for (pi, p) in po.paths.iter().enumerate() {
-            if p.ifnone {
-                continue;
-            }
-            if cond_true(k, &p.cond)? {
-                if p.cond.is_some() {
-                    cond_srcs.push(pi);
-                }
-                active.push(pi);
-            }
-        }
-        for (pi, p) in po.paths.iter().enumerate() {
-            if p.ifnone && !cond_srcs.iter().any(|&ci| po.paths[ci].srcs.iter().map(|s| &s.1).eq(p.srcs.iter().map(|s| &s.1))) {
-                active.push(pi);
-            }
-        }
-        // the most recently changed sources
-        let latest = active.iter().filter_map(|&pi| rt.outs[id].src_last[pi].iter().filter_map(|s| s.1).max()).max();
-        let chosen: Vec<usize> = match latest {
-            Some(t) => active.iter().copied().filter(|&pi| rt.outs[id].src_last[pi].iter().any(|s| s.1 == Some(t))).collect(),
-            None => active.clone(),
-        };
-        let cur = ev(k, &Expr::new(EK::Var(po.out), w, false))?;
-        let mut delay: Option<u64> = None;
-        for pi in chosen {
-            let dl = &rt.outs[id].delays[pi];
-            // a vector: the largest delay over the changing bits
-            let mut dd = 0;
-            for b in 0..w {
-                dd = dd.max(trans_delay(dl, bit4(&cur, b), bit4(&pre, b)));
-            }
-            // measured from the source change, as iverilog does: a change
-            // caused by an input without a path is not delayed past that
-            let dd = match latest {
-                Some(t) => (t + dd).saturating_sub(now),
-                None => dd,
-            };
-            delay = Some(delay.map_or(dd, |x: u64| x.min(dd)));
-        }
-        rt.outs[id].next = delay.unwrap_or(0);
-        Ok(true)
-    })();
-    k.specify = Some(rt);
-    r
 }
 
 fn fmt_time(k: &Kernel, t: u64) -> String {
@@ -842,411 +889,24 @@ fn check(k: &mut Kernel, id: usize) -> Result<(), String> {
     res
 }
 
-pub fn sysfunc(k: &mut Kernel, name: &str, args: &[Expr], w: u32) -> Result<V, String> {
-    let id = ev_i64(k, &args[0])? as usize;
-    match name {
-        "$__sp_path" => Ok(V::bool1(path_update(k, id)?)),
-        "$__sp_pathd" => Ok(V::from_u64(w.max(64), k.specify.as_ref().map_or(0, |s| s.outs[id].next))),
-        _ => Err(format!("unsupported system function {}", name)),
-    }
-}
-
 pub fn systask(k: &mut Kernel, name: &str, args: &[SysArg], scope: &str) -> Result<Flow, String> {
+    let id = |k: &mut Kernel| -> Result<usize, String> {
+        match args.first() {
+            Some(SysArg::E(e)) => Ok(ev_i64(k, e)? as usize),
+            _ => Err(format!("{} needs an argument", name)),
+        }
+    };
     match name {
         "$__sp_tchk" => {
-            if let Some(SysArg::E(e)) = args.first() {
-                let id = ev_i64(k, e)? as usize;
-                check(k, id)?;
-            }
+            let i = id(k)?;
+            check(k, i)?;
         }
-        "$sdf_annotate" => {
-            let file = match args.first() {
-                Some(SysArg::E(e)) => {
-                    let v = ev(k, e)?;
-                    crate::value::to_str(e.w, &v)
-                }
-                _ => return Err("$sdf_annotate needs a file name".into()),
-            };
-            let root = match args.get(1) {
-                Some(SysArg::Scope(s)) => s.clone(),
-                _ => scope.split('.').next().unwrap_or("").to_string(),
-            };
-            if k.specify.is_none() {
-                if k.d.specify.enabled {
-                    let _ = writeln!(k.out, "SDF WARNING: {}: the design has no specify paths or timing checks to annotate", file);
-                } else {
-                    let _ = writeln!(k.out, "SDF WARNING: {}: no specify blocks (enable them with -gspecify)", file);
-                }
-                return Ok(Flow::Normal);
-            }
-            match std::fs::read_to_string(&file) {
-                Ok(text) => sdf::annotate(k, &text, &root).map_err(|e| format!("{}: {}", file, e))?,
-                Err(e) => {
-                    let _ = writeln!(k.out, "SDF ERROR: {}: {}", file, e);
-                }
-            }
+        "$__sp_node" => {
+            let i = id(k)?;
+            crate::specify_path::update(k, i)?;
         }
+        "$sdf_annotate" => crate::sdf_annotate::systask(k, args, scope)?,
         _ => return Err(format!("unsupported system task {}", name)),
     }
     Ok(Flow::Normal)
-}
-
-// ------------------------------------------------------------------ SDF
-
-mod sdf {
-    use super::*;
-
-    #[derive(Debug)]
-    enum S {
-        Atom(String),
-        List(Vec<S>),
-    }
-
-    fn tokens(t: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let b = t.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            let c = b[i];
-            if c.is_ascii_whitespace() {
-                i += 1;
-            } else if c == b'/' && b.get(i + 1) == Some(&b'/') {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 2;
-            } else if c == b'(' || c == b')' {
-                out.push((c as char).to_string());
-                i += 1;
-            } else if c == b'"' {
-                let s = i + 1;
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    i += 1;
-                }
-                out.push(format!("\"{}", &t[s..i.min(b.len())]));
-                i += 1;
-            } else {
-                let s = i;
-                while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'(' && b[i] != b')' {
-                    i += 1;
-                }
-                out.push(t[s..i].to_string());
-            }
-        }
-        out
-    }
-
-    fn parse(toks: &[String], i: &mut usize) -> Result<S, String> {
-        if toks.get(*i).map(|s| s.as_str()) == Some("(") {
-            *i += 1;
-            let mut l = Vec::new();
-            while toks.get(*i).map(|s| s.as_str()) != Some(")") {
-                if *i >= toks.len() {
-                    return Err("unbalanced parentheses".into());
-                }
-                l.push(parse(toks, i)?);
-            }
-            *i += 1;
-            Ok(S::List(l))
-        } else {
-            let a = toks.get(*i).cloned().ok_or("unexpected end of file")?;
-            *i += 1;
-            Ok(S::Atom(a))
-        }
-    }
-
-    fn head(s: &S) -> Option<String> {
-        match s {
-            S::List(l) => match l.first() {
-                Some(S::Atom(a)) => Some(a.to_ascii_uppercase()),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn items(s: &S) -> &[S] {
-        match s {
-            S::List(l) if !l.is_empty() => &l[1..],
-            _ => &[],
-        }
-    }
-
-    fn atom(s: &S) -> Option<String> {
-        match s {
-            S::Atom(a) => Some(a.trim_start_matches('"').to_string()),
-            _ => None,
-        }
-    }
-
-    /// which paths an IOPATH entry annotates
-    enum PathSel {
-        Any,
-        /// COND: the paths with this condition (canonical text)
-        Cond(String),
-        /// CONDELSE: the ifnone paths
-        Else,
-    }
-
-    /// the text of an S-expression (an SDF condition)
-    fn text_of(s: &S) -> String {
-        match s {
-            S::Atom(a) => a.clone(),
-            S::List(l) => format!("({})", l.iter().map(text_of).collect::<Vec<_>>().join(" ")),
-        }
-    }
-
-    /// `expand` with absent values
-    fn expand_opt(d: &[Option<u64>]) -> [Option<u64>; 6] {
-        match d.len() {
-            0 => [None; 6],
-            1 => [d[0]; 6],
-            2 => [d[0], d[1], d[0], d[0], d[1], d[1]],
-            3 => [d[0], d[1], d[2], d[0], d[2], d[1]],
-            _ => [d[0], d[1], d[2], d[3], d[4], d[5]],
-        }
-    }
-
-    /// an rvalue `(v)`, `(min:typ:max)` or `()`: the typical value
-    fn rvalue(s: &S) -> Option<f64> {
-        let l = match s {
-            S::List(l) => l,
-            S::Atom(a) => return a.parse().ok(),
-        };
-        let a = match l.first() {
-            Some(S::Atom(a)) => a,
-            _ => return None,
-        };
-        let parts: Vec<&str> = a.split(':').collect();
-        let t = if parts.len() == 3 { parts[1] } else { parts[0] };
-        t.parse().ok()
-    }
-
-    /// a port specification: name, or `(posedge name)`, or a bit select
-    fn port(s: &S) -> Option<(String, Option<u8>)> {
-        match s {
-            S::Atom(a) => Some((a.split('[').next().unwrap().to_string(), None)),
-            S::List(l) => {
-                let e = match l.first() {
-                    Some(S::Atom(a)) => a.to_ascii_lowercase(),
-                    _ => return None,
-                };
-                let n = l.get(1).and_then(atom)?;
-                let m = match e.as_str() {
-                    "posedge" => crate::ast::TC_POS,
-                    "negedge" => crate::ast::TC_NEG,
-                    _ => crate::ast::TC_ANY,
-                };
-                Some((n.split('[').next().unwrap().to_string(), Some(m)))
-            }
-        }
-    }
-
-    pub fn annotate(k: &mut Kernel, text: &str, root: &str) -> Result<(), String> {
-        let toks = tokens(text);
-        let mut i = 0;
-        let top = parse(&toks, &mut i)?;
-        if head(&top).as_deref() != Some("DELAYFILE") {
-            return Err("not an SDF file (no DELAYFILE)".into());
-        }
-        // SDF time unit as a power of ten of a second (default 1ns)
-        let mut unit = (1.0f64, -9i32);
-        let mut divider = '.';
-        for it in items(&top) {
-            match head(it).as_deref() {
-                Some("TIMESCALE") => {
-                    let txt: String = items(it).iter().filter_map(atom).collect::<Vec<_>>().join("");
-                    let n: String = txt.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-                    let u = &txt[n.len()..];
-                    let e = match u.trim() {
-                        "s" => 0,
-                        "ms" => -3,
-                        "us" => -6,
-                        "ns" => -9,
-                        "ps" => -12,
-                        "fs" => -15,
-                        _ => -9,
-                    };
-                    unit = (n.parse().unwrap_or(1.0), e);
-                }
-                Some("DIVIDER") => {
-                    if let Some(d) = items(it).first().and_then(atom) {
-                        divider = d.chars().next().unwrap_or('.');
-                    }
-                }
-                _ => {}
-            }
-        }
-        let prec = k.d.precision;
-        let ticks = |v: f64| -> u64 {
-            let f = v * unit.0 * 10f64.powi(unit.1 - prec);
-            if f <= 0.0 {
-                0
-            } else {
-                f.round() as u64
-            }
-        };
-        let d = k.d.clone();
-        for cell in items(&top).iter().filter(|c| head(c).as_deref() == Some("CELL")) {
-            let mut ctype = String::new();
-            let mut inst: Option<String> = None;
-            for it in items(cell) {
-                match head(it).as_deref() {
-                    Some("CELLTYPE") => ctype = items(it).first().and_then(atom).unwrap_or_default(),
-                    Some("INSTANCE") => inst = Some(items(it).first().and_then(atom).unwrap_or_default().replace(divider, ".")),
-                    _ => {}
-                }
-            }
-            // instances this cell entry applies to
-            let matches = |path: &str, cell_name: &str| -> bool {
-                if !ctype.is_empty() && ctype != cell_name {
-                    return false;
-                }
-                match inst.as_deref() {
-                    Some("*") => true,
-                    Some("") | None => path == root,
-                    Some(p) => path == format!("{}.{}", root, p) || (root.is_empty() && path == p),
-                }
-            };
-            for spec in items(cell) {
-                match head(spec).as_deref() {
-                    Some("DELAY") => {
-                        for ab in items(spec) {
-                            // ABSOLUTE replaces, INCREMENT adds
-                            let incr = head(ab).as_deref() == Some("INCREMENT");
-                            // IOPATH, COND [label] expr IOPATH, CONDELSE IOPATH
-                            for ent in items(ab) {
-                                let (io, sel) = match head(ent).as_deref() {
-                                    Some("IOPATH") => (ent, PathSel::Any),
-                                    Some("COND") => {
-                                        let a = items(ent);
-                                        let io = match a.last() {
-                                            Some(x) if head(x).as_deref() == Some("IOPATH") => x,
-                                            _ => continue,
-                                        };
-                                        let mut parts = &a[..a.len() - 1];
-                                        if let Some(S::Atom(q)) = parts.first() {
-                                            if q.starts_with('"') {
-                                                parts = &parts[1..];
-                                            }
-                                        }
-                                        let text: Vec<String> = parts.iter().map(text_of).collect();
-                                        match sdf_cond_key(&text.join(" ")) {
-                                            Some(key) => (io, PathSel::Cond(key)),
-                                            None => continue,
-                                        }
-                                    }
-                                    Some("CONDELSE") => match items(ent).last() {
-                                        Some(x) if head(x).as_deref() == Some("IOPATH") => (x, PathSel::Else),
-                                        _ => continue,
-                                    },
-                                    _ => continue,
-                                };
-                                let a = items(io);
-                                if a.len() < 3 {
-                                    continue;
-                                }
-                                let (src, edge) = match port(&a[0]) {
-                                    Some(p) => p,
-                                    None => continue,
-                                };
-                                let dst = match atom(&a[1]) {
-                                    Some(x) => x.split('[').next().unwrap().to_string(),
-                                    None => continue,
-                                };
-                                // an empty value `()` leaves that transition's delay as it is
-                                let vals: Vec<Option<u64>> = a[2..].iter().map(|v| rvalue(v).map(ticks)).collect();
-                                let nd = expand_opt(&vals);
-                                for (oi, po) in d.specify.outs.iter().enumerate() {
-                                    if po.name != dst || !matches(&po.inst, &po.cell) {
-                                        continue;
-                                    }
-                                    for (pi, p) in po.paths.iter().enumerate() {
-                                        let edge_ok = match edge {
-                                            None => true,
-                                            Some(m) => (m == crate::ast::TC_POS && p.edge == Edge::Pos) || (m == crate::ast::TC_NEG && p.edge == Edge::Neg) || m == crate::ast::TC_ANY,
-                                        };
-                                        let sel_ok = match &sel {
-                                            PathSel::Any => true,
-                                            PathSel::Cond(key) => p.cond_key.as_ref() == Some(key),
-                                            PathSel::Else => p.ifnone,
-                                        };
-                                        if sel_ok && edge_ok && p.srcs.iter().any(|s| s.1 == src) {
-                                            let rt = k.specify.as_mut().unwrap();
-                                            let cur = &mut rt.outs[oi].delays[pi];
-                                            for t in 0..6 {
-                                                if let Some(v) = nd[t] {
-                                                    cur[t] = if incr { cur[t] + v } else { v };
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Some("TIMINGCHECK") => {
-                        for tc in items(spec) {
-                            let kind = match head(tc).as_deref() {
-                                Some("SETUP") => TcKind::Setup,
-                                Some("HOLD") => TcKind::Hold,
-                                Some("SETUPHOLD") => TcKind::SetupHold,
-                                Some("RECOVERY") => TcKind::Recovery,
-                                Some("REMOVAL") => TcKind::Removal,
-                                Some("RECREM") => TcKind::RecRem,
-                                Some("WIDTH") => TcKind::Width,
-                                Some("PERIOD") => TcKind::Period,
-                                Some("SKEW") => TcKind::Skew,
-                                _ => continue,
-                            };
-                            let a = items(tc);
-                            let one = matches!(kind, TcKind::Width | TcKind::Period);
-                            let np = if one { 1 } else { 2 };
-                            if a.len() <= np {
-                                continue;
-                            }
-                            let ports: Vec<(String, Option<u8>)> = a[..np].iter().filter_map(port).collect();
-                            if ports.len() != np {
-                                continue;
-                            }
-                            let lims: Vec<i64> = a[np..].iter().filter_map(rvalue).map(|v| ticks(v) as i64).collect();
-                            for (ci, c) in d.specify.checks.iter().enumerate() {
-                                if c.kind != kind || !matches(&c.inst, &c.cell) {
-                                    continue;
-                                }
-                                // SDF lists (data, reference) for SETUP, like the Verilog task
-                                let (rp, dp) = match kind {
-                                    TcKind::Setup => (&ports[1], Some(&ports[0])),
-                                    _ if one => (&ports[0], None),
-                                    _ => (&ports[0], Some(&ports[1])),
-                                };
-                                let ok_r = c.r.port == rp.0 && rp.1.map_or(true, |m| m == c.r.edges);
-                                let ok_d = match (dp, &c.d) {
-                                    (Some(p), Some(e)) => e.port == p.0 && p.1.map_or(true, |m| m == e.edges),
-                                    (None, None) => true,
-                                    _ => false,
-                                };
-                                if ok_r && ok_d {
-                                    let rt = k.specify.as_mut().unwrap();
-                                    for (j, l) in lims.iter().enumerate() {
-                                        if j < rt.checks[ci].limits.len() {
-                                            rt.checks[ci].limits[j] = *l;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(())
-    }
 }

@@ -54,9 +54,9 @@ impl Elab {
 
 impl Elab {
     /// an instance named `n` in an instance enclosing the instance of
-    /// `sc`, nearest first: the first name of an upward hierarchical
-    /// reference `n.x` (IEEE 1800-2017 23.8), searched after the lexical
-    /// scopes
+    /// `sc`, or an enclosing instance of module `n`, nearest first: the
+    /// first name of an upward hierarchical reference `n.x` (IEEE 1800-2017
+    /// 23.8), searched after the lexical scopes
     pub(super) fn upward_scope(&self, sc: &ScopeRef, n: &str) -> Option<ScopeRef> {
         let mut root = sc.clone();
         loop {
@@ -68,6 +68,12 @@ impl Elab {
         }
         let mut path = root.borrow().path.clone();
         loop {
+            // the module name of an enclosing instance names that instance
+            if self.inst_defs.get(&path).is_some_and(|d| d == n) {
+                if let Some(s) = self.path_scopes.get(&path) {
+                    return Some(s.clone());
+                }
+            }
             // drop the last path component (an instance name, maybe indexed)
             let mut depth = 0;
             let mut cut = None;

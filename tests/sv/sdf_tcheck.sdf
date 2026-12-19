@@ -7,7 +7,7 @@
   (DELAY (INCREMENT (IOPATH d y (10) (20))))
   (TIMINGCHECK
     (SETUP d (posedge clk) (5))
-    (HOLD (posedge clk) d (25))
+    (HOLD d (posedge clk) (25))
   )
  )
 )

@@ -1,6 +1,7 @@
 // talos-flags: --specify
-// $sdf_annotate on a design without specify paths: the warning must not
-// suggest enabling specify blocks when they are already enabled
+// $sdf_annotate on a design without the annotated instances: each CELL
+// whose INSTANCE is missing is reported (as in iverilog), the rest of the
+// design runs unchanged
 module top;
   reg a = 0;
   wire y = a;

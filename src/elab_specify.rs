@@ -4,7 +4,8 @@
 //! signals. A child module of `elab`.
 
 use super::*;
-use crate::specify::{expand, PathDesc, PathOut, TCheck, TcEv, TcKind};
+use crate::specify::{PathDesc, PathOut, PathSrc, TCheck, TcEv, TcKind};
+use crate::specify_path::expand;
 
 /// the port / signal name of a path terminal or timing check signal
 fn term_name(e: &ast::Expr) -> String {
@@ -92,7 +93,9 @@ impl Elab {
             Some(c) => Some(self_det(self.expr(sc, c)?)),
             None => None,
         };
-        Ok(TcEv { edges, e: x, cond: c, port: term_name(e) })
+        let sel = self.term_sel(sc, e);
+        let cond_key = cond.and_then(crate::specify::cond_key);
+        Ok(TcEv { edges, e: x, cond: c, port: term_name(e), sel, cond_key })
     }
 
     /// argument rules of a timing check (IEEE 1800-2017 31.2 - 31.4, A.7.5),
@@ -197,7 +200,27 @@ impl Elab {
         if !self.specify {
             return Ok(());
         }
-        self.d.specify.precision = self.prec;
+        let sinst = self.sdf_inst(sc);
+        let mprec = sc.borrow().ts.1;
+        // pulse limits (PATHPULSE$ or PATHPULSE$in$out) and styles
+        let mut pulses: Vec<(String, String, crate::specify_path::Pulse)> = Vec::new();
+        let mut styles: Vec<(String, String)> = Vec::new();
+        for sp in &blocks {
+            for (n, r, e) in &sp.pulses {
+                let r = self.spec_ticks(sc, r)?.max(0) as u64;
+                let e = match e {
+                    Some(e) => self.spec_ticks(sc, e)?.max(0) as u64,
+                    None => r,
+                };
+                let (i, o) = n.split_once('$').unwrap_or(("", ""));
+                pulses.push((i.to_string(), o.to_string(), crate::specify_path::Pulse::Abs(r, e.max(r))));
+            }
+            for (w, outs) in &sp.styles {
+                for o in outs {
+                    styles.push((w.clone(), term_name(o)));
+                }
+            }
+        }
         // paths grouped by destination variable
         let mut outs: Vec<(VarId, String, Vec<PathDesc>)> = Vec::new();
         for sp in &blocks {
@@ -209,7 +232,8 @@ impl Elab {
                 let delays = expand(&ds);
                 let mut srcs = Vec::new();
                 for s in &p.srcs {
-                    srcs.push((self_det(self.expr(sc, s)?), term_name(s)));
+                    let sel = self.term_sel(sc, s);
+                    srcs.push(PathSrc { e: self_det(self.expr(sc, s)?), name: term_name(s), sel });
                 }
                 let cond = match &p.cond {
                     Some(c) => Some(self_det(self.expr(sc, c)?)),
@@ -222,12 +246,24 @@ impl Elab {
                 };
                 for d in &p.dsts {
                     let name = term_name(d);
-                    let v = match lookup(sc, &name) {
-                        Some(Sym::Var(v)) => v,
+                    let (lv, _) = match lookup(sc, &name) {
+                        Some(Sym::Var(_)) => self.lval(sc, d)?,
                         _ => return err(p.loc, format!("module path destination {} is not a port of {}", name, m.name)),
                     };
+                    let (v, lo, w) = match &lv {
+                        LV::Var(v) => (*v, 0, self.d.vars[*v as usize].w.max(1)),
+                        LV::Slice { base, idx: None, c, w, .. } if *c >= 0 && matches!(**base, LV::Var(_)) => match **base {
+                            LV::Var(v) => (v, *c as u32, *w),
+                            _ => unreachable!(),
+                        },
+                        _ => return err(p.loc, format!("module path destination {} must be a port or a constant select of one", name)),
+                    };
+                    // a parallel path connects bit i of the source to bit i
+                    // of the destination (30.4.5)
+                    let parallel = !p.full && srcs.len() == 1 && srcs[0].e.w.max(1) == w && w > 1;
+                    let pulse = pulses.iter().rev().find(|(i, o, _)| (i.is_empty() && o.is_empty()) || (*o == name && srcs.iter().any(|s| s.name == *i))).map(|x| x.2);
                     let cond_key = p.cond.as_ref().and_then(crate::specify::cond_key);
-                    let pd = PathDesc { srcs: srcs.clone(), edge, cond: cond.clone(), cond_key, ifnone: p.ifnone, delays };
+                    let pd = PathDesc { srcs: srcs.clone(), edge, cond: cond.clone(), cond_key, ifnone: p.ifnone, delays, pulse, parallel, dst_sel: self.term_sel(sc, d), dst_bits: (lo..lo + w).collect() };
                     match outs.iter_mut().find(|o| o.0 == v) {
                         Some(o) => o.2.push(pd),
                         None => outs.push((v, name, vec![pd])),
@@ -251,23 +287,35 @@ impl Elab {
             // a delayed output is x until its first update
             let w = self.d.vars[v as usize].w;
             self.d.vars[v as usize].init = V::xall(w);
-            let id = self.d.specify.outs.len() as i64;
             let mut sens = vec![Sens { var: pre, edge: Edge::Any, elem: None }];
             for p in &paths {
-                for (e, _) in &p.srcs {
-                    expr_reads(e, &mut sens, &self.d);
+                for s in &p.srcs {
+                    expr_reads(&s.e, &mut sens, &self.d);
                 }
                 if let Some(c) = &p.cond {
                     expr_reads(c, &mut sens, &self.d);
                 }
             }
             let sens = normalize_sens(sens);
-            self.d.specify.outs.push(PathOut { out: v, pre, name: name.clone(), inst: inst.clone(), cell: m.name.clone(), paths });
-            let id_e = Expr::int32(id);
-            let upd = Expr::new(EK::Sys("$__sp_path".into(), vec![id_e.clone()]), 1, false);
-            let dly = Expr::new(EK::Sys("$__sp_pathd".into(), vec![id_e]), 64, false);
-            let body = Stmt::If(upd, Box::new(Stmt::Nba(LV::Var(v), Expr::new(EK::Var(pre), w, self.d.vars[v as usize].signed), Some(Timing::Delay(dly)))), Box::new(Stmt::Null));
-            self.add_proc(Proc { kind: PK::Assign, body, name: format!("{}.specify", inst), loc: m.loc, sens: Some(sens), run_at_start: true });
+            let mut bit_paths = vec![Vec::new(); w.max(1) as usize];
+            for (pi, p) in paths.iter().enumerate() {
+                for &b in &p.dst_bits {
+                    if let Some(l) = bit_paths.get_mut(b as usize) {
+                        l.push(pi);
+                    }
+                }
+            }
+            let style = |w: &str| styles.iter().any(|(s, o)| s == w && *o == name);
+            let oi = self.d.specify.outs.len();
+            self.d.specify.outs.push(PathOut {
+                name: name.clone(),
+                sinst,
+                paths,
+                bit_paths,
+                ondetect: style("pulsestyle_ondetect"),
+                prec: mprec,
+            });
+            self.delay_node(pre, v, crate::specify_path::NodeKind::Path(oi), sens, &inst, m.loc);
         }
         // timing checks
         for sp in &blocks {
@@ -304,7 +352,7 @@ impl Elab {
                 let d = match d_at {
                     Some(i) => Some(self.tc_event(sc, tc.args.get(i).unwrap_or(&None), "data", l)?),
                     // the pulse ends with the opposite transition of the reference signal
-                    None if kind == TcKind::Width => Some(TcEv { edges: opp, e: r.e.clone(), cond: r.cond.clone(), port: r.port.clone() }),
+                    None if kind == TcKind::Width => Some(TcEv { edges: opp, ..r.clone() }),
                     None => None,
                 };
                 // $nochange: the window ends with the trailing edge
@@ -312,7 +360,7 @@ impl Elab {
                     if r.edges != crate::ast::TC_POS && r.edges != crate::ast::TC_NEG {
                         return err(l, "$nochange needs a posedge or negedge reference event");
                     }
-                    Some(TcEv { edges: opp, e: r.e.clone(), cond: r.cond.clone(), port: r.port.clone() })
+                    Some(TcEv { edges: opp, ..r.clone() })
                 } else {
                     None
                 };
@@ -393,7 +441,7 @@ impl Elab {
                 }
                 let sens = normalize_sens(sens);
                 let id = self.d.specify.checks.len() as i64;
-                self.d.specify.checks.push(TCheck { kind, name: tc.name.clone(), inst: inst.clone(), cell: m.name.clone(), loc: l, r, d, limits, threshold, notifier, trail, event_based, remain_active, timer, ts_cond, tc_cond });
+                self.d.specify.checks.push(TCheck { kind, name: tc.name.clone(), inst: inst.clone(), loc: l, r, d, limits, threshold, notifier, trail, event_based, remain_active, timer, ts_cond, tc_cond, sinst, prec: mprec });
                 let body = Stmt::Sys("$__sp_tchk".into(), vec![SysArg::E(Expr::int32(id))], Rc::from(inst.as_str()), l);
                 // runs at time 0 to record the initial values
                 self.add_proc(Proc { kind: PK::Always, body, name: format!("{}.{}", inst, &tc.name[1..]), loc: l, sens: Some(sens), run_at_start: true });
@@ -423,29 +471,6 @@ fn delayed_args(tc: &ast::TimingCheck) -> [Option<&ast::Expr>; 2] {
 enum DNode {
     Net(String),
     Anon(usize),
-}
-
-/// the smallest non-negative delays x with, per constraint (r, d, lo, hi),
-/// lo <= x[r] - x[d] <= hi; None if there are none
-fn solve_delays(n: usize, cons: &[(usize, usize, i64, i64)]) -> Option<Vec<i64>> {
-    let mut x = vec![0i64; n];
-    for _ in 0..=n + 1 {
-        let mut changed = false;
-        for &(r, d, lo, hi) in cons {
-            if x[r] < x[d] + lo {
-                x[r] = x[d] + lo;
-                changed = true;
-            }
-            if x[d] < x[r] - hi {
-                x[d] = x[r] - hi;
-                changed = true;
-            }
-        }
-        if !changed {
-            return Some(x);
-        }
-    }
-    None
 }
 
 impl Elab {
@@ -505,6 +530,7 @@ impl Elab {
         let mut srcs: Vec<Option<(Expr, ast::Expr, Loc, String)>> = Vec::new();
         // per check: ref node, data node, limit before, limit after
         let mut checks: Vec<(usize, usize, i64, i64)> = Vec::new();
+        let mut locs: Vec<Loc> = Vec::new();
         for sp in blocks {
             for tc in &sp.checks {
                 let da = delayed_args(tc);
@@ -523,12 +549,9 @@ impl Elab {
                             _ => return err(l, format!("{} needs a limit", tc.name)),
                         }
                     }
-                    if lim[0] + lim[1] <= 0 {
-                        lim = [lim[0].max(0), lim[1].max(0)];
-                    }
                 }
                 // limits before / after the reference event
-                let (before, after) = if kind == TcKind::SetupHold { (lim[0], lim[1]) } else { (lim[1], lim[0]) };
+                let (before, after) = crate::specify::check_window(kind, &lim);
                 let mut ids = [0usize; 2];
                 for (j, (a, src)) in da.into_iter().zip([r.e, d.e]).enumerate() {
                     let node = match a {
@@ -545,45 +568,21 @@ impl Elab {
                     };
                 }
                 checks.push((ids[0], ids[1], before, after));
+                locs.push(l);
             }
         }
         if nodes.is_empty() {
             return Ok(());
         }
-        let mut lims: Vec<(i64, i64)> = checks.iter().map(|c| (c.2, c.3)).collect();
-        let cons = |lims: &[(i64, i64)], strict: bool| -> Vec<(usize, usize, i64, i64)> {
-            checks
-                .iter()
-                .zip(lims)
-                .map(|(c, &(s, h))| {
-                    let adj = |neg: bool| if strict && neg { 1 } else { 0 };
-                    (c.0, c.1, -s + adj(s < 0), h - adj(h < 0))
-                })
-                .collect()
-        };
-        let delays = loop {
-            if let Some(x) = solve_delays(nodes.len(), &cons(&lims, true)) {
-                break x;
-            }
-            if let Some(x) = solve_delays(nodes.len(), &cons(&lims, false)) {
-                break x;
-            }
-            // the negative limit closest to zero becomes zero
-            let mut best: Option<(usize, usize)> = None;
-            for (i, (s, h)) in lims.iter().enumerate() {
-                for (j, x) in [*s, *h].into_iter().enumerate() {
-                    if x < 0 && best.map_or(true, |(bi, bj)| x > [lims[bi].0, lims[bi].1][bj]) {
-                        best = Some((i, j));
-                    }
-                }
-            }
-            match best {
-                Some((i, 0)) => lims[i].0 = 0,
-                Some((i, _)) => lims[i].1 = 0,
-                None => break vec![0; nodes.len()],
-            }
+        let lims: Vec<(i64, i64)> = checks.iter().map(|c| (c.2, c.3)).collect();
+        let pairs: Vec<(usize, usize)> = checks.iter().map(|c| (c.0, c.1)).collect();
+        let (delays, relaxed) = crate::specify::delayed_delays(nodes.len(), &pairs, lims);
+        if relaxed {
             self.d.notes.push(format!("{}: negative timing check limits are inconsistent: one was set to zero", inst));
-        };
+        }
+        // with SDF annotation the delays are variables, computed again
+        // from the annotated limits
+        let mut group = crate::specify::DGroup { inst: inst.to_string(), checks: pairs.into_iter().zip(locs).map(|((r, d), l)| (r, d, l)).collect(), vars: vec![None; nodes.len()] };
         for (i, s) in srcs.into_iter().enumerate() {
             let Some((src, t, l, name)) = s else { continue };
             let dl = delays[i];
@@ -595,8 +594,23 @@ impl Elab {
             }
             let mut lr = Vec::new();
             expr_reads(&src, &mut lr, &self.d);
-            let body = if dl == 0 { Stmt::Assign(lv, rhs) } else { Stmt::Nba(lv, rhs, Some(Timing::Delay(Expr::new(EK::Const(V::from_u64(64, dl as u64)), 64, false)))) };
+            let body = if self.sdf.on && self.specify {
+                // delay held in a variable: blocking copy while it is zero
+                let t64 = Rc::new(Ty::bits(64, false, false));
+                let dv = self.make_var(sc, &format!("{}$delay", term_name(&t)), &t64, vec![], false, l);
+                self.d.vars[dv as usize].init = V::from_u64(64, dl as u64);
+                group.vars[i] = Some(dv);
+                let dx = Expr::new(EK::Var(dv), 64, false);
+                Stmt::If(dx.clone(), Box::new(Stmt::Nba(lv.clone(), rhs.clone(), Some(Timing::Delay(dx)))), Box::new(Stmt::Assign(lv, rhs)))
+            } else if dl == 0 {
+                Stmt::Assign(lv, rhs)
+            } else {
+                Stmt::Nba(lv, rhs, Some(Timing::Delay(Expr::new(EK::Const(V::from_u64(64, dl as u64)), 64, false))))
+            };
             self.add_proc(Proc { kind: PK::Always, body, name: format!("{}.{}.delayed", inst, &name[1..]), loc: l, sens: Some(normalize_sens(lr)), run_at_start: true });
+        }
+        if group.vars.iter().any(|v| v.is_some()) {
+            self.d.specify.dgroups.push(group);
         }
         Ok(())
     }

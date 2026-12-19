@@ -667,6 +667,11 @@ pub struct TimingCheck {
 pub struct Specify {
     pub paths: Vec<SpecPath>,
     pub checks: Vec<TimingCheck>,
+    /// `PATHPULSE$[input$output] = (reject [, error])` (30.7.1)
+    pub pulses: Vec<(String, Expr, Option<Expr>)>,
+    /// `pulsestyle_onevent` / `pulsestyle_ondetect` / `showcancelled` /
+    /// `noshowcancelled` declarations and their outputs (30.7.4)
+    pub styles: Vec<(String, Vec<Expr>)>,
 }
 
 // ------------------------------------------------------------------ assertions (IEEE 1800-2017 §16)
