@@ -9,13 +9,7 @@ chapter-7/arrays/associative/other.sv  # dynamic/associative arrays as struct me
 
 # ==== Known Talos bug (0) ====
 
-# ==== Invalid code accepted: compile-time check missing in Talos (6) ====
-chapter-14/14.3--clocking-block-signals-error.sv  # procedural assignment to an output port net (b <= a) must be rejected (6.5, 14.3); not diagnosed
-chapter-6/6.20.5--specparam_inv.sv  # specparam used in a parameter initialiser must be rejected (6.20.5); not diagnosed
-chapter-8/8.25.1--parametrized_class_invalid_scope_resolution.sv  # scope resolution of a class parameter of a parametrized class through the unspecialised name must be rejected (8.25.1)
-chapter-8/8.26.6.1--name_conflict_unresolved.sv  # unresolved interface class method name conflict must be an error (8.26.6.1)
-chapter-8/8.26.6.2--parameter_type_conflict_unresolved.sv  # unresolved interface class parameter/type conflict must be an error (8.26.6.2)
-chapter-8/8.26.6.3--diamond_relationship_parametrized.sv  # interface class diamond with different specializations must be an error (8.26.6.3)
+# ==== Invalid code accepted: compile-time check missing in Talos (0) ====
 
 # ==== Test expectation unsatisfiable or contradicts the LRM (1) ====
 chapter-16/16.7--sequence-and-uvm.sv  # test prints ":assert: (False)" when the assertion fails and its own comment says the assertion fails on all tested simulators; Talos reports the failure too
