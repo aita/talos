@@ -1,0 +1,5 @@
+n=1 acc=0 cnt=1 prod=304
+n=5 acc=7 cnt=3 prod=632
+n=12 acc=18 cnt=4 prod=1341
+n=200 acc=18 cnt=8 prod=5873
+n=0 acc=0 cnt=1 prod=1
