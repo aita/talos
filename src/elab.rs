@@ -437,6 +437,10 @@ pub struct Elab {
     tmp_count: u32,
     /// instance depth guard
     depth: u32,
+    /// nesting of function bodies being elaborated (a body is elaborated
+    /// when first called; guards against a parameterized class whose
+    /// methods specialize it with ever-changing parameters)
+    func_depth: u32,
     /// input ports of the module being elaborated that are connected to a
     /// whole variable: bound to that variable when the types match
     port_alias: HashMap<String, VarId>,
@@ -527,6 +531,9 @@ impl Region {
         e && b
     }
 }
+
+/// limit on `func_depth`
+const FUNC_DEPTH_MAX: u32 = 256;
 
 fn bop_of(op: &str) -> Option<BOp> {
     Some(match op {
@@ -716,6 +723,7 @@ impl Elab {
             str_done: Default::default(),
             lib_files: Default::default(),
             classes: Vec::new(),
+            func_depth: 0,
             extern_bodies: HashMap::new(),
             extern_cons: HashMap::new(),
             extern_static: HashMap::new(),
@@ -2110,6 +2118,13 @@ impl Elab {
             }
             "$feof" | "$fgetc" | "$test$plusargs" | "$system" | "$ftell" | "$fseek" | "$rewind" | "$ungetc" => Expr::new(EK::Sys(name.into(), a(self)?), 32, true),
             "$fread" => {
+                // IEEE 1800-2017 21.3.4.4: $fread(integral_var_or_memory, fd [, start [, count]])
+                if args.len() < 2 || args[0].is_none() || args[1].is_none() {
+                    return err(l, "$fread requires a variable or memory and a file descriptor".to_string());
+                }
+                if args.len() > 4 {
+                    return err(l, format!("$fread takes at most four arguments, found {}", args.len()));
+                }
                 let mut out = Vec::new();
                 for (k, x) in args_e.iter().enumerate() {
                     if k == 0 {
@@ -2122,7 +2137,10 @@ impl Elab {
                                 }
                             }
                         }
-                        let (lv, _) = self.lval(sc, x)?;
+                        let (lv, t) = self.lval(sc, x)?;
+                        if t.kind != VKind::Logic || t.cont.is_some() || t.cls.is_some() {
+                            return err(x.loc, "$fread's first argument must be an integral variable or memory".to_string());
+                        }
                         out.push(lv_as_expr(&lv));
                     } else {
                         out.push(self_det(self.expr(sc, x)?));
@@ -2710,6 +2728,9 @@ impl Elab {
             return Ok(id);
         }
         let def = fe.borrow().def.clone();
+        if self.func_depth >= FUNC_DEPTH_MAX {
+            return err(def.loc, format!("{}: too many nested function elaborations (more than {}): a parameterized class specializing itself without end?", def.name, FUNC_DEPTH_MAX));
+        }
         let fscope = fe.borrow().scope.clone();
         let fsc = new_scope(Some(&fscope), &hname(&fscope, &def.name));
         let id = self.d.funcs.len() as FuncId;
@@ -2726,7 +2747,9 @@ impl Elab {
         let saved_dollar = std::mem::take(&mut self.dollar);
         // a subroutine body sees every import of its scopes
         let saved_cut = IMPORT_CUT.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        self.func_depth += 1;
         let r = self.func_ir_inner(&def, &fscope, &fsc, id, mcls, mstatic);
+        self.func_depth -= 1;
         IMPORT_CUT.with(|c| *c.borrow_mut() = saved_cut);
         self.dollar = saved_dollar;
         r?;

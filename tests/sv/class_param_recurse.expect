@@ -1,0 +1,1 @@
+tests/sv/class_param_recurse.sv:5: f: too many nested function elaborations (more than 256): a parameterized class specializing itself without end?

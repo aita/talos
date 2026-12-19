@@ -1,0 +1,1 @@
+tests/sv/fread_bad_target.sv:6: $fread's first argument must be an integral variable or memory
