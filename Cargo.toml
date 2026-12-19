@@ -14,6 +14,8 @@ rust-version = "1.97"
 # `cargo test` at the root still builds and tests only talos
 members = [".", "xtask"]
 default-members = ["."]
+# agent worktrees under .claude/ are separate checkouts with their own Cargo.toml
+exclude = [".claude"]
 
 [[bin]]
 name = "talos"
