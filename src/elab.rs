@@ -167,6 +167,21 @@ impl Ty {
 /// `A<n>,<ew>(sub)` for a fixed-size array, `L<w>,<flags>` for a leaf
 /// (flags: s signed, t string, r real, c class handle)
 pub fn pfmt_desc(t: &Ty) -> Option<String> {
+    let (s, structured) = pfmt_str(t);
+    structured.then_some(s)
+}
+
+/// `t` is one folded array dimension over an element type
+fn is_arr(t: &Ty) -> bool {
+    match (&t.elem, t.dims.as_slice()) {
+        (Some(e), [d]) => t.cont.is_none() && t.strukt.is_none() && e.w * dim_len(*d) as u32 == t.w,
+        _ => false,
+    }
+}
+
+/// the `%p` layout string of `t` and whether it is structured (a struct, or an
+/// array of structs / arrays) rather than one plain value
+pub fn pfmt_str(t: &Ty) -> (String, bool) {
     fn go(t: &Ty, out: &mut String) -> bool {
         if t.cont.is_some() {
             return false;
@@ -189,7 +204,7 @@ pub fn pfmt_desc(t: &Ty) -> Option<String> {
                 out.push_str(&format!("A{},{}(", n, e.w));
                 let r = go(e, out);
                 out.push(')');
-                return r;
+                return r || is_arr(e);
             }
         }
         let mut f = String::new();
@@ -209,11 +224,8 @@ pub fn pfmt_desc(t: &Ty) -> Option<String> {
         false
     }
     let mut s = String::new();
-    if go(t, &mut s) {
-        Some(s)
-    } else {
-        None
-    }
+    let r = go(t, &mut s);
+    (s, r)
 }
 
 fn dim_len(d: (i64, i64)) -> i64 {
@@ -2000,13 +2012,64 @@ impl Elab {
         err(l, format!("unsupported method {}", m))
     }
 
+    /// an unpacked array variable, or a slice of a multi-dimensional one
+    /// (`a[i]` of `a[2][3]`), as an argument printed with `%p`:
+    /// `$__pfarr(var, layout, index...)` is formatted element by element at run
+    /// time (see `Ev::fmt_uarr`)
+    fn uarr_pfmt(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Option<Expr>> {
+        if !matches!(x.k, AK::Id(_) | AK::Member(..) | AK::Index(..) | AK::Scoped(..)) {
+            return Ok(None);
+        }
+        let v = match self.array_base(sc, x) {
+            Ok(Some(v)) => v,
+            _ => return Ok(None),
+        };
+        let mut idx = Vec::new();
+        let mut cur = x;
+        while let AK::Index(bb, ii) = &cur.k {
+            idx.push((**ii).clone());
+            cur = bb;
+        }
+        idx.reverse();
+        let var = &self.d.vars[v as usize];
+        if idx.len() >= var.udims.len() {
+            return Ok(None);
+        }
+        let layout = if var.ct.is_some() { "C".to_string() } else { pfmt_str(&self.var_ty[v as usize]).0 };
+        let mut args = vec![Expr::int32(v as i64), {
+            let (w, d) = val::from_str(&layout);
+            let mut e = Expr::konst(w, false, d);
+            e.st = true;
+            e
+        }];
+        for i in &idx {
+            args.push(self.index_expr(sc, i)?);
+        }
+        let mut e = Expr::new(EK::Sys("$__pfarr".into(), args), 64, false);
+        e.st = true;
+        Ok(Some(e))
+    }
+
     /// an argument of a system task or $sformatf: a struct value carries its
     /// layout for `%p` (`$__pfmt`)
     fn disp_arg(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Expr> {
+        if let Some(e) = self.uarr_pfmt(sc, x)? {
+            return Ok(e);
+        }
         if matches!(x.k, AK::Id(_) | AK::Member(..) | AK::Index(..) | AK::Scoped(..)) {
             if let Ok((e, t)) = self.select(sc, x) {
                 if e.ct.is_none() && e.cls.is_none() {
-                    if let Some(d) = pfmt_desc(&t) {
+                    // a slice of a multi-dimensional array property is itself an array
+                    let slice = match &x.k {
+                        AK::Index(b, _) => matches!(self.select(sc, b), Ok((_, bt)) if is_arr(&bt) && bt.elem.as_deref().is_some_and(is_arr)),
+                        _ => false,
+                    };
+                    let d = match pfmt_str(&t) {
+                        (d, true) => Some(d),
+                        (d, false) if slice && is_arr(&t) => Some(d),
+                        _ => None,
+                    };
+                    if let Some(d) = d {
                         let (w, s) = (e.w, e.s);
                         let (dw, dv) = val::from_str(&d);
                         let mut de = Expr::konst(dw, false, dv);
@@ -4749,9 +4812,9 @@ impl Elab {
                         match lookup(sc, n) {
                             Some(Sym::Var(v)) if self.d.vars[v as usize].is_array() => {
                                 let disp = matches!(name, "$display" | "$write" | "$displayb" | "$displayh" | "$displayo" | "$writeb" | "$writeh" | "$writeo" | "$fdisplay" | "$fwrite" | "$info" | "$warning" | "$error" | "$fatal");
-                                if disp && self.d.vars[v as usize].udims.len() == 1 && self.var_ty[v as usize].cont.is_none() {
+                                if disp {
                                     // a whole unpacked array printed with %p
-                                    let (e, _) = self.fixed_as_cont(v, x.loc)?;
+                                    let e = self.disp_arg(sc, x)?;
                                     a.push(SysArg::E(e));
                                 } else {
                                     a.push(SysArg::Arr(v));

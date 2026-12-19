@@ -967,6 +967,7 @@ impl<'a, E: Env> Ev<'a, E> {
             "$__2state" => self.eval(arg(0)?)?.two_state(),
             // a struct value to be printed with %p (the layout is used by `format`)
             "$__pfmt" => self.eval(arg(0)?)?,
+            "$__pfarr" => V::zero(64),
             "$__stream" | "$__unstream" => {
                 // streaming with slice size n: reverse the order of n-bit slices
                 // taken from the right ($__stream) or from the left ($__unstream)
@@ -1408,6 +1409,12 @@ impl<'a, E: Env> Ev<'a, E> {
                                     if x.ct.is_some() {
                                         out.push_str(&self.fmt_cont(x)?);
                                         continue;
+                                    }
+                                    if let (EK::Sys(n, pa), 'p' | 'P') = (&x.k, conv) {
+                                        if n == "$__pfarr" {
+                                            out.push_str(&self.fmt_uarr(pa)?);
+                                            continue;
+                                        }
                                     }
                                     let v = self.eval(x)?;
                                     if let (EK::Sys(n, pa), 'p' | 'P') = (&x.k, conv) {

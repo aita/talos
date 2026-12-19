@@ -1199,6 +1199,49 @@ impl<'a, E: Env> Ev<'a, E> {
 }
 
 impl<'a, E: Env> Ev<'a, E> {
+    /// `%p` text of an unpacked array variable or of a slice of it:
+    /// `args` = (variable, element layout, leading indices...)
+    pub fn fmt_uarr(&mut self, args: &[Expr]) -> R<String> {
+        let vid = self.eval(&args[0])?.lo() as VarId;
+        let layout = val::to_str(args[1].w, &self.eval(&args[1])?);
+        let var = self.env.var(vid).clone();
+        let n = var.udims.len();
+        let sizes: Vec<usize> = var.udims.iter().map(|(l, r)| ((l - r).unsigned_abs() + 1) as usize).collect();
+        // position of the leading indices in declaration order
+        let mut base = 0usize;
+        for (k, ie) in args[2..].iter().enumerate() {
+            let iv = self.eval(ie)?;
+            let (l, r) = var.udims[k];
+            let pos = match crate::eval::to_i64(&iv, ie.w, ie.s) {
+                Some(i) if (l <= r && i >= l && i <= r) || (l > r && i <= l && i >= r) => (if l <= r { i - l } else { l - i }) as usize,
+                _ => return Ok(crate::cont::fmt_p(&V::zero(var.w), var.w, var.signed, false, false)),
+            };
+            base = base * sizes[k] + pos;
+        }
+        let depth = args.len() - 2;
+        for k in depth..n {
+            base *= sizes[k];
+        }
+        Ok(self.fmt_uarr_dims(&var, vid, &layout, &sizes[depth..], base))
+    }
+
+    fn fmt_uarr_dims(&mut self, var: &Var, vid: VarId, layout: &str, dims: &[usize], base: usize) -> String {
+        match dims.split_first() {
+            None => {
+                let x = self.env.get(vid, crate::eval::decl_off(var, base));
+                match (&var.ct, layout) {
+                    (Some(ct), "C") => self.fmt_obj(&CRef::H(x.lo()), &ct.clone()),
+                    _ => self.fmt_desc(layout, &x, var.w),
+                }
+            }
+            Some((&n, rest)) => {
+                let stride: usize = rest.iter().product();
+                let parts: Vec<String> = (0..n).map(|k| self.fmt_uarr_dims(var, vid, layout, rest, base + k * stride)).collect();
+                format!("'{{{}}}", parts.join(", "))
+            }
+        }
+    }
+
     /// `%p` text of a value `x` (of width `w`) laid out as described by
     /// `desc` (see `elab::pfmt_desc`)
     pub fn fmt_desc(&mut self, desc: &str, x: &V, w: u32) -> String {
