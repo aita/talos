@@ -42,6 +42,10 @@ with a `note:`).
   (bits 32, 64, 128) select nothing because violations of `unique` and
   `priority` are not checked. Kill also drops the pending reports of
   deferred immediate assertions.
+- **`seq.triggered` outside assertions** is evaluated when read (`if`,
+  `wait`, `@`); a continuous assignment or `always_comb` reading it is
+  re-evaluated at a new match but not when the triggered state ends at the
+  end of the time step.
 - **Constraint solving**: real-valued constraints and `foreach` constraints
   with more than one loop variable are not supported. The solver is not
   guaranteed to produce the same sequences as other simulators; randomization
