@@ -42,7 +42,6 @@ chapter-8/8.8--typed_constructor_param.sv  # typed constructor call (`new` with 
 chapter-9/9.7--process_cls_suspend_resume.sv  # process class suspend()/resume() (9.7)
 
 # ==== Known Talos bug (3) ====
-chapter-13/13.4.3--const-function.sv  # function used in a localparam initialiser before its declaration is not found (constant function call, 13.4.3)
 chapter-20/20.4--printtimescale-hier.sv  # $printtimescale(hier_path) cannot resolve a hierarchical path into another top-level module (mod0.m)
 
 # ==== Invalid code accepted: compile-time check missing in Talos (6) ====

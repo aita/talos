@@ -4778,6 +4778,8 @@ impl Elab {
                 }
             }
         }
+        // (a parameter value may call a function of the module)
+        self.declare_funcs(sc, &m.items)?;
         for p in &m.params {
             let dp = self.defparam_for(sc, p);
             let s = self.param_value(sc, p, dp.as_ref().or(ov.get(&p.name)))?;
@@ -4981,9 +4983,29 @@ impl Elab {
         Ok(())
     }
 
+    /// declare the functions and tasks of `items` (not class methods)
+    fn declare_funcs(&mut self, sc: &ScopeRef, items: &[Item]) -> R<()> {
+        for it in items {
+            if let Item::Func(f) = it {
+                if f.cls.is_some() {
+                    continue;
+                }
+                let done = matches!(sc.borrow().tbl.get(&f.name), Some(Sym::Func(fe)) if fe.borrow().def.loc == f.loc);
+                if !done {
+                    let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(f.clone()), scope: sc.clone(), id: None, cls: None, is_static: false, slot: None, pure_: false }));
+                    self.declare(sc, &f.name, Sym::Func(fe), f.loc)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn elab_items(&mut self, sc: &ScopeRef, items: &[Item], ports: &HashMap<String, ast::Port>, ov: &mut HashMap<String, OverrideVal>) -> R<()> {
         self.declare_classes(sc, items)?;
         elab_class::check_rand_decls(items)?;
+        // functions and tasks first: a constant function may be called (in a
+        // parameter value, say) before its declaration (IEEE 1800-2017 13.4.3)
+        self.declare_funcs(sc, items)?;
         // phase A: declarations
         for (pos, it) in items.iter().enumerate() {
             match it {
@@ -5085,11 +5107,6 @@ impl Elab {
                             }
                         }
                     }
-                }
-                Item::Func(f) if f.cls.is_some() => {}
-                Item::Func(f) => {
-                    let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(f.clone()), scope: sc.clone(), id: None, cls: None, is_static: false, slot: None, pure_: false }));
-                    self.declare(sc, &f.name, Sym::Func(fe), f.loc)?;
                 }
                 Item::DpiImport(di) => self.dpi_import_decl(sc, di)?,
                 Item::PropDecl(pd) => self.sva_decl(sc, pd),
