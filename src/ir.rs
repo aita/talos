@@ -386,6 +386,9 @@ pub struct FieldRt {
     /// a fixed-size array laid out in the property: element width, count,
     /// signedness, enum type
     pub elem: Option<(u32, u32, bool, Option<Rc<EnumInfo>>)>,
+    /// the same for the innermost elements of a multi-dimensional array
+    /// (the solver's variables)
+    pub leaf: Option<(u32, u32, bool, Option<Rc<EnumInfo>>)>,
     /// descriptor used for writes (element width, init)
     pub desc: Rc<CTy>,
     /// declared type class, for VPI (of the elements of an array property:

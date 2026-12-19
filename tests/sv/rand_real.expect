@@ -1,0 +1,6 @@
+C ok=1
+D ok=1
+v ok=1
+3 2.000000 3.500000
+Warning: C.randomize(): the constraints cannot be satisfied; variables unchanged
+3 2.000000 3.500000

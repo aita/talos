@@ -177,6 +177,18 @@ impl Dom {
         }
         Dom(out)
     }
+    /// the union of intervals
+    fn union(mut v: Vec<(i128, i128)>) -> Dom {
+        v.sort();
+        let mut out: Vec<(i128, i128)> = Vec::new();
+        for (a, b) in v {
+            match out.last_mut() {
+                Some(l) if a <= l.1.saturating_add(1) => l.1 = l.1.max(b),
+                _ => out.push((a, b)),
+            }
+        }
+        Dom(out)
+    }
     fn min(&self) -> i128 {
         self.0.first().map(|x| x.0).unwrap_or(0)
     }
@@ -207,10 +219,89 @@ enum SK {
     Inside(Box<SE>, Vec<(SE, Option<SE>)>),
     Ones(Box<SE>),
     OneHot(Box<SE>, bool),
+    /// real arithmetic (operands and value as IEEE 754 double bit patterns)
+    /// and conversions between real and integral values
+    Real(RK, Vec<SE>),
     /// an IR expression evaluated by the interpreter (variables written to
     /// storage first), with variable bindings, and the random variables it reads
     Opaque(Rc<Expr>, Rc<Vec<(VarId, V)>>, Rc<Vec<usize>>),
 }
+
+/// a real operation
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RK {
+    Bin(BOp),
+    Neg,
+    LNot,
+    /// integral operand -> real
+    ToReal,
+    /// real -> integral value of the node's width (rounded)
+    FromReal,
+}
+
+/// the value of a real operation on operand values (pattern, width, signedness)
+fn real_eval(op: RK, w: u32, args: &[(Val, u32, bool)]) -> Option<Val> {
+    let f = |i: usize| f64::from_bits(args[i].0 as u64);
+    let b = |x: f64| x.to_bits() as Val;
+    Some(match op {
+        RK::Bin(o) => {
+            let (x, y) = (f(0), f(1));
+            match o {
+                BOp::Add => b(x + y),
+                BOp::Sub => b(x - y),
+                BOp::Mul => b(x * y),
+                BOp::Div => b(x / y),
+                BOp::Pow => b(x.powf(y)),
+                BOp::Lt => (x < y) as Val,
+                BOp::Le => (x <= y) as Val,
+                BOp::Gt => (x > y) as Val,
+                BOp::Ge => (x >= y) as Val,
+                BOp::Eq | BOp::Ceq | BOp::Weq => (x == y) as Val,
+                BOp::Ne | BOp::Cne | BOp::Wne => (x != y) as Val,
+                BOp::LAnd => (x != 0.0 && y != 0.0) as Val,
+                BOp::LOr => (x != 0.0 || y != 0.0) as Val,
+                BOp::Impl => (x == 0.0 || y != 0.0) as Val,
+                BOp::Equiv => ((x != 0.0) == (y != 0.0)) as Val,
+                _ => return None,
+            }
+        }
+        RK::Neg => b(-f(0)),
+        RK::LNot => (f(0) == 0.0) as Val,
+        RK::ToReal => {
+            let (v, aw, s) = args[0];
+            b(nat(v, aw, s) as f64)
+        }
+        RK::FromReal => {
+            let x = f(0).round();
+            if !x.is_finite() {
+                return None;
+            }
+            (x as i128 as Val) & mask(w)
+        }
+    })
+}
+
+/// a real value as an integer that keeps the order of finite values (the
+/// domain of a real random variable)
+fn rkey(bits: u64) -> i128 {
+    if bits >> 63 == 1 {
+        -((bits & !(1u64 << 63)) as i128)
+    } else {
+        bits as i128
+    }
+}
+
+/// the bit pattern of a real given by its order key
+fn rbits(k: i128) -> u64 {
+    if k < 0 {
+        ((-k) as u64) | (1u64 << 63)
+    } else {
+        k as u64
+    }
+}
+
+/// the largest order key of a finite real
+const RKEY_MAX: i128 = 0x7FEF_FFFF_FFFF_FFFF;
 
 impl SE {
     fn k(x: Val, w: u32, s: bool) -> SE {
@@ -256,6 +347,7 @@ impl SE {
                     }
                 }
             }
+            SK::Real(_, l) => l.iter().for_each(|x| x.opaques(out)),
             SK::Opaque(_, _, d) => out.push(d.clone()),
         }
     }
@@ -290,6 +382,7 @@ impl SE {
                     }
                 }
             }
+            SK::Real(_, l) => l.iter().for_each(|x| x.vars(out)),
             SK::Opaque(_, _, d) => out.extend(d.iter().copied()),
         }
     }
@@ -319,6 +412,8 @@ struct RVar {
     enm: Option<Rc<EnumInfo>>,
     /// current value (kept when the variable is not solved)
     cur: i128,
+    /// a real variable: values are order keys (`rkey`) of doubles
+    real: bool,
 }
 
 /// a random property
@@ -608,7 +703,14 @@ impl<'a, E: Env> Ev<'a, E> {
 
     fn new_var(&mut self, p: &mut Prob, loc: Loc, w: u32, s: bool, randc: bool, enm: Option<Rc<EnumInfo>>) -> usize {
         let cur = self.read_loc(&loc, w, s);
-        p.vars.push(RVar { loc, w, s, randc, enm, cur });
+        p.vars.push(RVar { loc, w, s, randc, enm, cur, real: false });
+        p.vars.len() - 1
+    }
+
+    /// a real random variable (IEEE 1800-2023 18.4)
+    fn new_real_var(&mut self, p: &mut Prob, loc: Loc) -> usize {
+        let cur = rkey(self.read_loc(&loc, 64, false) as u64);
+        p.vars.push(RVar { loc, w: 64, s: false, randc: false, enm: None, cur, real: true });
         p.vars.len() - 1
     }
 
@@ -693,10 +795,15 @@ impl<'a, E: Env> Ev<'a, E> {
             p.props.insert((h, idx), PK::Cont(ct.clone(), sv, vec![]));
             return Ok(());
         }
+        if f.kind == VKind::Real {
+            let v = self.new_real_var(p, Loc::Prop(h, idx, -1));
+            p.props.insert((h, idx), PK::Scalar(v));
+            return Ok(());
+        }
         if f.kind != VKind::Logic {
             return Ok(());
         }
-        if let Some((ew, n, es, enm)) = &f.elem {
+        if let Some((ew, n, es, enm)) = &f.leaf {
             let mut elems = Vec::new();
             for k in 0..*n {
                 elems.push(self.new_var(p, Loc::Prop(h, idx, (k * ew) as i64), *ew, *es, randc, enm.clone()));
@@ -733,10 +840,15 @@ impl<'a, E: Env> Ev<'a, E> {
                     }
                     return Ok(());
                 }
-                if var.ct.is_some() || var.kind != VKind::Logic {
-                    return Err(format!("std::randomize of {} is not supported (only integral variables and fixed-size arrays)", var.name));
+                if var.ct.is_some() || !matches!(var.kind, VKind::Logic | VKind::Real) {
+                    return Err(format!("std::randomize of {} is not supported (only integral and real variables and fixed-size arrays)", var.name));
                 }
                 for off in 0..var.elems() {
+                    if var.kind == VKind::Real {
+                        let i = self.new_real_var(p, Loc::Var(*v, off));
+                        p.statics.insert((*v, off), i);
+                        continue;
+                    }
                     let i = self.new_var(p, Loc::Var(*v, off), var.w, var.signed, false, var.enm.clone());
                     p.statics.insert((*v, off), i);
                 }
@@ -749,6 +861,11 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
                 let var = self.env.var(*v).clone();
                 let off = crate::eval::elem_offset(&var, &iv, idx).ok_or("randomize: array index out of range")?;
+                if var.kind == VKind::Real {
+                    let i = self.new_real_var(p, Loc::Var(*v, off));
+                    p.statics.insert((*v, off), i);
+                    return Ok(());
+                }
                 let i = self.new_var(p, Loc::Var(*v, off), var.w, var.signed, false, var.enm.clone());
                 p.statics.insert((*v, off), i);
                 Ok(())
@@ -875,7 +992,8 @@ impl<'a, E: Env> Ev<'a, E> {
     fn commit(&mut self, p: &Prob, a: &[i128]) {
         for (i, v) in p.vars.iter().enumerate() {
             if let Some(x) = a.get(i) {
-                self.write_loc(&v.loc, v.w, *x);
+                let x = if v.real { rbits(*x) as i128 } else { *x };
+                self.write_loc(&v.loc, v.w, x);
             }
         }
         // randc decks: the values used are removed
@@ -1099,7 +1217,7 @@ impl<'a, E: Env> Ev<'a, E> {
             return Ok(Some(el.iter().map(|i| SE { k: SK::V(*i), w: *ew, s: false }).collect()));
         }
         let fields = self.fields_of(h);
-        if let Some(FieldRt { elem: Some((ew, n, es, _)), .. }) = fields.get(*idx as usize) {
+        if let Some(FieldRt { leaf: Some((ew, n, es, _)), .. }) = fields.get(*idx as usize) {
             if x.w > 120 {
                 return Ok(None);
             }
@@ -1207,6 +1325,30 @@ impl<'a, E: Env> Ev<'a, E> {
         })
     }
 
+    /// a part of a property at a known bit offset: (object, property, offset)
+    fn prop_slice(&mut self, p: &mut Prob, e: &Expr) -> CR<Option<(u64, u32, i64)>> {
+        match &e.k {
+            EK::Prop(b, pidx) => {
+                if self.mentions_random(p, b)? {
+                    return Ok(None);
+                }
+                Ok(Some((self.eval(b)?.lo(), *pidx, 0)))
+            }
+            EK::Slice { base, idx, mul, c } => {
+                let Some((h, pidx, o)) = self.prop_slice(p, base)? else { return Ok(None) };
+                let off = match idx {
+                    None => *c,
+                    Some(i) => match self.conv(p, i)?.as_k() {
+                        Some(k) => mul * nat(k, i.w, i.s) as i64 + c,
+                        None => return Ok(None),
+                    },
+                };
+                Ok(Some((h, pidx, o + off)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn konst(&mut self, e: &Expr) -> CR<SE> {
         let v = self.eval(e)?;
         Ok(SE::k(v2u(&v, e.w), e.w, e.s))
@@ -1246,10 +1388,56 @@ impl<'a, E: Env> Ev<'a, E> {
         let (w, s) = (e.w, e.s);
         let mk = |k: SK| fold(SE { k, w, s });
         if e.real || e.st {
-            if self.mentions_random(p, e)? {
-                return Err(CE::Err("real or string values in constraints are not supported".into()));
+            if !self.mentions_random(p, e)? {
+                return self.konst(e);
             }
-            return self.konst(e);
+            if e.st {
+                return Err(CE::Err("string values depending on random variables in constraints are not supported".into()));
+            }
+        }
+        // real operations
+        match &e.k {
+            EK::Bin(op, a, b) if a.real || b.real => {
+                let a = self.conv(p, a)?;
+                let b = self.conv(p, b)?;
+                return Ok(fold(SE { k: SK::Real(RK::Bin(*op), vec![a, b]), w, s }));
+            }
+            EK::Un(op @ (UOp::Neg | UOp::LNot), a) if a.real => {
+                let a = self.conv(p, a)?;
+                let rk = if *op == UOp::Neg { RK::Neg } else { RK::LNot };
+                return Ok(fold(SE { k: SK::Real(rk, vec![a]), w, s }));
+            }
+            EK::ToReal(a) => {
+                let a = self.conv(p, a)?;
+                return Ok(fold(SE { k: SK::Real(RK::ToReal, vec![a]), w, s }));
+            }
+            EK::FromReal(a) => {
+                let a = self.conv(p, a)?;
+                return Ok(fold(SE { k: SK::Real(RK::FromReal, vec![a]), w, s }));
+            }
+            EK::Inside(a, items) if a.real => {
+                // a == x || (a >= lo && a <= hi) || ...
+                let x = self.conv(p, a)?;
+                let cmp = |op: BOp, y: SE| fold(SE { k: SK::Real(RK::Bin(op), vec![x.clone(), y]), w: 1, s: false });
+                let mut acc: Option<SE> = None;
+                for it in items {
+                    let t = match it {
+                        InsideItem::Val(v) => cmp(BOp::Eq, self.conv_as_real(p, v)?),
+                        InsideItem::Range(lo, hi) => {
+                            let l = cmp(BOp::Ge, self.conv_as_real(p, lo)?);
+                            let h = cmp(BOp::Le, self.conv_as_real(p, hi)?);
+                            and(l, h)
+                        }
+                    };
+                    acc = Some(match acc {
+                        None => t,
+                        Some(a) => fold(SE { k: SK::Bin(BOp::LOr, Box::new(a), Box::new(t)), w: 1, s: false }),
+                    });
+                }
+                let acc = acc.unwrap_or_else(|| SE::bool1(false));
+                return Ok(acc);
+            }
+            _ => {}
         }
         Ok(match &e.k {
             EK::Const(v) => SE::k(v2u(v, w), w, s),
@@ -1302,22 +1490,17 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
             }
             EK::Slice { base, idx, mul, c } => {
-                if let EK::Prop(b, pidx) = &base.k {
-                    if !self.mentions_random(p, b)? {
-                        let h = self.eval(b)?.lo();
-                        if let Some(PK::Packed(ew, el)) = p.props.get(&(h, *pidx)).cloned() {
-                            let off = match idx {
-                                None => Some(*c),
-                                Some(i) => {
-                                    let ic = self.conv(p, i)?;
-                                    ic.as_k().map(|k| mul * nat(k, i.w, i.s) as i64 + c)
-                                }
-                            };
-                            if let Some(off) = off {
-                                if w == ew && off >= 0 && off % ew as i64 == 0 && ((off / ew as i64) as usize) < el.len() {
-                                    return Ok(SE { k: SK::V(el[(off / ew as i64) as usize]), w, s });
-                                }
+                // elements (or whole rows) of a fixed-size array property
+                if let Some((h, pidx, off)) = self.prop_slice(p, e)? {
+                    if let Some(PK::Packed(ew, el)) = p.props.get(&(h, pidx)).cloned() {
+                        let ew64 = ew as i64;
+                        let (k0, n) = (off / ew64, (w / ew) as i64);
+                        if w % ew == 0 && off >= 0 && off % ew64 == 0 && ((k0 + n) as usize) <= el.len() {
+                            if n == 1 {
+                                return Ok(SE { k: SK::V(el[k0 as usize]), w, s });
                             }
+                            let parts = (k0..k0 + n).rev().map(|k| SE { k: SK::V(el[k as usize]), w: ew, s: false }).collect();
+                            return Ok(SE { k: SK::Concat(parts), w, s });
                         }
                     }
                 }
@@ -1458,6 +1641,15 @@ impl<'a, E: Env> Ev<'a, E> {
         })
     }
 
+    /// a value converted to real
+    fn conv_as_real(&mut self, p: &mut Prob, e: &Expr) -> CR<SE> {
+        let x = self.conv(p, e)?;
+        if e.real {
+            return Ok(x);
+        }
+        Ok(fold(SE { k: SK::Real(RK::ToReal, vec![x]), w: 64, s: false }))
+    }
+
     /// sum / product / and / or / xor of a container's elements (optionally `with`)
     fn reduce(&mut self, p: &mut Prob, cc: &CCall, w: u32, s: bool) -> CR<SE> {
         let ct = cc.base.ct.clone().unwrap();
@@ -1508,7 +1700,15 @@ impl<'a, E: Env> Ev<'a, E> {
         let m = mask(w);
         Some(match &e.k {
             SK::K(x) => *x,
+            SK::V(i) if p.vars[*i].real => rbits(a[*i]?) as Val,
             SK::V(i) => (a[*i]? as Val) & m,
+            SK::Real(op, l) => {
+                let mut args = Vec::with_capacity(l.len());
+                for x in l {
+                    args.push((self.ev(p, x, a)? & mask(x.w), x.w, x.s));
+                }
+                return real_eval(*op, w, &args);
+            }
             SK::Un(op, x) => {
                 let v = self.ev(p, x, a)?;
                 let xw = x.w;
@@ -1758,7 +1958,9 @@ impl<'a, E: Env> Ev<'a, E> {
                     let rv = &p.vars[*d];
                     if !matches!(rv.loc, Loc::Size(..)) {
                         let (loc, vw) = (rv.loc.clone(), rv.w);
-                        self.write_loc(&loc, vw, a[*d].unwrap());
+                        let x = a[*d].unwrap();
+                        let x = if rv.real { rbits(x) as i128 } else { x };
+                        self.write_loc(&loc, vw, x);
                     }
                 }
                 for (v, x) in binds.iter() {
@@ -1809,6 +2011,9 @@ impl<'a, E: Env> Ev<'a, E> {
         }
         if let Loc::Size(..) = rv.loc {
             return Dom(vec![(0, SIZE_CAP)]);
+        }
+        if rv.real {
+            return Dom(vec![(-RKEY_MAX, RKEY_MAX)]);
         }
         let (lo, hi) = range_of(rv.w, rv.s);
         Dom(vec![(lo, hi)])
@@ -2135,6 +2340,21 @@ impl<'a, E: Env> Ev<'a, E> {
             }
         }
         let mut out = Vec::new();
+        if rv.real {
+            // uniform values of an interval of the domain
+            for _ in 0..24 {
+                let (a, b) = d.0[st.below(d.0.len() as u128) as usize];
+                let (fa, fb) = (f64::from_bits(rbits(a)), f64::from_bits(rbits(b)));
+                let r = (st.rand() >> 11) as f64 / (1u64 << 53) as f64;
+                let x = fa + (fb - fa) * r;
+                let x = if x.is_finite() { x } else { fa / 2.0 + fb / 2.0 * r };
+                let k = rkey(x.to_bits()).clamp(a, b);
+                if !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+            return (out, false);
+        }
         for _ in 0..24 {
             let x = match dist {
                 Some(ws) if !ws.is_empty() => {
@@ -2261,6 +2481,11 @@ impl<'a, E: Env> Ev<'a, E> {
                 if lb == Some(false) {
                     return self.narrow(p, st, a, !impl_);
                 }
+                if la.is_none() && lb.is_none() {
+                    // neither side decided: a variable both sides narrow
+                    // takes the union of the two narrowings
+                    return self.narrow_either(p, st, a, !impl_, b);
+                }
                 return true;
             }
             SK::Bin(BOp::Impl, a, b) if !pos => return self.narrow(p, st, a, true) && self.narrow(p, st, b, false),
@@ -2270,6 +2495,14 @@ impl<'a, E: Env> Ev<'a, E> {
                 return self.narrow_cmp(p, st, op, a, b);
             }
             SK::Inside(a, items) if pos => return self.narrow_inside(p, st, a, items),
+            SK::Real(RK::Bin(op @ (BOp::Lt | BOp::Le | BOp::Gt | BOp::Ge | BOp::Eq | BOp::Ne | BOp::Ceq | BOp::Cne)), l) => {
+                let op = if pos { *op } else { negate(*op) };
+                return self.narrow_rcmp(p, st, op, &l[0], &l[1]);
+            }
+            SK::Real(RK::Bin(BOp::LAnd), l) if pos => {
+                let t = |x: &SE| SE { k: SK::Real(RK::Bin(BOp::Ne), vec![x.clone(), SE::k(0f64.to_bits() as Val, 64, false)]), w: 1, s: false };
+                return self.narrow(p, st, &t(&l[0]), true) && self.narrow(p, st, &t(&l[1]), true);
+            }
             SK::V(i) if st.asg[*i].is_none() => {
                 let mut d = st.doms[*i].clone();
                 if pos {
@@ -2288,6 +2521,151 @@ impl<'a, E: Env> Ev<'a, E> {
             Some(x) => (x != 0) == pos,
             None => true,
         }
+    }
+
+    /// narrow so that `a` is `apos` or `b` is true
+    fn narrow_either(&mut self, p: &Prob, st: &mut St, a: &SE, apos: bool, b: &SE) -> bool {
+        let (mark, nch) = (st.trail.len(), st.changed.len());
+        let trial = |me: &mut Self, st: &mut St, e: &SE, pos: bool| -> Option<Vec<(usize, Dom)>> {
+            let ok = me.narrow(p, st, e, pos);
+            let mut vs: Vec<usize> = st.trail[mark..].iter().map(|x| x.0).collect();
+            vs.sort_unstable();
+            vs.dedup();
+            let r = if ok && vs.iter().all(|v| !st.doms[*v].is_empty()) { Some(vs.into_iter().map(|v| (v, st.doms[v].clone())).collect()) } else { None };
+            me.undo(st, mark);
+            st.changed.truncate(nch);
+            r
+        };
+        let da = trial(self, st, a, apos);
+        let db = trial(self, st, b, true);
+        match (da, db) {
+            (None, None) => false,
+            (None, Some(_)) => self.narrow(p, st, b, true),
+            (Some(_), None) => self.narrow(p, st, a, apos),
+            (Some(da), Some(db)) => {
+                for (v, d1) in &da {
+                    if let Some((_, d2)) = db.iter().find(|x| x.0 == *v) {
+                        let mut u = d1.0.clone();
+                        u.extend(d2.0.iter().cloned());
+                        let u = Dom::union(u);
+                        if u.size() != st.doms[*v].size() {
+                            st.set_dom(*v, u);
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// narrow by a comparison of real values `a op b`: one side a random
+    /// variable (real, or integral converted to real) with arithmetic by
+    /// decided values, the other side decided
+    fn narrow_rcmp(&mut self, p: &Prob, st: &mut St, op: BOp, a: &SE, b: &SE) -> bool {
+        let whole = |a: &SE, b: &SE| SE { k: SK::Real(RK::Bin(op), vec![a.clone(), b.clone()]), w: 1, s: false };
+        let (mut op, mut x, mut c) = match (self.ev(p, a, &st.asg), self.ev(p, b, &st.asg)) {
+            (None, Some(c)) => (op, a.clone(), f64::from_bits(c as u64)),
+            (Some(c), None) => (flip(op), b.clone(), f64::from_bits(c as u64)),
+            _ => {
+                return match self.ev(p, &whole(a, b), &st.asg) {
+                    Some(v) => v != 0,
+                    None => true,
+                }
+            }
+        };
+        // undo arithmetic by decided values: x + k op c  <=>  x op c - k ...
+        loop {
+            if c.is_nan() {
+                return true;
+            }
+            let SK::Real(RK::Bin(ar @ (BOp::Add | BOp::Sub | BOp::Mul | BOp::Div)), l) = &x.k else { break };
+            let (ka, kb) = (self.ev(p, &l[0], &st.asg), self.ev(p, &l[1], &st.asg));
+            let (y, k, k_left) = match (ka, kb) {
+                (None, Some(k)) => (l[0].clone(), f64::from_bits(k as u64), false),
+                (Some(k), None) => (l[1].clone(), f64::from_bits(k as u64), true),
+                _ => return true,
+            };
+            match (ar, k_left) {
+                (BOp::Add, _) => c -= k,
+                (BOp::Sub, false) => c += k,
+                (BOp::Sub, true) => {
+                    c = k - c;
+                    op = flip(op);
+                }
+                (BOp::Mul, _) if k != 0.0 && k.is_finite() => {
+                    c /= k;
+                    if k < 0.0 {
+                        op = flip(op);
+                    }
+                }
+                (BOp::Div, false) if k != 0.0 && k.is_finite() => {
+                    c *= k;
+                    if k < 0.0 {
+                        op = flip(op);
+                    }
+                }
+                _ => return true,
+            }
+            x = y;
+        }
+        if c.is_nan() {
+            return true;
+        }
+        let (v, int) = match &x.k {
+            SK::V(i) if p.vars[*i].real => (*i, false),
+            SK::Real(RK::ToReal, l) => match plain_var(&l[0], p) {
+                Some(i) if !p.vars[i].real => (i, true),
+                _ => return true,
+            },
+            _ => return true,
+        };
+        if st.asg[v].is_some() {
+            return true;
+        }
+        let mut d = st.doms[v].clone();
+        let before = d.size();
+        if int {
+            // integral values: c rounded towards the allowed side
+            let big = 1e36;
+            let cl = c.clamp(-big, big);
+            let (fl, ce) = (cl.floor() as i128, cl.ceil() as i128);
+            match op {
+                BOp::Lt => d.clip(i128::MIN / 4, ce - 1),
+                BOp::Le => d.clip(i128::MIN / 4, fl),
+                BOp::Gt => d.clip(fl + 1, i128::MAX / 4),
+                BOp::Ge => d.clip(ce, i128::MAX / 4),
+                BOp::Eq | BOp::Ceq => {
+                    if fl == ce && c.is_finite() {
+                        d.clip(fl, fl)
+                    } else {
+                        d = Dom(vec![])
+                    }
+                }
+                _ => {
+                    if fl == ce && c.is_finite() {
+                        d.remove(fl)
+                    }
+                }
+            }
+        } else {
+            let k = rkey(c.to_bits());
+            let k = if c.is_infinite() { k.clamp(-RKEY_MAX - 1, RKEY_MAX + 1) } else { k };
+            match op {
+                BOp::Lt => d.clip(i128::MIN / 4, k - 1),
+                BOp::Le => d.clip(i128::MIN / 4, k),
+                BOp::Gt => d.clip(k + 1, i128::MAX / 4),
+                BOp::Ge => d.clip(k, i128::MAX / 4),
+                BOp::Eq | BOp::Ceq => d.clip(k, k),
+                _ => d.remove(k),
+            }
+        }
+        if d.is_empty() {
+            return false;
+        }
+        if d.size() != before {
+            st.set_dom(v, d);
+        }
+        true
     }
 
     /// the natural value of `e` (in its own width and signedness) as a linear
@@ -2315,7 +2693,7 @@ impl<'a, E: Env> Ev<'a, E> {
             }
             SK::V(i) => {
                 let rv = &p.vars[*i];
-                if rv.w != e.w || rv.s != e.s {
+                if rv.w != e.w || rv.s != e.s || rv.real {
                     return false;
                 }
                 match st.asg[*i] {
@@ -2637,6 +3015,11 @@ fn collect_fixed(e: &SE, pos: bool, out: &mut [(Val, Val)]) {
                 (Some(k), None) => (b, k),
                 _ => return,
             };
+            // a zero-extended slice equal to a value that fits in it
+            let x = match &x.k {
+                SK::Ext(y) if !x.s && y.w < x.w && y.w < 128 && k >> y.w == 0 => &**y,
+                _ => x,
+            };
             if let SK::Slice(..) = x.k {
                 if let Some((i, off, w)) = slice_of(x) {
                     put(i, off, w, k & mask(w));
@@ -2689,6 +3072,17 @@ fn cmp0(op: BOp, k: i128) -> bool {
         BOp::Ge => k >= 0,
         BOp::Eq | BOp::Ceq => k == 0,
         _ => k != 0,
+    }
+}
+
+/// `a op b` as `b op' a`
+fn flip(op: BOp) -> BOp {
+    match op {
+        BOp::Lt => BOp::Gt,
+        BOp::Le => BOp::Ge,
+        BOp::Gt => BOp::Lt,
+        BOp::Ge => BOp::Le,
+        o => o,
     }
 }
 
@@ -2758,6 +3152,7 @@ fn fold(e: SE) -> SE {
     let all_k = match &e.k {
         SK::K(_) | SK::V(_) | SK::Opaque(..) => return e,
         SK::Un(_, a) | SK::Ext(a) | SK::Ones(a) | SK::OneHot(a, _) => a.as_k().is_some(),
+        SK::Real(_, l) => l.iter().all(|x| x.as_k().is_some()),
         SK::Bin(op, a, b) => {
             match (op, a.as_k(), b.as_k()) {
                 (BOp::LAnd, Some(0), _) | (BOp::LAnd, _, Some(0)) => return SE::bool1(false),
@@ -2780,7 +3175,55 @@ fn fold(e: SE) -> SE {
             }
             a.as_k().is_some() && b.as_k().is_some()
         }
-        SK::Slice(b, i, ..) => b.as_k().is_some() && i.as_ref().map(|i| i.as_k().is_some()).unwrap_or(true),
+        SK::Slice(b, i, mul, c) => {
+            // a part of a concatenation (a row of an array): its operands
+            let off = match i {
+                None => Some(*c),
+                Some(i) => i.as_k().map(|k| mul * nat(k, i.w, i.s) as i64 + c),
+            };
+            if let (Some(_), Some(off)) = (i, off) {
+                if off >= 0 && off + e.w as i64 <= b.w as i64 {
+                    // a constant index: a fixed part select
+                    return fold(SE { k: SK::Slice(b.clone(), None, 0, off), w: e.w, s: e.s });
+                }
+            }
+            if let (SK::Slice(bb, None, _, o1), Some(off)) = (&b.k, off) {
+                if i.is_none() && off >= 0 && off + e.w as i64 <= b.w as i64 {
+                    // a part of a part
+                    return fold(SE { k: SK::Slice(bb.clone(), None, 0, o1 + off), w: e.w, s: e.s });
+                }
+            }
+            if let (SK::Concat(l), Some(off)) = (&b.k, off) {
+                let (lo, hi) = (off, off + e.w as i64);
+                let mut pos = 0i64;
+                let mut parts = Vec::new();
+                let mut whole = true;
+                for x in l.iter().rev() {
+                    let end = pos + x.w as i64;
+                    if lo >= pos && hi <= end && matches!(x.k, SK::Concat(_)) {
+                        // inside a nested concatenation
+                        return fold(SE { k: SK::Slice(Box::new(x.clone()), None, 0, lo - pos), w: e.w, s: e.s });
+                    }
+                    if pos >= lo && end <= hi {
+                        parts.push(x.clone());
+                    } else if pos < hi && end > lo {
+                        whole = false;
+                    }
+                    pos = end;
+                }
+                if whole && !parts.is_empty() && parts.iter().map(|x| x.w as i64).sum::<i64>() == e.w as i64 {
+                    if parts.len() == 1 {
+                        let mut r = parts.pop().unwrap();
+                        r.w = e.w;
+                        r.s = e.s;
+                        return r;
+                    }
+                    parts.reverse();
+                    return SE { k: SK::Concat(parts), w: e.w, s: e.s };
+                }
+            }
+            b.as_k().is_some() && i.as_ref().map(|i| i.as_k().is_some()).unwrap_or(true)
+        }
         SK::Concat(l) => l.iter().all(|x| x.as_k().is_some()),
         SK::Inside(a, l) => a.as_k().is_some() && l.iter().all(|(x, y)| x.as_k().is_some() && y.as_ref().map(|y| y.as_k().is_some()).unwrap_or(true)),
     };
@@ -2805,6 +3248,13 @@ fn eval_const(e: &SE) -> Option<Val> {
         Some(match &e.k {
             SK::K(x) => *x,
             SK::V(_) | SK::Opaque(..) => return None,
+            SK::Real(op, l) => {
+                let mut args = Vec::with_capacity(l.len());
+                for x in l {
+                    args.push((go(x)? & mask(x.w), x.w, x.s));
+                }
+                return real_eval(*op, w, &args);
+            }
             SK::Un(op, x) => {
                 let v = go(x)?;
                 let xw = x.w;

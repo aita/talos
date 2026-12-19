@@ -1715,8 +1715,8 @@ impl Elab {
                 continue;
             }
             let (x, _) = self.select(sc, a)?;
-            if x.real || x.st {
-                return err(a.loc, "std::randomize of a real or string variable");
+            if x.st {
+                return err(a.loc, "std::randomize of a string variable");
             }
             vars.push(x);
         }
@@ -1824,31 +1824,92 @@ impl Elab {
 
     fn cons_foreach(&mut self, sc: &ScopeRef, arr: &ast::Expr, vars: &[Option<String>], body: &[ast::Cons]) -> R<RC> {
         let l = arr.loc;
-        if vars.len() > 1 && vars[1..].iter().any(|v| v.is_some()) {
-            return err(l, "foreach constraints with more than one loop variable are not supported");
-        }
-        let bsc = new_scope(Some(sc), &sc.borrow().path.clone());
-        self.tmp_count += 1;
-        let name = vars.first().cloned().flatten().unwrap_or_else(|| format!("$cf{}", self.tmp_count));
-        let it = Rc::new(Ty::bits(32, true, true));
-        let saved = self.auto_locals.take();
-        let iv = self.make_var(&bsc, &name, &it, vec![], false, l);
-        self.auto_locals = saved;
-        self.declare(&bsc, &name, Sym::Var(iv), l)?;
-        if let Some(v) = self.array_base(sc, arr)? {
-            let (a, b) = self.d.vars[v as usize].udims[0];
+        let tmp_name = |me: &mut Self| {
+            me.tmp_count += 1;
+            format!("$cf{}", me.tmp_count)
+        };
+        if let Some((x, _)) = self.cont_arg(sc, arr)? {
+            if vars.len() > 1 && vars[1..].iter().any(|v| v.is_some()) {
+                // foreach (a[i, j]) over a container: nested loops, the
+                // inner one over a[i]
+                let first = match &vars[0] {
+                    Some(n) => n.clone(),
+                    None => tmp_name(self),
+                };
+                let sub = ast::mk(AK::Index(Box::new(arr.clone()), Box::new(ast::mk(AK::Id(first.clone()), l))), l);
+                let inner = vec![ast::Cons::Foreach(sub, vars[1..].to_vec(), body.to_vec())];
+                return self.cons_foreach(sc, arr, &[Some(first)], &inner);
+            }
+            let bsc = new_scope(Some(sc), &sc.borrow().path.clone());
+            let name = vars.first().cloned().flatten().unwrap_or_else(|| tmp_name(self));
+            let iv = self.cons_loop_var(&bsc, &name, l)?;
             let items = self.cons_items(&bsc, body)?;
-            return Ok(RC::ForRange(iv, a, b, items));
-        }
-        let (x, t) = self.select(sc, arr)?;
-        let items = self.cons_items(&bsc, body)?;
-        if x.ct.is_some() {
             return Ok(RC::Foreach(x, iv, items));
         }
-        match packed_dims_all(&t).first() {
-            Some((a, b)) => Ok(RC::ForRange(iv, *a, *b, items)),
-            None => err(l, "foreach over a scalar"),
+        // dimensions: unpacked dims of an array variable, then packed dims
+        let dims: Vec<(i64, i64)> = match self.array_base(sc, arr)? {
+            Some(v) => {
+                let nud = self.d.vars[v as usize].udims.len();
+                if self.var_ty[v as usize].cont.is_some() && vars.len() > nud && vars[nud..].iter().any(|x| x.is_some()) {
+                    // a fixed-size array of containers: the inner loop
+                    // variables go over the container a[i]
+                    let mut outer = vars[..nud].to_vec();
+                    let mut sub = arr.clone();
+                    for o in outer.iter_mut() {
+                        if o.is_none() {
+                            *o = Some(tmp_name(self));
+                        }
+                        sub = ast::mk(AK::Index(Box::new(sub), Box::new(ast::mk(AK::Id(o.clone().unwrap()), l))), l);
+                    }
+                    let inner = vec![ast::Cons::Foreach(sub, vars[nud..].to_vec(), body.to_vec())];
+                    return self.cons_foreach(sc, arr, &outer, &inner);
+                }
+                let mut d = self.d.vars[v as usize].udims.clone();
+                d.extend(packed_dims_all(&self.var_ty[v as usize].clone()));
+                d
+            }
+            None => {
+                let (_, t) = self.select(sc, arr)?;
+                packed_dims_all(&t)
+            }
+        };
+        if dims.is_empty() {
+            return err(l, "foreach over a scalar");
         }
+        if vars.len() > dims.len() && vars[dims.len()..].iter().any(|v| v.is_some()) {
+            return err(l, "foreach has more loop variables than dimensions");
+        }
+        // a loop over each dimension with a loop variable (an empty one
+        // does not iterate); a single empty variable still iterates
+        let bsc = new_scope(Some(sc), &sc.borrow().path.clone());
+        let mut loops = Vec::new();
+        for (k, v) in vars.iter().enumerate().take(dims.len()) {
+            let name = match v {
+                Some(n) => n.clone(),
+                None if vars.len() == 1 => tmp_name(self),
+                None => continue,
+            };
+            let iv = self.cons_loop_var(&bsc, &name, l)?;
+            loops.push((iv, dims[k]));
+        }
+        let mut items = self.cons_items(&bsc, body)?;
+        for (iv, (a, b)) in loops.into_iter().rev() {
+            items = vec![RC::ForRange(iv, a, b, items)];
+        }
+        Ok(match items.len() {
+            1 => items.pop().unwrap(),
+            _ => RC::If(Expr::int32(1), items, vec![]),
+        })
+    }
+
+    /// a loop variable of a foreach constraint
+    fn cons_loop_var(&mut self, bsc: &ScopeRef, name: &str, l: Loc) -> R<VarId> {
+        let it = Rc::new(Ty::bits(32, true, true));
+        let saved = self.auto_locals.take();
+        let iv = self.make_var(bsc, name, &it, vec![], false, l);
+        self.auto_locals = saved;
+        self.declare(bsc, name, Sym::Var(iv), l)?;
+        Ok(iv)
     }
 
     /// constraint block `name` declared in class `owner`
@@ -1962,7 +2023,22 @@ impl Elab {
                     let udim = if elem.is_some() { t.dims.first().copied() } else { None };
                     let et = t.cont.as_ref().map(|c| c.elem.clone()).or_else(|| if elem.is_some() { t.elem.clone() } else { None });
                     let (decl, edecl) = (decl_kind(t), et.as_deref().map_or(DeclKind::Other, decl_kind));
-                    FieldRt { name: name.clone(), w: t.w, s: t.s, kind: t.kind, ct: t.cont.as_ref().map(|c| c.ct.clone()), cls: t.cls, enm: t.enm.clone(), init, rand: *rand, elem, desc, decl, edecl, udim }
+                    // the innermost elements: an array of arrays laid out
+                    // without padding
+                    let mut leaf = elem.clone();
+                    if leaf.is_some() {
+                        let mut e = t.elem.clone().unwrap();
+                        let mut n = leaf.as_ref().unwrap().1;
+                        while let (Some(e2), [d]) = (&e.elem, e.dims.as_slice()) {
+                            if e.strukt.is_some() || e.cont.is_some() || e2.w * dim_len(*d) as u32 != e.w {
+                                break;
+                            }
+                            n *= dim_len(*d) as u32;
+                            leaf = Some((e2.w, n, e2.s, e2.enm.clone()));
+                            e = e2.clone();
+                        }
+                    }
+                    FieldRt { name: name.clone(), w: t.w, s: t.s, kind: t.kind, ct: t.cont.as_ref().map(|c| c.ct.clone()), cls: t.cls, enm: t.enm.clone(), init, rand: *rand, elem, leaf, desc, decl, edecl, udim }
                 })
                 .collect();
             let vtable = ce.vslots.iter().map(|fe| if fe.borrow().pure_ { u32::MAX } else { fe.borrow().id.unwrap_or(u32::MAX) }).collect();
