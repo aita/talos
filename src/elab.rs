@@ -580,6 +580,9 @@ pub struct Elab {
     nested_units: std::collections::HashSet<String>,
     /// variables declared `automatic` in a block of a static procedure
     block_autos: std::collections::HashSet<VarId>,
+    /// elaborating the branches of a fork (of the current procedure or
+    /// subroutine): the blocks there can run in several threads at once
+    in_fork: u32,
     /// number of instances of an interface when a virtual interface access
     /// to it was first elaborated
     vif_used: HashMap<String, (usize, Loc)>,
@@ -921,6 +924,7 @@ impl Elab {
             sdf: Default::default(),
             nested_units: Default::default(),
             block_autos: Default::default(),
+            in_fork: 0,
             relaxed_order: false,
             vif_used: HashMap::new(),
             packages: HashMap::new(),
@@ -3908,7 +3912,9 @@ impl Elab {
         } else {
             None
         };
+        let in_fork = std::mem::replace(&mut self.in_fork, 0);
         let r = self.func_body(&fsc, def, inits);
+        self.in_fork = in_fork;
         let extra = std::mem::replace(&mut self.auto_locals, saved_auto).unwrap_or_default();
         let autos = std::mem::replace(&mut self.static_autos, saved_sauto).unwrap_or_default();
         self.d.funcs[id as usize].autos = autos;
@@ -5047,6 +5053,7 @@ impl Elab {
                     None => None,
                 };
                 let mut out = Vec::new();
+                let mut autos = Vec::new();
                 for d in decls {
                     if d.kind == DKind::Typedef {
                         self.typedef(&bsc, &d.name, &d.dt, &d.udims)?;
@@ -5072,6 +5079,9 @@ impl Elab {
                     if d.automatic {
                         self.block_autos.insert(v);
                     }
+                    if self.d.vars[v as usize].automatic && d.kind != DKind::Net {
+                        autos.push(v);
+                    }
                     // a variable of a block in a static context is static
                     // unless declared automatic: its initializer runs once
                     // (IEEE 1800-2017 6.21)
@@ -5080,9 +5090,10 @@ impl Elab {
                         self.static_local_init(&bsc, v, e, d.loc)?;
                         continue;
                     }
-                    if d.init.is_none() && d.automatic && d.kind != DKind::Net {
-                        // an explicitly automatic variable is created afresh
-                        // on each entry to its block
+                    if d.init.is_none() && self.d.vars[v as usize].automatic && d.kind != DKind::Net {
+                        // an automatic variable (declared so, or of an
+                        // automatic subroutine) is created afresh on each
+                        // entry to its block (IEEE 1800-2017 6.21)
                         out.push(self.reset_local(v, d.loc));
                     }
                     if let Some(e) = &d.init {
@@ -5097,6 +5108,13 @@ impl Elab {
                 }
                 for s in body {
                     out.push(self.stmt(&bsc, s)?);
+                }
+                if !autos.is_empty() && (self.in_fork > 0 || out.iter().any(has_fork)) {
+                    // threads forked inside the block keep the instances of
+                    // its automatic variables they were forked with, and each
+                    // fork branch running it has its own: each entry creates
+                    // new ones (IEEE 1800-2017 6.21, 9.3.2)
+                    out.insert(0, new_autos(&autos, l));
                 }
                 Stmt::Block(bid, out)
             }
@@ -5627,9 +5645,17 @@ impl Elab {
                     }
                 }
                 let mut b = Vec::new();
+                self.in_fork += 1;
                 for s in body {
-                    b.push(self.stmt(&bsc, s)?);
+                    match self.stmt(&bsc, s) {
+                        Ok(x) => b.push(x),
+                        Err(e) => {
+                            self.in_fork -= 1;
+                            return Err(e);
+                        }
+                    }
                 }
+                self.in_fork -= 1;
                 let k = match *kind {
                     "join" => ForkKind::All,
                     "join_any" => ForkKind::Any,
@@ -7942,6 +7968,26 @@ fn replace_node(e: &ast::Expr, target: *const ast::Expr, with: &ast::Expr) -> as
 
 /// replace the `fork ... join_none` statements of a function body by
 /// `$__spawn(k)` with the branches in `forks[k]`
+/// a statement containing a fork
+fn has_fork(s: &Stmt) -> bool {
+    match s {
+        Stmt::Fork(..) => true,
+        Stmt::Block(_, l) => l.iter().any(has_fork),
+        Stmt::If(_, a, b) => has_fork(a) || has_fork(b),
+        Stmt::Case(_, _, arms, d) => arms.iter().any(|(_, x)| has_fork(x)) || has_fork(d),
+        Stmt::For(a, _, b, c) => has_fork(a) || has_fork(b) || has_fork(c),
+        Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Repeat(_, b) | Stmt::Forever(b) | Stmt::Line(_, b) | Stmt::Timed(_, b) | Stmt::Wait(_, b) => has_fork(b),
+        _ => false,
+    }
+}
+
+/// `$__new_autos`: the running thread leaves the instances of automatic
+/// variables `vs` it shares with threads it forked and gets new ones
+fn new_autos(vs: &[VarId], l: Loc) -> Stmt {
+    let args = vs.iter().map(|&v| SysArg::E(Expr::konst(32, false, V::from_u64(32, v as u64)))).collect();
+    Stmt::Sys("$__new_autos".into(), args, "".into(), l)
+}
+
 fn spawn_forks(s: &mut Stmt, forks: &mut Vec<Vec<Stmt>>) {
     match s {
         Stmt::Fork(ForkKind::None, l) => {

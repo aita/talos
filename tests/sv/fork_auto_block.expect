@@ -1,0 +1,45 @@
+j=0 i=3
+j=1 i=3
+j=2 i=3
+k=20
+k=20
+k=20
+C j=100
+C j=101
+C j=102
+nested x=100 y=0
+nested x=100 y=1
+nested x=101 y=10
+nested x=101 y=11
+w=50
+parent w=1050
+w=51
+parent w=1051
+z=1
+z=2
+st s=0
+st s=7
+q=0
+q=1
+q=2
+f j=0
+f j=3
+f j=6
+rec r=10
+rec r=0
+rec r=1
+rec r=11
+rec r=0
+rec r=1
+q='{0, 99, 13}
+q='{1, 99, 13}
+q='{2, 99, 13}
+nf a=0 b=0
+nf a=0 b=1
+nf a=1 b=10
+nf a=1 b=11
+K z=1
+K z=2
+always a=40
+always a=41
+fz=6

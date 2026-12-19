@@ -779,7 +779,8 @@ pub struct Kernel {
     /// see lower_program
     fn_forks: Vec<FnFork>,
     /// automatic variables of threads forked by functions still running
-    fn_fork_pending: Vec<Vec<(VarId, Cell)>>,
+    /// (with the call depth of the function frame)
+    fn_fork_pending: Vec<(u32, Vec<(VarId, Cell)>)>,
     entries: Vec<Option<usize>>,
     /// entry points of tasks with timing
     task_entry: HashMap<FuncId, usize>,
@@ -2503,7 +2504,7 @@ impl Kernel {
         }
         if !cells.is_empty() {
             // the values are taken when the function returns (see frame_end)
-            self.fn_fork_pending.push(cells.clone());
+            self.fn_fork_pending.push((self.call_depth, cells.clone()));
         }
         for e in entries {
             let c = self.spawn(e, parent, name.clone());
@@ -2513,6 +2514,71 @@ impl Kernel {
                 self.threads[p as usize].children.push(c);
             }
         }
+    }
+
+    /// the values of the instance of automatic variable `v` the running
+    /// code leaves to the threads it forked (they get their own containers)
+    fn settled_vals(&mut self, v: VarId) -> Vec<V> {
+        let mut vals = self.raw_read(v);
+        if self.d.vars[v as usize].cm {
+            // (structs holding containers, see sdyn.rs)
+            let w = self.d.vars[v as usize].w;
+            vals.iter().for_each(|x| self.heap.disown_bits(x, w));
+        }
+        if let Some(ct) = self.d.vars[v as usize].ct.clone() {
+            for x in vals.iter_mut() {
+                let h = x.lo();
+                if h != 0 {
+                    let o = self.heap.copy_of(h, &ct);
+                    *x = V::from_u64(64, self.heap.alloc(o));
+                }
+            }
+        }
+        vals
+    }
+
+    /// `$__new_autos`: a block declaring automatic variables `vs` is
+    /// entered (IEEE 1800-2017 6.21). Threads forked in the previous
+    /// activation keep the instances they were forked with; the running
+    /// code continues with new ones (its block initializers follow).
+    fn new_autos(&mut self, vs: &[VarId]) {
+        if let (Some(tid), true) = (self.cur_thread, self.running) {
+            for &v in vs {
+                let Some(i) = self.owned_cell(tid, v) else { continue };
+                if Rc::strong_count(&self.threads[tid as usize].autos[i].1) == 1 {
+                    continue;
+                }
+                // the forked threads' instance keeps the current values (and
+                // the containers); the running thread continues with copies
+                let cur = self.raw_read(v);
+                let mine = self.settled_vals(v);
+                self.raw_write(v, &mine);
+                let prev = std::mem::replace(&mut self.threads[tid as usize].autos[i].1, Rc::new(std::cell::RefCell::new(mine)));
+                *prev.borrow_mut() = cur;
+            }
+        }
+        // threads forked by a function in this activation of the block
+        if self.fn_fork_pending.is_empty() {
+            return;
+        }
+        let depth = self.call_depth;
+        let mut pend = std::mem::take(&mut self.fn_fork_pending);
+        for (dp, cells) in pend.iter_mut() {
+            if *dp != depth {
+                continue;
+            }
+            let mut keep = Vec::new();
+            for (v, c) in std::mem::take(cells) {
+                if vs.contains(&v) {
+                    *c.borrow_mut() = self.settled_vals(v);
+                } else {
+                    keep.push((v, c));
+                }
+            }
+            *cells = keep;
+        }
+        pend.retain(|(_, c)| !c.is_empty());
+        self.fn_fork_pending = pend;
     }
 
     fn owned_cell(&self, tid: ThreadId, v: VarId) -> Option<usize> {
@@ -3129,8 +3195,16 @@ impl Kernel {
                     }
                     // leave the frame: restore the caller's cells (recursion) or give the variables up
                     let old = call.saved.unwrap_or_default();
-                    // containers of the frame that no forked thread still uses
                     for &v in &call.frame {
+                        // threads forked by the task keep the frame's last values
+                        if let Some(i) = self.owned_cell(tid, v) {
+                            if Rc::strong_count(&self.threads[tid as usize].autos[i].1) > 1 {
+                                let vals = self.raw_read(v);
+                                *self.threads[tid as usize].autos[i].1.borrow_mut() = vals;
+                                continue;
+                            }
+                        }
+                        // containers of the frame that no forked thread still uses
                         if self.d.vars[v as usize].ct.is_some() {
                             if let Some(i) = self.owned_cell(tid, v) {
                                 if Rc::strong_count(&self.threads[tid as usize].autos[i].1) == 1 {
@@ -3409,7 +3483,7 @@ impl Kernel {
             }
         }
         // automatic variables captured by threads forked in functions
-        for cells in &self.fn_fork_pending {
+        for (_, cells) in &self.fn_fork_pending {
             for (v, c) in cells {
                 handle_vals(&mut m, *v, &c.borrow());
             }
@@ -3596,6 +3670,16 @@ impl Kernel {
             }
             "$monitor" | "$monitorb" | "$monitorh" | "$monitoro" => {
                 self.monitor = Some(self.new_monitor(args, conv, scope));
+            }
+            "$__new_autos" => {
+                let vs: Vec<VarId> = args
+                    .iter()
+                    .filter_map(|a| match a {
+                        SysArg::E(Expr { k: EK::Const(v), .. }) => Some(v.lo() as VarId),
+                        _ => None,
+                    })
+                    .collect();
+                self.new_autos(&vs);
             }
             "$__spawn" => {
                 let k = match args.first() {
@@ -5339,27 +5423,13 @@ impl Env for Kernel {
         }
         let func = &self.d.funcs[f as usize];
         let mine = |v: VarId| func.args.iter().any(|a| a.1 == v) || func.locals.contains(&v) || func.ret == Some(v);
-        let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.fn_fork_pending).into_iter().partition(|cells| cells.iter().any(|(v, _)| mine(*v)));
+        // (the threads forked by this activation, not by an outer recursive one)
+        let depth = self.call_depth;
+        let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.fn_fork_pending).into_iter().partition(|(dp, cells)| *dp >= depth && cells.iter().any(|(v, _)| mine(*v)));
         self.fn_fork_pending = keep;
-        for cells in done {
+        for (_, cells) in done {
             for (v, c) in cells {
-                let mut vals = self.raw_read(v);
-                if self.d.vars[v as usize].cm {
-                    // (structs holding containers, see sdyn.rs)
-                    let w = self.d.vars[v as usize].w;
-                    vals.iter().for_each(|x| self.heap.disown_bits(x, w));
-                }
-                // the frame goes away: the threads get their own containers
-                if let Some(ct) = self.d.vars[v as usize].ct.clone() {
-                    for x in vals.iter_mut() {
-                        let h = x.lo();
-                        if h != 0 {
-                            let o = self.heap.copy_of(h, &ct);
-                            *x = V::from_u64(64, self.heap.alloc(o));
-                        }
-                    }
-                }
-                *c.borrow_mut() = vals;
+                *c.borrow_mut() = self.settled_vals(v);
             }
         }
     }
