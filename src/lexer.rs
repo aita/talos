@@ -380,6 +380,27 @@ impl Lexer {
                     }
                 }
                 st.i += 1;
+            } else if st.starts("(*") && st.src.get(st.skip_ws_nl(st.i + 2)) != Some(&b')') {
+                // an attribute instance (* name [= value], ... *): accepted in
+                // any position and ignored (IEEE 1800-2017 5.12); `(*)` is
+                // the implicit event list
+                let start_line = st.line;
+                st.i += 2;
+                while st.i < st.src.len() && !st.starts("*)") {
+                    match st.src[st.i] {
+                        b'\n' => {
+                            st.line += 1;
+                            st.i += 1;
+                        }
+                        b'"' => st.i = skip_string(&st.src, st.i),
+                        _ => st.i += 1,
+                    }
+                }
+                if st.i >= st.src.len() {
+                    st.line = start_line;
+                    return Err(self.err(st, "unterminated attribute instance (* ... *)"));
+                }
+                st.i += 2;
             } else if c == b'"' {
                 let mut buf = Vec::new();
                 st.i += 1;
