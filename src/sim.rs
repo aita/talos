@@ -2652,6 +2652,11 @@ impl Kernel {
                                 if ts.len() == 1 {
                                     if let Some(prev) = self.ref_set(*fv, Some((&ts[0], matches!(lv, LV::Var(_))))) {
                                         st = self.ref_state(*fv);
+                                        // (a variable of the callee's own frame, of a recursive
+                                        // call: a new instance replaces it, so it is copied)
+                                        if st.is_some_and(|s| s.1.is_some_and(|(a, _)| self.d.funcs[*f as usize].owns(a))) {
+                                            st = None;
+                                        }
                                         self.ref_restore(*fv, prev);
                                     }
                                 }

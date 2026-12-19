@@ -12,5 +12,6 @@ two: b=6
 two: a=5
 arr='{1, 5, 4, 3} w=7
 rec v=4
+nest v=106
 bump 11 v=11
 q='{3, 4}

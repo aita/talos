@@ -33,6 +33,16 @@ module top;
     rec(c, n - 1);
   endtask
 
+  // the actual is a local of the caller, a recursive call of the same task
+  task automatic nest(ref int x, input int n);
+    int loc;
+    loc = n;
+    if (n > 0) begin
+      nest(loc, n - 1);
+      x = x + loc;
+    end
+  endtask
+
   function automatic int bump(ref int x, const ref int y);
     x = x + 10;
     return y;
@@ -73,6 +83,9 @@ module top;
     v = 0;
     rec(v, 4);
     $display("rec v=%0d", v);
+    v = 100;
+    nest(v, 3);
+    $display("nest v=%0d", v);
     v = 1;
     $display("bump %0d v=%0d", bump(v, v), v);
     push(q, 3);

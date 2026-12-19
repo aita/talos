@@ -17,7 +17,6 @@ constfunc_string_oob  # constant evaluation of string methods ($__str_*), enum m
 countdrivers_bit_select_range  # $countdrivers / $fputc not implemented
 deassign_concat_invalid_array  # force/release/deassign of variable bit selects and concatenations containing arrays or out-of-range selects
 force_concat_invalid_array  # force/release/deassign of variable bit selects and concatenations containing arrays or out-of-range selects
-force_select_bounds  # force/release/deassign of variable bit selects and concatenations containing arrays or out-of-range selects
 force_unknown_select  # force/release/deassign of variable bit selects and concatenations containing arrays or out-of-range selects
 func_return_uarray  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
 func_return_uarray_2d  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
@@ -119,7 +118,6 @@ sv_wildcard_port_order  # scope/name-lookup rules: typedef names reused as ident
 sv_wildcard_port_order_relaxed  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_wildcard_port_position  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 timing_check_syntax  # timing check condition forms (clause 31.3) other than scalar-constant comparison not parsed
-uarray_subroutine_port  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
 vpi_array_pattern_prefix  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
 vpi_array_word_select_signedness  # $countdrivers / $fputc not implemented
 vpi_queue_pattern_prefix  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
@@ -427,7 +425,6 @@ binary_nand_nor1  # -gicarus-misc / iverilog-only syntax or flag (binary ~& ~| o
 binary_nand_nor2  # -gicarus-misc / iverilog-only syntax or flag (binary ~& ~| operators, -gstrict-ca-eval)
 binary_nand_nor3  # -gicarus-misc / iverilog-only syntax or flag (binary ~& ~| operators, -gstrict-ca-eval)
 br_gh99c  # VAMS math functions ($abs/$min/$max/$sqrt as plain names), nature/discipline, wreal, from-ranges, va_math VPI module, VAMS keyword versions; not IEEE 1800
-ca_func2  # -gicarus-misc / iverilog-only syntax or flag (binary ~& ~| operators, -gstrict-ca-eval)
 cast_int_ams  # VAMS math functions ($abs/$min/$max/$sqrt as plain names), nature/discipline, wreal, from-ranges, va_math VPI module, VAMS keyword versions; not IEEE 1800
 constfunc4_ams  # VAMS math functions ($abs/$min/$max/$sqrt as plain names), nature/discipline, wreal, from-ranges, va_math VPI module, VAMS keyword versions; not IEEE 1800
 constfunc6_ams  # VAMS math functions ($abs/$min/$max/$sqrt as plain names), nature/discipline, wreal, from-ranges, va_math VPI module, VAMS keyword versions; not IEEE 1800

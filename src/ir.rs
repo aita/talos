@@ -569,6 +569,14 @@ pub struct Func {
     pub refs: Vec<VarId>,
 }
 
+impl Func {
+    /// whether `v` is a variable of the subroutine's frame (an argument, a
+    /// local, the return value)
+    pub fn owns(&self, v: VarId) -> bool {
+        self.ret == Some(v) || self.args.iter().any(|a| a.1 == v) || self.locals.contains(&v) || self.autos.contains(&v)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PK {
     Initial,

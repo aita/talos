@@ -751,7 +751,11 @@ impl<'a, E: Env> Ev<'a, E> {
             if ts.len() == 1 {
                 if let Some(prev) = self.env.ref_set(*fv, Some((&ts[0], matches!(lv, LV::Var(_))))) {
                     if let Some(new) = self.env.ref_state(*fv) {
-                        out.push((*fv, new));
+                        // (a variable of the callee's own frame, of a recursive
+                        // call: a new instance replaces it, so it is copied)
+                        if !new.1.is_some_and(|(a, _)| func.owns(a)) {
+                            out.push((*fv, new));
+                        }
                     }
                     self.env.ref_restore(*fv, prev);
                 }
