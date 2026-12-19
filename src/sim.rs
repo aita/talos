@@ -1300,6 +1300,27 @@ impl Kernel {
         }
     }
 
+    /// evaluate an expression for compiled code (a DPI call with outputs)
+    /// (the result goes to the function's result variable in the slab,
+    /// where compiled code reads it)
+    pub fn jit_eval(&mut self, e: &Expr) {
+        match Ev::new(self).eval(e) {
+            Ok(v) => {
+                if let EK::Call(f, _) = &e.k {
+                    if let Some(r) = self.d.funcs[*f as usize].ret {
+                        self.put(r, 0, v);
+                    }
+                }
+            }
+            Err(e) => {
+                if self.jit_err.is_none() {
+                    self.jit_err = Some(e);
+                }
+                self.finished = true;
+            }
+        }
+    }
+
     /// run static process `p`, which is compiled but has no function yet, with
     /// the interpreter; non-blocking assignments go to `inbox` if given
     pub fn jit_interp(&mut self, p: ProcId, inbox: Option<&mut Vec<Nba>>) {

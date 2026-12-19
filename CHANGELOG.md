@@ -11,6 +11,10 @@ All notable changes to Talos are documented here. The format follows
   open array with a descending range reaches the formal left to right, as
   for imports. C output printed before a call of an export comes before
   the export's own output.
+- JIT: processes calling DPI import tasks, void functions and functions
+  with output / inout, array, real or string arguments are compiled (the
+  call itself runs in the interpreter); DPI calls look up their thunk and
+  scope once instead of at every call (about twice as fast).
 - Compile-time checks required by IEEE 1800-2017 that were missing: name
   resolution order (use before declaration, names hidden by later local
   declarations, gate and module instance names), zero-time rules for

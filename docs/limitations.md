@@ -12,14 +12,17 @@ with a `note:`).
   `x`, and x/z written by compiled code become 0, as in Verilator. Tests that
   depend on x/z propagation behave differently (the E1/E2 suites record these
   as expected differences). `--two-state` cannot be combined with `--no-jit`.
-- **DPI calls from compiled code go through the interpreter.** A process
-  that calls a DPI import *function* is compiled; the call itself marshals
-  its arguments in the kernel, so it costs about as much as in the
-  interpreter, but the surrounding code runs compiled (a clocked process
-  calling `c_add` 2 million times runs in about 60% of the interpreted
-  time). Processes that call DPI import *tasks*, or functions with output
-  or array arguments, or that are reached from an exported task, still run
-  in the interpreter.
+- **DPI calls from compiled code go through the interpreter.** Processes
+  that call DPI imports are compiled; the call itself runs in the kernel.
+  A function with only scalar inputs has its formals stored by compiled
+  code (a clocked process calling a small C function 500 000 times runs in
+  about 35-50% of the interpreted time). The interpreter evaluates the whole
+  call of an import *task* (without exported tasks in the design), of a
+  void function, and of a function with output / inout, array, real or
+  string arguments (about 70-85% of the interpreted time: the marshaling
+  dominates). Imported tasks that run as coroutines (the design exports a
+  task, which may consume time) and the bodies of exported functions and
+  tasks always run in the interpreter.
 
 ## Language
 

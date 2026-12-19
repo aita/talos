@@ -111,8 +111,16 @@ extern "C" fn rt_log(ctx: *mut Ctx, var: i64, off: i64, mask: i64, a: i64, b: i6
     unsafe { (*(*ctx).log).push(LogEnt { var: var as VarId, off: off as u32, mask: mask as u64, a: a as u64, b: b as u64 }) }
 }
 
+/// run a statement with the interpreter; with the low bit set, `st` is an
+/// expression to evaluate instead (a DPI call, see dpi_interp)
 extern "C" fn rt_exec(ctx: *mut Ctx, st: i64) {
-    unsafe { (*(*ctx).kernel).jit_exec(&*(st as *const Stmt)) }
+    unsafe {
+        if st & 1 != 0 {
+            (*(*ctx).kernel).jit_eval(&*((st & !1) as *const Expr))
+        } else {
+            (*(*ctx).kernel).jit_exec(&*(st as *const Stmt))
+        }
+    }
 }
 
 /// a ** b in w bits; flags bit0: a signed, bit1: b signed, bits 8..: width of b
@@ -343,6 +351,8 @@ impl<'a> Check<'a> {
                 "$countones" | "$onehot" | "$onehot0" | "$isunknown" | "$clog2" => args.iter().try_for_each(|x| self.narrow(x, "argument")),
                 _ => Err(format!("system function {}", n)),
             },
+            // the interpreter evaluates the whole call (see dpi_interp)
+            EK::Call(f, _) if dpi_interp(self.d, *f) => Ok(()),
             EK::Call(f, args) => {
                 if self.calls.contains(f) || self.calls.len() > 8 {
                     return Err("recursive function".into());
@@ -463,6 +473,9 @@ impl<'a> Check<'a> {
             }
             Stmt::Sys(n, ..) if n.starts_with("$__cg_") => Err("functional coverage".into()),
             Stmt::Sys(..) if !in_func => Ok(()),
+            // a call of a DPI import task or void function: the interpreter
+            // runs the whole statement (marshaling, outputs)
+            Stmt::Task(f, ..) if dpi_direct(self.d, *f) => Ok(()),
             // the body of a DPI import function: the interpreter runs it (it
             // marshals the formals the compiled code has stored) and stores the result
             Stmt::Sys(n, ..) if n == "$__dpi" => Ok(()),
@@ -927,6 +940,73 @@ const SH_DIRTY: i32 = 56;
 const JIT_CHUNK: usize = 32;
 
 /// the expression may call a function (whose body can have side effects)
+/// `f` is a DPI import that calls C directly (not a coroutine: no exported
+/// task can suspend it), so a call of it takes no time
+fn dpi_direct(d: &Design, f: crate::ir::FuncId) -> bool {
+    d.dpi.imports.iter().any(|i| i.func == f && i.co.is_none())
+}
+
+/// a call of DPI import function `f` in compiled code is evaluated whole by
+/// the interpreter: it has output / inout arguments, or arguments or a
+/// result compiled code does not hold (arrays, reals, strings, wide
+/// vectors); other DPI functions are inlined (their formals are stored by
+/// compiled code, the body `$__dpi` runs in the interpreter)
+fn dpi_interp(d: &Design, f: crate::ir::FuncId) -> bool {
+    if !dpi_direct(d, f) {
+        return false;
+    }
+    let func = &d.funcs[f as usize];
+    func.args.iter().any(|(dir, _)| *dir != "input") || func.args.iter().map(|a| a.1).chain(func.ret).any(|v| {
+        let var = &d.vars[v as usize];
+        var.is_array() || !var_ok(var)
+    })
+}
+
+/// the statement (or a function it calls) runs C code that may write
+/// variables behind compiled code's back: the output arguments of a DPI
+/// call, or, with exports in the design, any DPI call
+fn calls_c(d: &Design, s: &Stmt) -> bool {
+    fn e(d: &Design, x: &Expr, depth: u32) -> bool {
+        match &x.k {
+            EK::Const(_) | EK::Var(_) => false,
+            EK::Elem(_, l) | EK::Concat(l) | EK::Sys(_, l) => l.iter().any(|y| e(d, y, depth)),
+            EK::Slice { base, idx, .. } => e(d, base, depth) || idx.as_ref().map_or(false, |i| e(d, i, depth)),
+            EK::Un(_, a) | EK::Ext(a) | EK::Repl(_, a) => e(d, a, depth),
+            EK::Bin(_, a, b) => e(d, a, depth) || e(d, b, depth),
+            EK::Cond(a, b, c) => e(d, a, depth) || e(d, b, depth) || e(d, c, depth),
+            EK::Inside(a, items) => {
+                e(d, a, depth)
+                    || items.iter().any(|it| match it {
+                        InsideItem::Val(x) => e(d, x, depth),
+                        InsideItem::Range(x, y) => e(d, x, depth) || e(d, y, depth),
+                    })
+            }
+            EK::Call(f, args) => {
+                if dpi_direct(d, *f) {
+                    return dpi_interp(d, *f) || !d.dpi.exports.is_empty();
+                }
+                args.iter().any(|y| e(d, y, depth)) || (depth < 8 && st(d, &d.funcs[*f as usize].body, depth + 1))
+            }
+            _ => false,
+        }
+    }
+    fn st(d: &Design, s: &Stmt, depth: u32) -> bool {
+        match s {
+            Stmt::Block(_, l) => l.iter().any(|x| st(d, x, depth)),
+            Stmt::Line(_, x) => st(d, x, depth),
+            Stmt::Assign(_, x) | Stmt::Nba(_, x, _) | Stmt::Return(Some(x)) => e(d, x, depth),
+            Stmt::If(c, a, b) => e(d, c, depth) || st(d, a, depth) || st(d, b, depth),
+            Stmt::Case(_, sel, items, def) => e(d, sel, depth) || items.iter().any(|(_, b)| st(d, b, depth)) || st(d, def, depth),
+            Stmt::For(a, c, b, body) => st(d, a, depth) || c.as_ref().map_or(false, |c| e(d, c, depth)) || st(d, b, depth) || st(d, body, depth),
+            Stmt::While(c, b) | Stmt::DoWhile(b, c) | Stmt::Repeat(c, b) => e(d, c, depth) || st(d, b, depth),
+            Stmt::Task(f, ..) => dpi_direct(d, *f),
+            Stmt::Sys(_, args, _, _) => args.iter().any(|a| matches!(a, SysArg::E(x) if e(d, x, depth))),
+            _ => false,
+        }
+    }
+    st(d, s, 0)
+}
+
 fn has_call(e: &Expr) -> bool {
     match &e.k {
         EK::Const(_) | EK::Var(_) => false,
@@ -1942,6 +2022,22 @@ impl<'a, 'b> Cg<'a, 'b> {
                 }
                 _ => unreachable!(),
             },
+            EK::Call(f, _) if dpi_interp(self.d, *f) => {
+                // the interpreter evaluates the call (it stores the result
+                // in the function's result variable, which stays in the slab)
+                self.flush_promoted();
+                let p = self.c(e as *const Expr as i64 | 1);
+                self.b.ins().call(self.h.exec, &[self.ctx, p]);
+                self.load_promoted();
+                match self.d.funcs[*f as usize].ret {
+                    Some(r) => {
+                        let rw = self.d.vars[r as usize].w;
+                        let x = self.read_var(r);
+                        self.fitp(x, rw, w, false)
+                    }
+                    None => P::known(self.cw(w, 0)),
+                }
+            }
             EK::Call(f, args) => {
                 let d = self.d;
                 let func = &d.funcs[*f as usize];
@@ -3045,8 +3141,9 @@ impl<'a, 'b> Cg<'a, 'b> {
                     self.dead();
                 }
             }
-            Stmt::Sys(..) => {
+            Stmt::Sys(..) | Stmt::Task(..) => {
                 // the interpreter sees the slab: flush promoted variables around the call
+                // (a task call: of a DPI import, see Check::s)
                 self.flush_promoted();
                 let p = self.c(s as *const Stmt as i64);
                 self.b.ins().call(self.h.exec, &[self.ctx, p]);
@@ -4083,7 +4180,7 @@ impl Gen {
         };
         // (the edges of a change that does not last need the value on entry:
         // x = 0; x = 1 with x = 1 on entry is a negedge and a posedge)
-        let (mut wfirst, mut wfirst_fast) = if bodies.iter().all(|b| no_sys(b)) { (write_first(&d, &bodies, &keys, guards), write_first(&d, &bodies, &keys, &no_guards)) } else { Default::default() };
+        let (mut wfirst, mut wfirst_fast) = if bodies.iter().all(|b| no_sys(b) && !calls_c(&d, b)) { (write_first(&d, &bodies, &keys, guards), write_first(&d, &bodies, &keys, &no_guards)) } else { Default::default() };
         wfirst.retain(|k| !dirty_keys.contains(k) && !multi.contains(k));
         wfirst_fast.retain(|k| !multi.contains(k));
         // flags of the guarded bodies of the unit (see Cg::dirty)
@@ -4092,7 +4189,7 @@ impl Gen {
         let cands: Vec<Vec<(VarId, u32)>> = bodies
             .iter()
             .map(|b| {
-                if !four || !harmless_sys(b) {
+                if !four || !harmless_sys(b) || calls_c(&d, b) {
                     return Vec::new();
                 }
                 let refs = stmt_refs(&d, b);
@@ -4243,7 +4340,7 @@ impl Gen {
                     // whole-unit fast version: every promoted element with a b
                     // plane known (in a specialized general version, all but
                     // the elements that were found unknown)
-                    let uk: Vec<(VarId, u32)> = if (fast || semi.is_some()) && four && bodies.iter().all(|b| harmless_sys(b)) {
+                    let uk: Vec<(VarId, u32)> = if (fast || semi.is_some()) && four && bodies.iter().all(|b| harmless_sys(b) && !calls_c(&d, b)) {
                         keys.iter().filter(|k| has_b(k.0) && !ex_unit.contains(k) && !semi.map_or(false, |x| x.contains(k))).copied().collect()
                     } else {
                         Vec::new()

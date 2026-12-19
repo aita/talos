@@ -1353,16 +1353,36 @@ fn take_err() -> Result<(), String> {
 }
 
 /// call import i on this (the simulation) thread
+/// per import: its thunk and scope id, once looked up (a call looks them up
+/// by name otherwise)
+fn import_cache(i: usize, imp: &DImport) -> Result<(Thunk, usize), String> {
+    thread_local! {
+        static C: RefCell<Vec<Option<(Thunk, usize)>>> = const { RefCell::new(Vec::new()) };
+    }
+    if let Some(x) = C.with(|c| c.borrow().get(i).copied().flatten()) {
+        return Ok(x);
+    }
+    let x = (thunk(&sig_of(&imp.args, &imp.ret, imp.is_task))?, scope_id(&imp.scope));
+    C.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() <= i {
+            c.resize(i + 1, None);
+        }
+        c[i] = Some(x);
+    });
+    Ok(x)
+}
+
 fn call_import(k: &mut Kernel, i: usize) -> Result<(), String> {
     let d = k.d.clone();
     let imp = &d.dpi.imports[i];
     let fp = import_fn(i, &imp.c_name)?;
-    let th = thunk(&sig_of(&imp.args, &imp.ret, imp.is_task))?;
+    let (th, scope) = import_cache(i, imp)?;
     let mut f = marshal(k, &imp.args);
     let site = call_site(k, imp);
     let _ = k.out.flush();
     {
-        let _c = CtxGuard::new(scope_id(&imp.scope), i, site);
+        let _c = CtxGuard::new(scope, i, site);
         let _k = KGuard::new(k);
         let _v = if k.vpi_on { Some(crate::vpi::kernel_guard(k)) } else { None };
         unsafe { th(fp as *const c_void, f.slots.as_ptr(), &mut f.ret) };
