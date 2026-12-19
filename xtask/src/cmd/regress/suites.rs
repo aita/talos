@@ -6,10 +6,10 @@
 //! first lines of each failure's diff come from the `--- name` blocks the
 //! scripts print after their summary line.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::cmd::fuzz;
 use crate::util::{csv_records, read_lossy, run_logged, which};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -42,9 +42,9 @@ pub enum Kind {
     Mips {
         flags: &'static str,
     },
-    /// tests/fuzz_jit.py with a fixed seed range
+    /// cargo xtask fuzz-jit with a fixed seed range (run in process)
     FuzzJit,
-    /// tests/fuzz_ref.py with a fixed seed range
+    /// cargo xtask fuzz-ref with a fixed seed range (run in process)
     FuzzRef,
     SvTests,
     Ivtest,
@@ -71,8 +71,8 @@ impl Suite {
 }
 
 /// fixed fuzzing seed ranges: (number of seeds, first seed)
-pub const FUZZ_JIT_SEEDS: (u64, u64) = (200, 1);
-pub const FUZZ_REF_SEEDS: (u64, u64) = (200, 0);
+pub const FUZZ_JIT_SEEDS: (u64, u64) = (1000, 1);
+pub const FUZZ_REF_SEEDS: (u64, u64) = (500, 0);
 
 pub fn all() -> Vec<Suite> {
     use Kind::*;
@@ -309,8 +309,8 @@ pub fn missing(s: &Suite, env: &Env) -> Vec<String> {
             "llvm-objdump",
             "cc",
         ],
-        (Kind::FuzzJit, _) => &["python3"],
-        (Kind::FuzzRef, _) => &["python3", "iverilog", "vvp"],
+        (Kind::FuzzJit, _) => &[],
+        (Kind::FuzzRef, _) => &["iverilog", "vvp"],
         (Kind::SvTests | Kind::Ivtest, _) => &[],
     };
     let mut tools: Vec<&str> = tools.to_vec();
@@ -664,98 +664,74 @@ fn mips(env: &Env, out: &Path, log: &Path, flags: &str) -> Raw {
     r
 }
 
+/// a fuzzer's report as suite results; `what` names the cases in the note
+fn fuzz_raw(r: Result<fuzz::Report, String>, log: &Path, first: u64, n: u64, what: &str) -> Raw {
+    let mut raw = Raw::default();
+    match r {
+        Ok(rep) => {
+            raw.skipped = rep.skipped;
+            raw.anon_pass = rep.passed;
+            raw.tests = rep
+                .failures
+                .into_iter()
+                .map(|f| Test {
+                    name: f.name,
+                    pass: false,
+                    detail: vec![f.line],
+                })
+                .collect();
+        }
+        Err(e) => raw.tests.push(Test {
+            name: "(fuzzer setup)".into(),
+            pass: false,
+            detail: vec![e],
+        }),
+    }
+    raw.notes
+        .push(format!("seeds {first}..{}{what}", first + n - 1));
+    if !raw.tests.is_empty() {
+        raw.notes.push(format!(
+            "failing cases in {} (kept with --keep)",
+            log.with_file_name("keep").display()
+        ));
+    }
+    raw
+}
+
+/// the fuzzers' common options: fixed seeds, failing cases kept in
+/// out/keep
+fn fuzz_common(env: &Env, out: &Path, c: &mut fuzz::Common, (n, first): (u64, u64)) {
+    c.n = n;
+    c.first = first;
+    c.jobs = env.inner_jobs;
+    c.keep = true;
+    c.dir = Some(out.join("keep"));
+    c.talos = env.talos.clone();
+}
+
+fn fuzz_log(log: &Path) -> Result<std::fs::File, String> {
+    std::fs::File::create(log).map_err(|e| format!("cannot create {}: {e}", log.display()))
+}
+
 fn fuzz_jit(env: &Env, out: &Path, log: &Path) -> Raw {
     let (n, first) = FUZZ_JIT_SEEDS;
-    let mut c = command(env, out, "python3");
-    c.args([
-        "-I",
-        "tests/fuzz_jit.py",
-        &n.to_string(),
-        &first.to_string(),
-    ])
-    .env("FLAGS", "--jit");
-    let ok = run_logged(&mut c, log);
-    let text = read_lossy(log);
-    let mut r = Raw::default();
-    let mut skipped = 0;
-    for l in text.lines() {
-        if let Some(rest) = l.strip_prefix("seed ") {
-            if let Some((s, _)) = rest.split_once(':') {
-                r.tests.push(Test {
-                    name: format!("seed-{s}"),
-                    pass: false,
-                    detail: vec![l.into()],
-                });
-            }
-        } else if let Some(rest) = l.strip_prefix("fuzz_jit: ") {
-            // "N seeds, K skipped (...), B mismatches"
-            if let Some(k) = rest
-                .split(", ")
-                .nth(1)
-                .and_then(|p| p.split_whitespace().next())
-            {
-                skipped = k.parse().unwrap_or(0);
-            }
-        }
-    }
-    r.skipped = skipped;
-    r.anon_pass = (n as usize).saturating_sub(skipped + r.tests.len());
-    r.notes.push(format!("seeds {first}..{}", first + n - 1));
-    if !ok && r.tests.is_empty() {
-        r.tests.push(Test {
-            name: "(fuzz_jit.py exit status)".into(),
-            pass: false,
-            detail: tail(&text, 12),
-        });
-    }
-    r
+    let mut o = fuzz::jit::Options::new(n, first);
+    fuzz_common(env, out, &mut o.common, FUZZ_JIT_SEEDS);
+    // (not the caller's FLAGS / REF_* environment)
+    o.flags = vec!["--jit".into()];
+    o.ref_flags = vec!["--no-jit".into()];
+    o.ref_talos = None;
+    let r = fuzz_log(log).and_then(|mut f| fuzz::jit::run(&o, &mut f));
+    fuzz_raw(r, log, first, n, "")
 }
 
 fn fuzz_ref(env: &Env, out: &Path, log: &Path) -> Raw {
     let (n, first) = FUZZ_REF_SEEDS;
-    let mut c = command(env, out, "python3");
-    c.args([
-        "-I",
-        "tests/fuzz_ref.py",
-        &n.to_string(),
-        &first.to_string(),
-    ])
-    .env("KEEP", out.join("keep"));
-    let ok = run_logged(&mut c, log);
-    let text = read_lossy(log);
-    let mut r = Raw::default();
-    // "seed S[t] [mode] message": one failure per design and mode
-    let mut designs = BTreeSet::new();
-    for l in text.lines() {
-        let Some(rest) = l.strip_prefix("seed ") else {
-            continue;
-        };
-        let mut w = rest.splitn(3, ' ');
-        let (Some(s), Some(m)) = (w.next(), w.next()) else {
-            continue;
-        };
-        designs.insert(s.to_string());
-        let m = m.trim_matches(|c| c == '[' || c == ']');
-        r.tests.push(Test {
-            name: format!("seed-{s}:{m}"),
-            pass: false,
-            detail: vec![l.into()],
-        });
-    }
-    // each seed gives a 4-state and a 2-state design
-    r.anon_pass = (2 * n as usize).saturating_sub(designs.len());
-    r.notes.push(format!(
-        "seeds {first}..{} (4-state and 2-state designs)",
-        first + n - 1
-    ));
-    if !ok && r.tests.is_empty() {
-        r.tests.push(Test {
-            name: "(fuzz_ref.py exit status)".into(),
-            pass: false,
-            detail: tail(&text, 12),
-        });
-    }
-    r
+    let mut o = fuzz::reference::Options::new(n, first);
+    fuzz_common(env, out, &mut o.common, FUZZ_REF_SEEDS);
+    o.modes = ["int", "jit", "two"].map(String::from).to_vec();
+    let r = fuzz_log(log).and_then(|mut f| fuzz::reference::run(&o, &mut f));
+    fuzz_raw(r, log, first, n, " (4-state and 2-state designs)")
 }
 
 fn ext(env: &Env, out: &Path, log: &Path, sv_tests: bool) -> Raw {

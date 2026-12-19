@@ -27,8 +27,8 @@ TIER:
   quick   (default) build, cargo test, cli.sh, E1/E2/DPI (default engine,
           i.e. the JIT, and --no-jit), SV
   full    quick + E1/E2/DPI with --two-state, VPI, FST, COVDB, UVM (if
-          UVM_HOME is set), MIPS, fuzz_jit and fuzz_ref with fixed seed
-          ranges
+          UVM_HOME is set), MIPS, fuzz-jit and fuzz-ref (cargo xtask
+          fuzz-jit / fuzz-ref) with fixed seed ranges
   ext     the external suites sv-tests (SV_TESTS) and ivtest (IVTEST)
   all     full + ext
 

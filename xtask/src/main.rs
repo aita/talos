@@ -22,6 +22,9 @@ commands:
                                             two VCD files
   mips asm|golden|mkhex ...                 the MIPS example's assembler,
                                             ISA model and ELF converter
+  fuzz-jit [N_SEEDS] [FIRST_SEED] [OPTIONS] fuzz the JIT against the
+                                            interpreter
+  fuzz-ref [N_SEEDS] [FIRST_SEED] [OPTIONS] fuzz talos against iverilog
   help                                      show this message
 ";
 
@@ -33,6 +36,8 @@ fn main() {
         Some("ivtest") => cmd::ivtest::main(&args[1..]),
         Some("vcd-cmp") => cmd::vcd_cmp::main(&args[1..]),
         Some("mips") => cmd::mips::main(&args[1..]),
+        Some("fuzz-jit") => cmd::fuzz::jit::main(&args[1..]),
+        Some("fuzz-ref") => cmd::fuzz::reference::main(&args[1..]),
         Some("help" | "-h" | "--help") => {
             print!("{USAGE}");
             0
