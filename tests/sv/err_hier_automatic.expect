@@ -1,0 +1,1 @@
+tests/sv/err_hier_automatic.sv:7: the automatic variable value cannot be referenced by a hierarchical name

@@ -1,0 +1,1 @@
+tests/sv/err_type_hides_value.sv:7: value is not assignable

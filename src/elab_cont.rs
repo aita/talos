@@ -453,6 +453,7 @@ impl Elab {
 
     /// right-hand side of an assignment to a container of type `t`
     pub(super) fn cont_rhs(&mut self, sc: &ScopeRef, t: &Rc<Ty>, rhs: &ast::Expr) -> R<Expr> {
+        let rhs = untyped_pattern(rhs);
         let info = t.cont.clone().unwrap();
         let ctp = info.ct.clone();
         let mk = |k: EK| {

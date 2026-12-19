@@ -137,7 +137,7 @@ impl Elab {
             TypeKind::Named(pkg, n) => {
                 let sym = match pkg {
                     Some(p) => self.scoped_lookup(sc, p, n, dt.loc).ok().flatten(),
-                    None => lookup(sc, n),
+                    None => lookup_type(sc, n),
                 };
                 let (tdt, tsc) = match sym {
                     Some(Sym::Type(t)) => {

@@ -143,6 +143,20 @@ pub struct Parser {
     pub mtm: u8,
     /// the forward type after the last `type` keyword of a type parameter
     type_restrict: Option<&'static str>,
+    /// lexical scopes being parsed, innermost last: the names declared so
+    /// far in each (true for a type). A nearer declaration hides an outer
+    /// one of the other kind (IEEE 1800-2017 3.13, 23.9), so an identifier
+    /// is a type name only if its nearest declaration is a type.
+    scopes: Vec<std::collections::HashMap<String, bool>>,
+    /// the names declared in each class body (for the scopes of its
+    /// derived classes)
+    class_scopes: std::collections::HashMap<String, (Option<String>, std::collections::HashMap<String, bool>)>,
+    /// names used as a type of an outer scope, with the depth of the scope
+    /// using them: a later declaration of the name in that scope would
+    /// change what the earlier use means
+    type_uses: Vec<(usize, String)>,
+    /// the first such redeclaration
+    redecl: Option<ParseError>,
 }
 
 fn binprec(o: &str) -> i32 {
@@ -214,7 +228,107 @@ impl Parser {
             uniq: 0,
             mtm: 1,
             type_restrict: None,
+            scopes: Vec::new(),
+            class_scopes: Default::default(),
+            type_uses: Vec::new(),
+            redecl: None,
         }
+    }
+
+    /// at `Name [#(...)] inst [dims] (`: an instance, even when Name is also
+    /// a type name (a declaration never has `(` after the declared name)
+    fn at_named_type_instance(&self) -> bool {
+        let mut k = 1;
+        if self.at_k(1, "#") {
+            if !self.at_k(2, "(") {
+                return false;
+            }
+            match self.paren_close(2) {
+                Some(e) => k = e,
+                None => return false,
+            }
+        }
+        if !self.is_id(k) {
+            return false;
+        }
+        k += 1;
+        while self.at_k(k, "[") {
+            match self.bracket_close(k) {
+                Some(e) => k = e,
+                None => return false,
+            }
+        }
+        self.at_k(k, "(")
+    }
+
+    /// declare `n` in the innermost scope being parsed (`ty`: as a type)
+    fn declare(&mut self, n: &str, ty: bool) {
+        if let Some(s) = self.scopes.last_mut() {
+            s.insert(n.to_string(), ty);
+        }
+    }
+
+    /// a task or function `n` declared here: it is visible in the whole
+    /// scope (it can be called before its declaration, IEEE 1800-2017
+    /// 13.4), so an earlier use of `n` as a type of an outer scope would
+    /// name the subroutine
+    fn declare_sub(&mut self, n: &str) {
+        let d = self.scopes.len().wrapping_sub(1);
+        if self.redecl.is_none() && self.type_uses.iter().any(|(x, m)| *x == d && m == n) {
+            self.redecl = Some(ParseError { loc: self.loc(), msg: format!("{} is used as a type name before the declaration of the subroutine {} in the same scope", n, n) });
+        }
+        self.declare(n, false);
+    }
+
+    /// the type name `n` is used here: note it if it names a type of an
+    /// outer scope
+    fn type_use(&mut self, n: &str) {
+        if let Some(s) = self.scopes.last() {
+            if !s.contains_key(n) {
+                self.type_uses.push((self.scopes.len() - 1, n.to_string()));
+            }
+        }
+    }
+
+    /// run `f` in a new lexical scope
+    fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let depth = self.scopes.len();
+        self.scopes.push(Default::default());
+        let r = f(self);
+        self.scopes.truncate(depth);
+        self.type_uses.retain(|(d, _)| *d < depth);
+        r
+    }
+
+    /// the type name at offset k is in fact the identifier being declared:
+    /// no identifier follows it after its dimensions (`var T;`,
+    /// `wire T [1:0];`, `parameter P = 1`, `input T, ...`)
+    fn type_id_is_name(&self, k: usize) -> bool {
+        match self.peek(k) {
+            Tok::Id(s) if self.is_type_name(s) => {}
+            _ => return false,
+        }
+        if self.at_k(k + 1, "::") || self.at_k(k + 1, "#") {
+            return false;
+        }
+        let mut j = k + 1;
+        while self.at_k(j, "[") {
+            match self.bracket_close(j) {
+                Some(e) => j = e,
+                None => return false,
+            }
+        }
+        matches!(self.peek(j), Tok::Op(";" | "," | "=" | ")"))
+    }
+
+    /// a data type in a declaration: a type name followed by no identifier
+    /// is the declared name instead (implicit type)
+    fn opt_decl_dtype(&mut self, default_logic: bool) -> R<Option<DataType>> {
+        if self.type_id_is_name(0) {
+            let l = self.loc();
+            return Ok(default_logic.then(|| DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: l }));
+        }
+        self.opt_dtype(default_logic)
     }
 
     /// `type [forward_type]` starting a type parameter declaration: the
@@ -351,6 +465,11 @@ impl Parser {
         }
     }
     fn is_type_name(&self, s: &str) -> bool {
+        for sc in self.scopes.iter().rev() {
+            if let Some(t) = sc.get(s) {
+                return *t;
+            }
+        }
         self.typedefs.contains(s) || self.type_params.contains(s)
     }
     /// at `pkg::Type` where pkg is a known package
@@ -358,6 +477,10 @@ impl Parser {
         match (self.peek(k), self.peek(k + 2)) {
             (Tok::Id(p), Tok::Id(n)) if p == "std" => self.at_k(k + 1, "::") && matches!(n.as_str(), "mailbox" | "semaphore" | "process"),
             (Tok::Id(p), Tok::Id(n)) => {
+                // a name declared in the package or class: its own kind
+                if let Some(t) = self.class_scopes.get(p).and_then(|(_, m)| m.get(n)) {
+                    return *t && self.at_k(k + 1, "::");
+                }
                 (self.packages.contains(p) || self.typedefs.contains(p))
                     && (self.typedefs.contains(n) || self.class_tparams.get(p).map_or(false, |t| t.contains(n)))
                     && self.at_k(k + 1, "::")
@@ -453,7 +576,13 @@ impl Parser {
                 self.adv();
                 let n = self.ident()?;
                 e = match e.k {
-                    ExprKind::Id(p) => mk(ExprKind::Scoped(p, n), l),
+                    ExprKind::Id(p) => {
+                        // `T::new`, `T::member` of a class type T
+                        if self.is_type_name(&p) {
+                            self.type_use(&p);
+                        }
+                        mk(ExprKind::Scoped(p, n), l)
+                    }
                     other => mk(ExprKind::TScoped(Box::new(expr_as_type(other, l)), n), l),
                 };
                 continue;
@@ -722,8 +851,9 @@ impl Parser {
                             } else if self.at_type_start() && !self.is_value_id() {
                                 let start = self.i;
                                 let dt = self.data_type()?;
-                                if self.at("'") {
-                                    // a cast T'(e) or N'(e): an expression
+                                if self.at("'") || self.at("'{") || self.at("::") {
+                                    // a cast T'(e) or N'(e), a typed pattern or
+                                    // a class scope C#(...)::m: an expression
                                     self.i = start;
                                     args.push(Some(self.expr()?));
                                 } else {
@@ -809,7 +939,7 @@ impl Parser {
                     let dt = self.data_type()?;
                     Some(Box::new(mk(ExprKind::Type(Box::new(dt)), l)))
                 } else {
-                    // slice_size: a constant expression (11.4.14)
+                    // slice_size: a constant expression (IEEE 1800-2017 11.4.14)
                     Some(Box::new(self.expr()?))
                 };
                 self.expect("{")?;
@@ -890,11 +1020,18 @@ impl Parser {
                     };
                     return Ok(mk(ExprKind::Cast(Box::new(Cast::Type(dt)), Box::new(e)), l));
                 }
-                if self.at("'") && self.at_k(1, "{") {
-                    // typed assignment pattern Type'{...}: the type is implied by context
-                    self.i += 2;
+                if (self.at("'") && self.at_k(1, "{") || self.at("'{")) && matches!(base.k, ExprKind::Id(_) | ExprKind::Scoped(..)) {
+                    // typed assignment pattern Type'{...} (IEEE 1800-2017 10.9):
+                    // the pattern takes the type
+                    self.i += if self.at("'{") { 1 } else { 2 };
                     let items = self.pattern_items()?;
-                    return Ok(mk(ExprKind::Pattern(items), l));
+                    let dt = match base.k {
+                        ExprKind::Id(n) => DataType { kind: TypeKind::Named(None, n), signed: None, packed: vec![], loc: l },
+                        ExprKind::Scoped(p, n) => DataType { kind: TypeKind::Named(Some(p), n), signed: None, packed: vec![], loc: l },
+                        _ => unreachable!(),
+                    };
+                    let pat = mk(ExprKind::Pattern(items), l);
+                    return self.postfix(mk(ExprKind::Cast(Box::new(Cast::Type(dt)), Box::new(pat)), l));
                 }
                 base
             }
@@ -1203,6 +1340,7 @@ impl Parser {
                     let v = if self.accept("=") { Some(self.expr()?) } else { None };
                     let mut v = v;
                     for n in names {
+                        self.declare(&n, false);
                         members.push((n, v.take()));
                     }
                     if !self.accept(",") {
@@ -1217,7 +1355,14 @@ impl Parser {
                 self.adv();
                 // union [tagged] [packed [signing]] (`packed tagged` is accepted too)
                 let mut tagged = k == "union" && self.accept("tagged");
-                let packed = self.accept("packed");
+                // `union soft [packed]` (IEEE 1800-2023 7.3.1): a packed union
+                // whose members may differ in width (each is right-justified;
+                // Talos packed unions already align members at bit 0)
+                let soft = k == "union" && !tagged && self.word_k(0, "soft");
+                if soft {
+                    self.adv();
+                }
+                let packed = self.accept("packed") || soft;
                 if k == "union" && !tagged {
                     tagged = self.accept("tagged");
                 }
@@ -1293,6 +1438,7 @@ impl Parser {
             }
             Tok::Id(s) if self.is_type_name(&s) && !self.at_scoped_type(0) => {
                 self.adv();
+                self.type_use(&s);
                 let signed = if self.accept("signed") { Some(true) } else if self.accept("unsigned") { Some(false) } else { None };
                 let pd = self.packed_dims()?;
                 Ok(Some(mkdt(TypeKind::Named(None, s), signed, pd)))
@@ -1423,6 +1569,7 @@ impl Parser {
             let n = self.ident()?;
             self.expect(";")?;
             self.fwd_types.push((n.clone(), self.loc()));
+            self.declare(&n, true);
             self.typedefs.insert(n);
             return Ok(Item::Ignored("forward class typedef", self.loc()));
         }
@@ -1434,6 +1581,7 @@ impl Parser {
             let n = self.ident()?;
             self.expect(";")?;
             self.fwd_types.push((n.clone(), self.loc()));
+            self.declare(&n, true);
             self.typedefs.insert(n);
             return Ok(Item::Ignored("forward typedef", self.loc()));
         }
@@ -1442,6 +1590,7 @@ impl Parser {
         let ud = self.udims()?;
         self.expect(";")?;
         self.defined_types.insert(name.clone());
+        self.declare(&name, true);
         self.typedefs.insert(name.clone());
         Ok(Item::Typedef(name, dt, ud))
     }
@@ -1463,7 +1612,7 @@ impl Parser {
         if self.at("type") {
             return self.err("type parameters in blocks are not supported");
         }
-        let dt = self.opt_dtype(false)?;
+        let dt = self.opt_decl_dtype(false)?;
         let mut out = Vec::new();
         loop {
             let p = self.param_assign(dt.clone(), true, false)?;
@@ -1634,7 +1783,7 @@ impl Parser {
     fn net_data_type_follows(&self) -> bool {
         match self.peek(1) {
             Tok::Kw(k) => matches!(*k, "logic" | "real" | "realtime" | "shortreal" | "bit" | "reg" | "struct" | "union" | "enum" | "int" | "integer" | "byte" | "shortint" | "longint" | "time"),
-            Tok::Id(n) => self.typedefs.contains(n) && !matches!(self.peek(2), Tok::Op(";" | "," | "=" | "[")),
+            Tok::Id(n) => self.is_type_name(n) && !self.type_id_is_name(1),
             _ => false,
         }
     }
@@ -1667,7 +1816,7 @@ impl Parser {
                 None => DataType { kind: TypeKind::Base(nk), signed: None, packed: vec![], loc: l },
             }
         } else {
-            match self.opt_dtype(kind == DKind::Net)? {
+            match self.opt_decl_dtype(kind == DKind::Net)? {
                 Some(d) => d,
                 // `var [lifetime] name`: the implicit data type is logic
                 None if is_var => DataType { kind: TypeKind::Base("logic"), signed: None, packed: vec![], loc: self.loc() },
@@ -1682,6 +1831,7 @@ impl Parser {
         loop {
             let l = self.loc();
             let name = self.ident()?;
+            self.declare(&name, false);
             let ud = self.udims()?;
             let init = if self.accept("=") { Some(self.expr()?) } else { None };
             out.push(Decl { kind, dt: dt.clone(), name, udims: ud, init, loc: l, is_const, automatic, is_static, drive: drive.clone() });
@@ -1886,7 +2036,13 @@ impl Parser {
             let s = self.stmt()?;
             return Ok(match s.s {
                 StmtKind::Block(None, d, b) => Stmt { s: StmtKind::Block(Some(name), d, b), loc: s.loc },
-                StmtKind::Assert(c, p, f, k, _) => Stmt { s: StmtKind::Assert(c, p, f, k, Some(name)), loc: s.loc },
+                // the label of an immediate assertion names the assertion and
+                // creates a named block around it (IEEE 1800-2017 16.3), so
+                // `disable label` and `label.action_block.x` work
+                StmtKind::Assert(c, p, f, k, _) => {
+                    let a = Stmt { s: StmtKind::Assert(c, p, f, k, Some(name.clone())), loc: s.loc };
+                    Stmt { s: StmtKind::Block(Some(name), vec![], vec![a]), loc: s.loc }
+                }
                 StmtKind::ConcAssert(mut a) => {
                     a.label = Some(name);
                     Stmt { s: StmtKind::ConcAssert(a), loc: s.loc }
@@ -2326,6 +2482,10 @@ impl Parser {
     }
 
     fn block(&mut self) -> R<Stmt> {
+        self.scoped(|p| p.block_in())
+    }
+
+    fn block_in(&mut self) -> R<Stmt> {
         let l = self.loc();
         self.expect("begin")?;
         let name = if self.accept(":") { Some(self.ident()?) } else { None };
@@ -2510,6 +2670,7 @@ impl Parser {
     fn param_assign(&mut self, dt: Option<DataType>, local: bool, is_type: bool) -> R<Param> {
         let l = self.loc();
         let name = self.ident()?;
+        self.declare(&name, is_type);
         let udims = self.udims()?;
         if is_type {
             self.type_params.insert(name.clone());
@@ -2539,12 +2700,13 @@ impl Parser {
                 if self.kw_in(VAR_TYPE_KWS) || d == "output" && (self.at("struct") || self.at("enum") || self.at("string") || self.is_id(0) && self.is_type_name(self.id_at(0).unwrap())) {
                     kind = DKind::Var;
                 }
-                let dt = self.opt_dtype(true)?;
+                let dt = self.opt_decl_dtype(true)?;
                 let mut out = Vec::new();
                 loop {
                     let n = self.ident()?;
+                    self.declare(&n, false);
                     let ud = self.udims()?;
-                    out.push(Item::Port(Port { dir: Some(d), kind, dt: dt.clone(), name: n, udims: ud, loc: l, iface: None, default: None }));
+                    out.push(Item::Port(Port { dir: Some(d), kind, dt: dt.clone(), name: n, udims: ud, loc: l, iface: None, default: None , ext: None, members: vec![] }));
                     if !self.accept(",") {
                         break;
                     }
@@ -2555,7 +2717,7 @@ impl Parser {
             Tok::Kw(k @ ("parameter" | "localparam")) => {
                 self.adv();
                 let is_type = self.accept_type_kw();
-                let dt = if is_type { None } else { self.opt_dtype(false)? };
+                let dt = if is_type { None } else { self.opt_decl_dtype(false)? };
                 let mut out = vec![Item::Param(self.param_assign(dt.clone(), k == "localparam", is_type)?)];
                 while self.accept(",") {
                     out.push(Item::Param(self.param_assign(dt.clone(), k == "localparam", is_type)?));
@@ -2598,6 +2760,7 @@ impl Parser {
             Tok::Kw("import") if matches!(self.peek(1), Tok::Str(_)) => Ok(vec![self.dpi_import()?]),
             Tok::Kw("export") if matches!(self.peek(1), Tok::Str(_)) => Ok(vec![self.dpi_export()?]),
             Tok::Kw("import") => self.import(),
+            Tok::Kw("export") => self.export(),
             Tok::Kw("assign") => {
                 self.adv();
                 let mut drive = Drive::default();
@@ -2633,6 +2796,17 @@ impl Parser {
             _ if self.word_k(0, "constraint") || self.at("static") && self.word_k(1, "constraint") => Ok(vec![self.extern_constraint()?]),
             Tok::Id(_) if self.id_kw(0, "class") || (self.id_kw(0, "virtual") && self.word_k(1, "class")) => Ok(vec![Item::Class(std::rc::Rc::new(self.class_decl()?))]),
             Tok::Kw("interface") if self.word_k(1, "class") => Ok(vec![Item::Class(std::rc::Rc::new(self.class_decl()?))]),
+            Tok::Kw(k @ ("module" | "program" | "interface")) if !self.scopes.is_empty() => {
+                let kind = match k {
+                    "module" => UnitKind::Module,
+                    "program" => UnitKind::Program,
+                    _ => UnitKind::Interface,
+                };
+                let tp = self.type_params.clone();
+                let m = self.unit(kind);
+                self.type_params = tp;
+                Ok(vec![Item::Nested(std::rc::Rc::new(m?))])
+            }
             Tok::Kw("generate") => {
                 self.adv();
                 let mut items = Vec::new();
@@ -2649,6 +2823,9 @@ impl Parser {
                     names.push(self.ident()?);
                 }
                 self.expect(";")?;
+                for n in &names {
+                    self.declare(n, false);
+                }
                 Ok(vec![Item::Genvar(names)])
             }
             Tok::Kw("for") => Ok(vec![self.gen_for()?]),
@@ -2754,6 +2931,9 @@ impl Parser {
                 // interface instance without ports, e.g. `bus_if b();` is covered by the "(" case
                 Ok(vec![self.instance()?])
             }
+            // a module, interface or primitive whose name is also a visible
+            // type: `M [#(...)] name [dims] (` can only be an instance
+            Tok::Id(_) if self.at_named_type_instance() => Ok(vec![self.instance()?]),
             _ => Ok(self.decl()?.into_iter().map(Item::Decl).collect()),
         }
     }
@@ -2913,10 +3093,44 @@ impl Parser {
             self.expect("::")?;
             let n = if self.accept("*") { None } else { Some(self.ident()?) };
             if let Some(n) = &n {
-                // an imported typedef becomes a type name here
-                let _ = n;
+                // an explicitly imported name has its kind in the package
+                if let Some(k) = self.class_scopes.get(&p).and_then(|(_, m)| m.get(n)).copied() {
+                    self.declare(n, k);
+                }
             }
             out.push(Item::Import(p, n));
+            if !self.accept(",") {
+                break;
+            }
+        }
+        self.expect(";")?;
+        Ok(out)
+    }
+
+    /// a package export declaration (IEEE 1800-2017 26.6): `export p::n`
+    /// imports n and makes it visible to the importers of this package;
+    /// `export p::*` and `export *::*` do so for the wildcard imports
+    fn export(&mut self) -> R<Vec<Item>> {
+        self.expect("export")?;
+        let mut out = Vec::new();
+        loop {
+            if self.accept("*") {
+                self.expect("::")?;
+                self.expect("*")?;
+                out.push(Item::Export(None));
+            } else {
+                let p = self.ident()?;
+                self.expect("::")?;
+                if self.accept("*") {
+                    out.push(Item::Export(Some(p)));
+                } else {
+                    let n = self.ident()?;
+                    if let Some(k) = self.class_scopes.get(&p).and_then(|(_, m)| m.get(&n)).copied() {
+                        self.declare(&n, k);
+                    }
+                    out.push(Item::Import(p, Some(n)));
+                }
+            }
             if !self.accept(",") {
                 break;
             }
@@ -2943,6 +3157,7 @@ impl Parser {
         loop {
             let il = self.loc();
             let iname = self.ident()?;
+            self.declare(&iname, false);
             let range = if self.at("[") {
                 let (a, b) = self.range_()?;
                 Some(match b {
@@ -2961,8 +3176,10 @@ impl Parser {
             let conns = if self.at(")") { vec![] } else { self.conn_list(false)? };
             let implicit = std::mem::take(&mut self.implicit_conns);
             self.expect(")")?;
+            // `.P()`: the parameter keeps its default (IEEE 1800-2017 23.10.2.2)
             let iparams = params
                 .iter()
+                .filter(|c| !matches!(c, Conn::Named(_, None)))
                 .map(|c| match c {
                     Conn::Named(n, Some(e)) => Ok((Some(n.clone()), e.clone())),
                     Conn::Positional(e) => Ok((None, e.clone())),
@@ -2985,7 +3202,9 @@ impl Parser {
     fn conn_list(&mut self, params: bool) -> R<Vec<Conn>> {
         let mut out = Vec::new();
         loop {
-            if self.accept(".*") {
+            if !params && (self.at(",") || self.at(")")) {
+                out.push(Conn::Empty);
+            } else if self.accept(".*") {
                 out.push(Conn::Wild);
             } else if self.accept(".") {
                 let l = self.loc();
@@ -3044,8 +3263,9 @@ impl Parser {
             None
         } else if scoped_name {
             Some(DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: l })
-        } else if (self.is_id(0) && (self.at_k(1, "(") || self.at_k(1, ";") || self.at_k(1, "::"))) && !self.is_type_name(self.id_at(0).unwrap()) {
-            // implicit 1-bit return type
+        } else if self.is_id(0) && (self.at_k(1, "(") || self.at_k(1, ";") || self.at_k(1, "::") && !self.is_type_name(self.id_at(0).unwrap())) {
+            // implicit 1-bit return type (a name followed by `(` or `;` is the
+            // function's name even when it is also a visible type name)
             Some(DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: l })
         } else {
             self.opt_dtype(true)?
@@ -3065,7 +3285,10 @@ impl Parser {
             });
             name = self.ident()?;
         }
-        let r = self.func_rest(l, is_task, automatic, rtype, name, cls, proto);
+        if cls.is_none() {
+            self.declare_sub(&name);
+        }
+        let r = self.scoped(|p| p.func_rest(l, is_task, automatic, rtype, name, cls, proto));
         self.type_params = outer_tparams;
         r
     }
@@ -3087,13 +3310,13 @@ impl Parser {
                         d = if k == "ref" { "inout" } else { k };
                         refk = (k == "ref") as u8;
                         let _ = self.accept("var");
-                        dt = self.opt_dtype(true)?.unwrap();
+                        dt = self.opt_decl_dtype(true)?.unwrap();
                     }
                     Tok::Kw("const") if self.at_k(1, "ref") => {
                         self.i += 2;
                         d = "input";
                         refk = 2;
-                        dt = self.opt_dtype(true)?.unwrap();
+                        dt = self.opt_decl_dtype(true)?.unwrap();
                     }
                     _ => {
                         // a new type without direction keeps the previous direction
@@ -3105,6 +3328,7 @@ impl Parser {
                     }
                 }
                 let n = self.ident()?;
+                self.declare(&n, false);
                 let ud = self.udims()?;
                 let default = if self.accept("=") { Some(self.expr()?) } else { None };
                 args.push(FuncArg { dir: d, refk, dt: dt.clone(), name: n, udims: ud, default });
@@ -3124,9 +3348,10 @@ impl Parser {
             match self.tok().clone() {
                 Tok::Kw(k @ ("input" | "output" | "inout")) => {
                     self.adv();
-                    let dt = self.opt_dtype(true)?.unwrap();
+                    let dt = self.opt_decl_dtype(true)?.unwrap();
                     loop {
                         let n = self.ident()?;
+                        self.declare(&n, false);
                         let ud = self.udims()?;
                         args.push(FuncArg { dir: k, refk: 0, dt: dt.clone(), name: n, udims: ud, default: None });
                         if !self.accept(",") {
@@ -3161,11 +3386,15 @@ impl Parser {
         if self.at("begin") {
             self.gen_block()
         } else {
-            Ok(GBlock { name: None, items: self.module_item()? })
+            Ok(GBlock { name: None, items: self.scoped(|p| p.module_item())? })
         }
     }
 
     fn gen_block(&mut self) -> R<GBlock> {
+        self.scoped(|p| p.gen_block_in())
+    }
+
+    fn gen_block_in(&mut self) -> R<GBlock> {
         self.expect("begin")?;
         let name = if self.accept(":") { Some(self.ident()?) } else { None };
         let mut items = Vec::new();
@@ -3265,59 +3494,156 @@ impl Parser {
         loop {
             let l = self.loc();
             match self.tok().clone() {
+                // explicit port `.name(port_expression)` or an unnamed
+                // concatenation `{a, b}` (IEEE 1800-2017 23.2.2.1)
+                Tok::Op(o @ ("." | "{")) if cur_dir.is_none() => {
+                    let ext = if o == "." {
+                        self.adv();
+                        let e = self.ident()?;
+                        self.expect("(")?;
+                        Some(e)
+                    } else {
+                        None
+                    };
+                    let mut members = Vec::new();
+                    let name = if self.accept("{") {
+                        loop {
+                            members.push(self.ident()?);
+                            if !self.accept(",") {
+                                break;
+                            }
+                        }
+                        self.expect("}")?;
+                        ext.clone().unwrap_or_default()
+                    } else if self.at(")") {
+                        return self.err("an explicit port without a port expression is not supported");
+                    } else {
+                        self.ident()?
+                    };
+                    if ext.is_some() {
+                        self.expect(")")?;
+                    }
+                    ports.push(Port { dir: None, kind: DKind::Net, dt: None, name, udims: vec![], loc: l, iface: None, default: None, ext, members });
+                }
                 Tok::Kw(d @ ("input" | "output" | "inout")) => {
                     self.adv();
                     cur_dir = Some(d);
                     cur_iface = None;
-                    // IEEE 1800-2017 23.2.2.3: a port without a data type
-                    // (implicit) is a net
-                    cur_kind = DKind::Net;
-                    if self.kw_in(NET_KWS) {
-                        self.adv();
-                        cur_kind = DKind::Net;
-                    }
-                    if self.accept("var") {
-                        cur_kind = DKind::Var;
-                    }
-                    if self.kw_in(VAR_TYPE_KWS) || self.at("struct") || self.at("enum") || self.at("string") {
-                        cur_kind = DKind::Var;
-                    }
-                    if self.is_id(0) && self.is_type_name(self.id_at(0).unwrap()) {
-                        cur_kind = DKind::Var;
-                    }
-                    cur_dt = self.opt_dtype(true)?;
+                    (cur_kind, cur_dt) = self.port_kind_dtype(d)?;
                     let n = self.ident()?;
+                    self.declare(&n, false);
                     let ud = self.udims()?;
                     let default = if self.accept("=") { Some(self.expr()?) } else { None };
-                    ports.push(Port { dir: cur_dir, kind: cur_kind, dt: cur_dt.clone(), name: n, udims: ud, loc: l, iface: None, default });
+                    ports.push(Port { dir: cur_dir, kind: cur_kind, dt: cur_dt.clone(), name: n, udims: ud, loc: l, iface: None, default , ext: None, members: vec![] });
                 }
-                Tok::Id(s) if self.interfaces.contains(&s) || (self.is_id(1) && self.at_k(1, ".")) || (self.at_k(1, ".") && self.is_id(2) && self.is_id(3)) => {
-                    // interface port: ifname [.modport] name
+                Tok::Id(s) if self.interfaces.contains(&s) && (self.is_id(1) || self.at_k(1, ".")) || (self.at_k(1, ".") && self.is_id(2) && self.is_id(3)) => {
+                    // interface port: ifname [.modport] name [unpacked dimensions]
+                    // (an interface name hides a same-named type here)
                     self.adv();
                     let mp = if self.accept(".") { Some(self.ident()?) } else { None };
                     cur_iface = Some((s, mp));
                     cur_dir = Some("interface");
                     let n = self.ident()?;
-                    ports.push(Port { dir: cur_dir, kind: DKind::Net, dt: None, name: n, udims: vec![], loc: l, iface: cur_iface.clone(), default: None });
+                    self.declare(&n, false);
+                    let ud = self.udims()?;
+                    ports.push(Port { dir: cur_dir, kind: DKind::Net, dt: None, name: n, udims: ud, loc: l, iface: cur_iface.clone(), default: None , ext: None, members: vec![] });
                 }
+                // the first port has a port kind or data type but no
+                    // direction: it is an inout (IEEE 1800-2017 23.2.2.3)
+                _ if cur_dir.is_none() && self.at_port_header() => {
+                    cur_dir = Some("inout");
+                    cur_iface = None;
+                    (cur_kind, cur_dt) = self.port_kind_dtype("inout")?;
+                    let n = self.ident()?;
+                    self.declare(&n, false);
+                    let ud = self.udims()?;
+                    let default = if self.accept("=") { Some(self.expr()?) } else { None };
+                    ports.push(Port { dir: cur_dir, kind: cur_kind, dt: cur_dt.clone(), name: n, udims: ud, loc: l, iface: None, default, ext: None, members: vec![] });
+                }
+                // a non-ANSI port name: declared by the port declaration in
+                // the body (which may name a type in between)
                 _ if cur_dir.is_none() => {
                     let n = self.ident()?;
-                    ports.push(Port { dir: None, kind: DKind::Net, dt: None, name: n, udims: vec![], loc: l, iface: None, default: None });
+                    ports.push(Port { dir: None, kind: DKind::Net, dt: None, name: n, udims: vec![], loc: l, iface: None, default: None , ext: None, members: vec![] });
                 }
                 _ => {
-                    if (self.is_id(0) && self.is_id(1)) || self.at("[") || self.kw_in(TYPE_KWS) || self.at("signed") {
-                        cur_dt = self.opt_dtype(true)?;
+                    // a port kind or data type without a direction: the
+                    // direction is inherited, the kind and type are not
+                    if cur_iface.is_none() && self.at_port_header() {
+                        // an input or inout that only gives a data type
+                        // keeps the port kind of the previous port (a net
+                        // by default, IEEE 1800-2017 23.2.2.3)
+                        let prev = cur_kind;
+                        let explicit = self.kw_in(NET_KWS) || self.at("var");
+                        (cur_kind, cur_dt) = self.port_kind_dtype(cur_dir.unwrap_or("inout"))?;
+                        if !explicit && cur_dir != Some("output") {
+                            cur_kind = prev;
+                        }
                     }
                     let n = self.ident()?;
+                    self.declare(&n, false);
                     let ud = self.udims()?;
-                    ports.push(Port { dir: cur_dir, kind: cur_kind, dt: cur_dt.clone(), name: n, udims: ud, loc: l, iface: cur_iface.clone(), default: None });
+                    let default = if cur_iface.is_none() && self.accept("=") { Some(self.expr()?) } else { None };
+                    ports.push(Port { dir: cur_dir, kind: cur_kind, dt: cur_dt.clone(), name: n, udims: ud, loc: l, iface: cur_iface.clone(), default, ext: None, members: vec![] });
                 }
             }
             if !self.accept(",") {
                 break;
             }
         }
+        // the external port names are unique (IEEE 1800-2017 23.2.2.1); an
+        // unnamed concatenation port has none
+        let mut seen = std::collections::HashSet::new();
+        for p in &ports {
+            let n = match &p.ext {
+                Some(e) => e,
+                None if p.members.is_empty() => &p.name,
+                None => continue,
+            };
+            if !seen.insert(n.clone()) {
+                return Err(ParseError { loc: p.loc, msg: format!("port name {} is already defined", n) });
+            }
+        }
         Ok(ports)
+    }
+
+    /// at a port kind (net type or `var`) or a data type starting an ANSI port
+    /// declaration (not a port name alone)
+    fn at_port_header(&self) -> bool {
+        self.kw_in(NET_KWS)
+            || self.at("var")
+            || self.kw_in(TYPE_KWS)
+            || self.at("[")
+            || self.at("signed")
+            || self.at("unsigned")
+            || self.kw_in(&["struct", "union", "enum", "string", "real", "realtime", "shortreal", "event"])
+            || self.at_scoped_type(0)
+            || self.is_id(0) && self.is_type_name(self.id_at(0).unwrap()) && !self.type_id_is_name(0)
+            || self.is_id(0) && self.is_id(1)
+    }
+
+    /// the port kind and data type of an ANSI port declaration with
+    /// direction `d` (IEEE 1800-2017 23.2.2.3)
+    fn port_kind_dtype(&mut self, d: &str) -> R<(DKind, Option<DataType>)> {
+        // an output with an implicit data type (none, or only a range or
+        // signing) is a net; with an explicit data type, a variable
+        let implicit = !(self.kw_in(VAR_TYPE_KWS) || self.at("var") || self.kw_in(&["struct", "union", "enum", "string", "real", "realtime", "shortreal", "event"]) || self.at_scoped_type(0)
+            || self.is_id(0) && (self.is_id(1) || self.is_type_name(self.id_at(0).unwrap()) && !self.type_id_is_name(0)));
+        let mut kind = if d == "output" && !implicit { DKind::Var } else { DKind::Net };
+        if self.kw_in(NET_KWS) {
+            self.adv();
+            kind = DKind::Net;
+        }
+        if self.accept("var") {
+            kind = DKind::Var;
+        }
+        if self.kw_in(VAR_TYPE_KWS) || self.at("struct") || self.at("enum") || self.at("string") {
+            kind = DKind::Var;
+        }
+        if self.is_id(0) && self.is_type_name(self.id_at(0).unwrap()) && !self.type_id_is_name(0) {
+            kind = DKind::Var;
+        }
+        Ok((kind, self.opt_decl_dtype(true)?))
     }
 
     /// primitive name (ports); declarations; [initial q = v;] table rows endtable endprimitive
@@ -3493,6 +3819,10 @@ impl Parser {
     }
 
     fn unit(&mut self, kind: UnitKind) -> R<Module> {
+        self.scoped(|p| p.unit_in(kind))
+    }
+
+    fn unit_in(&mut self, kind: UnitKind) -> R<Module> {
         let l = self.loc();
         let start = self.i;
         self.adv();
@@ -3566,6 +3896,12 @@ impl Parser {
         }
         self.expect(endkw)?;
         self.end_label();
+        if kind == UnitKind::Package {
+            // the kinds of the package's names, for `pkg::name`
+            if let Some(sc) = self.scopes.last() {
+                self.class_scopes.insert(name.clone(), (None, sc.clone()));
+            }
+        }
         if unit_automatic {
             // `module automatic`: tasks and functions are automatic by default
             for it in items.iter_mut() {
@@ -3606,6 +3942,20 @@ impl Parser {
         let mut unit_names: HashSet<String> = HashSet::new();
         let mut unit_subs: HashSet<String> = HashSet::new();
         let mut early_refs: Vec<(String, Loc)> = Vec::new();
+        // the compilation-unit scope
+        self.scopes = vec![Default::default()];
+        self.type_uses.clear();
+        // interface names, so that a port or instance can name an interface
+        // declared later in the source (definitions are not ordered)
+        for k in 0..self.toks.len().saturating_sub(2) {
+            if matches!(self.toks[k].t, Tok::Kw("interface")) {
+                if let Tok::Id(n) = &self.toks[k + 1].t {
+                    if n != "class" {
+                        self.interfaces.insert(n.clone());
+                    }
+                }
+            }
+        }
         while !matches!(self.tok(), Tok::Eof) {
             let i0 = self.i;
             let design_unit = self.at("module") || self.word_k(0, "macromodule") || self.at("program") || (self.at("interface") && !self.word_k(1, "class"));
@@ -3662,6 +4012,9 @@ impl Parser {
         }
         if !unit_items.is_empty() {
             mods.push(Module { kind: UnitKind::Package, name: "$unit".into(), params: vec![], ports: vec![], items: unit_items, loc: l0, ts: self.ts_at(0), udp: None });
+        }
+        if let Some(e) = self.redecl.take() {
+            return Err(e);
         }
         // a forward typedef is completed by a definition (IEEE 1800-2017 6.18)
         for (n, l) in &self.fwd_types {
@@ -3765,8 +4118,9 @@ impl Parser {
         let name = self.ident()?;
         self.defined_types.insert(name.clone());
         self.typedefs.insert(name.clone());
+        self.declare(&name, true);
         let outer_tparams = self.type_params.clone();
-        let r = self.class_decl_rest(l, name.clone(), is_virtual, is_iface);
+        let r = self.scoped(|p| p.class_decl_rest(l, name.clone(), is_virtual, is_iface));
         let mine: HashSet<String> = self.type_params.difference(&outer_tparams).cloned().collect();
         self.class_tparams.insert(name, mine);
         self.type_params = outer_tparams;
@@ -3823,6 +4177,15 @@ impl Parser {
                     if let Some(t) = self.class_tparams.get(b) {
                         self.type_params.extend(t.iter().cloned());
                     }
+                    // and so are its members (a property hides an outer type)
+                    if let Some((_, names)) = self.class_scopes.get(b) {
+                        let names = names.clone();
+                        if let Some(sc) = self.scopes.last_mut() {
+                            for (n, t) in names {
+                                sc.entry(n).or_insert(t);
+                            }
+                        }
+                    }
                 }
                 Some(dt)
             }
@@ -3851,6 +4214,13 @@ impl Parser {
         }
         self.adv();
         self.end_label();
+        if let Some(sc) = self.scopes.last() {
+            let base = match &extends {
+                Some(DataType { kind: TypeKind::Named(_, b) | TypeKind::ClassSpec(_, b, _), .. }) => Some(b.clone()),
+                _ => None,
+            };
+            self.class_scopes.insert(name.clone(), (base, sc.clone()));
+        }
         Ok(ClassDecl { name, params, extends, ext_args, ifaces, is_iface, is_virtual, items, loc: l })
     }
 

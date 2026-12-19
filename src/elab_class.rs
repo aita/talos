@@ -358,7 +358,7 @@ impl Elab {
     pub(super) fn class_spec_type(&mut self, sc: &ScopeRef, pkg: Option<&str>, n: &str, args: &[(Option<String>, ast::ParamArg)], loc: Loc) -> R<Rc<Ty>> {
         let sym = match pkg {
             Some(p) => self.scoped_lookup(sc, p, n, loc)?,
-            None => lookup(sc, n),
+            None => lookup_type(sc, n),
         };
         let g = match &sym {
             Some(Sym::ClassGen(g)) => Some(g.clone()),
@@ -439,7 +439,7 @@ impl Elab {
             Some((pp, last)) => Some(self.scoped_lookup(sc, pp, last, loc)?),
             None => None,
         };
-        let cls = match outer.unwrap_or_else(|| lookup(sc, p)) {
+        let cls = match outer.unwrap_or_else(|| lookup_type(sc, p)) {
             Some(Sym::Class(c)) => Some(c),
             Some(Sym::ClassGen(g)) => Some(self.specialize(sc, &g, &[], loc)?),
             // a typedef or type parameter naming a class

@@ -1,0 +1,1 @@
+tests/sv/err_type_then_function.sv:7: syntax error: T is used as a type name before the declaration of the subroutine T in the same scope

@@ -153,7 +153,7 @@ impl Elab {
     /// the covergroup type named by a declaration's data type
     fn cg_type_of(&mut self, sc: &ScopeRef, dt: &ast::DataType) -> R<Option<usize>> {
         let sym = match &dt.kind {
-            TypeKind::Named(None, n) => lookup(sc, n),
+            TypeKind::Named(None, n) => lookup_type(sc, n),
             TypeKind::Named(Some(p), n) => self.pkg_lookup(p, n, dt.loc).ok().flatten(),
             _ => None,
         };
@@ -1048,7 +1048,7 @@ impl Elab {
     /// `cg::get_coverage()`
     pub(super) fn cover_static_call(&mut self, sc: &ScopeRef, f: &ast::Expr, l: Loc) -> R<Option<Expr>> {
         if let AK::Scoped(t, m) = &f.k {
-            if let Some(Sym::Type(tt)) = lookup(sc, t) {
+            if let Some(Sym::Type(tt)) = lookup_type(sc, t) {
                 if let Some(ty) = self.cg_marker(&tt) {
                     if m == "get_coverage" || m == "get_inst_coverage" {
                         return Ok(Some(real_e(EK::Sys("$__cg_tcov".into(), vec![int(ty as i64)]))));

@@ -1,0 +1,1 @@
+tests/sv/err_port_default_nonconst.sv:4: the default value of port i is not a constant expression

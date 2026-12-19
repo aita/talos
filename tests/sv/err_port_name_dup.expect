@@ -1,0 +1,1 @@
+tests/sv/err_port_name_dup.sv:3: syntax error: port name a is already defined

@@ -804,6 +804,7 @@ impl<'a> Checker<'a> {
                     wild = true;
                 }
                 Conn::Positional(e) => self.rhs(e)?,
+                Conn::Empty => {}
             }
         }
         Ok(())

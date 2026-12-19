@@ -1,0 +1,1 @@
+tests/sv/err_wildcard_port_unmatched.sv:8: no net or variable a declared before the instance to connect to port a by .*

@@ -308,6 +308,11 @@ pub(crate) struct Scope {
     /// not see it (IEEE 1800 26.3)
     wild_pos: HashMap<usize, usize>,
     exp_pos: HashMap<String, usize>,
+    /// item index of the declaration of each variable or net of a module or
+    /// generate scope: a reference in an earlier item binds a declaration
+    /// of that name in an enclosing scope, if there is one (IEEE 1800-2017
+    /// 23.9: names are declared before use)
+    decl_pos: HashMap<String, usize>,
     vars: Vec<VarId>,
     /// time unit and precision (powers of ten of a second)
     ts: (i32, i32),
@@ -320,7 +325,7 @@ thread_local! {
 }
 
 fn import_cut(sc: &Scope) -> Option<usize> {
-    if sc.wild_pos.is_empty() && sc.exp_pos.is_empty() {
+    if sc.wild_pos.is_empty() && sc.exp_pos.is_empty() && sc.decl_pos.is_empty() {
         return None;
     }
     IMPORT_CUT.with(|c| c.borrow().get(&(sc as *const Scope as usize)).copied())
@@ -328,12 +333,22 @@ fn import_cut(sc: &Scope) -> Option<usize> {
 
 /// the visible symbol `name` of scope `s` itself (its table and its imports)
 fn lookup_here(s: &Scope, name: &str, want: &dyn Fn(&Sym) -> bool) -> Option<Sym> {
+    lookup_here_ord(s, name, want, true)
+}
+
+/// `ordered`: a variable declared in a later item than the one being
+/// elaborated is not visible yet
+fn lookup_here_ord(s: &Scope, name: &str, want: &dyn Fn(&Sym) -> bool, ordered: bool) -> Option<Sym> {
     let cut = import_cut(s);
     if let Some(x) = s.tbl.get(name) {
         let hidden = match (cut, s.exp_pos.get(name)) {
             (Some(c), Some(p)) => *p >= c,
             _ => false,
-        };
+        } || ordered
+            && match (cut, s.decl_pos.get(name)) {
+                (Some(c), Some(p)) => *p > c,
+                _ => false,
+            };
         if !hidden && want(x) {
             return Some(x.clone());
         }
@@ -362,6 +377,7 @@ fn new_scope(parent: Option<&ScopeRef>, path: &str) -> ScopeRef {
         imports: Vec::new(),
         wild_pos: HashMap::new(),
         exp_pos: HashMap::new(),
+        decl_pos: HashMap::new(),
         vars: Vec::new(),
         ts: parent.map(|p| p.borrow().ts).unwrap_or((0, 0)),
     }))
@@ -380,14 +396,48 @@ fn lookup_func(sc: &ScopeRef, name: &str) -> Option<Sym> {
     }
 }
 
-fn lookup(sc: &ScopeRef, name: &str) -> Option<Sym> {
+fn lookup_by(sc: &ScopeRef, name: &str, want: &dyn Fn(&Sym) -> bool) -> Option<Sym> {
+    lookup_by_ord(sc, name, want, true).or_else(|| lookup_by_ord(sc, name, want, false))
+}
+
+fn lookup_by_ord(sc: &ScopeRef, name: &str, want: &dyn Fn(&Sym) -> bool, ordered: bool) -> Option<Sym> {
     let s = sc.borrow();
-    if let Some(x) = lookup_here(&s, name, &|_| true) {
+    if let Some(x) = lookup_here_ord(&s, name, want, ordered) {
         return Some(x);
     }
     match &s.parent {
-        Some(p) => lookup(p, name),
+        Some(p) => lookup_by_ord(p, name, want, ordered),
         None => None,
+    }
+}
+
+/// the symbol `name` used in an expression. The parser decides between a
+/// type and a value by the declarations made before the reference (a
+/// typedef declared later in an inner scope does not hide an outer value,
+/// IEEE 1800-2017 6.18, 23.9), so an identifier parsed as a value binds the
+/// nearest value of that name; a type only if there is none.
+fn lookup(sc: &ScopeRef, name: &str) -> Option<Sym> {
+    // a type declared before the reference in a nearer scope hides an
+    // outer value (3.13): the caller reports a type used as a value
+    if let Some(t @ Sym::Type(_)) = lookup_by_ord(sc, name, &|_| true, true) {
+        return Some(t);
+    }
+    lookup_by(sc, name, &|x| !matches!(x, Sym::Type(_))).or_else(|| lookup_by(sc, name, &|_| true))
+}
+
+/// the symbol `name` used as a data type: the nearest type of that name (a
+/// value declared later in an inner scope does not hide it), else any
+fn lookup_type(sc: &ScopeRef, name: &str) -> Option<Sym> {
+    lookup_by(sc, name, &|x| matches!(x, Sym::Type(_) | Sym::Class(_) | Sym::ClassGen(_))).or_else(|| lookup_by(sc, name, &|_| true))
+}
+
+/// a typed assignment pattern `T'{...}` assigned to an unpacked array or a
+/// container: the pattern itself (the target's type is assignment
+/// compatible with T)
+fn untyped_pattern(e: &ast::Expr) -> &ast::Expr {
+    match &e.k {
+        AK::Cast(c, a) if matches!((&**c, &a.k), (ast::Cast::Type(_), AK::Pattern(_))) => a,
+        _ => e,
     }
 }
 
@@ -479,6 +529,18 @@ pub struct Elab {
     vif_insts: HashMap<String, Vec<ScopeRef>>,
     /// interface instance path -> (interface, 1-based index)
     vif_of_path: HashMap<String, (Rc<str>, u32)>,
+    /// instance arrays and interface port arrays (by hierarchical name):
+    /// their indices, left to right
+    inst_arr: HashMap<String, Vec<i64>>,
+    /// module instance scopes and procedural named block scopes by
+    /// hierarchical name (for upward subroutine lookup and hierarchical
+    /// references into named blocks)
+    path_scopes: HashMap<String, ScopeRef>,
+    /// modules, programs and interfaces declared inside another module:
+    /// their instances see the names of the instantiating scope
+    nested_units: std::collections::HashSet<String>,
+    /// variables declared `automatic` in a block of a static procedure
+    block_autos: std::collections::HashSet<VarId>,
     /// number of instances of an interface when a virtual interface access
     /// to it was first elaborated
     vif_used: HashMap<String, (usize, Loc)>,
@@ -577,6 +639,9 @@ pub struct Elab {
     cur_program: Option<u32>,
     /// specify blocks are elaborated (-gspecify); otherwise ignored, as in iverilog
     pub specify: bool,
+    /// `--relaxed-declaration-order`: `.*` also connects names declared
+    /// after the instance
+    pub relaxed_order: bool,
     /// switch primitives other than plain `tran` between whole nets:
     /// kind, terminals (net, lsb, width), control
     switches: Vec<(crate::switch::SwKind, (VarId, u32), (VarId, u32), u32, Option<Expr>)>,
@@ -796,6 +861,11 @@ impl Elab {
             modules: HashMap::new(),
             vif_insts: HashMap::new(),
             vif_of_path: HashMap::new(),
+            inst_arr: HashMap::new(),
+            path_scopes: HashMap::new(),
+            nested_units: Default::default(),
+            block_autos: Default::default(),
+            relaxed_order: false,
             vif_used: HashMap::new(),
             packages: HashMap::new(),
             let_depth: 0,
@@ -1127,7 +1197,7 @@ impl Elab {
             TypeKind::Scoped(..) | TypeKind::Named(..) => {
                 let (pkg, n, sym) = match &dt.kind {
                     TypeKind::Named(Some(p), n) => (Some(p.clone()), n, self.scoped_lookup(sc, p, n, dt.loc)?),
-                    TypeKind::Named(None, n) => (None, n, lookup(sc, n)),
+                    TypeKind::Named(None, n) => (None, n, lookup_type(sc, n)),
                     TypeKind::Scoped(t, n) => (Some(String::new()), n, self.tscoped_lookup(sc, t, n, dt.loc)?),
                     _ => unreachable!(),
                 };
@@ -1224,7 +1294,7 @@ impl Elab {
             if dt.packed.is_empty() {
                 let sym = match pkg {
                     Some(p) => self.scoped_lookup(sc, p, n, dt.loc)?,
-                    None => lookup(sc, n),
+                    None => lookup_type(sc, n),
                 };
                 if let Some(Sym::Type(t)) = sym {
                     if !t.un.is_empty() {
@@ -1669,6 +1739,15 @@ impl Elab {
             },
             AK::MethodCall(obj, m, args) => self.method_call(sc, obj, m, args, l)?,
             AK::SysCall(name, args) => self.sysfunc(sc, l, name, args)?,
+            // a typed assignment pattern T'{...}
+            AK::Cast(c, a) if matches!((&**c, &a.k), (ast::Cast::Type(_), AK::Pattern(_))) => {
+                let (ast::Cast::Type(dt), AK::Pattern(items)) = (&**c, &a.k) else { unreachable!() };
+                let (t, un) = self.resolve_type_un(sc, dt)?;
+                if t.cont.is_some() || !un.is_empty() || !t.un.is_empty() {
+                    return err(l, "a typed assignment pattern of an unpacked array type is only allowed as the value of an assignment");
+                }
+                self.pattern(sc, &t, items, l)?
+            }
             AK::Cast(c, a) => {
                 let ta = self.expr(sc, a)?;
                 match &**c {
@@ -2145,7 +2224,7 @@ impl Elab {
 
     fn func_sym(&mut self, sc: &ScopeRef, f: &ast::Expr) -> R<Rc<RefCell<FEntry>>> {
         let sym = match &f.k {
-            AK::Id(n) => lookup_func(sc, n),
+            AK::Id(n) => lookup_func(sc, n).or_else(|| self.upward_func(sc, n)),
             AK::Scoped(p, n) => self.scoped_lookup(sc, p, n, f.loc)?,
             AK::TScoped(t, n) => self.tscoped_lookup(sc, t, n, f.loc)?,
             AK::Member(b, n) => {
@@ -2964,8 +3043,11 @@ impl Elab {
             AK::Id(n) => match lookup(sc, n) {
                 Some(Sym::Scope(s)) => Some(s),
                 Some(Sym::Func(fe)) => self.static_func_scope(&fe)?,
+                // a named block of a procedure: its scope (the block symbol
+                // itself names it for `disable`)
+                Some(Sym::Block(_)) => self.block_scope_of(sc, n),
                 Some(_) => None,
-                None => self.tops.get(n).cloned().or_else(|| if n == "$root" { None } else { None }),
+                None => self.tops.get(n).cloned().or_else(|| self.block_scope_of(sc, n)),
             },
             AK::Index(b, i) => {
                 if let AK::Id(n) = &b.k {
@@ -3001,7 +3083,7 @@ impl Elab {
                     let found = s.borrow().tbl.get(n).cloned();
                     match found {
                         Some(Sym::Scope(c)) => Some(c),
-                        _ => None,
+                        _ => self.path_scopes.get(&hname(&s, n)).cloned(),
                     }
                 }
                 None => None,
@@ -3022,6 +3104,65 @@ impl Elab {
         }
         self.func_ir(fe)?;
         Ok(fe.borrow().body.clone())
+    }
+
+    /// automatic variables cannot be referenced by a hierarchical name
+    /// (IEEE 1800-2017 6.21)
+    fn no_hier_automatic(&self, sym: &Option<Sym>, f: &str, l: Loc) -> R<()> {
+        match sym {
+            Some(Sym::Var(v)) if self.d.vars[*v as usize].automatic || self.block_autos.contains(v) => err(l, format!("the automatic variable {} cannot be referenced by a hierarchical name", f)),
+            _ => Ok(()),
+        }
+    }
+
+    /// the scope of the named block `n` of a procedure, seen from `sc`: a
+    /// block of `sc` or of a scope enclosing it
+    fn block_scope_of(&self, sc: &ScopeRef, n: &str) -> Option<ScopeRef> {
+        let mut cur = Some(sc.clone());
+        while let Some(s) = cur {
+            if let Some(b) = self.path_scopes.get(&hname(&s, n)) {
+                return Some(b.clone());
+            }
+            cur = s.borrow().parent.clone();
+        }
+        None
+    }
+
+    /// a task or function named `n` in an instance enclosing the instance
+    /// of `sc` (upward name referencing, IEEE 1800-2017 23.8): searched
+    /// after the lexical scopes (the compilation unit included)
+    fn upward_func(&self, sc: &ScopeRef, n: &str) -> Option<Sym> {
+        let mut root = sc.clone();
+        loop {
+            let p = root.borrow().parent.clone();
+            match p {
+                Some(p) => root = p,
+                None => break,
+            }
+        }
+        let mut path = root.borrow().path.clone();
+        loop {
+            // drop the last path component (an instance name, maybe indexed)
+            let mut depth = 0;
+            let mut cut = None;
+            for (k, c) in path.char_indices().rev() {
+                match c {
+                    ']' => depth += 1,
+                    '[' => depth -= 1,
+                    '.' if depth == 0 => {
+                        cut = Some(k);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            path.truncate(cut?);
+            if let Some(s) = self.path_scopes.get(&path) {
+                if let Some(x) = lookup_func(s, n) {
+                    return Some(x);
+                }
+            }
+        }
     }
 
     fn var_expr(&self, v: VarId) -> (Expr, Rc<Ty>) {
@@ -3235,6 +3376,7 @@ impl Elab {
                 }
                 if let Some(s) = self.scope_of(sc, b)? {
                     let sym = s.borrow().tbl.get(f).cloned();
+                    self.no_hier_automatic(&sym, f, l)?;
                     match sym {
                         Some(sym) => return self.sym_value(sym, f, l),
                         // a member of the value of a function called without parentheses
@@ -3789,6 +3931,7 @@ impl Elab {
                 }
                 if let Some(s) = self.scope_of(sc, b)? {
                     let sym = s.borrow().tbl.get(f).cloned();
+                    self.no_hier_automatic(&sym, f, l)?;
                     return match sym {
                         Some(Sym::Var(v)) => Ok((LV::Var(v), self.var_ty[v as usize].clone())),
                         _ => err(l, format!("{} is not assignable", f)),
@@ -4476,6 +4619,7 @@ impl Elab {
 
     /// assignment of an unpacked array pattern or array copy: expanded per element
     fn array_assign(&mut self, sc: &ScopeRef, v: VarId, rhs: &ast::Expr, nb: bool) -> R<Option<Stmt>> {
+        let rhs = untyped_pattern(rhs);
         let var = self.d.vars[v as usize].clone();
         if !var.is_array() {
             return Ok(None);
@@ -4725,6 +4869,7 @@ impl Elab {
                         let b = self.new_block();
                         bsc.borrow_mut().tbl.insert(n.clone(), Sym::Block(b));
                         self.block_paths.insert(path.clone(), b);
+                        self.path_scopes.entry(path.clone()).or_insert_with(|| bsc.clone());
                         Some(b)
                     }
                     None => None,
@@ -4752,6 +4897,9 @@ impl Elab {
                         continue;
                     }
                     let v = self.declare_local(&bsc, d)?;
+                    if d.automatic {
+                        self.block_autos.insert(v);
+                    }
                     // a variable of a block in a static context is static
                     // unless declared automatic: its initializer runs once
                     // (IEEE 1800-2017 6.21)
@@ -5249,6 +5397,7 @@ impl Elab {
                         let b = self.new_block();
                         bsc.borrow_mut().tbl.insert(n.clone(), Sym::Block(b));
                         self.block_paths.insert(bsc.borrow().path.clone(), b);
+                        self.path_scopes.entry(bsc.borrow().path.clone()).or_insert_with(|| bsc.clone());
                         Some(b)
                     }
                     None => None,
@@ -5427,6 +5576,8 @@ impl Elab {
                 let on = (1u64 << crate::sva::IMM_ON) | (1 << crate::sva::IMM_PASS) | (1 << crate::sva::IMM_FAIL);
                 self.d.vars[ctl as usize].init = V::from_u64(crate::sva::IMM_CTL_W, on);
                 let name = match label {
+                    // the named block the label creates around the assertion
+                    Some(n) if sc.borrow().path.rsplit('.').next() == Some(n.as_str()) => sc.borrow().path.clone(),
                     Some(n) => hname(sc, n),
                     None => hname(sc, &format!("{}@{}", kind, l.line)),
                 };
@@ -5858,6 +6009,25 @@ impl Elab {
             self.packages.insert(m.name.clone(), sc.clone());
         }
         self.elab_items(&sc, &m.items, &HashMap::new(), &mut HashMap::new())?;
+        // `export p::*` / `export *::*`: the names of the wildcard-imported
+        // packages become visible to the importers of this one
+        for it in &m.items {
+            if let Item::Export(p) = it {
+                let imps: Vec<ScopeRef> = sc.borrow().imports.iter().filter(|x| !self.unit.as_ref().map_or(false, |u| Rc::ptr_eq(u, x))).cloned().collect();
+                for ps in imps {
+                    if let Some(p) = p {
+                        if !self.packages.get(p).map_or(false, |q| Rc::ptr_eq(q, &ps)) {
+                            continue;
+                        }
+                    }
+                    let syms: Vec<(String, Sym)> = ps.borrow().tbl.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    let mut s = sc.borrow_mut();
+                    for (k, v) in syms {
+                        s.tbl.entry(k).or_insert(v);
+                    }
+                }
+            }
+        }
         if m.name == "$unit" {
             // `$unit::name` names its members
             self.packages.insert(m.name.clone(), sc.clone());
@@ -5867,7 +6037,7 @@ impl Elab {
     }
 
     /// Elaborate a module instance into scope `sc`. Returns the port list: (name, dir, var or interface scope).
-    fn elab_module(&mut self, m: &Module, sc: &ScopeRef, overrides: &[(Option<String>, OverrideVal)], iface_ports: HashMap<String, ScopeRef>, loc: Loc) -> R<Vec<(String, &'static str, Option<VarId>)>> {
+    fn elab_module(&mut self, m: &Module, sc: &ScopeRef, overrides: &[(Option<String>, OverrideVal)], iface_ports: HashMap<String, Vec<ScopeRef>>, loc: Loc) -> R<Vec<(String, &'static str, Option<VarId>)>> {
         self.depth += 1;
         if self.depth > 64 {
             return err(loc, "instance hierarchy too deep (recursive instantiation?)");
@@ -5930,9 +6100,29 @@ impl Elab {
             let s = self.param_value(sc, p, dp.as_ref().or(ov.get(&p.name)))?;
             self.declare(sc, &p.name, s, p.loc)?;
         }
-        // interface ports bound by the parent
-        for (n, s) in &iface_ports {
-            sc.borrow_mut().tbl.insert(n.clone(), Sym::Scope(s.clone()));
+        // interface ports bound by the parent; the elements of an interface
+        // port array, left to right, match those of the connected instance
+        // array (IEEE 1800-2017 25.5)
+        for p in &m.ports {
+            let Some(ss) = iface_ports.get(&p.name) else { continue };
+            if p.udims.is_empty() {
+                sc.borrow_mut().tbl.insert(p.name.clone(), Sym::Scope(ss[0].clone()));
+                continue;
+            }
+            let idx = match self.uds(sc, &p.udims)?.as_slice() {
+                [UD::Fixed(a, b)] => {
+                    let (a, b) = (*a, *b);
+                    if a >= b { (b..=a).rev().collect::<Vec<i64>>() } else { (a..=b).collect() }
+                }
+                _ => return err(p.loc, format!("interface port {}: only a one-dimensional fixed-size array is supported", p.name)),
+            };
+            if idx.len() != ss.len() {
+                return err(loc, format!("interface port array {} has {} elements, the connected instance array {}", p.name, idx.len(), ss.len()));
+            }
+            for (k, s) in idx.iter().zip(ss) {
+                sc.borrow_mut().tbl.insert(format!("{}[{}]", p.name, k), Sym::Scope(s.clone()));
+            }
+            self.inst_arr.insert(hname(sc, &p.name), idx);
         }
         // port directions
         let mut dirs: HashMap<String, ast::Port> = HashMap::new();
@@ -5969,6 +6159,20 @@ impl Elab {
         for p in &m.ports {
             if p.iface.is_some() {
                 out.push((p.name.clone(), "interface", None));
+                continue;
+            }
+            // a concatenation port: each member is connected on its own
+            for n in &p.members {
+                let d = match dirs.get(n) {
+                    Some(pp) => pp.dir.unwrap(),
+                    None => return err(p.loc, format!("port {} has no direction", n)),
+                };
+                match lookup(sc, n) {
+                    Some(Sym::Var(v)) => out.push((n.clone(), d, Some(v))),
+                    _ => return err(p.loc, format!("port {} is not declared", n)),
+                }
+            }
+            if !p.members.is_empty() {
                 continue;
             }
             let d = match dirs.get(&p.name) {
@@ -6158,6 +6362,13 @@ impl Elab {
         // parameter value, say) before its declaration (IEEE 1800-2017 13.4.3)
         self.declare_funcs(sc, items)?;
         self.note_own_defparams(sc, items, &[]);
+        // nested module declarations (IEEE 1800-2017 23.4)
+        for it in items {
+            if let Item::Nested(m) = it {
+                self.modules.insert(m.name.clone(), m.clone());
+                self.nested_units.insert(m.name.clone());
+            }
+        }
         // phase A: declarations
         for (pos, it) in items.iter().enumerate() {
             match it {
@@ -6177,7 +6388,10 @@ impl Elab {
                     }
                 }
                 Item::Import(p, n) => self.import(sc, p, n.as_deref(), Loc::default(), Some(pos))?,
-                Item::Typedef(n, dt, ud) => self.typedef(sc, n, dt, ud)?,
+                Item::Typedef(n, dt, ud) => {
+                    self.typedef(sc, n, dt, ud)?;
+                    sc.borrow_mut().decl_pos.insert(n.clone(), pos);
+                }
                 Item::Nettype(n, dt, with, l) => self.nettype_decl(sc, n, dt, with.as_ref(), *l)?,
                 Item::Let(d) => self.let_declare(sc, d)?,
                 Item::Port(p) => {
@@ -6208,6 +6422,7 @@ impl Elab {
                         }
                     }
                     let v = self.declare_local(sc, &d)?;
+                    sc.borrow_mut().decl_pos.insert(d.name.clone(), pos);
                     self.note_net_kind(v, &d.dt);
                     self.note_nettype_net(sc, v, &d.dt);
                     if let (Some(e), true) = (&d.init, self.var_ty[v as usize].vif.is_some() && !self.d.vars[v as usize].is_array() && d.kind != DKind::Net) {
@@ -6295,7 +6510,7 @@ impl Elab {
         }
         // phase B: hierarchy (instances and generate)
         let skey = sc.as_ptr() as usize;
-        let ordered = !sc.borrow().wild_pos.is_empty() || !sc.borrow().exp_pos.is_empty();
+        let ordered = !sc.borrow().wild_pos.is_empty() || !sc.borrow().exp_pos.is_empty() || !sc.borrow().decl_pos.is_empty();
         let set_cut = |pos: Option<usize>| {
             if ordered {
                 IMPORT_CUT.with(|c| match pos {
@@ -6319,6 +6534,12 @@ impl Elab {
             set_cut(Some(pos));
             match it {
                 Item::Inst(i) => self.instance(sc, i)?,
+                // a nested module that is not instantiated is instantiated
+                // once, under its own name (IEEE 1800-2017 23.4)
+                Item::Nested(m) if !items.iter().any(|x| matches!(x, Item::Inst(i) if i.mname == m.name)) => {
+                    let i = ast::Inst { mname: m.name.clone(), params: vec![], iname: m.name.clone(), range: None, conns: vec![], implicit: vec![], loc: m.loc };
+                    self.instance(sc, &i)?
+                }
                 Item::GenFor(g) => self.gen_for(sc, g)?,
                 Item::GenIf(c, t, e) => {
                     let cv = self.const_int(sc, c)?;
@@ -6739,6 +6960,8 @@ impl Elab {
             let a = self.const_int(sc, a)?;
             let b = self.const_int(sc, b)?;
             let (lo, hi) = (a.min(b), a.max(b));
+            let idx: Vec<i64> = if a >= b { (lo..=hi).rev().collect() } else { (lo..=hi).collect() };
+            self.inst_arr.insert(hname(sc, &i.iname), idx);
             for k in lo..=hi {
                 let mut ii = i.clone();
                 ii.range = None;
@@ -6785,29 +7008,71 @@ impl Elab {
             };
             overrides.push((n.clone(), v));
         }
-        let csc = new_scope(None, &hname(sc, &i.iname));
+        let csc = new_scope(if self.nested_units.contains(&i.mname) { Some(sc) } else { None }, &hname(sc, &i.iname));
         sc.borrow_mut().tbl.insert(i.iname.clone(), Sym::Scope(csc.clone()));
+        self.path_scopes.insert(csc.borrow().path.clone(), csc.clone());
         // interface ports: resolve connections to interface scopes first
         let mut ifp = HashMap::new();
         let mut conns: Vec<(String, Option<ast::Expr>)> = Vec::new();
         let mut pos = 0;
-        for c in &i.conns {
+        // a port is connected by its external name; the connection list is
+        // keyed by the internal name (by `{` and the external name for a
+        // concatenation port, split into its members below)
+        let port_ext = |p: &ast::Port| p.ext.clone().unwrap_or_else(|| p.name.clone());
+        let port_key = |p: &ast::Port| if p.members.is_empty() { p.name.clone() } else { format!("{{{}", p.ext.as_deref().unwrap_or("")) };
+        // with a relaxed declaration order, `.*` comes last (it also sees
+        // the implicit nets of the connections after it)
+        let mut order: Vec<&Conn> = i.conns.iter().filter(|c| !(self.relaxed_order && matches!(c, Conn::Wild))).collect();
+        if self.relaxed_order {
+            order.extend(i.conns.iter().filter(|c| matches!(c, Conn::Wild)));
+        }
+        for c in order {
             match c {
                 Conn::Named(n, e) => {
-                    if !m.ports.iter().any(|p| p.name == *n) {
+                    let Some(p) = m.ports.iter().find(|p| port_ext(p) == *n) else {
                         return err(i.loc, format!("module {} has no port {}", i.mname, n));
+                    };
+                    // an undeclared identifier connected to a port is an
+                    // implicit net (IEEE 1800-2017 6.10)
+                    if let (Some(e), None) = (e, &p.iface) {
+                        self.implicit_net(sc, e)?;
                     }
-                    conns.push((n.clone(), e.clone()))
+                    conns.push((port_key(p), e.clone()))
                 }
                 Conn::Positional(e) => {
                     let p = m.ports.get(pos).ok_or_else(|| ElabError { loc: i.loc, msg: "too many port connections".into() })?;
                     pos += 1;
-                    conns.push((p.name.clone(), Some(e.clone())));
+                    if p.iface.is_none() {
+                        self.implicit_net(sc, e)?;
+                    }
+                    conns.push((port_key(p), Some(e.clone())));
+                }
+                // a blank ordered connection: like an omitted port, an input
+                // with a default value takes it (IEEE 1800-2017 23.2.2.4)
+                Conn::Empty => {
+                    if pos >= m.ports.len() {
+                        return err(i.loc, "too many port connections");
+                    }
+                    pos += 1;
                 }
                 Conn::Wild => {
                     for p in &m.ports {
-                        if !conns.iter().any(|(n, _)| *n == p.name) && !i.conns.iter().any(|c| matches!(c, Conn::Named(n, _) if *n == p.name)) && lookup(sc, &p.name).is_some() {
-                            conns.push((p.name.clone(), Some(ast::mk(AK::Id(p.name.clone()), i.loc))));
+                        let x = port_ext(p);
+                        // only names declared before the instance (and the
+                        // implicit nets of the connections before `.*`)
+                        if conns.iter().any(|(n, _)| *n == port_key(p)) || i.conns.iter().any(|c| matches!(c, Conn::Named(n, _) if *n == x)) {
+                            continue;
+                        }
+                        match lookup_by_ord(sc, &x, &|_| true, !self.relaxed_order) {
+                            Some(Sym::Type(_)) => return err(i.loc, format!("{} is a type and cannot be connected to port {} by .*", x, x)),
+                            Some(_) => conns.push((port_key(p), Some(ast::mk(AK::Id(x), i.loc)))),
+                            // a port left unconnected by `.*` takes its
+                            // default value; without one there must be a
+                            // name to connect (IEEE 1800-2017 23.3.2.4)
+                            None if p.default.is_none() && p.iface.is_none() && !x.is_empty() => {
+                                return err(i.loc, format!("no net or variable {} declared before the instance to connect to port {} by .*", x, x));
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -6820,9 +7085,18 @@ impl Elab {
                     Some(e) => e,
                     None => return err(i.loc, format!("interface port {} is not connected", p.name)),
                 };
+                if !p.udims.is_empty() {
+                    match self.iface_array_of(sc, &e) {
+                        Some(v) => {
+                            ifp.insert(p.name.clone(), v);
+                        }
+                        None => return err(e.loc, format!("{} is not an interface instance array", show_name(&e))),
+                    }
+                    continue;
+                }
                 match self.scope_of(sc, &e)? {
                     Some(s) => {
-                        ifp.insert(p.name.clone(), s);
+                        ifp.insert(p.name.clone(), vec![s]);
                     }
                     None => return err(e.loc, format!("{} is not an interface instance", show_name(&e))),
                 }
@@ -6838,6 +7112,35 @@ impl Elab {
         let ports = self.elab_module(&m, &csc, &overrides, ifp, i.loc);
         self.port_alias = saved;
         let ports = ports?;
+        // a concatenation port: each member takes its slice of the
+        // connection (IEEE 1800-2017 23.2.2.1, 23.3.3)
+        let conns: Vec<(String, Option<ast::Expr>)> = {
+            let mut out = Vec::new();
+            for (n, e) in conns {
+                let Some(p) = n.strip_prefix('{').and_then(|x| m.ports.iter().find(|p| !p.members.is_empty() && p.ext.as_deref().unwrap_or("") == x)) else {
+                    out.push((n, e));
+                    continue;
+                };
+                let widths: Vec<i64> = p.members.iter().map(|mn| ports.iter().find(|q| q.0 == *mn).and_then(|q| q.2).map_or(1, |v| self.d.vars[v as usize].w as i64)).collect();
+                let mut lo: i64 = widths.iter().sum();
+                for (mn, w) in p.members.iter().zip(&widths) {
+                    lo -= w;
+                    let sub = match &e {
+                        Some(e) => {
+                            let s = self.conn_slice(sc, e, lo, lo + w - 1);
+                            Some(s.unwrap_or_else(|| {
+                                let l = e.loc;
+                                let num = |x: i64| ast::mk(AK::Num(crate::parser::parse_number(l, &x.to_string()).unwrap()), l);
+                                ast::mk(AK::Range(Box::new(e.clone()), Box::new(num(lo + w - 1)), Box::new(num(lo))), l)
+                            }))
+                        }
+                        None => None,
+                    };
+                    out.push((mn.clone(), sub));
+                }
+            }
+            out
+        };
         // ports named in the connections (an explicitly empty `.p()` too)
         let named: std::collections::HashSet<String> = conns.iter().map(|(n, _)| n.clone()).collect();
         for (pname, e) in conns {
@@ -6905,6 +7208,12 @@ impl Elab {
                             continue;
                         }
                         let r = self.assign_rhs(&csc, &LV::Var(v), &t, def)?;
+                        // a constant expression (IEEE 1800-2017 23.2.2.4)
+                        let mut reads = Vec::new();
+                        expr_reads(&r, &mut reads, &self.d);
+                        if reads.iter().any(|x| !self.const_vars.contains(&x.var)) {
+                            return err(def.loc, format!("the default value of port {} is not a constant expression", p.name));
+                        }
                         self.cont_assign(&csc, LV::Var(v), r, i.loc);
                     }
                 }
@@ -6981,6 +7290,29 @@ impl Elab {
         }
         self.switches.push((crate::switch::SwKind::Tran, (pv, 0), (v, lo), w, None));
         Ok(true)
+    }
+
+    /// the elements, left to right, of the instance array (or interface port
+    /// array) that a connection expression names as a whole
+    fn iface_array_of(&self, sc: &ScopeRef, e: &ast::Expr) -> Option<Vec<ScopeRef>> {
+        let AK::Id(n) = &e.k else { return None };
+        let pre = format!("{}[", n);
+        let mut cur = Some(sc.clone());
+        while let Some(s) = cur {
+            let b = s.borrow();
+            if b.tbl.keys().any(|k| k.starts_with(&pre)) {
+                let idx = self.inst_arr.get(&hname(&s, n))?;
+                return idx
+                    .iter()
+                    .map(|k| match b.tbl.get(&format!("{}[{}]", n, k)) {
+                        Some(Sym::Scope(c)) => Some(c.clone()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            cur = b.parent.clone();
+        }
+        None
     }
 
     /// the variable a connection expression names as a whole, if it is a plain identifier
@@ -7211,6 +7543,7 @@ impl Elab {
         for m in &tops {
             let sc = new_scope(None, &m.name);
             self.tops.insert(m.name.clone(), sc.clone());
+            self.path_scopes.insert(sc.borrow().path.clone(), sc.clone());
             scs.push(sc);
         }
         // command-line parameter overrides act like defparams of the tops

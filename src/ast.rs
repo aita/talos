@@ -459,6 +459,11 @@ pub struct Port {
     /// interface port: interface name and optional modport
     pub iface: Option<(String, Option<String>)>,
     pub default: Option<Expr>,
+    /// explicit port `.ext(name)` / `.ext({a, b})`: the external name
+    pub ext: Option<String>,
+    /// a port expression that is a concatenation `{a, b}`: the internal
+    /// ports it is made of, most significant first
+    pub members: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -466,6 +471,8 @@ pub enum Conn {
     Named(String, Option<Expr>),
     Positional(Expr),
     Wild,
+    /// an ordered connection left blank: `m i(, b)`
+    Empty,
 }
 
 #[derive(Debug, Clone)]
@@ -545,6 +552,10 @@ pub struct GBlock {
 
 #[derive(Debug, Clone)]
 pub enum Item {
+    /// a module, program or interface declared inside a module (IEEE
+    /// 1800-2017 23.4): visible only there, and it sees the names of the
+    /// enclosing scope
+    Nested(std::rc::Rc<Module>),
     Decl(Decl),
     Param(Param),
     Port(Port),
@@ -570,6 +581,8 @@ pub enum Item {
     /// import pkg::name / pkg::*
     Import(String, Option<String>),
     Modport(Vec<ModportDecl>),
+    /// `export p::*` (Some(p)) or `export *::*` (None) in a package
+    Export(Option<String>),
     /// unsupported construct: ignored with a note
     Ignored(&'static str, Loc),
     /// concurrent assertion (assert/assume/cover property)

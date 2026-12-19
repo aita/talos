@@ -1,0 +1,5 @@
+g early x=1 u0=2
+A[0]
+A[1]
+g late x=2 u1=6
+top x=1 g.x=2
