@@ -6381,8 +6381,8 @@ impl Elab {
         // header imports (the leading imports; later ones take effect in
         // source order, IEEE 1800 26.3)
         for it in m.items.iter().take_while(|it| matches!(it, Item::Import(..))) {
-            if let Item::Import(p, n) = it {
-                self.import(sc, p, n.as_deref(), m.loc, None)?;
+            if let Item::Import(p, n, l) = it {
+                self.import(sc, p, n.as_deref(), *l, None)?;
             }
         }
         let all_params: Vec<&ast::Param> = m.params.iter().chain(m.items.iter().filter_map(|i| if let Item::Param(p) = i { Some(p) } else { None })).collect();
@@ -6724,7 +6724,7 @@ impl Elab {
                         }
                     }
                 }
-                Item::Import(p, n) => self.import(sc, p, n.as_deref(), Loc::default(), Some(pos))?,
+                Item::Import(p, n, l) => self.import(sc, p, n.as_deref(), *l, Some(pos))?,
                 Item::Typedef(n, dt, ud) => {
                     self.typedef(sc, n, dt, ud)?;
                     self.note_decl_pos(sc, n, pos);
@@ -7848,8 +7848,8 @@ impl Elab {
                     let mut items = Vec::new();
                     for it in &m.items {
                         match it {
-                            Item::Import(p, n) if !self.packages.contains_key(p) => unit_imports.push((p.clone(), n.clone())),
-                            Item::Import(p, n) => self.import(&usc, p, n.as_deref(), Loc::default(), None)?,
+                            Item::Import(p, n, l) if !self.packages.contains_key(p) => unit_imports.push((p.clone(), n.clone(), *l)),
+                            Item::Import(p, n, l) => self.import(&usc, p, n.as_deref(), *l, None)?,
                             _ => items.push(it.clone()),
                         }
                     }
@@ -7860,8 +7860,8 @@ impl Elab {
             }
         }
         if let Some(u) = self.unit.clone() {
-            for (p, n) in unit_imports {
-                self.import(&u, &p, n.as_deref(), Loc::default(), None)?;
+            for (p, n, l) in unit_imports {
+                self.import(&u, &p, n.as_deref(), l, None)?;
             }
         }
         let mut instantiated = std::collections::HashSet::new();

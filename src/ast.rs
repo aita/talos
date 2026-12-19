@@ -588,7 +588,7 @@ pub enum Item {
     Nettype(String, DataType, Option<Expr>, Loc),
     Genvar(Vec<String>),
     /// import pkg::name / pkg::*
-    Import(String, Option<String>),
+    Import(String, Option<String>, Loc),
     Modport(Vec<ModportDecl>),
     /// `export p::*` (Some(p)) or `export *::*` (None) in a package
     Export(Option<String>),

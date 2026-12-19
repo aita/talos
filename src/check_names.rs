@@ -626,7 +626,7 @@ fn what(k: NK) -> &'static str {
 }
 
 fn has_wild_import(items: &[Item]) -> bool {
-    items.iter().any(|i| matches!(i, Item::Import(_, _)))
+    items.iter().any(|i| matches!(i, Item::Import(..)))
 }
 
 /// names declared anywhere in procedural code

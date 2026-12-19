@@ -1703,7 +1703,7 @@ impl Parser {
         let l = self.loc();
         let mut out = Vec::new();
         for it in self.import()? {
-            if let Item::Import(p, n) = it {
+            if let Item::Import(p, n, _) = it {
                 let name = format!("{}::{}", p, n.as_deref().unwrap_or("*"));
                 let dt = DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: l };
                 out.push(Decl { kind: DKind::Import, dt, name, udims: vec![], init: None, loc: l, is_const: false, automatic: false, is_static: false, drive: Default::default() });
@@ -3170,6 +3170,7 @@ impl Parser {
         self.expect("import")?;
         let mut out = Vec::new();
         loop {
+            let l = self.loc();
             let p = self.ident()?;
             self.expect("::")?;
             let n = if self.accept("*") { None } else { Some(self.ident()?) };
@@ -3179,7 +3180,7 @@ impl Parser {
                     self.declare(n, k);
                 }
             }
-            out.push(Item::Import(p, n));
+            out.push(Item::Import(p, n, l));
             if !self.accept(",") {
                 break;
             }
@@ -3200,6 +3201,7 @@ impl Parser {
                 self.expect("*")?;
                 out.push(Item::Export(None));
             } else {
+                let l = self.loc();
                 let p = self.ident()?;
                 self.expect("::")?;
                 if self.accept("*") {
@@ -3209,7 +3211,7 @@ impl Parser {
                     if let Some(k) = self.class_scopes.get(&p).and_then(|(_, m)| m.get(&n)).copied() {
                         self.declare(&n, k);
                     }
-                    out.push(Item::Import(p, Some(n)));
+                    out.push(Item::Import(p, Some(n), l));
                 }
             }
             if !self.accept(",") {

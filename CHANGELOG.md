@@ -279,6 +279,8 @@ All notable changes to Talos are documented here. The format follows
   assertions of a multi-bit or real expression pass when it is nonzero and
   known (16.3; they compared it with 1); a reversed constant part-select in
   a branch a constant condition never takes is no longer an error.
+- An import of an unknown package is reported at the line of the import
+  (it named line 0 of the first source file, e.g. `uvm_pkg.sv:0`).
 - JIT: a value deposited by VPI (cocotb) on a net driven by a continuous
   assignment whose source does not change is no longer overwritten at the
   next clock edge (the internal FIFO port of verilog-axi `axi_vfifo`).
