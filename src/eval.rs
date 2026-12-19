@@ -84,6 +84,12 @@ pub trait Env {
     fn nba_ev_skew(&mut self, _targets: Vec<(Target, V)>, _terms: &[EvTerm], _count: u64, _skew: u64) -> Result<(), String> {
         Err("synchronous drive not allowed here".into())
     }
+    /// a synchronous drive with an edge skew: after `count` events of
+    /// `terms`, unless `cond` holds then, after the next event of `then`;
+    /// the update is applied `skew` later
+    fn nba_ev_then(&mut self, _targets: Vec<(Target, V)>, _terms: &[EvTerm], _count: u64, _then: &[EvTerm], _cond: &Expr, _skew: u64) -> Result<(), String> {
+        Err("a synchronous drive is not supported here".into())
+    }
     /// event object `h` was triggered (its state is updated): wake up its
     /// waiters
     fn ev_fired(&mut self, _h: u64) -> Result<(), String> {
@@ -1812,7 +1818,10 @@ impl<'a, E: Env> Ev<'a, E> {
                         let skew = delay_ticks(&dr.skew, &sv);
                         let fired = self.truth(&dr.fired)? == Some(true);
                         let parts = Self::split(ts, v, e.w);
-                        if n == 0 && fired {
+                        if let Some((then, cond)) = &dr.edge {
+                            let count = if n == 0 && fired { 0 } else { n.max(1) };
+                            self.env.nba_ev_then(parts, &dr.ev, count, then, cond, skew)?;
+                        } else if n == 0 && fired {
                             self.env.nba(parts, if skew > 0 { Some(skew) } else { None })?;
                         } else {
                             self.env.nba_ev_skew(parts, &dr.ev, n.max(1), skew)?;

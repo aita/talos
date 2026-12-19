@@ -39,6 +39,8 @@ pub(super) struct CbOut {
     sig: LV,
     ty: Rc<Ty>,
     skew: Expr,
+    /// an edge skew that is not the edge of the clocking event: see `ClkDrive::edge`
+    edge: Option<(Vec<EvTerm>, Expr)>,
 }
 
 #[derive(Default)]
@@ -122,31 +124,40 @@ impl Elab {
             }
             cbsc.borrow_mut().tbl.insert(cv.name.clone(), Sym::Var(v));
             if cv.dir != ClkDir::Out {
+                let zero = Skew::Delay(ast::mk(AK::Num(crate::parser::parse_number(cv.loc, "0").unwrap()), cv.loc));
                 let skew = cv.in_skew.as_ref().or(body.def_in.as_ref());
                 let x = match skew {
-                    None | Some(Skew::Step) => {
-                        // #1step: the value at the end of the previous time step
-                        let s = ast::mk(AK::SysCall("$sampled".into(), vec![Some(sig.clone())]), cv.loc);
-                        self.expr(sc, &s)?
-                    }
-                    Some(Skew::Delay(d)) => {
-                        let de = self.delay_expr(sc, d)?;
-                        let x = self.expr(sc, &sig)?;
-                        if matches!(self.ceval(&de, cv.loc), Ok(z) if !z.is_true() && z.lo() == 0) {
-                            // #0: the value in the Observed region
-                            x
-                        } else {
-                            // #d: a copy delayed by d (transport), read in the
-                            // Observed region: the value at d before the event
-                            let dv = self.make_var(&cbsc, &format!("$d_{}", cv.name), &st, vec![], false, cv.loc);
-                            let wait = self.ev_terms(sc, &[(ast::Edge::Any, sig.clone(), None)])?;
-                            let rhs = if x.real || st.kind != VKind::Logic { x } else { to_width(x, st.w) };
-                            let body = Stmt::Block(None, vec![Stmt::Nba(LV::Var(dv), rhs, Some(Timing::Delay(de))), Stmt::Timed(Timing::Event(wait), Box::new(Stmt::Null))]);
-                            let name = format!("{}.{}.delay", path, cv.name);
-                            self.add_proc(Proc { kind: PK::Always, body, name, loc: cv.loc, sens: None, run_at_start: true });
-                            self.var_expr(dv).0
+                    Some(Skew::Edge(e, inner)) => match self.edge_skew(sc, evs, *e, l)? {
+                        // (an edge without a delay: the sample is taken at the edge, as with #0)
+                        // the edge is that of the clocking event
+                        None => self.clk_sample(sc, &cbsc, &path, cv, &sig, &st, Some(inner.as_deref().unwrap_or(&zero)))?,
+                        Some((ce, level)) => {
+                            // sampled at the last such edge of the clock
+                            // signal: a process keeps that sample
+                            let hold = self.make_var(&cbsc, &format!("$h_{}", cv.name), &st, vec![], false, cv.loc);
+                            let at_edge = self.clk_sample(sc, &cbsc, &path, cv, &sig, &st, Some(inner.as_deref().unwrap_or(&zero)))?;
+                            let observed = !matches!(inner.as_deref(), Some(Skew::Step));
+                            let mut stmts = vec![Stmt::Timed(Timing::Event(vec![EvTerm { edge: ir_edge(*e), e: ce.clone(), iff: None }]), Box::new(Stmt::Null))];
+                            if observed {
+                                stmts.push(Stmt::Timed(Timing::Delay(Expr::new(EK::Sys("$__observed".into(), vec![]), 64, false)), Box::new(Stmt::Null)));
+                            }
+                            stmts.push(Stmt::Assign(LV::Var(hold), at_edge.clone()));
+                            let name = format!("{}.{}.edge", path, cv.name);
+                            self.add_proc(Proc { kind: PK::Always, body: Stmt::Block(None, stmts), name, loc: cv.loc, sens: None, run_at_start: true });
+                            let (he, _) = self.var_expr(hold);
+                            match level {
+                                // a clocking event on any edge: when it is
+                                // the requested one, the sample is taken now
+                                Some(c) => {
+                                    let mut x = Expr::new(EK::Cond(Box::new(c), Box::new(at_edge), Box::new(he)), st.w, st.s);
+                                    x.real = st.kind == VKind::Real;
+                                    x
+                                }
+                                None => he,
+                            }
                         }
-                    }
+                    },
+                    other => self.clk_sample(sc, &cbsc, &path, cv, &sig, &st, other)?,
                 };
                 let x = if x.real || st.kind != VKind::Logic { x } else { to_width(x, st.w) };
                 samples.push(Stmt::Assign(LV::Var(v), x));
@@ -155,11 +166,22 @@ impl Elab {
                 self.clk.ins.insert(v);
             } else {
                 let (lv, lt) = self.lval(sc, &sig)?;
-                let skew = match cv.out_skew.as_ref().or(body.def_out.as_ref()) {
-                    None | Some(Skew::Step) => Expr::konst(64, false, V::zero(64)),
+                let os = cv.out_skew.as_ref().or(body.def_out.as_ref());
+                let (inner, edge) = match os {
+                    Some(Skew::Edge(e, inner)) => {
+                        let edge = self.edge_skew(sc, evs, *e, l)?.map(|(ce, level)| {
+                            let cond = level.unwrap_or_else(|| Expr::konst(1, false, V::zero(1)));
+                            (vec![EvTerm { edge: ir_edge(*e), e: ce, iff: None }], cond)
+                        });
+                        (inner.as_deref(), edge)
+                    }
+                    other => (other, None),
+                };
+                let skew = match inner {
+                    None | Some(Skew::Step) | Some(Skew::Edge(..)) => Expr::konst(64, false, V::zero(64)),
                     Some(Skew::Delay(d)) => self.delay_expr(sc, d)?,
                 };
-                self.clk.outs.insert(v, CbOut { cb: k, sig: lv, ty: lt, skew });
+                self.clk.outs.insert(v, CbOut { cb: k, sig: lv, ty: lt, skew, edge });
             }
         }
         // the process of the clocking block
@@ -172,6 +194,65 @@ impl Elab {
         let name = format!("{}.clocking", path);
         self.add_proc(Proc { kind: PK::Always, body: Stmt::Block(None, stmts), name, loc: l, sens: None, run_at_start: true });
         Ok(k)
+    }
+
+    /// The sample of an input clockvar with skew `skew` (none, `#1step`,
+    /// `#d`), taken in the Observed region of the time step of an event
+    fn clk_sample(&mut self, sc: &ScopeRef, cbsc: &ScopeRef, path: &str, cv: &ast::ClockVar, sig: &ast::Expr, st: &Rc<Ty>, skew: Option<&Skew>) -> R<Expr> {
+        Ok(match skew {
+            None | Some(Skew::Step) | Some(Skew::Edge(..)) => {
+                // #1step: the value at the end of the previous time step
+                let s = ast::mk(AK::SysCall("$sampled".into(), vec![Some(sig.clone())]), cv.loc);
+                self.expr(sc, &s)?
+            }
+            Some(Skew::Delay(d)) => {
+                let de = self.delay_expr(sc, d)?;
+                let x = self.expr(sc, sig)?;
+                if matches!(self.ceval(&de, cv.loc), Ok(z) if !z.is_true() && z.lo() == 0) {
+                    // #0: the value in the Observed region
+                    x
+                } else {
+                    // #d: a copy delayed by d (transport), read in the
+                    // Observed region: the value at d before the event
+                    let dn = format!("$d_{}", cv.name);
+                    let existing = cbsc.borrow().vars.iter().copied().find(|&v| self.d.vars[v as usize].name.ends_with(&format!(".{}", dn)));
+                    let dv = match existing {
+                        Some(dv) => dv,
+                        None => {
+                            let dv = self.make_var(cbsc, &dn, st, vec![], false, cv.loc);
+                            let wait = self.ev_terms(sc, &[(ast::Edge::Any, sig.clone(), None)])?;
+                            let rhs = if x.real || st.kind != VKind::Logic { x } else { to_width(x, st.w) };
+                            let body = Stmt::Block(None, vec![Stmt::Nba(LV::Var(dv), rhs, Some(Timing::Delay(de))), Stmt::Timed(Timing::Event(wait), Box::new(Stmt::Null))]);
+                            let name = format!("{}.{}.delay", path, cv.name);
+                            self.add_proc(Proc { kind: PK::Always, body, name, loc: cv.loc, sens: None, run_at_start: true });
+                            dv
+                        }
+                    };
+                    self.var_expr(dv).0
+                }
+            }
+        })
+    }
+
+    /// An edge skew `e` of a clocking block with clocking event `evs`
+    /// (14.4): None when every clocking event is such an edge of the clock
+    /// signal (the skew is relative to the event itself); otherwise the
+    /// clock signal and, for a clocking event on any edge, the condition
+    /// that the event was the edge `e` (the signal is at its final level)
+    fn edge_skew(&mut self, sc: &ScopeRef, evs: &[(ast::Edge, ast::Expr, Option<ast::Expr>)], e: ast::Edge, l: Loc) -> R<Option<(Expr, Option<Expr>)>> {
+        let [(ce, sig, _)] = evs else {
+            return err(l, "an edge clocking skew needs a clocking event on a single signal");
+        };
+        if e == ast::Edge::Any || e == *ce {
+            return Ok(None);
+        }
+        let x = self_det(self.expr(sc, sig)?);
+        let level = (*ce == ast::Edge::Any).then(|| {
+            let lv = Expr::konst(1, false, V::from_u64(1, (e == ast::Edge::Pos) as u64));
+            let b0 = Expr::new(EK::Slice { base: Box::new(x.clone()), idx: None, mul: 0, c: 0 }, 1, false);
+            Expr::new(EK::Bin(BOp::Ceq, Box::new(b0), Box::new(lv)), 1, false)
+        });
+        Ok(Some((x, level)))
     }
 
     /// the clocking block named by `x`, if it names one
@@ -351,8 +432,16 @@ impl Elab {
         };
         let t = if lv_is_whole(&lv) { o.ty.clone() } else { Rc::new(Ty::bits(lv_width(&lv), false, false)) };
         let r = self.assign_rhs(sc, &lv, &t, rhs)?;
-        let dr = ClkDrive { n, ev: vec![self.clocking_term(o.cb)], skew: o.skew.clone(), fired: self.clocking_fired(o.cb) };
+        let dr = ClkDrive { n, ev: vec![self.clocking_term(o.cb)], skew: o.skew.clone(), fired: self.clocking_fired(o.cb), edge: o.edge.clone() };
         Ok(Some(Stmt::Line(l, Box::new(Stmt::Nba(lv, r, Some(Timing::Drive(Box::new(dr))))))))
+    }
+}
+
+fn ir_edge(e: ast::Edge) -> Edge {
+    match e {
+        ast::Edge::Pos => Edge::Pos,
+        ast::Edge::Neg => Edge::Neg,
+        ast::Edge::Any => Edge::Any,
     }
 }
 

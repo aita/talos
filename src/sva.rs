@@ -129,6 +129,9 @@ pub enum PropE {
     Next(u32, Box<PropE>, bool),
     /// assignments run when the property starts
     Init(u32, Box<PropE>),
+    /// abort operators (16.12.14): condition leaf, property, accept (else
+    /// reject), synchronous (checked at clock ticks only)
+    Abort(u32, Box<PropE>, bool, bool),
 }
 
 /// a sequence match item (IEEE 1800-2017 16.10, 16.11)
@@ -146,6 +149,10 @@ pub enum MatchItem {
 #[derive(Debug, Clone)]
 pub struct CallDef {
     pub args: Vec<(VarId, Expr)>,
+    /// arguments that are whole unpacked arrays, containers or class
+    /// handles: the variable and the assignment that copies the argument
+    /// into it at the match
+    pub aggs: Vec<(VarId, Stmt)>,
     pub stmt: Stmt,
 }
 
@@ -178,6 +185,15 @@ pub struct AssertDef {
     /// `expect`: set to 1 when the attempt completes (the waiting process
     /// resumes); a tracked sequence: incremented at each match (`@seq`)
     pub done: Option<VarId>,
+    /// a tracked sequence whose `.triggered` is read in procedural code:
+    /// incremented at the start of the time step after a match (the
+    /// triggered state ended)
+    pub end: Option<VarId>,
+    /// a tracked sequence some of whose arguments read local variables of
+    /// the assertion that reads its `.triggered`: the condition a matched
+    /// thread (its local variables loaded) must meet with the values of
+    /// those local variables where `.triggered` is read
+    pub pcond: Option<Expr>,
     /// local variables (16.10): every thread of an attempt carries its own
     /// copy of their values (a valuation); the variables only hold a
     /// valuation while a leaf or match item is evaluated
@@ -208,6 +224,14 @@ pub struct HistDef {
     /// the hidden variables (indices into `locals`) holding the values at
     /// the previous tick, the one before, ...
     pub slots: Vec<u32>,
+    /// a clocking event of its own: at each of its ticks the histories of
+    /// all the pending threads of the assertion move (with the threads'
+    /// local variables as they are then); None: the thread's own ticks
+    pub clock: Option<u32>,
+    /// a whole unpacked array, container or class handle (`e` is unused):
+    /// the statements that shift the history variables and that initialize
+    /// them, run on the thread's local variables
+    pub agg: Option<(Stmt, Stmt)>,
 }
 
 /// history of a sampled expression at the ticks of a clock ($past, $rose ...)
@@ -309,6 +333,8 @@ enum P {
     Next(u32, u32, bool),
     With(u32, u32),
     Init(u32, u32),
+    /// condition leaf, property (residual), accept, synchronous
+    Abort(u32, u32, bool, bool),
 }
 
 /// result of a property step: true (nonvacuous?), false, pending residual
@@ -609,6 +635,7 @@ impl Arena {
             PropE::Eventually(lo, hi, a, s) => P::Eventually(*lo, *hi, self.build_p(a), *s),
             PropE::Next(n, a, s) => P::Next(*n, self.build_p(a), *s),
             PropE::Init(b, a) => P::Init(*b, self.build_p(a)),
+            PropE::Abort(l, a, acc, sync) => P::Abort(*l, self.build_p(a), *acc, *sync),
         };
         self.mp(p)
     }
@@ -1066,6 +1093,19 @@ impl Arena {
                 }
             }
             P::With(w, x) => self.step_p(x, w, ev),
+            P::Abort(l, a, acc, sync) => {
+                // the abort condition (sampled) at a tick of the evaluation,
+                // including its first one, ends it: accepted or rejected;
+                // otherwise the property goes on
+                if self.leaf(l, v, ev) {
+                    if acc { PR::T(self.nonvacuous(a)) } else { PR::F }
+                } else {
+                    match self.step_p(a, v, ev) {
+                        PR::Pend(q) => PR::Pend(self.mp(P::Abort(l, q, acc, sync))),
+                        r => r,
+                    }
+                }
+            }
             P::Init(blk, a) => {
                 let v2 = self.items(blk, v, ev);
                 self.step_p(a, v2, ev)
@@ -1089,6 +1129,76 @@ impl Arena {
         r
     }
 
+    /// Asynchronous abort conditions (accept_on / reject_on) of a pending
+    /// property in a time step without a tick of its clock: the abort
+    /// operators being evaluated (not those of property templates that have
+    /// not started yet) whose condition holds end their evaluation.
+    fn abort_p(&mut self, id: u32, v: u32, ev: &mut dyn SEval, memo: &mut FxMap<(u32, u32), PR>) -> PR {
+        if let Some(&r) = memo.get(&(id, v)) {
+            return r;
+        }
+        let r = match self.p[id as usize].clone() {
+            P::Not(a) => match self.abort_p(a, v, ev, memo) {
+                PR::T(_) => PR::F,
+                PR::F => PR::T(true),
+                PR::Pend(q) => PR::Pend(if q == a { id } else { self.mp(P::Not(q)) }),
+            },
+            P::And(a, b) => {
+                let x = self.abort_p(a, v, ev, memo);
+                let y = self.abort_p(b, v, ev, memo);
+                self.and_r(x, y)
+            }
+            P::Or(a, b) => {
+                let x = self.abort_p(a, v, ev, memo);
+                let y = self.abort_p(b, v, ev, memo);
+                self.or_r(x, y)
+            }
+            P::With(w, x) => match self.abort_p(x, w, ev, memo) {
+                PR::Pend(q) => PR::Pend(if q == x { id } else { self.pwith(w, q) }),
+                r => r,
+            },
+            P::Abort(l, a, acc, sync) => {
+                if !sync && self.leaf(l, v, ev) {
+                    if acc { PR::T(self.nonvacuous(a)) } else { PR::F }
+                } else {
+                    match self.abort_p(a, v, ev, memo) {
+                        PR::Pend(q) => PR::Pend(if q == a { id } else { self.mp(P::Abort(l, q, acc, sync)) }),
+                        r => r,
+                    }
+                }
+            }
+            _ => PR::Pend(id),
+        };
+        memo.insert((id, v), r);
+        r
+    }
+
+    /// whether the evaluation of a property (pending or not started) is
+    /// nonvacuous so far: an accepted abort operator is nonvacuous when the
+    /// evaluation of its operand is (16.14.8); an implication only once its
+    /// antecedent matched
+    fn nonvacuous(&self, id: u32) -> bool {
+        match &self.p[id as usize] {
+            P::Imp(_, _, _, nv) => *nv,
+            P::Not(a) | P::With(_, a) | P::Init(_, a) | P::Abort(_, a, _, _) => self.nonvacuous(*a),
+            P::And(a, b) | P::Or(a, b) => self.nonvacuous(*a) || self.nonvacuous(*b),
+            P::If(_, a, b) => self.nonvacuous(*a) || b.map(|b| self.nonvacuous(b)).unwrap_or(false),
+            P::Seq(..) | P::Until(..) | P::Always(..) | P::Eventually(..) | P::Next(..) => true,
+        }
+    }
+
+    /// whether a term holds an asynchronous abort operator
+    fn has_async_abort(&self, id: u32) -> bool {
+        match &self.p[id as usize] {
+            P::Abort(_, _, _, false) => true,
+            P::Not(a) | P::With(_, a) | P::Init(_, a) | P::Abort(_, a, _, _) | P::Always(_, _, a, _) | P::Eventually(_, _, a, _) | P::Next(_, a, _) => self.has_async_abort(*a),
+            P::And(a, b) | P::Or(a, b) | P::Until(a, b, _, _) => self.has_async_abort(*a) || self.has_async_abort(*b),
+            P::Imp(_, p, _, _) => self.has_async_abort(*p),
+            P::If(_, a, b) => self.has_async_abort(*a) || b.map(|b| self.has_async_abort(b)).unwrap_or(false),
+            P::Seq(..) => false,
+        }
+    }
+
     /// value of a pending property when the simulation ends: weak
     /// obligations hold, strong ones fail
     fn end_value(&self, id: u32) -> bool {
@@ -1097,7 +1207,7 @@ impl Arena {
             P::Not(a) => !self.end_value(*a),
             P::And(a, b) => self.end_value(*a) && self.end_value(*b),
             P::Or(a, b) => self.end_value(*a) || self.end_value(*b),
-            P::With(_, a) | P::Init(_, a) => self.end_value(*a),
+            P::With(_, a) | P::Init(_, a) | P::Abort(_, a, _, _) => self.end_value(*a),
             P::Imp(..) | P::If(..) => true,
         }
     }
@@ -1191,6 +1301,7 @@ impl Copier {
             P::Next(k, a, s) => P::Next(k, self.p(o, n, a), s),
             P::With(v, a) => P::With(self.v(o, n, v), self.p(o, n, a)),
             P::Init(b, a) => P::Init(b, self.p(o, n, a)),
+            P::Abort(l, a, acc, sync) => P::Abort(l, self.p(o, n, a), acc, sync),
         };
         let x = n.mp(t);
         self.p.insert(id, x);
@@ -1229,6 +1340,8 @@ struct ARt {
     v0: u32,
     /// arena size that triggers the next compaction
     gc_at: usize,
+    /// the property has an asynchronous abort operator (accept_on, reject_on)
+    async_abort: bool,
 }
 
 /// sampled (Preponed) copies of the variables assertions read
@@ -1244,13 +1357,16 @@ pub struct Sampled {
     hist: Vec<VecDeque<V>>,
     /// per assertion (sequence trackers): time of the last match
     trig: Vec<Option<u64>>,
+    /// per sequence tracker with a `pcond`: the layout of its valuations
+    /// and the valuations of the threads that matched at its last match
+    pmatch: Vec<Option<(Rc<Layout>, Vec<Rc<[V]>>)>>,
 }
 
 pub struct Sva {
     sampled: Sampled,
     rts: Vec<ARt>,
     /// per assertion: the layout of its valuations
-    lays: Vec<Layout>,
+    lays: Vec<Rc<Layout>>,
     ticked: Vec<bool>,
     any_tick: bool,
     /// assertion indices per clock, sequence trackers first
@@ -1258,6 +1374,10 @@ pub struct Sva {
     samplers_by_clock: Vec<Vec<usize>>,
     /// assertions with a disable condition and pending attempts
     watch_disable: bool,
+    /// assertions with asynchronous abort operators: any, and whether one
+    /// has pending attempts
+    has_abort: bool,
+    watch_abort: bool,
     has_disable: bool,
     /// procedural assertions reached since their last clock tick
     /// (an attempt starts at the assertion's next clock tick, which for a
@@ -1269,6 +1389,12 @@ pub struct Sva {
     actions: Vec<Action>,
     /// subroutine calls of match items to run (assertion, call, arguments)
     calls: Vec<(usize, u32, Rc<[V]>)>,
+    /// assertions with sampled value functions of local variables with a
+    /// clocking event of their own
+    own_hist: Vec<usize>,
+    /// sequence trackers with an `end` variable that matched in the
+    /// current time step
+    ending: Vec<usize>,
 }
 
 enum Outcome {
@@ -1302,6 +1428,9 @@ impl Sva {
                 for (_, e) in &c.args {
                     expr_reads(e, &mut reads, &d);
                 }
+                for (_, st) in &c.aggs {
+                    stmt_reads(st, &mut reads, &d);
+                }
             }
         }
         for s in &sd.samplers {
@@ -1318,6 +1447,10 @@ impl Sva {
             if let Some(g) = &h.gate {
                 expr_reads(g, &mut reads, &d);
             }
+            if let Some((sh, init)) = &h.agg {
+                stmt_reads(sh, &mut reads, &d);
+                stmt_reads(init, &mut reads, &d);
+            }
         }
         // local variables hold valuations, not sampled values
         let mut lv = vec![false; d.vars.len()];
@@ -1326,8 +1459,8 @@ impl Sva {
                 lv[v as usize] = true;
             }
             for c in &a.calls {
-                for (v, _) in &c.args {
-                    lv[*v as usize] = true;
+                for v in c.args.iter().map(|a| a.0).chain(c.aggs.iter().map(|a| a.0)) {
+                    lv[v as usize] = true;
                 }
             }
         }
@@ -1343,7 +1476,7 @@ impl Sva {
         }
         let snap = Snapshot { at, vars, buf: vec![0; n] };
         let mut sva = Sva {
-            sampled: Sampled { snap, hist: Vec::new(), trig: vec![None; sd.asserts.len()] },
+            sampled: Sampled { snap, hist: Vec::new(), trig: vec![None; sd.asserts.len()], pmatch: vec![None; sd.asserts.len()] },
             rts: Vec::new(),
             lays: Vec::new(),
             ticked: vec![false; sd.clocks.len()],
@@ -1351,12 +1484,16 @@ impl Sva {
             by_clock: vec![Vec::new(); sd.clocks.len()],
             samplers_by_clock: vec![Vec::new(); sd.clocks.len()],
             watch_disable: false,
+            has_abort: false,
+            watch_abort: false,
             has_disable: sd.asserts.iter().any(|a| a.disable.is_some()),
             queued: vec![false; sd.asserts.len()],
             next: Vec::new(),
             ix: FxMap::default(),
             actions: Vec::new(),
             calls: Vec::new(),
+            ending: Vec::new(),
+            own_hist: sd.asserts.iter().enumerate().filter(|(_, a)| a.hist.iter().any(|h| h.clock.is_some())).map(|(i, _)| i).collect(),
         };
         sva.sampled.snap.take(k);
         // initial history: the default sampled values (values at time 0)
@@ -1378,7 +1515,13 @@ impl Sva {
             };
             // the initial valuation is set by `init_locals`
             let gc_at = arena.size() + 4096;
-            sva.rts.push(ARt { arena, root, attempts: Vec::new(), enabled: true, locked: false, pass_nv: true, pass_v: true, fail_on: true, counts: Counts::default(), track: DEAD, track_root, v0: 0, gc_at });
+            let async_abort = arena.has_async_abort(root);
+            sva.has_abort |= async_abort;
+            sva.rts.push(ARt { arena, root, attempts: Vec::new(), enabled: true, locked: false, pass_nv: true, pass_v: true, fail_on: true, counts: Counts::default(), track: DEAD, track_root, v0: 0, gc_at, async_abort });
+            let lay = Rc::new(lay);
+            if a.pcond.is_some() {
+                sva.sampled.pmatch[sva.lays.len()] = Some((lay.clone(), Vec::new()));
+            }
             sva.lays.push(lay);
         }
         for kind_first in [true, false] {
@@ -1392,7 +1535,7 @@ impl Sva {
     }
 
     pub fn wants_observed(&self) -> bool {
-        self.any_tick || self.watch_disable
+        self.any_tick || self.watch_disable || self.watch_abort
     }
 
     /// the class-like objects referred to by the local variables of pending
@@ -1520,6 +1663,26 @@ impl<'a> Env for SEnv<'a> {
                 };
                 Ok(V::bool1(self.s.trig.get(id).copied().flatten() == Some(self.k.time)))
             }
+            "$__sva_ptrig" => {
+                let id = match args.first().map(|a| &a.k) {
+                    Some(EK::Const(c)) => c.lo() as usize,
+                    _ => 0,
+                };
+                if self.s.trig.get(id).copied().flatten() != Some(self.k.time) {
+                    return Ok(V::bool1(false));
+                }
+                let d = self.k.d.clone();
+                let (Some(c), Some((lay, vals))) = (&d.sva.asserts[id].pcond, &self.s.pmatch[id]) else {
+                    return Ok(V::bool1(false));
+                };
+                for v in vals {
+                    lay.load(self.k, v);
+                    if Ev::new(&mut *self).eval(c).map(|x| truth(c, &x)).unwrap_or(false) {
+                        return Ok(V::bool1(true));
+                    }
+                }
+                Ok(V::bool1(false))
+            }
             // sampled value functions of local variables: current value, value at the previous tick
             "$__sva_lrose" | "$__sva_lfell" | "$__sva_lstable" | "$__sva_lchanged" => {
                 let cur = Ev::new(&mut *self).eval(&args[0])?;
@@ -1614,7 +1777,12 @@ impl SEval for AEval<'_> {
                 }
                 MatchItem::Call(c) => {
                     let cd = &def.calls[*c as usize];
-                    let args: Vec<V> = cd.args.iter().map(|(_, e)| self.eval(e).unwrap_or_else(|_| V::xall(e.w.max(1)))).collect();
+                    let mut args: Vec<V> = cd.args.iter().map(|(_, e)| self.eval(e).unwrap_or_else(|_| V::xall(e.w.max(1)))).collect();
+                    for (v, st) in &cd.aggs {
+                        let mut env = SEnv { k: self.k, s: self.s };
+                        let _ = Ev::new(&mut env).exec(st);
+                        capture_var(self.k, *v, &mut args);
+                    }
                     calls.push((*c, args.into()));
                 }
             }
@@ -1623,13 +1791,30 @@ impl SEval for AEval<'_> {
     }
 
     fn advance(&mut self, vals: &[V]) -> Vec<V> {
+        self.shift(vals, &|h| h.clock.is_none())
+    }
+}
+
+impl AEval<'_> {
+    /// the valuation with the histories selected by `sel` shifted (when
+    /// their gating condition holds): the value of each expression, with
+    /// the valuation's local variables and the sampled values, goes in
+    fn shift(&mut self, vals: &[V], sel: &dyn Fn(&HistDef) -> bool) -> Vec<V> {
         self.load(vals);
         let mut out = vals.to_vec();
+        let mut aggs = Vec::new();
         for (h, slots) in self.def.hist.iter().zip(&self.lay.hist) {
+            if !sel(h) {
+                continue;
+            }
             if let Some(g) = &h.gate {
                 if !self.eval(g).map(|x| truth(g, &x)).unwrap_or(false) {
                     continue;
                 }
+            }
+            if let Some((sh, _)) = &h.agg {
+                aggs.push(sh);
+                continue;
             }
             let x = self.eval(&h.e).unwrap_or_else(|_| V::xall(h.e.w.max(1)));
             for k in (1..slots.len()).rev() {
@@ -1637,8 +1822,50 @@ impl SEval for AEval<'_> {
             }
             out[slots[0] as usize] = x;
         }
+        if !aggs.is_empty() {
+            // the expressions read the thread's own local variables, which
+            // the scalar shifts above left alone
+            self.load(&out);
+            for sh in aggs {
+                let mut env = SEnv { k: self.k, s: self.s };
+                let _ = Ev::new(&mut env).exec(sh);
+            }
+            out = self.store();
+        }
         out
     }
+}
+
+/// The histories of sampled value functions of local variables with a
+/// clocking event of their own that ticked (`ticked`): every valuation of
+/// the assertion's arena is shifted in place, so that every pending thread
+/// moves on; the initial valuation is kept.
+fn shift_own(k: &mut Kernel, sva: &mut Sva, def: &AssertDef, ai: usize, ticked: &[bool]) {
+    if !def.hist.iter().any(|h| matches!(h.clock, Some(c) if ticked[c as usize])) {
+        return;
+    }
+    let Sva { sampled, rts, lays, .. } = sva;
+    let rt = &mut rts[ai];
+    let mut ev = AEval { k, s: sampled, def, lay: &lays[ai] };
+    let v0 = rt.arena.vals[rt.v0 as usize].clone();
+    let sel = |h: &HistDef| matches!(h.clock, Some(c) if ticked[c as usize]);
+    let a = &mut rt.arena;
+    for i in 1..a.vals.len() {
+        let vals = a.vals[i].clone();
+        a.vals[i] = ev.shift(&vals, &sel).into();
+    }
+    a.vals_ix.clear();
+    for (i, v) in a.vals.iter().enumerate() {
+        a.vals_ix.entry(v.clone()).or_insert(i as u32);
+    }
+    // per-tick memos of steps with valuations
+    a.new_tick(0);
+    a.s_memo_v.clear();
+    a.p_memo_v.clear();
+    a.items_memo.clear();
+    a.leaf_v.clear();
+    a.adv_memo.clear();
+    rt.v0 = a.val(v0.to_vec());
 }
 
 // ------------------------------------------------------------------ valuations
@@ -1731,6 +1958,47 @@ impl Layout {
                 None if var.hh => crate::gc::any_handles(x, var.w, &mut *f),
                 None if var.kind == VKind::Event => crate::gc::ev_words(x, var.w, &mut *f),
                 None => {}
+            }
+        }
+    }
+}
+
+/// append the value of every element of variable v (a container's
+/// contents encoded, see `enc_obj`)
+fn capture_var(k: &mut Kernel, v: VarId, out: &mut Vec<V>) {
+    let d = k.d.clone();
+    let var = &d.vars[v as usize];
+    for e in 0..var.elems() {
+        let x = k.get(v, e);
+        out.push(match &var.ct {
+            Some(ct) => enc_cont(k.heap(), x.lo(), ct),
+            None => x,
+        });
+    }
+}
+
+/// set variable v from the values `capture_var` appended at `vals[*p..]`
+fn restore_var(k: &mut Kernel, v: VarId, vals: &[V], p: &mut usize) {
+    let d = k.d.clone();
+    let var = &d.vars[v as usize];
+    for e in 0..var.elems() {
+        let x = vals.get(*p).cloned().unwrap_or_else(|| V::N(0, 0));
+        *p += 1;
+        match &var.ct {
+            None => k.put(v, e, x),
+            Some(ct) => {
+                let h = k.get(v, e).lo();
+                let heap = k.heap();
+                let o = match &x {
+                    V::W(a, _) => dec_obj(heap, a, &mut 0, ct),
+                    _ => Obj::empty(ct),
+                };
+                if heap.slot_of(h).is_some() {
+                    heap.replace(h, o, ct);
+                } else {
+                    let h = heap.alloc(o);
+                    k.put(v, e, V::N(h, 0));
+                }
             }
         }
     }
@@ -1952,16 +2220,47 @@ pub fn init_locals(k: &mut Kernel) {
         if !def.hist.is_empty() {
             let mut ev = AEval { k, s: sampled, def, lay };
             ev.load(&vals);
+            let mut aggs = Vec::new();
             for (h, slots) in def.hist.iter().zip(&lay.hist) {
+                if let Some((_, init)) = &h.agg {
+                    aggs.push(init);
+                    continue;
+                }
                 let x = ev.eval(&h.e).unwrap_or_else(|_| V::xall(h.e.w.max(1)));
                 for &sl in slots {
                     vals[sl as usize] = x.clone();
                 }
             }
+            if !aggs.is_empty() {
+                ev.load(&vals);
+                for st in aggs {
+                    let mut env = SEnv { k: ev.k, s: ev.s };
+                    let _ = Ev::new(&mut env).exec(st);
+                }
+                vals = ev.store();
+            }
         }
         rts[ai].v0 = rts[ai].arena.val(vals);
     }
     k.sva = Some(sva);
+}
+
+/// the start of a new time step: the triggered state of the sequences that
+/// matched in the previous one ended
+pub fn new_slot(k: &mut Kernel) {
+    let ending = match &mut k.sva {
+        Some(s) if !s.ending.is_empty() => std::mem::take(&mut s.ending),
+        _ => return,
+    };
+    let d = k.d.clone();
+    for ai in ending {
+        if let Some(v) = d.sva.asserts[ai].end {
+            let w = d.vars[v as usize].w;
+            let ve = Expr::new(EK::Var(v), w, false);
+            let one = Expr::konst(w, false, V::from_u64(w, 1));
+            let _ = Ev::new(k).exec(&Stmt::Assign(LV::Var(v), Expr::new(EK::Bin(BOp::Add, Box::new(ve), Box::new(one)), w, false)));
+        }
+    }
 }
 
 /// end of a time slot: the current values become the next slot's sampled values
@@ -2076,19 +2375,43 @@ fn ctl_selects(d: &Design, names: &[String], scope: &str, levels: u64, aname: &s
         if aname == n || aname == full {
             return true;
         }
-        [&full, n].iter().any(|base| {
-            let pre = format!("{}.", base);
-            if !aname.starts_with(&pre) {
-                return false;
-            }
-            if levels == 0 {
-                return true;
-            }
-            // module instances strictly between the scope and the assertion
-            let depth = d.insts.iter().filter(|i| i.path.starts_with(&pre) && aname.starts_with(&i.path) && aname.as_bytes().get(i.path.len()) == Some(&b'.')).count() as u64;
-            depth < levels
-        })
+        [&full, n].iter().any(|base| below(d, base, levels, aname))
     })
+}
+
+/// is assertion `aname` inside scope `base`, fewer than `levels` module
+/// instance levels below it (levels 0: all levels)
+fn below(d: &Design, base: &str, levels: u64, aname: &str) -> bool {
+    let pre = format!("{}.", base);
+    if !aname.starts_with(&pre) {
+        return false;
+    }
+    if levels == 0 {
+        return true;
+    }
+    // module instances strictly between the scope and the assertion
+    let depth = d.insts.iter().filter(|i| i.path.starts_with(&pre) && aname.starts_with(&i.path) && aname.as_bytes().get(i.path.len()) == Some(&b'.')).count() as u64;
+    depth < levels
+}
+
+/// the module instance a task called from scope `scope` is in
+fn call_inst<'a>(d: &'a Design, scope: &str) -> Option<&'a str> {
+    d.insts.iter().map(|i| i.path.as_str()).filter(|p| scope == *p || (scope.starts_with(*p) && scope.as_bytes().get(p.len()) == Some(&b'.'))).max_by_key(|p| p.len())
+}
+
+/// the assertions selected by an assertion control task called from
+/// `scope`: with a list, its scopes and assertions (see `ctl_selects`);
+/// with `levels` but no list, the module instance of the call and the
+/// given number of levels below it (20.12, as `$dumpvars(levels)` without
+/// a list dumps the calling scope); with neither, every assertion
+fn ctl_target(d: &Design, names: &[String], scope: &str, levels: Option<u64>, aname: &str) -> bool {
+    match (names.is_empty(), levels) {
+        (true, Some(l)) => match call_inst(d, scope) {
+            Some(base) => below(d, base, l, aname),
+            None => true,
+        },
+        _ => ctl_selects(d, names, scope, levels.unwrap_or(0), aname),
+    }
 }
 
 /// `$assertcontrol(control_type [, assertion_type [, directive_type [,
@@ -2108,6 +2431,7 @@ fn assert_control(k: &mut Kernel, args: &[SysArg], scope: &str, loc: Loc) -> Res
     let atype = num(k, 1, 255)?;
     let dtype = num(k, 2, 7)?;
     let levels = num(k, 3, 0)?;
+    let levels_given = matches!(args.get(3), Some(SysArg::E(_)));
     let warn = |k: &mut Kernel, msg: String| {
         let file = k.d.files.get(loc.file as usize).cloned().unwrap_or_default();
         let _ = writeln!(k.out, "WARNING: {}:{}: $assertcontrol: {}", file, loc.line, msg);
@@ -2132,6 +2456,7 @@ fn assert_control(k: &mut Kernel, args: &[SysArg], scope: &str, loc: Loc) -> Res
         })
         .collect();
     let d = k.d.clone();
+    let lv = if levels_given { Some(levels) } else { None };
     // concurrent assertions and expect statements
     if let Some(mut sva) = k.sva.take() {
         let mut quiet = Vec::new();
@@ -2145,7 +2470,7 @@ fn assert_control(k: &mut Kernel, args: &[SysArg], scope: &str, loc: Loc) -> Res
                 AKind::Assume => 4,
                 _ => 1,
             };
-            if atype & at == 0 || dtype & dt == 0 || !ctl_selects(&d, &names, scope, levels, &a.name) {
+            if atype & at == 0 || dtype & dt == 0 || !ctl_target(&d, &names, scope, lv, &a.name) {
                 continue;
             }
             let rt = &mut sva.rts[i];
@@ -2167,7 +2492,7 @@ fn assert_control(k: &mut Kernel, args: &[SysArg], scope: &str, loc: Loc) -> Res
     // immediate assertions: their control bits
     let mut killed = Vec::new();
     for (i, a) in d.sva.imm.iter().enumerate() {
-        if atype & a.atype == 0 || dtype & a.dtype == 0 || !ctl_selects(&d, &names, scope, levels, &a.name) {
+        if atype & a.atype == 0 || dtype & a.dtype == 0 || !ctl_target(&d, &names, scope, lv, &a.name) {
             continue;
         }
         let bits = k.get(a.ctl, 0).lo();
@@ -2199,6 +2524,41 @@ struct Action {
     out: Outcome,
 }
 
+/// count the result of an attempt and queue its action
+fn outcome(def: &AssertDef, ai: usize, rt: &mut ARt, actions: &mut Vec<Action>, r: PR, start: u64) {
+    let has_pass = def.pass.is_some() || def.done.is_some();
+    let is_cover = def.kind == AKind::Cover;
+    match r {
+        PR::T(nv) => {
+            if nv {
+                rt.counts.pass += 1;
+            } else {
+                rt.counts.vacuous += 1;
+            }
+            if has_pass && (nv || !is_cover) {
+                // pass actions turned off ($assertpassoff, $assertvacuousoff)
+                let on = if nv { rt.pass_nv } else { rt.pass_v };
+                if on {
+                    actions.push(Action { a: ai, start, out: Outcome::Pass(nv) });
+                } else if def.done.is_some() {
+                    actions.push(Action { a: ai, start, out: Outcome::Quiet });
+                }
+            }
+        }
+        PR::F => {
+            rt.counts.fail += 1;
+            if !is_cover {
+                // fail action (or the default error) turned off: $assertfailoff
+                let out = if rt.fail_on { Outcome::Fail } else { Outcome::Quiet };
+                if rt.fail_on || def.done.is_some() {
+                    actions.push(Action { a: ai, start, out });
+                }
+            }
+        }
+        PR::Pend(_) => {}
+    }
+}
+
 /// Observed region: evaluate the assertions of the clocks that ticked
 pub fn observed(k: &mut Kernel) -> Result<(), String> {
     let mut sva = match k.sva.take() {
@@ -2210,6 +2570,7 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
     let mut actions = std::mem::take(&mut sva.actions);
     actions.clear();
     sva.any_tick = false;
+    let ticked = if sva.own_hist.is_empty() && !sva.has_abort { Vec::new() } else { sva.ticked.clone() };
     for c in 0..sva.ticked.len() {
         if !sva.ticked[c] {
             continue;
@@ -2228,7 +2589,7 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
                 }
                 continue;
             }
-            let Sva { sampled, rts, lays, next, ix, queued, calls, .. } = &mut *sva;
+            let Sva { sampled, rts, lays, next, ix, queued, calls, ending, .. } = &mut *sva;
             let rt = &mut rts[ai];
             rt.arena.new_tick(def.leaves.len());
             let mut evf = AEval { k, s: sampled, def, lay: &lays[ai] };
@@ -2246,49 +2607,31 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
                 let (r2, m2) = rt.arena.step_s(rt.track_root, rt.v0, &mut evf);
                 rt.track = rt.arena.or2(r1, r2);
                 take_calls(rt, calls, 0, 1);
+                if let Some((_, pv)) = &mut sampled.pmatch[ai] {
+                    pv.clear();
+                    for m in [m1, m2] {
+                        for &v in rt.arena.mlist(m).iter() {
+                            pv.push(rt.arena.vals[v as usize].clone());
+                        }
+                    }
+                }
+
                 if rt.arena.size() > rt.gc_at {
                     rt.arena.compact(&mut [&mut rt.root], &mut [&mut rt.track, &mut rt.track_root], &mut [&mut rt.v0]);
                     rt.gc_at = 2 * rt.arena.size() + 4096;
                 }
                 if m1 != 0 || m2 != 0 {
                     sampled.trig[ai] = Some(now);
+                    if def.end.is_some() && !ending.contains(&ai) {
+                        ending.push(ai);
+                    }
                     if def.done.is_some() {
                         actions.push(Action { a: ai, start: now, out: Outcome::Pass(true) });
                     }
                 }
                 continue;
             }
-            let has_pass = def.pass.is_some() || def.done.is_some();
-            let is_cover = def.kind == AKind::Cover;
-            let outcome = |rt: &mut ARt, actions: &mut Vec<Action>, r: PR, start: u64| match r {
-                PR::T(nv) => {
-                    if nv {
-                        rt.counts.pass += 1;
-                    } else {
-                        rt.counts.vacuous += 1;
-                    }
-                    if has_pass && (nv || !is_cover) {
-                        // pass actions turned off ($assertpassoff, $assertvacuousoff)
-                        let on = if nv { rt.pass_nv } else { rt.pass_v };
-                        if on {
-                            actions.push(Action { a: ai, start, out: Outcome::Pass(nv) });
-                        } else if def.done.is_some() {
-                            actions.push(Action { a: ai, start, out: Outcome::Quiet });
-                        }
-                    }
-                }
-                PR::F => {
-                    rt.counts.fail += 1;
-                    if !is_cover {
-                        // fail action (or the default error) turned off: $assertfailoff
-                        let out = if rt.fail_on { Outcome::Fail } else { Outcome::Quiet };
-                        if rt.fail_on || def.done.is_some() {
-                            actions.push(Action { a: ai, start, out });
-                        }
-                    }
-                }
-                PR::Pend(_) => {}
-            };
+            let outcome = |rt: &mut ARt, actions: &mut Vec<Action>, r: PR, start: u64| outcome(def, ai, rt, actions, r, start);
             next.clear();
             ix.clear();
             let old = std::mem::take(&mut rt.attempts);
@@ -2357,6 +2700,52 @@ pub fn observed(k: &mut Kernel) -> Result<(), String> {
             }
         }
     }
+    // histories of sampled value functions of local variables with a
+    // clocking event of their own: after the assertions of the time step
+    // were evaluated (so the value of the previous tick is seen at a tick)
+    for oi in 0..sva.own_hist.len() {
+        let ai = sva.own_hist[oi];
+        shift_own(k, &mut sva, &d.sva.asserts[ai], ai, &ticked);
+    }
+    // asynchronous abort conditions of the pending attempts of assertions
+    // whose clock did not tick (16.12.14: checked at every time step, with
+    // sampled values)
+    if sva.has_abort {
+        let mut watch = false;
+        for (ai, def) in d.sva.asserts.iter().enumerate() {
+            let Sva { sampled, rts, lays, next, ix, .. } = &mut *sva;
+            let rt = &mut rts[ai];
+            if !rt.async_abort || rt.attempts.is_empty() {
+                continue;
+            }
+            if !ticked[def.clock as usize] {
+                rt.arena.new_tick(def.leaves.len());
+                let mut evf = AEval { k, s: sampled, def, lay: &lays[ai] };
+                let mut memo = FxMap::default();
+                next.clear();
+                ix.clear();
+                for (pid, starts) in std::mem::take(&mut rt.attempts) {
+                    match rt.arena.abort_p(pid, 0, &mut evf, &mut memo) {
+                        PR::Pend(q) => match ix.get(&q) {
+                            Some(&i) => next[i].1.extend(starts),
+                            None => {
+                                ix.insert(q, next.len());
+                                next.push((q, starts));
+                            }
+                        },
+                        r => {
+                            for st in starts {
+                                outcome(def, ai, rt, &mut actions, r, st);
+                            }
+                        }
+                    }
+                }
+                std::mem::swap(&mut rt.attempts, next);
+            }
+            watch |= !rt.attempts.is_empty();
+        }
+        sva.watch_abort = watch;
+    }
     // asynchronous disable of pending attempts (the condition uses current values)
     if sva.has_disable {
         let mut watch = false;
@@ -2408,6 +2797,10 @@ fn run_calls(k: &mut Kernel, calls: &[(usize, u32, Rc<[V]>)]) -> Result<(), Stri
         let cd = &def.calls[*c as usize];
         for ((v, _), x) in cd.args.iter().zip(args.iter()) {
             k.put(*v, 0, x.clone());
+        }
+        let mut p = cd.args.len();
+        for (v, _) in &cd.aggs {
+            restore_var(k, *v, args, &mut p);
         }
         match Ev::new(k).exec(&cd.stmt) {
             Ok(Flow::Finish) => {

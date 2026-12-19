@@ -26,9 +26,12 @@ with a `note:`).
 
 ## Language
 
-- **Clocking blocks** (14): edge-qualified skews (`input posedge #1`) and
-  declarations other than clockvars (`property`/`sequence` items) inside a
-  clocking block are rejected. A synchronous drive (`cb.out <= v`) issued in
+- **Clocking blocks** (14): `let` declarations inside a clocking block are
+  rejected. An edge-qualified skew (`input negedge #2 x`, `output posedge
+  y`) whose edge differs from the clocking event's samples (drives) at that
+  edge of the clocking event's signal; without a delay the skew is `#0`
+  (the LRM does not say), and it needs a clocking event of one signal. A
+  synchronous drive (`cb.out <= v`) issued in
   a time step where the clocking event has already occurred is applied in
   that cycle after the output skew, as 14.16 describes; Verilator applies it
   one cycle later.
@@ -60,32 +63,42 @@ with a `note:`).
 - **`force`/`release` of an element of an unpacked array of nets**, and of a
   bit or part select with a variable index, are not supported (an element
   index that is out of range or unknown in a constant select is a no-op).
-- **Concurrent assertions**: unsupported SVA features are skipped with a note
-  rather than checked.
+- **Concurrent assertions**: these SVA features are skipped with a note
+  (`concurrent assertion ignored: ...`) rather than checked: multiply-clocked
+  sequences and properties (16.13: a clocking event inside a sequence or
+  property that differs from the leading one), timing controls in the
+  action blocks of concurrent assertions, and the local variable arguments
+  of `.triggered` / `.matched` described below.
 - **Local variables in sequences and properties** (16.10): a local variable
-  passed to a sequence whose `.triggered` / `.matched` is used, and local
-  variables of virtual interface type, are not supported. A sampled value
-  function (`$past`, `$rose`, `$fell`, `$stable`, `$changed`) of an
-  expression reading local variables uses the clock of the assertion (one
-  with a clocking event of its own is not supported) and cannot take a whole
-  unpacked array, container or class handle. The previous value of such an
-  expression is the one it had at the end of the previous clock tick of the
-  same thread (with the thread's local variables as they were then); before
-  the thread's first tick it is the expression's value at time 0 with the
-  local variables at their initial values (the LRM does not define it).
-  A subroutine call in a match item only takes integral, real and string
-  arguments. Match items cannot be attached to a sequence that can match
-  empty. Subroutine calls attached to a sequence run at every match of every
-  attempt, but two threads of one attempt that reach the same match with
-  the same local variable values run them once.
-- **Assertion control tasks** (`$assertcontrol`, `$asserton`, ...): a
-  `levels` argument without a list of scopes is ignored (the task applies to
-  every assertion). Kill also drops the pending reports of deferred
-  immediate assertions.
-- **`seq.triggered` outside assertions** is evaluated when read (`if`,
-  `wait`, `@`); a continuous assignment or `always_comb` reading it is
-  re-evaluated at a new match but not when the triggered state ends at the
-  end of the time step.
+  passed to a sequence whose `.triggered` / `.matched` is used makes a match
+  of the sequence count for a thread when the sequence holds with the value
+  the thread's variable has at the point of use; the argument may only be
+  read in boolean expressions that a thread of the sequence reaches once
+  (not under a repetition, `first_match` or the left side of `throughout`),
+  not in sampled value functions, match items, clocking events or `if`
+  conditions. The previous value of a sampled value function (`$past`,
+  `$rose`, `$fell`, `$stable`, `$changed`) of an expression reading local
+  variables is the one it had at the end of the previous tick of its clock
+  (the assertion's, or the clocking event given to it) in the same thread,
+  with the thread's local variables as they were then; before the thread's
+  first tick it is the expression's value at time 0 with the local
+  variables at their initial values (the LRM does not define it). Whole
+  unpacked arrays, containers and class handles are compared by value
+  (`===`); `$rose` / `$fell` of them are rejected. Subroutine calls attached
+  to a sequence run at every match of every attempt, but two threads of one
+  attempt that reach the same match with the same local variable values run
+  them once. Match items attached to a sequence that can match empty apply
+  to its non-empty matches only (`(R, items)` is `R ##0 (1, items)`, Annex
+  F).
+- **Assertion control tasks** (`$assertcontrol`, `$asserton`, ...): with a
+  `levels` argument and no list of scopes, the task applies to the
+  assertions of the module instance of the call and the given number of
+  instance levels below it (0: all); without `levels` it applies to every
+  assertion. Kill also drops the pending reports of deferred immediate
+  assertions.
+- **`seq.triggered` outside assertions**: a continuous assignment or
+  `always_comb` reading it is re-evaluated at a new match and when the
+  triggered state ends, at the start of the next time step.
 - **Constraint solving**: real-valued constraints and `foreach` constraints
   with more than one loop variable are not supported. The solver is not
   guaranteed to produce the same sequences as other simulators; randomization

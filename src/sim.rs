@@ -347,8 +347,11 @@ fn timing_reads(s: &Stmt, out: &mut Vec<Sens>, d: &Design) {
             for e in [&dr.n, &dr.skew, &dr.fired] {
                 expr_reads(e, out, d);
             }
-            for x in &dr.ev {
+            for x in dr.ev.iter().chain(dr.edge.iter().flat_map(|e| e.0.iter())) {
                 expr_reads(&x.e, out, d);
+            }
+            if let Some((_, c)) = &dr.edge {
+                expr_reads(c, out, d);
             }
         }
         Timing::Event(terms) | Timing::Repeat(_, terms) => {
@@ -765,7 +768,7 @@ pub struct Kernel {
     /// assignments, and their state: (event, occurrences still to wait
     /// for, the update)
     ev_nba_pc: usize,
-    ev_nbas: HashMap<ThreadId, (Rc<Vec<EvTerm>>, u64, Vec<(Target, V)>, u64)>,
+    ev_nbas: HashMap<ThreadId, (Rc<Vec<EvTerm>>, u64, Vec<(Target, V)>, u64, Option<(Rc<Vec<EvTerm>>, Expr)>)>,
     /// threads waiting for the Observed region of the current time step
     /// (clocking blocks: `$__observed`)
     observed_q: Vec<(ThreadId, u32)>,
@@ -1838,6 +1841,9 @@ impl Kernel {
             let advanced = next != self.time;
             self.time = next;
             self.stats.time_slots += 1;
+            if advanced && self.sva.is_some() {
+                crate::sva::new_slot(self);
+            }
             let mut evs = self.future.remove(&next).unwrap_or_default();
             if self.vpi_on {
                 crate::vpi::start_of_slot(self, advanced);
@@ -2619,7 +2625,30 @@ impl Kernel {
         let tid = self.spawn(pc, None, name);
         self.threads[tid as usize].prog = prog;
         let terms = Rc::new(terms.to_vec());
-        self.ev_nbas.insert(tid, (terms.clone(), count - 1, targets, skew));
+        self.ev_nbas.insert(tid, (terms.clone(), count - 1, targets, skew, None));
+        self.wait_event(tid, &terms, pc);
+        Ok(())
+    }
+
+    /// a synchronous drive with an edge skew (see `ClkDrive::edge`)
+    fn nba_ev_then_start(&mut self, targets: Vec<(Target, V)>, terms: &[EvTerm], count: u64, then: &[EvTerm], cond: &Expr, skew: u64) -> Result<(), String> {
+        let then = Rc::new(then.to_vec());
+        let (terms, left, then) = if count == 0 {
+            if Ev::new(self).truth(cond)? == Some(true) {
+                return self.nba(targets, if skew > 0 { Some(skew) } else { None });
+            }
+            (then, 0, None)
+        } else {
+            (Rc::new(terms.to_vec()), count - 1, Some((then, cond.clone())))
+        };
+        let (name, prog) = match (self.running, self.cur_thread) {
+            (true, Some(t)) => (self.threads[t as usize].name.clone(), self.threads[t as usize].prog),
+            _ => (Rc::from("nba"), None),
+        };
+        let pc = self.ev_nba_pc;
+        let tid = self.spawn(pc, None, name);
+        self.threads[tid as usize].prog = prog;
+        self.ev_nbas.insert(tid, (terms.clone(), left, targets, skew, then));
         self.wait_event(tid, &terms, pc);
         Ok(())
     }
@@ -2730,15 +2759,24 @@ impl Kernel {
                 }
                 Op::EvNba => {
                     self.stats.thread_steps += steps;
-                    let Some((terms, left, parts, skew)) = self.ev_nbas.remove(&tid) else {
+                    let Some((terms, left, parts, skew, then)) = self.ev_nbas.remove(&tid) else {
                         self.end_thread(tid);
                         return Ok(());
                     };
                     if left == 0 {
-                        self.nba(parts, if skew > 0 { Some(skew) } else { None })?;
-                        self.end_thread(tid);
+                        match then {
+                            // an edge skew: the edge, unless the event was that edge
+                            Some((t2, cond)) if Ev::new(self).truth(&cond)? != Some(true) => {
+                                self.ev_nbas.insert(tid, (t2.clone(), 0, parts, skew, None));
+                                self.wait_event(tid, &t2, pc);
+                            }
+                            _ => {
+                                self.nba(parts, if skew > 0 { Some(skew) } else { None })?;
+                                self.end_thread(tid);
+                            }
+                        }
                     } else {
-                        self.ev_nbas.insert(tid, (terms.clone(), left - 1, parts, skew));
+                        self.ev_nbas.insert(tid, (terms.clone(), left - 1, parts, skew, then));
                         self.wait_event(tid, &terms, pc);
                     }
                     return Ok(());
@@ -3295,7 +3333,7 @@ impl Kernel {
                 }
             }
         }
-        for (_, _, ws, _) in self.ev_nbas.values() {
+        for (_, _, ws, _, _) in self.ev_nbas.values() {
             for (t, x) in ws {
                 target(&mut m, t, x);
             }
@@ -4540,6 +4578,9 @@ impl Env for Kernel {
     }
     fn nba_ev_skew(&mut self, targets: Vec<(Target, V)>, terms: &[EvTerm], count: u64, skew: u64) -> Result<(), String> {
         self.nba_ev_start(targets, terms, count, skew)
+    }
+    fn nba_ev_then(&mut self, targets: Vec<(Target, V)>, terms: &[EvTerm], count: u64, then: &[EvTerm], cond: &Expr, skew: u64) -> Result<(), String> {
+        self.nba_ev_then_start(targets, terms, count, then, cond, skew)
     }
     fn var(&self, v: VarId) -> &Var {
         &self.d.vars[v as usize]

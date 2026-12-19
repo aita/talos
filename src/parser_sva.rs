@@ -273,10 +273,16 @@ impl Parser {
         Ok(Item::Clocking { name, ev: Some(ev), default, body: Some(std::rc::Rc::new(body)), loc: l })
     }
 
-    /// `#1step`, `#d`, `#(d)` (edge skews are not supported)
+    /// `#1step`, `#d`, `#(d)`, `posedge|negedge|edge [#d]`
     fn clocking_skew(&mut self) -> R<Option<Skew>> {
-        if self.at("posedge") || self.at("negedge") || self.at("edge") {
-            return self.err("edge clocking skews are not supported");
+        for (w, e) in [("posedge", Edge::Pos), ("negedge", Edge::Neg), ("edge", Edge::Any)] {
+            if self.accept(w) {
+                let d = self.clocking_skew()?;
+                if matches!(d, Some(Skew::Edge(..))) {
+                    return self.err("two edges in a clocking skew");
+                }
+                return Ok(Some(Skew::Edge(e, d.map(Box::new))));
+            }
         }
         if !self.accept("#") {
             return Ok(None);
@@ -314,8 +320,13 @@ impl Parser {
             }
         } else if self.accept("output") {
             (ClkDir::Out, None, self.clocking_skew()?)
-        } else if self.id_kw(0, "property") || self.id_kw(0, "sequence") || self.at("let") {
-            return self.err("declarations in clocking blocks are not supported");
+        } else if self.id_kw(0, "property") || self.id_kw(0, "sequence") {
+            if let Item::PropDecl(d) = self.sva_decl()? {
+                body.decls.push(d);
+            }
+            return Ok(());
+        } else if self.at("let") {
+            return self.err("let declarations in clocking blocks are not supported");
         } else {
             return self.err("expected a clocking item");
         };
@@ -554,6 +565,52 @@ impl Parser {
         Ok(PExpr::Ranged(op, r, Box::new(p)))
     }
 
+    /// `case (e) i, ...: p; default: p; endcase` (16.12.16): the property
+    /// of the first item with an expression equal (`===`) to `e`, else the
+    /// default property; true (vacuously) when no item matches and there is no default
+    fn case_prop(&mut self) -> R<PExpr> {
+        self.expect("(")?;
+        let e = self.expr()?;
+        self.expect(")")?;
+        let mut items: Vec<(Vec<Expr>, PExpr)> = Vec::new();
+        let mut default = None;
+        while !self.accept_word("endcase") {
+            if self.accept_word("default") {
+                let _ = self.accept(":");
+                if default.is_some() {
+                    return self.err("more than one default item in a case property");
+                }
+                default = Some(self.p_prop()?);
+            } else {
+                let mut v = vec![self.expr()?];
+                while self.accept(",") {
+                    v.push(self.expr()?);
+                }
+                self.expect(":")?;
+                items.push((v, self.p_prop()?));
+            }
+            self.expect(";")?;
+        }
+        let mut r = default.map(Box::new);
+        for (v, p) in items.into_iter().rev() {
+            let eq = |x: Expr| {
+                let loc = x.loc;
+                Expr { k: ExprKind::Binop("===", Box::new(e.clone()), Box::new(x)), loc }
+            };
+            let mut it = v.into_iter();
+            let mut c = eq(it.next().unwrap());
+            for x in it {
+                let loc = c.loc;
+                c = Expr { k: ExprKind::Binop("||", Box::new(c), Box::new(eq(x))), loc };
+            }
+            r = Some(Box::new(PExpr::If(c, Box::new(p), r)));
+        }
+        match r {
+            Some(p) => Ok(*p),
+            None => self.err("a case property needs at least one item"),
+        }
+    }
+
     fn p_primary(&mut self) -> R<PExpr> {
         let l = self.loc();
         if self.at("(") {
@@ -585,6 +642,18 @@ impl Parser {
             let t = self.p_prop()?;
             let e = if self.accept("else") { Some(Box::new(self.p_prop()?)) } else { None };
             return Ok(PExpr::If(c, Box::new(t), e));
+        }
+        for op in ["accept_on", "reject_on", "sync_accept_on", "sync_reject_on"] {
+            if self.word(op) && self.at_k(1, "(") {
+                self.i += 2;
+                let c = self.expr()?;
+                self.expect(")")?;
+                let p = self.p_prop()?;
+                return Ok(PExpr::Abort(op, c, Box::new(p)));
+            }
+        }
+        if self.accept_word("case") {
+            return self.case_prop();
         }
         if self.at("@") || (self.at("disable") && self.at_k(1, "iff")) {
             return self.prop_spec();

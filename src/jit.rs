@@ -4968,8 +4968,11 @@ fn stmt_refs(d: &Design, st: &Stmt) -> Vec<VarId> {
                     for e in [&dr.n, &dr.skew, &dr.fired] {
                         self.e(e);
                     }
-                    for t in &dr.ev {
+                    for t in dr.ev.iter().chain(dr.edge.iter().flat_map(|e| e.0.iter())) {
                         self.e(&t.e);
+                    }
+                    if let Some((_, c)) = &dr.edge {
+                        self.e(c);
                     }
                 }
                 Timing::Event(terms) | Timing::Repeat(_, terms) => {

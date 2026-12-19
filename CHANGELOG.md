@@ -44,6 +44,23 @@ All notable changes to Talos are documented here. The format follows
   `$stable`, `$changed`, `$sampled`) of expressions reading local variables:
   the previous value is the one of the same thread at the previous clock
   tick.
+- More of IEEE 1800-2017 16.10: a local variable passed to a sequence whose
+  `.triggered` / `.matched` is used, local variables of virtual interface
+  type, sampled value functions of local variables with a clocking event of
+  their own (`$past(x, 1, , @(posedge c2))`) and of whole unpacked arrays,
+  containers and class handles (compared by value), and unpacked arrays,
+  containers and class handles as arguments of subroutine calls in match
+  items. Match items may be attached to a sequence that can match empty.
+- SVA abort operators (`accept_on`, `reject_on`, `sync_accept_on`,
+  `sync_reject_on`, 16.12.14) and `case` properties (16.12.16).
+- `$assertcontrol` and `$asserton` / `$assertoff` / `$assertkill` /
+  ... with `levels` and no list of scopes apply to the levels below the
+  scope of the call.
+- A continuous assignment or `always_comb` reading `seq.triggered` is
+  re-evaluated when the triggered state ends.
+- Clocking blocks: edge-qualified skews (`input posedge #1 x`, `output
+  negedge y`, 14.4) and `property` / `sequence` declarations (14.3), used
+  as `cb.p` in assertions and as `cb.s.triggered` / `@(cb.s)`.
 - Name lookup: a type and a value of the same name hide each other by
   scope and declaration order (3.13, 6.18, 23.9), so type names can be
   reused as port, parameter, function, net, variable and instance names;

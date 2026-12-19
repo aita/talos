@@ -1,0 +1,1 @@
+tests/sv/err_sva_local_abort.sv:8: the abort condition of reject_on cannot reference local variable x (IEEE 1800-2017 16.12.14)

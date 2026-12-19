@@ -1,0 +1,19 @@
+40 a_acc pass
+40 a_rej fail
+90 a_sacc fail
+90 a_srej pass
+170 a_acc pass
+170 a_rej pass
+170 a_sacc pass
+170 a_srej pass
+230 a_acc pass
+230 a_rej fail
+230 a_sacc pass
+230 a_srej fail
+250 a_case fail sel=1
+290 a_case fail sel=2
+310 a_case fail sel=7
+330 a_acc pass
+330 a_rej pass
+330 a_sacc pass
+330 a_srej pass

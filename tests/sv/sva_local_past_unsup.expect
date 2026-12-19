@@ -1,5 +1,0 @@
-note: line 11: concurrent assertion ignored: $past of local variable x with a clocking event of its own: not supported
-note: line 16: concurrent assertion ignored: $stable of local variable x of an unpacked array, container or class type: not supported
-note: line 21: concurrent assertion ignored: $stable of local variable q of an unpacked array, container or class type: not supported
-5 a_ok pass
-15 a_ok pass

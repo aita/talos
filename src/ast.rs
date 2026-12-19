@@ -393,6 +393,9 @@ pub enum Skew {
     /// `#1step`
     Step,
     Delay(Expr),
+    /// `posedge` / `negedge` / `edge` [delay] (14.4): relative to that edge
+    /// of the clock signal
+    Edge(Edge, Option<Box<Skew>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,6 +424,8 @@ pub struct ClockingBody {
     pub def_in: Option<Skew>,
     pub def_out: Option<Skew>,
     pub vars: Vec<ClockVar>,
+    /// sequence and property declarations (14.3)
+    pub decls: Vec<std::rc::Rc<PropDecl>>,
 }
 
 #[derive(Debug, Clone)]
@@ -712,6 +717,9 @@ pub enum PExpr {
     /// nexttime s_nexttime always s_always eventually s_eventually with an optional range
     Ranged(&'static str, Option<PRange>, Box<PExpr>),
     If(Expr, Box<PExpr>, Option<Box<PExpr>>),
+    /// abort operators (16.12.14): accept_on reject_on sync_accept_on
+    /// sync_reject_on, the abort condition, the property
+    Abort(&'static str, Expr, Box<PExpr>),
     /// `(seq, item, ...)`: sequence match items (local variable assignments,
     /// subroutine calls) run at each match of the sequence (16.10, 16.11)
     Match(Box<PExpr>, Vec<Stmt>),

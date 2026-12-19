@@ -517,6 +517,11 @@ pub struct ClkDrive {
     pub skew: Expr,
     /// the clocking event occurred in the current time step
     pub fired: Expr,
+    /// an edge output skew (14.4) other than the edge of the clocking
+    /// event: after the clocking event the drive waits for this edge of the
+    /// clock signal, unless the condition (the event was such an edge)
+    /// holds; the skew delay follows
+    pub edge: Option<(Vec<EvTerm>, Expr)>,
 }
 
 #[derive(Debug, Clone)]

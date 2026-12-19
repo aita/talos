@@ -2771,7 +2771,7 @@ impl Elab {
                 x
             }
             "$fopen" => Expr::new(EK::Sys(name.into(), a(self)?), 32, false),
-            "$rose" | "$fell" | "$stable" | "$changed" | "$past" | "$sampled" | "$__sva_triggered" => return self.sva_sysfunc(sc, l, name, args),
+            "$rose" | "$fell" | "$stable" | "$changed" | "$past" | "$sampled" | "$__sva_triggered" | "$__sva_ptrig" => return self.sva_sysfunc(sc, l, name, args),
             "$countdrivers" => {
                 // (IEEE 1364-2005 17.11.1, IEEE 1800-2017 D.2): the net (a
                 // scalar or a bit select), then optional output variables
@@ -6562,7 +6562,7 @@ impl Elab {
                 }
                 Item::DpiImport(di) => self.dpi_import_decl(sc, di)?,
                 Item::PropDecl(pd) => self.sva_decl(sc, pd),
-                Item::Clocking { name, ev, default, loc, .. } => self.sva_clocking(sc, name, ev, *default, *loc)?,
+                Item::Clocking { name, ev, default, loc, body } => self.sva_clocking(sc, name, ev, *default, body.as_deref(), *loc)?,
                 Item::DefaultDisable(e, _) => self.sva_default_disable(sc, e),
                 _ => {}
             }
@@ -6683,7 +6683,9 @@ impl Elab {
             match it {
                 Item::Decl(d) if d.kind == DKind::Net && d.init.is_some() => {
                     let e = d.init.as_ref().unwrap();
-                    if let Some(Sym::Var(v)) = sc.borrow().tbl.get(&d.name).cloned() {
+                    // (the scope is not kept borrowed: the expression can declare variables)
+                    let sym = sc.borrow().tbl.get(&d.name).cloned();
+                    if let Some(Sym::Var(v)) = sym {
                         self.no_vif_member(sc, e)?;
                         if self.d.vars[v as usize].is_array() {
                             self.array_cont_assign(sc, v, e, d.loc, &d.drive)?;

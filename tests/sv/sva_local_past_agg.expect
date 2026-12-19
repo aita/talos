@@ -1,0 +1,12 @@
+15 arr a='{0, 1} past='{0, 0} stable=0 changed=1
+15 q='{0} past='{0} stable=1
+15 h=0 stable=1 changed=0
+25 arr a='{1, 0} past='{1, 0} stable=1 changed=0
+25 q='{0} past='{1} stable=0
+25 h=1 stable=1 changed=0
+35 arr a='{2, 1} past='{2, 0} stable=0 changed=1
+35 q='{2} past='{2} stable=1
+35 h=1 stable=0 changed=1
+45 arr a='{3, 0} past='{3, 0} stable=1 changed=0
+45 q='{0} past='{3} stable=0
+45 h=2 stable=0 changed=1
