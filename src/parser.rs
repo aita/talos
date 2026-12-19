@@ -136,6 +136,8 @@ pub struct Parser {
     pub ts_marks: Vec<(usize, Option<(i32, i32)>)>,
     /// counter for the names of internal variables and blocks
     uniq: u32,
+    /// which value of a min:typ:max expression is used: 0 min, 1 typ, 2 max
+    pub mtm: u8,
 }
 
 fn binprec(o: &str) -> i32 {
@@ -204,7 +206,29 @@ impl Parser {
             fwd_types: Vec::new(),
             defined_types: HashSet::new(),
             uniq: 0,
+            mtm: 1,
         }
+    }
+
+    /// `e` or `e : typ : max` (a mintypmax_expression): the selected value
+    pub(crate) fn mintypmax_tail(&mut self, e: Expr) -> R<Expr> {
+        if !self.accept(":") {
+            return Ok(e);
+        }
+        let t = self.expr()?;
+        self.expect(":")?;
+        let m = self.expr()?;
+        Ok(match self.mtm {
+            0 => e,
+            1 => t,
+            _ => m,
+        })
+    }
+
+    /// a mintypmax_expression
+    pub(crate) fn mintypmax(&mut self) -> R<Expr> {
+        let e = self.expr()?;
+        self.mintypmax_tail(e)
     }
 
     fn tok(&self) -> &Tok {
@@ -627,6 +651,8 @@ impl Parser {
                     let v = mk(ExprKind::Binop(op, Box::new(e.clone()), Box::new(r)), l);
                     return self.postfix(mk(ExprKind::AssignX(Box::new(e), Box::new(v)), l));
                 }
+                // ( min : typ : max )
+                let e = self.mintypmax_tail(e)?;
                 self.expect(")")?;
                 return self.postfix(e);
             }
@@ -1279,15 +1305,7 @@ impl Parser {
         self.adv();
         let mut out = Vec::new();
         loop {
-            let e = self.expr()?;
-            if self.accept(":") {
-                let t = self.expr()?;
-                self.expect(":")?;
-                self.expr()?;
-                out.push(t);
-            } else {
-                out.push(e);
-            }
+            out.push(self.mintypmax()?);
             if !self.accept(",") {
                 break;
             }
@@ -1416,15 +1434,7 @@ impl Parser {
 
     fn delay_value(&mut self) -> R<Expr> {
         if self.accept("(") {
-            let e = self.expr()?;
-            // min:typ:max -> typ
-            if self.accept(":") {
-                let t = self.expr()?;
-                self.expect(":")?;
-                self.expr()?;
-                self.expect(")")?;
-                return Ok(t);
-            }
+            let e = self.mintypmax()?;
             self.expect(")")?;
             return Ok(e);
         }
@@ -2119,7 +2129,7 @@ impl Parser {
             let tv = if self.accept("=") { Some(self.data_type()?) } else { None };
             return Ok(Param { name, dt: None, udims, val: None, local, is_type: true, type_val: tv, loc: l });
         }
-        let val = if self.accept("=") { Some(self.expr()?) } else { None };
+        let val = if self.accept("=") { Some(self.mintypmax()?) } else { None };
         Ok(Param { name, dt, udims, val, local, is_type: false, type_val: None, loc: l })
     }
 
@@ -2278,7 +2288,7 @@ impl Parser {
                 loop {
                     let lhs = self.lvalue()?;
                     self.expect("=")?;
-                    out.push(Item::Defparam(lhs, self.expr()?, l));
+                    out.push(Item::Defparam(lhs, self.mintypmax()?, l));
                     if !self.accept(",") {
                         break;
                     }

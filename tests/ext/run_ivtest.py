@@ -94,8 +94,8 @@ def map_flags(args):
         if a == "-s" and i + 1 < len(args):
             out += ["-s", args[i + 1]]
             i += 1
-        elif a in ("-S", "-u") or a.startswith(("-T", "-p")):
-            pass  # synthesis / delay-selection / iverilog-internal: ignored
+        elif a in ("-S", "-u") or a.startswith("-p"):
+            pass  # synthesis / iverilog-internal: ignored
         else:
             out.append(a)  # -g*, -D, -I, -y, -W, ...
         i += 1

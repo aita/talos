@@ -105,6 +105,9 @@ Timing:
   --specify                   enable specify blocks: module path delays, timing
                               checks and $sdf_annotate (ignored otherwise, as
                               in iverilog)
+  --delay-select min|typ|max  the value of min:typ:max expressions that is used
+                              (default typ; -Tmin / -Ttyp / -Tmax as in
+                              iverilog)
 
 Coverage:
   --coverage                  print a functional coverage report at the end
@@ -155,7 +158,8 @@ Compatibility aliases (iverilog / vvp / Questa / Xcelium spellings):
   -o FILE                     ignored (iverilog output file); with -E: --output
   other -g*, -W*, -V, -i, -u, -Mall=*
                               ignored (iverilog)
-  -T X, -p X, -N X            ignored with their value (iverilog)
+  -Tmin, -Ttyp, -Tmax         --delay-select min / typ / max (iverilog)
+  -p X, -N X                  ignored with their value (iverilog)
   -M DIR, -MDIR               --vpi-dir DIR (vvp)
   -m NAME, -mNAME             --vpi-module NAME (vvp)
   +ntb_random_seed=N          --seed N

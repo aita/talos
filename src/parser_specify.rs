@@ -43,6 +43,12 @@ impl Parser {
     /// index of the first token of a top-level (depth 0) token sequence
     /// matching one of `pats`, before the closing `)` of the current list
     fn sp_find(&self, pats: &[&[&str]]) -> Option<usize> {
+        self.sp_find_upto(pats, false)
+    }
+
+    /// as sp_find; with `arg`, the search also ends at a `,` at depth 0
+    /// (the end of a timing check argument)
+    fn sp_find_upto(&self, pats: &[&[&str]], arg: bool) -> Option<usize> {
         let mut depth = 0i32;
         let mut i = self.i;
         while i < self.toks.len() {
@@ -55,6 +61,7 @@ impl Parser {
                     depth -= 1
                 }
                 Tok::Op(";") | Tok::Eof => return None,
+                Tok::Op(",") if arg && depth == 0 => return None,
                 _ => {}
             }
             if depth == 0 {
@@ -71,14 +78,7 @@ impl Parser {
 
     /// a delay value: expr or min:typ:max (the typical value)
     fn sp_mintypmax(&mut self) -> R<Expr> {
-        let a = self.expr()?;
-        if self.accept(":") {
-            let t = self.expr()?;
-            self.expect(":")?;
-            self.expr()?;
-            return Ok(t);
-        }
-        Ok(a)
+        self.mintypmax()
     }
 
     pub(super) fn specify_block(&mut self) -> R<Vec<Item>> {
@@ -268,7 +268,7 @@ impl Parser {
             self.expect("]")?;
             edges = Some(m);
         }
-        let amp = self.sp_find(&[&["&&", "&"]]);
+        let amp = self.sp_find_upto(&[&["&&", "&"]], true);
         let e = match amp {
             Some(p) => {
                 let first = std::mem::replace(&mut self.toks[p].t, Tok::Op(";"));
@@ -286,7 +286,8 @@ impl Parser {
         }
         Ok(match edges {
             Some(m) => TcArg::Event(TcEvent { edges: m, e, cond: None }),
-            None => TcArg::Expr(e),
+            // a limit may be a min:typ:max expression
+            None => TcArg::Expr(self.mintypmax_tail(e)?),
         })
     }
 }

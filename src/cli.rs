@@ -75,6 +75,8 @@ pub struct Opts {
     pub fst: bool,
     pub coverage_db: Option<String>,
     pub specify: bool,
+    /// the value of min:typ:max expressions used: 0 min, 1 typ, 2 max
+    pub mtm: u8,
     /// DPI-C libraries: a path, or a name searched in the --sv-root directories
     pub sv_libs: Vec<String>,
     pub sv_roots: Vec<PathBuf>,
@@ -113,6 +115,7 @@ impl Opts {
             fst: false,
             coverage_db: None,
             specify: false,
+            mtm: 1,
             sv_libs: vec![],
             sv_roots: vec![],
             dpi_header: None,
@@ -159,6 +162,7 @@ enum Act {
     JitReport,
     Fst,
     Specify,
+    DelaySelect,
     Coverage,
     CoverageDb,
     CoverageReport,
@@ -286,6 +290,8 @@ static SPECS: &[Spec] = &[
     // ------------------------------------------------------------ Timing
     s(&["--specify", "-gspecify"], false, Act::Specify, Grp::Timing, DESIGN, "--specify",
       "enable specify blocks: module path delays, timing checks and\n$sdf_annotate (ignored otherwise, as in iverilog)"),
+    s(&["--delay-select", "-T"], true, Act::DelaySelect, Grp::Timing, DESIGN, "--delay-select min|typ|max",
+      "the value of min:typ:max expressions that is used (default typ;\n-Tmin / -Ttyp / -Tmax as in iverilog)"),
     // ---------------------------------------------------------- Coverage
     s(&["--coverage"], false, Act::Coverage, Grp::Cov, RUN, "--coverage",
       "print a functional coverage report at the end"),
@@ -321,7 +327,7 @@ static SPECS: &[Spec] = &[
     s(&["-c", "-F"], true, Act::File, Grp::Compat, 0, "", ""),
     s(&["-l"], true, Act::LibFile, Grp::Compat, 0, "", ""),
     s(&["-E"], false, Act::Preprocess, Grp::Compat, 0, "", ""),
-    s(&["-T", "-p", "-N"], true, Act::IgnoreValue, Grp::Compat, 0, "", ""),
+    s(&["-p", "-N"], true, Act::IgnoreValue, Grp::Compat, 0, "", ""),
     s(&["-V", "-i", "-u"], false, Act::Ignore, Grp::Compat, 0, "", ""),
 ];
 
@@ -353,7 +359,8 @@ static COMPAT: &[(&str, &str, u8)] = &[
     ("-E", "talos preprocess (iverilog)", RUN | CHECK),
     ("-o FILE", "ignored (iverilog output file); with -E: --output", RUN | CHECK),
     ("other -g*, -W*, -V, -i, -u, -Mall=*", "ignored (iverilog)", RUN | CHECK),
-    ("-T X, -p X, -N X", "ignored with their value (iverilog)", RUN | CHECK),
+    ("-Tmin, -Ttyp, -Tmax", "--delay-select min / typ / max (iverilog)", DESIGN),
+    ("-p X, -N X", "ignored with their value (iverilog)", RUN | CHECK),
     ("-M DIR, -MDIR", "--vpi-dir DIR (vvp)", RUN),
     ("-m NAME, -mNAME", "--vpi-module NAME (vvp)", RUN),
     ("+ntb_random_seed=N", "--seed N", RUN),
@@ -377,6 +384,7 @@ const ATTACHED: &[(&str, Act)] = &[
     ("-s", Act::Top),
     ("-M", Act::VpiDir),
     ("-m", Act::VpiModule),
+    ("-T", Act::DelaySelect),
 ];
 
 fn find(name: &str) -> Option<&'static Spec> {
@@ -530,6 +538,14 @@ fn apply(o: &mut Opts, act: Act, opt: &str, v: String) -> Result<(), CliErr> {
         Act::JitReport => o.jit_report = true,
         Act::Fst => o.fst = true,
         Act::Specify => o.specify = true,
+        Act::DelaySelect => {
+            o.mtm = match v.as_str() {
+                "min" => 0,
+                "typ" => 1,
+                "max" => 2,
+                _ => return Err(CliErr::Usage(format!("bad --delay-select value '{}' (min, typ or max)", v))),
+            }
+        }
         Act::Coverage => o.coverage = true,
         Act::CoverageDb => o.coverage_db = Some(v),
         Act::CoverageReport => o.coverage_file = Some(v),

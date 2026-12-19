@@ -104,6 +104,7 @@ fn parse_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<ast::Module>, Vec<Strin
     }
     let mut p = parser::Parser::new(toks);
     p.ts_marks = ts_marks;
+    p.mtm = o.mtm;
     if let Some(ts) = o.timescale {
         // the default `timescale: in effect from the first token
         p.ts_marks.insert(0, (0, Some(ts)));

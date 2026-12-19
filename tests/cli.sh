@@ -111,6 +111,10 @@ printf 'class C; function void f(); a = 1; endfunction endclass\n' > nomod_bad.s
 expect "check: classes and packages only" 0 '^ok: ' $TALOS check nomod.sv
 expect "check: classes only, error found" 1 'undeclared' $TALOS check nomod_bad.sv
 expect "run: no top-level module" 1 'no top-level module' $TALOS run nomod.sv
+printf 'module m; parameter P = 1:2:3; initial $display("P=%%0d", P); endmodule\n' > mtm.sv
+expect "-Tmax selects the maximum" 0 'P=3' $TALOS run -Tmax mtm.sv
+same "-Tmin = --delay-select min" $TALOS run -Tmin mtm.sv -- $TALOS run --delay-select min mtm.sv
+expect "--delay-select: bad value" 2 'bad --delay-select value' $TALOS run --delay-select foo mtm.sv
 expect "preprocess" 0 '^`line 2 "t.sv" 0' $TALOS preprocess -I inc -DFOO=5 t.sv
 expect "preprocess: macro" 0 'FOO=%0d" , 5' $TALOS preprocess -I inc -DFOO=5 t.sv
 expect "preprocess: timescale" 0 '^`timescale 1ns/1ps' $TALOS preprocess -I inc t.sv
