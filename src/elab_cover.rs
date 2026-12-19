@@ -93,6 +93,14 @@ impl Elab {
                     }
                 }
                 Some(Sym::Scope(_)) if hier => {}
+                // a covergroup embedded in a class: `cg`, `obj.cg`, `this.cg`
+                Some(Sym::Prop(_, t)) if !hier => {
+                    if self.cg_marker(&t).is_none() {
+                        return Ok(None);
+                    }
+                }
+                Some(Sym::Prop(_, t)) if hier && t.cls.is_some() => {}
+                Some(Sym::Var(v)) if hier && self.var_ty[v as usize].cls.is_some() => {}
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -105,6 +113,19 @@ impl Elab {
 
     /// phase A: register a covergroup type
     pub(super) fn cover_declare(&mut self, sc: &ScopeRef, cg: &Rc<Covergroup>) -> R<()> {
+        self.cover_declare_in(sc, cg, None).map(|_| ())
+    }
+
+    /// a covergroup embedded in class `c` (declared in the class scope `sc`):
+    /// its type is anonymous and its name is a property holding the instance.
+    /// The instance's object is a hidden first constructor argument, bound
+    /// to `this` in the covergroup's scope whenever the instance is built or
+    /// sampled. Returns the type of the property.
+    pub(super) fn cover_declare_class(&mut self, sc: &ScopeRef, cg: &Rc<Covergroup>, c: u32) -> R<Rc<Ty>> {
+        self.cover_declare_in(sc, cg, Some(c))
+    }
+
+    fn cover_declare_in(&mut self, sc: &ScopeRef, cg: &Rc<Covergroup>, owner: Option<u32>) -> R<Rc<Ty>> {
         let ptr = Rc::as_ptr(cg);
         let group = match self.cover.decls.iter().find(|d| d.0 == ptr) {
             Some(d) => d.1,
@@ -118,6 +139,13 @@ impl Elab {
         let id = self.d.cover.types.len();
         let csc = new_scope(Some(sc), &hname(sc, &cg.name));
         let mut formals = Vec::new();
+        if let Some(c) = owner {
+            // not a handle variable: an instance does not keep its object alive
+            let t = Rc::new(Ty { cls: Some(c), ..Ty::bits(64, false, true) });
+            let v = self.make_var(&csc, "this", &t, vec![], false, cg.loc);
+            self.declare(&csc, "this", Sym::Var(v), cg.loc)?;
+            formals.push((false, v));
+        }
         for a in &cg.args {
             let (t, ud) = self.decl_type(&csc, &a.dt, &a.udims, cg.loc)?;
             if !ud.is_empty() || t.cont.is_some() {
@@ -140,10 +168,11 @@ impl Elab {
             }
         }
         let path = sc.borrow().path.clone();
-        self.d.cover.types.push(crate::cover::CgType { name: cg.name.clone(), group, scope: path, loc: cg.loc, formals, sample_args, ..Default::default() });
+        self.d.cover.types.push(crate::cover::CgType { name: cg.name.clone(), group, scope: path, loc: cg.loc, formals, sample_args, owner: owner.is_some(), ..Default::default() });
         let marker = Rc::new(Ty::bits(64, false, true));
-        self.declare(sc, &cg.name, Sym::Type(marker.clone()), cg.loc)?;
-        self.cover.markers.push(marker);
+        let tname = if owner.is_some() { format!("{}$cg", cg.name) } else { cg.name.clone() };
+        self.declare(sc, &tname, Sym::Type(marker.clone()), cg.loc)?;
+        self.cover.markers.push(marker.clone());
         let mut pnames: Vec<String> = cg.points.iter().enumerate().map(|(k, p)| point_name(p, k)).collect();
         // variables crossed without a coverpoint get an implicit one (see cover_body)
         for x in &cg.crosses {
@@ -156,7 +185,7 @@ impl Elab {
         let xnames = cg.crosses.iter().map(cross_name).collect();
         self.cover.types.push((csc, cg.clone(), pnames, xnames));
         let _ = id;
-        Ok(())
+        Ok(marker)
     }
 
     fn cg_opts(&mut self, sc: &ScopeRef, opts: &[CgOption]) -> R<OptDefs> {
@@ -204,9 +233,27 @@ impl Elab {
         let csc = self.cover.types[id].0.clone();
         let l = cg.loc;
         // sampling event
+        let owner = self.d.cover.types[id].owner;
         match &cg.event {
+            CgEvent::Clock(ast::EventSpec::Events(evs)) if owner && self.cg_class_event(&csc, evs).is_some() => {
+                // an event property of the object: sampled when it is triggered
+                self.d.cover.types[id].ev_prop = self.cg_class_event(&csc, evs);
+            }
             CgEvent::Clock(ast::EventSpec::Events(evs)) => {
                 let terms = self.ev_terms(&csc, evs)?;
+                if owner {
+                    let this_v = self.d.cover.types[id].formals[0].1;
+                    let mut reads = Vec::new();
+                    for t in &terms {
+                        crate::ir::expr_reads(&t.e, &mut reads, &self.d);
+                        if let Some(c) = &t.iff {
+                            crate::ir::expr_reads(c, &mut reads, &self.d);
+                        }
+                    }
+                    if reads.iter().any(|r| r.var == this_v || Some(r.var) == self.d.heap_var) {
+                        return err(l, format!("covergroup {}: a sampling event of an embedded covergroup must be an event property or not depend on the object", cg.name));
+                    }
+                }
                 let tick = Stmt::Sys("$__cg_tick".into(), vec![SysArg::E(int(id as i64))], Rc::from(path.as_str()), l);
                 let name = format!("{}.{}.__sample", path, cg.name);
                 if terms.iter().all(|t| matches!(t.e.k, EK::Var(v) if !self.d.vars[v as usize].is_array()) && t.iff.is_none()) {
@@ -384,6 +431,23 @@ impl Elab {
         Ok(())
     }
 
+    /// `@(e)` / `@(this.e)` where `e` is an event property: its index
+    fn cg_class_event(&mut self, csc: &ScopeRef, evs: &[(ast::Edge, ast::Expr, Option<ast::Expr>)]) -> Option<u32> {
+        let x = match evs {
+            [(ast::Edge::Any, x, None)] => x,
+            _ => return None,
+        };
+        let n = match &x.k {
+            AK::Id(n) => n,
+            AK::Member(b, n) if matches!(&b.k, AK::Id(t) if t == "this") => n,
+            _ => return None,
+        };
+        match lookup(csc, n) {
+            Some(Sym::Prop(idx, t)) if t.kind == VKind::Event => Some(idx),
+            _ => None,
+        }
+    }
+
     fn cg_select(&mut self, sc: &ScopeRef, s: &SelectExpr, items: &[String], xname: &str) -> R<Sel> {
         Ok(match s {
             SelectExpr::Binsof(p, b, is, l) => {
@@ -407,12 +471,23 @@ impl Elab {
     fn cover_new(&mut self, sc: &ScopeRef, ty: usize, args: &[Option<ast::Expr>], name: String, idx: Vec<Expr>, l: Loc) -> R<Expr> {
         let formals = self.d.cover.types[ty].formals.clone();
         let (csc, decl, _, _) = self.cover.types[ty].clone();
-        if args.len() > formals.len() {
-            return err(l, format!("too many arguments to new() of covergroup {}", decl.name));
-        }
         let mut ins = vec![int(0)];
         let mut refs = Vec::new();
-        for (k, (is_ref, v)) in formals.iter().enumerate() {
+        // embedded covergroup: the object is the first input
+        let off = self.d.cover.types[ty].owner as usize;
+        if off == 1 {
+            let this = match lookup(sc, "this") {
+                Some(Sym::Var(v)) => self.var_expr(v).0,
+                _ => return err(l, format!("the embedded covergroup {} must be created in a method of its class", decl.name)),
+            };
+            ins.push(to_width(this, 64));
+            refs.push(None);
+        }
+        if args.len() + off > formals.len() {
+            return err(l, format!("too many arguments to new() of covergroup {}", decl.name));
+        }
+        for (k, (is_ref, v)) in formals.iter().enumerate().skip(off) {
+            let k = k - off;
             let (a, asc) = match args.get(k).cloned().flatten() {
                 Some(a) => (a, sc.clone()),
                 None => match decl.args[k].default.clone() {

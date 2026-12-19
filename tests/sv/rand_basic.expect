@@ -4,4 +4,4 @@ cmode=0 1
 rebased bad=0
 rmode addr=0 op=1
 pkt bad=0 red_share_ok=1
-pkt checksum nred=195 sum=94545
+pkt checksum nred=205 sum=93118

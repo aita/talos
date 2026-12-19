@@ -1,7 +1,7 @@
 // garbage collection: object churn through a bounded mailbox between two
 // threads, churn in a timing-free loop and in a loop of a static process,
 // and unreachable cycles are collected (handles are reused, so the heap
-// stays small: a new handle is a small number)
+// stays small: the slot of a new handle, its low 32 bits, is a small number)
 class Txn;
   int id;
   bit [7:0] payload[$];
@@ -49,12 +49,12 @@ module top;
     end
     t = new(0);
     hv = t;
-    $display("cycles collected: %0d, kept object intact: %0d", hv < 100000, keep.id == -1 && keep.payload.size() == 2);
+    $display("cycles collected: %0d, kept object intact: %0d", hv[31:0] < 100000, keep.id == -1 && keep.payload.size() == 2);
     // churn in a static process run at each clock edge
     repeat (200) #1 clk = ~clk;
     t = new(0);
     hv = t;
-    $display("static process churn: ticks %0d, collected: %0d", ticks, hv < 100000);
+    $display("static process churn: ticks %0d, collected: %0d", ticks, hv[31:0] < 100000);
     $finish;
   end
 

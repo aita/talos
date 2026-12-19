@@ -363,7 +363,7 @@ pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>, HashMap<FuncId
     }
     // virtual task implementations may be called through any slot
     for c in &d.classes {
-        for &f in &c.vtable {
+        for &f in c.vtable.iter().chain(c.imap.iter().map(|(_, t)| t)) {
             if f != u32::MAX && d.funcs[f as usize].is_task {
                 lw.pending_tasks.push(f);
             }
@@ -581,6 +581,8 @@ pub struct Kernel {
     force_poked: Vec<VarId>,
     /// implicit seeds of $random and $urandom
     seeds: [i32; 2],
+    /// time of the last trigger of each named event (for `.triggered`)
+    ev_times: HashMap<VarId, u64>,
     /// functional coverage runtime (None without covergroups)
     pub cover: Option<Box<crate::cover::Cover>>,
     /// a runtime error raised while the JIT ran interpreted code: ends the run
@@ -711,6 +713,7 @@ impl Kernel {
             stats: Stats::default(),
             cur_thread: None,
             running: false,
+            ev_times: HashMap::new(),
             heap: crate::heap::Heap::default(),
             errors: 0,
             jit: None,
@@ -3160,7 +3163,21 @@ impl Env for Kernel {
         // named event: toggle a hidden value so that waiters see a change
         let x = self.get(v, 0);
         let nx = V::N(x.lo() ^ 1, 0);
+        self.ev_times.insert(v, self.time);
         self.put(v, 0, nx);
+    }
+    fn ev_time(&self, v: VarId) -> Option<u64> {
+        self.ev_times.get(&v).copied()
+    }
+    fn class_event(&mut self, h: u64, idx: u32) -> Result<(), String> {
+        crate::cover::class_event(self, h, idx)
+    }
+    fn rng_get(&mut self) -> u64 {
+        ((self.rng as u64) << 32) | self.seeds[1] as u32 as u64
+    }
+    fn rng_set(&mut self, s: u64) {
+        self.rng = ((s >> 32) as u32).max(1);
+        self.seeds[1] = s as u32 as i32;
     }
     fn call_depth(&mut self) -> &mut u32 {
         &mut self.call_depth
@@ -3183,7 +3200,11 @@ impl Env for Kernel {
         self.d.heap_var
     }
     fn safe_point(&mut self) {
-        if self.heap.since_gc >= self.heap.gc.next && self.call_depth == 0 {
+        if self.call_depth == 0 {
+            // no expression is being evaluated: the shadow stack is empty
+            self.heap.gc.temps.clear();
+        }
+        if self.heap.since_gc >= self.heap.gc.next {
             self.gc();
         }
     }

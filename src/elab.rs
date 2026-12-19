@@ -1653,6 +1653,11 @@ impl Elab {
                     let t = Rc::new(Ty::bits(ex.w, ex.s, false));
                     return Ok((ex, t));
                 }
+                if bt.kind == VKind::Event && f == "triggered" {
+                    // `e.triggered`: the event was triggered in the current time step
+                    let ex = Expr::new(EK::Sys("$__ev_trig".into(), vec![be]), 1, false);
+                    return Ok((ex, Rc::new(Ty::bits(1, false, true))));
+                }
                 match &bt.strukt {
                     Some(si) => match si.fields.iter().find(|x| x.0 == *f) {
                         Some((_, off, ft)) => {
@@ -2555,9 +2560,14 @@ impl Elab {
                 }
             }
             SK::Trigger(e) => {
-                let (lv, _) = self.lval(sc, e)?;
+                let (lv, t) = self.lval(sc, e)?;
                 match lv {
                     LV::Var(v) => Stmt::Trigger(v),
+                    // an event property of a class object
+                    LV::Prop(b, idx) if t.kind == VKind::Event => {
+                        let x = Expr::new(EK::Sys("$__h_evtrig".into(), vec![to_width(*b, 64), Expr::int32(idx as i64)]), 1, false);
+                        self.discard(sc, x, l)
+                    }
                     _ => return err(l, "bad event trigger"),
                 }
             }

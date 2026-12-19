@@ -1,0 +1,15 @@
+rect area 6
+square area 16
+circle area 75
+Rect 2x3 k=7
+Rect 4x4 k=7
+id 42
+Rect 4x4 k=7
+cast to Rect ok: square
+circle is not a Rect
+shape is Named: 42
+circle is not Named
+back to circle r=5
+holder 5
+5 run 10
+null iface

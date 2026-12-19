@@ -1,5 +1,6 @@
 // garbage collection and randc: a new object that reuses the handle of a
-// collected object starts its own randc cycles (a full permutation)
+// collected object (handles: generation << 32 | slot) starts its own randc
+// cycles (a full permutation)
 class R;
   randc bit [2:0] v;
 endclass
@@ -8,7 +9,6 @@ module top;
   R c, d, other;
   longint hc, hd;
   int seen, reused, perms;
-  // one randomize() call site (its hidden `this` keeps the last object)
   function automatic int next(R x);
     void'(x.randomize());
     return x.v;
@@ -22,13 +22,13 @@ module top;
       repeat (7) void'(next(c));
       c = null;
       void'(next(other));
-      // allocate until a collection has freed c and its handle is reused
+      // allocate until a collection has freed c and its slot is reused
       for (int i = 0; i < 200000; i++) begin
         d = new;
         hd = d;
-        if (hd == hc) break;
+        if (hd[31:0] == hc[31:0]) break;
       end
-      reused += hd == hc;
+      reused += hd[31:0] == hc[31:0] && hd != hc;
       seen = 0;
       repeat (8) seen |= 1 << next(d);
       perms += seen == 255;

@@ -104,21 +104,36 @@ pub struct ClassDecl {
     pub params: Vec<Param>,
     /// base class type (possibly parameterized) and constructor arguments of `extends B(args)`
     pub extends: Option<DataType>,
+    /// constructor arguments of `extends B(args)`
+    pub ext_args: Option<Vec<Option<Expr>>>,
+    /// interface classes implemented (`implements I, J`), or, for an
+    /// interface class, the interface classes it extends
+    pub ifaces: Vec<DataType>,
+    pub is_iface: bool,
     pub is_virtual: bool,
     pub items: Vec<ClassItem>,
     pub loc: Loc,
 }
 
+/// member visibility: public, `protected` or `local`
+pub const VIS_PUBLIC: u8 = 0;
+pub const VIS_PROTECTED: u8 = 1;
+pub const VIS_LOCAL: u8 = 2;
+
 #[derive(Debug, Clone)]
 pub enum ClassItem {
-    /// property: declaration, static, rand (0 none, 1 rand, 2 randc)
-    Prop(Decl, bool, u8),
-    /// method: definition (body empty for prototypes), virtual, pure, static, extern
-    Method(Func, bool, bool, bool, bool),
-    /// constraint block: name, items, static
-    Constraint(String, Vec<Cons>, bool),
+    /// property: declaration, static, rand (0 none, 1 rand, 2 randc), visibility
+    Prop(Decl, bool, u8, u8),
+    /// method: definition (body empty for prototypes), virtual, pure, static, extern, visibility
+    Method(Func, bool, bool, bool, bool, u8),
+    /// constraint block: name, items, static, visibility
+    Constraint(String, Vec<Cons>, bool, u8),
     Typedef(String, DataType, Vec<UDim>),
     Param(Param),
+    /// a nested class
+    Class(std::rc::Rc<ClassDecl>),
+    /// an embedded covergroup
+    Covergroup(std::rc::Rc<Covergroup>),
 }
 
 #[derive(Debug, Clone)]

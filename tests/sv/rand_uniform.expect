@@ -1,0 +1,7 @@
+a<b bad=0 a0_ok=1 a14_ok=1 b15_ok=1
+sum3 bad=0 x0_ok=1 x7_ok=1
+mix bad=0 modes_ok=1
+object replay 1
+object copy of state 1
+process replay 1 1
+process srandom 1

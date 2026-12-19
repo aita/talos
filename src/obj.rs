@@ -104,6 +104,12 @@ impl<'a, E: Env> Ev<'a, E> {
             Some(c) => c,
             None => return Err(format!("{} (call of {})", NULL_MSG, self.env.func(f).name)),
         };
+        if slot == IFACE_SLOT {
+            return match self.env.classes().get(c as usize).and_then(|cl| cl.imap.iter().find(|(i, _)| *i == f)) {
+                Some((_, t)) => Ok(*t),
+                None => Err(format!("class {} does not implement interface method {}", self.env.classes()[c as usize].name, self.env.func(f).name)),
+            };
+        }
         match self.env.classes().get(c as usize).and_then(|cl| cl.vtable.get(slot as usize)) {
             Some(&t) if t != u32::MAX => Ok(t),
             _ => Err(format!("call of pure virtual method {}", self.env.func(f).name)),
@@ -357,11 +363,57 @@ impl<'a, E: Env> Ev<'a, E> {
                     }
                     "$__h_srandom" => {
                         let s = av(self, 1)?.lo();
-                        // splitmix64 of the seed
-                        let mut z = s.wrapping_add(0x9E3779B97F4A7C15);
-                        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-                        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-                        self.modes_mut(h)?.rng = Some((z ^ (z >> 31)) | 1);
+                        self.modes_mut(h)?.rng = Some(splitmix(s) | 1);
+                        V::from_u64(w, 0)
+                    }
+                    "$__h_getrs" => {
+                        // the object gets its own generator, seeded from the
+                        // process's, the first time its state is read
+                        let cur = match self.env.heap().get(h) {
+                            Some(Obj::Class(_, _, Some(m))) => m.rng,
+                            _ => None,
+                        };
+                        let st = match cur {
+                            Some(x) => x,
+                            None => {
+                                let x = (((self.env.random() as u64) << 32) | self.env.random() as u64) | 1;
+                                self.modes_mut(h)?.rng = Some(x);
+                                x
+                            }
+                        };
+                        rand_state_str(st, w)
+                    }
+                    "$__h_setrs" => {
+                        let x = av(self, 1)?;
+                        let st = parse_rand_state(&val::to_str(args[1].w, &x))?;
+                        self.modes_mut(h)?.rng = Some(st | 1);
+                        V::from_u64(w, 0)
+                    }
+                    "$__h_pgetrs" => {
+                        let st = self.env.rng_get();
+                        rand_state_str(st, w)
+                    }
+                    "$__h_psetrs" => {
+                        let x = av(self, 1)?;
+                        let st = parse_rand_state(&val::to_str(args[1].w, &x))?;
+                        self.env.rng_set(st);
+                        V::from_u64(w, 0)
+                    }
+                    "$__h_psrandom" => {
+                        let s = av(self, 1)?.lo();
+                        let z = splitmix(s);
+                        self.env.rng_set(z);
+                        V::from_u64(w, 0)
+                    }
+                    "$__h_evtrig" => {
+                        // `->obj.e`: count the trigger and remember its time
+                        let idx = int(&av(self, 1)?, 1) as u32;
+                        let cur = self.prop_get(h, idx)?;
+                        let n = cur.lo().wrapping_add(1);
+                        let t = self.env.time().wrapping_add(1);
+                        self.prop_set(h, idx, V::from_words(128, &[n, t], &[0, 0]));
+                        self.heap_touch();
+                        self.env.class_event(h, idx)?;
                         V::from_u64(w, 0)
                     }
                     "$__h_randmode" | "$__h_randmode_q" => {
@@ -423,4 +475,22 @@ impl<'a, E: Env> Ev<'a, E> {
             }
         })
     }
+}
+
+/// splitmix64 of a seed
+fn splitmix(s: u64) -> u64 {
+    let mut z = s.wrapping_add(0x9E3779B97F4A7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
+/// the string of get_randstate(): "TRS" and 16 hex digits
+fn rand_state_str(st: u64, w: u32) -> V {
+    let (sw, sv) = val::from_str(&format!("TRS{:016x}", st));
+    val::ext(&sv, sw, w, false)
+}
+
+fn parse_rand_state(s: &str) -> R<u64> {
+    s.strip_prefix("TRS").and_then(|h| u64::from_str_radix(h, 16).ok()).ok_or_else(|| format!("set_randstate: \"{}\" is not a state returned by get_randstate", s))
 }

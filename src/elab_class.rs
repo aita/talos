@@ -8,6 +8,16 @@
 //! a property has the same index in every derived class.  Methods are
 //! functions whose first argument is the handle `this`; virtual methods get a
 //! vtable slot and are called through `EK::VCall` / `Stmt::VTask`.
+//!
+//! Interface classes have no properties; their pure virtual methods are
+//! called with slot `IFACE_SLOT` and found at run time in the interface map
+//! of the object's class (interface method -> implementation), since a class
+//! may implement several unrelated interface classes.  Nested classes are
+//! declared in the scope of the enclosing class.  An event property holds a
+//! trigger count and the time of its last trigger; an embedded covergroup
+//! is a property holding the instance, whose object is a hidden first
+//! constructor argument of the covergroup (see elab_cover.rs).  `local` and
+//! `protected` members are checked where they are named.
 
 use super::*;
 
@@ -59,6 +69,15 @@ pub(super) struct ClassEl {
     /// constraint blocks: name, items, declaring class
     pub(super) cons: Vec<(String, Rc<Vec<ast::Cons>>, u32)>,
     pub(super) is_virtual: bool,
+    /// an interface class
+    pub(super) is_iface: bool,
+    /// interface classes implemented (transitively, those of the base
+    /// classes and the ones they extend included)
+    pub(super) ifaces: Vec<u32>,
+    /// interface method -> implementing method (filled by finalize_classes)
+    pub(super) imap: Vec<(FuncId, FuncId)>,
+    /// members that are not public: name -> (visibility, declaring class)
+    pub(super) vis: HashMap<String, (u8, u32)>,
     /// handle variable used by this class's constraint blocks
     pub(super) this_var: Option<VarId>,
     pub(super) builtin: Option<Builtin>,
@@ -89,6 +108,15 @@ fn is_super_new(s: &ast::Stmt) -> bool {
         SK::MethodCall(o, m, _) => m == "new" && matches!(&o.k, AK::Id(n) if n == "super"),
         SK::Call(f, _) => matches!(&f.k, AK::Member(o, m) if m == "new" && matches!(&o.k, AK::Id(n) if n == "super")),
         _ => false,
+    }
+}
+
+/// the name of a (class) type for messages
+fn type_name(dt: &ast::DataType) -> String {
+    match &dt.kind {
+        TypeKind::Named(Some(p), n) => format!("{}::{}", p, n),
+        TypeKind::Named(None, n) => n.clone(),
+        _ => "this type".into(),
     }
 }
 
@@ -154,7 +182,11 @@ impl Elab {
             methods: HashMap::new(),
             vslots: vec![],
             cons: vec![],
-            is_virtual: decl.is_virtual,
+            is_virtual: decl.is_virtual || decl.is_iface,
+            is_iface: decl.is_iface,
+            ifaces: vec![],
+            imap: vec![],
+            vis: HashMap::new(),
             this_var: None,
             builtin: None,
             elem: None,
@@ -200,6 +232,10 @@ impl Elab {
             vslots: vec![],
             cons: vec![],
             is_virtual: false,
+            is_iface: false,
+            ifaces: vec![],
+            imap: vec![],
+            vis: HashMap::new(),
             this_var: None,
             builtin: Some(b),
             elem,
@@ -213,10 +249,10 @@ impl Elab {
         self.classes[c as usize].ty.clone()
     }
 
-    /// is class `c` class `d` or derived from it
-    fn derives(&self, mut c: u32, d: u32) -> bool {
+    /// is class `c` class `d`, derived from it or an implementation of interface class `d`
+    pub(super) fn derives(&self, mut c: u32, d: u32) -> bool {
         loop {
-            if c == d {
+            if c == d || self.classes[c as usize].ifaces.contains(&d) {
                 return true;
             }
             match self.classes[c as usize].parent {
@@ -392,6 +428,8 @@ impl Elab {
         let mut vslots = Vec::new();
         let mut cons = Vec::new();
         let mut parent = None;
+        let mut ifaces: Vec<u32> = Vec::new();
+        let mut vis: HashMap<String, (u8, u32)> = HashMap::new();
         if let Some(ext) = &decl.extends {
             let pt = self.resolve_type(&scope, ext)?;
             let p = match pt.cls {
@@ -400,6 +438,9 @@ impl Elab {
             };
             if self.classes[p as usize].builtin.is_some() {
                 return err(ext.loc, "extending a built-in class is not supported");
+            }
+            if self.classes[p as usize].is_iface {
+                return err(ext.loc, format!("class {} extends the interface class {} (use implements)", decl.name, self.classes[p as usize].name));
             }
             if self.classes[p as usize].state == 1 {
                 return err(ext.loc, format!("circular inheritance of class {}", decl.name));
@@ -411,6 +452,8 @@ impl Elab {
             methods.remove("new");
             vslots = pc.vslots.clone();
             cons = pc.cons.clone();
+            ifaces = pc.ifaces.clone();
+            vis = pc.vis.clone();
             let ptbl: Vec<(String, Sym)> = pc.scope.borrow().tbl.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             let mut s = scope.borrow_mut();
             for (k, v) in ptbl {
@@ -421,9 +464,50 @@ impl Elab {
             parent = Some(p);
         }
         self.classes[c as usize].parent = parent;
-        // parameters and typedefs first: property types may use them
+        // interface classes: the ones implemented, or those an interface class extends
+        for dt in &decl.ifaces {
+            let t = self.resolve_type(&scope, dt)?;
+            let i = match t.cls {
+                Some(i) if self.classes[i as usize].is_iface => i,
+                _ => return err(dt.loc, format!("class {}: {} is not an interface class", decl.name, type_name(dt))),
+            };
+            if self.classes[i as usize].state == 1 {
+                return err(dt.loc, format!("circular inheritance of interface class {}", decl.name));
+            }
+            self.class_members(i, dt.loc)?;
+            let ic = &self.classes[i as usize];
+            for x in std::iter::once(i).chain(ic.ifaces.iter().copied()) {
+                if !ifaces.contains(&x) {
+                    ifaces.push(x);
+                }
+            }
+            if decl.is_iface {
+                // an interface class inherits the prototypes, types and parameters
+                for (k, m) in ic.methods.iter() {
+                    methods.entry(k.clone()).or_insert_with(|| m.clone());
+                }
+                let itbl: Vec<(String, Sym)> = ic.scope.borrow().tbl.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let mut s = scope.borrow_mut();
+                for (k, v) in itbl {
+                    if !s.tbl.contains_key(&k) {
+                        s.tbl.insert(k, v);
+                    }
+                }
+            }
+        }
+        // methods of the implemented interface classes are virtual
+        let iface_names: std::collections::HashSet<String> = if decl.is_iface {
+            Default::default()
+        } else {
+            ifaces.iter().flat_map(|i| self.classes[*i as usize].methods.keys().cloned().collect::<Vec<_>>()).collect()
+        };
+        // nested classes, parameters and typedefs first: property types may use them
         for it in &decl.items {
             match it {
+                ast::ClassItem::Class(cd) => {
+                    scope.borrow_mut().tbl.remove(&cd.name);
+                    self.declare_classes(&scope, &[Item::Class(cd.clone())])?;
+                }
                 ast::ClassItem::Typedef(n, dt, ud) => {
                     scope.borrow_mut().tbl.remove(n);
                     self.elab_items(&scope, &[Item::Typedef(n.clone(), dt.clone(), ud.clone())], &HashMap::new(), &mut HashMap::new())?;
@@ -436,15 +520,30 @@ impl Elab {
                 _ => {}
             }
         }
+        let set_vis = |vis: &mut HashMap<String, (u8, u32)>, n: &str, v: u8| {
+            vis.remove(n);
+            if v != ast::VIS_PUBLIC {
+                vis.insert(n.to_string(), (v, c));
+            }
+        };
         let mut inits: Vec<(String, ast::Expr, Loc)> = Vec::new();
         let mut ctor_def: Option<ast::Func> = None;
+        let mut cgs = Vec::new();
         for it in &decl.items {
             match it {
-                ast::ClassItem::Prop(d, true, _) => {
+                ast::ClassItem::Prop(..) | ast::ClassItem::Constraint(..) | ast::ClassItem::Covergroup(_) if decl.is_iface => {
+                    let l = match it {
+                        ast::ClassItem::Prop(d, ..) => d.loc,
+                        _ => decl.loc,
+                    };
+                    return err(l, format!("interface class {} may only declare pure virtual methods, parameters and types", decl.name));
+                }
+                ast::ClassItem::Prop(d, true, _, v) => {
                     scope.borrow_mut().tbl.remove(&d.name);
+                    set_vis(&mut vis, &d.name, *v);
                     self.elab_items(&scope, &[Item::Decl(d.clone())], &HashMap::new(), &mut HashMap::new())?;
                 }
-                ast::ClassItem::Prop(d, false, rand) => {
+                ast::ClassItem::Prop(d, false, rand, v) => {
                     let (b, tun) = self.resolve_type_un(&scope, &d.dt)?;
                     let mut all = self.uds(&scope, &d.udims)?;
                     all.extend(tun);
@@ -463,15 +562,35 @@ impl Elab {
                             }
                         }
                     }
-                    let t = self.fold(b, &all, d.loc)?;
+                    let mut t = self.fold(b, &all, d.loc)?;
+                    if t.kind == VKind::Event {
+                        // an event property: trigger count (low 64 bits) and
+                        // time + 1 of the last trigger (high 64 bits)
+                        if t.cont.is_some() || !t.dims.is_empty() {
+                            return err(d.loc, "arrays of events in classes are not supported");
+                        }
+                        t = Rc::new(Ty { w: 128, ..(*t).clone() });
+                    }
                     let idx = fields.len() as u32;
                     fields.push((d.name.clone(), t.clone(), *rand));
+                    set_vis(&mut vis, &d.name, *v);
                     scope.borrow_mut().tbl.insert(d.name.clone(), Sym::Prop(idx, t));
                     if let Some(e) = init {
                         inits.push((d.name.clone(), e, d.loc));
                     }
                 }
-                ast::ClassItem::Method(f, virt, pure_, stat, ext) => {
+                ast::ClassItem::Covergroup(cg) => {
+                    let t = self.cover_declare_class(&scope, cg, c)?;
+                    let idx = fields.len() as u32;
+                    fields.push((cg.name.clone(), t.clone(), 0));
+                    vis.remove(&cg.name);
+                    scope.borrow_mut().tbl.insert(cg.name.clone(), Sym::Prop(idx, t));
+                    cgs.push(cg.clone());
+                }
+                ast::ClassItem::Method(f, virt, pure_, stat, ext, v) => {
+                    if decl.is_iface && !(*pure_ && *virt) {
+                        return err(f.loc, format!("method {} of interface class {} must be pure virtual", f.name, decl.name));
+                    }
                     let mut def = if *ext {
                         match self.extern_bodies.get(&(decl.name.clone(), f.name.clone())) {
                             Some(b) => {
@@ -490,18 +609,24 @@ impl Elab {
                     };
                     def.automatic = true;
                     def.cls = None;
+                    set_vis(&mut vis, &f.name, *v);
                     if f.name == "new" {
                         ctor_def = Some(def);
                         continue;
                     }
-                    let inherited_slot = methods.get(&f.name).and_then(|m| m.borrow().slot);
-                    let slot = match inherited_slot {
-                        Some(s) => Some(s),
-                        None if *virt || *pure_ => Some(vslots.len() as u32),
-                        None => None,
+                    let slot = if decl.is_iface {
+                        // dispatched through the implementing class's interface map
+                        Some(0)
+                    } else {
+                        let inherited_slot = methods.get(&f.name).and_then(|m| m.borrow().slot);
+                        match inherited_slot {
+                            Some(s) => Some(s),
+                            None if *virt || *pure_ || iface_names.contains(&f.name) => Some(vslots.len() as u32),
+                            None => None,
+                        }
                     };
                     let fe = Rc::new(RefCell::new(FEntry { def: Rc::new(def), scope: scope.clone(), id: None, cls: Some(c), is_static: *stat, slot, pure_: *pure_ }));
-                    if let Some(s) = slot {
+                    if let (Some(s), false) = (slot, decl.is_iface) {
                         if s as usize == vslots.len() {
                             vslots.push(fe.clone());
                         } else {
@@ -511,25 +636,45 @@ impl Elab {
                     methods.insert(f.name.clone(), fe.clone());
                     scope.borrow_mut().tbl.insert(f.name.clone(), Sym::Func(fe));
                 }
-                ast::ClassItem::Constraint(n, items, _) => {
+                ast::ClassItem::Constraint(n, items, _, v) => {
                     cons.retain(|x: &(String, Rc<Vec<ast::Cons>>, u32)| x.0 != *n);
                     cons.push((n.clone(), Rc::new(items.clone()), c));
+                    set_vis(&mut vis, n, *v);
                     scope.borrow_mut().tbl.insert(n.clone(), Sym::Cons(n.clone()));
                 }
                 _ => {}
             }
         }
+        // a class that can be instantiated implements every interface method
+        if !decl.is_iface && !decl.is_virtual {
+            for i in &ifaces {
+                let ic = &self.classes[*i as usize];
+                let mut names: Vec<&String> = ic.methods.keys().collect();
+                names.sort();
+                for m in names {
+                    let ok = methods.get(m).map(|fe| !fe.borrow().pure_).unwrap_or(false);
+                    if !ok {
+                        return err(decl.loc, format!("class {} does not implement method {} of interface class {}", decl.name, m, ic.name));
+                    }
+                }
+            }
+        }
         // constructor: super.new(...), property initializers, then the body
         let parent_ctor = parent.and_then(|p| self.classes[p as usize].methods.get("new").cloned());
-        if ctor_def.is_some() || !inits.is_empty() || parent_ctor.is_some() {
+        if ctor_def.is_some() || !inits.is_empty() || parent_ctor.is_some() || decl.ext_args.is_some() {
             let mut def = ctor_def.unwrap_or(ast::Func { name: "new".into(), rtype: None, args: vec![], decls: vec![], body: vec![], is_task: false, automatic: true, loc: decl.loc, cls: None });
             let mut rest = std::mem::take(&mut def.body);
             let mut body = Vec::new();
             if rest.first().map(is_super_new).unwrap_or(false) {
+                if decl.ext_args.is_some() {
+                    return err(rest[0].loc, format!("class {}: super.new() is called although the extends clause gives constructor arguments", decl.name));
+                }
                 body.push(rest.remove(0));
-            } else if parent_ctor.is_some() {
+            } else if parent_ctor.is_some() || decl.ext_args.is_some() {
+                // `extends Base(args)`: the arguments of the implicit super.new()
+                let args: Vec<ast::Expr> = decl.ext_args.clone().unwrap_or_default().into_iter().flatten().collect();
                 let sup = ast::mk(AK::Id("super".into()), def.loc);
-                body.push(ast::Stmt { s: SK::MethodCall(sup, "new".into(), vec![]), loc: def.loc });
+                body.push(ast::Stmt { s: SK::MethodCall(sup, "new".into(), args), loc: def.loc });
             }
             for (n, e, l) in inits {
                 let this = ast::mk(AK::Id("this".into()), l);
@@ -550,7 +695,13 @@ impl Elab {
         ce.methods = methods;
         ce.vslots = vslots;
         ce.cons = cons;
+        ce.ifaces = ifaces;
+        ce.vis = vis;
         ce.this_var = Some(this_var);
+        // embedded covergroups: their bodies see every member
+        for cg in cgs {
+            self.cover_body(&scope, &cg)?;
+        }
         Ok(())
     }
 
@@ -571,9 +722,48 @@ impl Elab {
             cur = b.parent.clone();
         }
         match this_v {
-            Some(v) => Ok(self.var_expr(v).0),
+            Some(v) => {
+                // a local member of a base class is not visible by name
+                if let Some(c) = self.var_ty[v as usize].cls {
+                    if let Some((ast::VIS_LOCAL, owner)) = self.classes.get(c as usize).and_then(|ce| ce.vis.get(name)).copied() {
+                        if owner != c {
+                            return err(l, format!("local member {} of class {} is not accessible in class {}", name, self.classes[owner as usize].name, self.classes[c as usize].name));
+                        }
+                    }
+                }
+                Ok(self.var_expr(v).0)
+            }
             None => err(l, format!("non-static member {} used without an object", name)),
         }
+    }
+
+    /// the classes whose scopes enclose `sc`, innermost first
+    fn enclosing_classes(&self, sc: &ScopeRef) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut cur = Some(sc.clone());
+        while let Some(s) = cur {
+            if let Some(i) = self.classes.iter().position(|ce| Rc::ptr_eq(&ce.scope, &s)) {
+                out.push(i as u32);
+            }
+            cur = s.borrow().parent.clone();
+        }
+        out
+    }
+
+    /// `obj.name` from scope `sc` where `obj` is of class `c`: local members
+    /// are visible in their class (and classes nested in it), protected ones
+    /// also in derived classes
+    pub(super) fn check_access(&self, sc: &ScopeRef, c: u32, name: &str, l: Loc) -> R<()> {
+        let (v, owner) = match self.classes.get(c as usize).and_then(|ce| ce.vis.get(name)) {
+            Some(x) => *x,
+            None => return Ok(()),
+        };
+        let ok = self.enclosing_classes(sc).into_iter().any(|x| if v == ast::VIS_LOCAL { x == owner } else { self.derives(x, owner) });
+        if ok {
+            return Ok(());
+        }
+        let what = if v == ast::VIS_LOCAL { "local" } else { "protected" };
+        err(l, format!("{} member {} of class {} is not accessible here", what, name, self.classes[owner as usize].name))
     }
 
     /// if `e` denotes a class object: its handle expression, its class and whether it is `super`
@@ -615,6 +805,7 @@ impl Elab {
             AK::Member(b, f) => {
                 if let Some((be, c, _)) = self.class_obj(sc, b)? {
                     self.class_members(c, l)?;
+                    self.check_access(sc, c, f, l)?;
                     let sym = self.classes[c as usize].scope.borrow().tbl.get(f).cloned();
                     match sym {
                         Some(Sym::Prop(idx, t)) => t.cls.map(|c2| (prop_expr(be, idx, &t), c2, false)),
@@ -674,6 +865,7 @@ impl Elab {
                 _ => err(l, format!("task {} used as a value", f)),
             };
         }
+        self.check_access(sc, c, f, l)?;
         let sym = self.classes[c as usize].scope.borrow().tbl.get(f).cloned();
         match sym {
             Some(Sym::Prop(idx, t)) => Ok(Some((prop_expr(be, idx, &t), t))),
@@ -696,6 +888,7 @@ impl Elab {
             None => return Ok(None),
         };
         self.class_members(c, l)?;
+        self.check_access(sc, c, f, l)?;
         let sym = self.classes[c as usize].scope.borrow().tbl.get(f).cloned();
         match sym {
             Some(Sym::Prop(idx, t)) => Ok(Some((LV::Prop(Box::new(be), idx), t))),
@@ -747,7 +940,15 @@ impl Elab {
             };
             ins.insert(0, t);
         }
-        let vs = if virt && !is_static { slot } else { None };
+        let owner_iface = fe.borrow().cls.map(|c| self.classes[c as usize].is_iface).unwrap_or(false);
+        let vs = if owner_iface {
+            // an interface method: looked up in the object's interface map
+            Some(IFACE_SLOT)
+        } else if virt && !is_static {
+            slot
+        } else {
+            None
+        };
         if !stmt {
             let ret = match func.ret {
                 Some(r) if !func.is_task => r,
@@ -806,6 +1007,9 @@ impl Elab {
         if let Some(b) = self.classes[c as usize].builtin {
             return self.builtin_method(sc, be, c, b, m, args, stmt, l).map(Some);
         }
+        if m != "new" {
+            self.check_access(sc, c, m, l)?;
+        }
         let a: Vec<Option<ast::Expr>> = args.iter().cloned().map(Some).collect();
         if !self.classes[c as usize].methods.contains_key(m) || m == "new" {
             match m {
@@ -845,6 +1049,19 @@ impl Elab {
                     let e = sys("$__h_srandom", vec![be, x], 32, true);
                     return Ok(Some(self.inv(sc, e, true, l)));
                 }
+                "get_randstate" => {
+                    let mut e = sys("$__h_getrs", vec![be], STR_W, false);
+                    e.st = true;
+                    return Ok(Some(self.inv(sc, e, stmt, l)));
+                }
+                "set_randstate" => {
+                    let x = match args.first() {
+                        Some(x) => to_width(self.expr(sc, x)?, STR_W),
+                        None => return err(l, "set_randstate needs a state"),
+                    };
+                    let e = sys("$__h_setrs", vec![be, x], 32, true);
+                    return Ok(Some(self.inv(sc, e, true, l)));
+                }
                 _ => return err(l, format!("class {} has no method {}", self.classes[c as usize].name, m)),
             }
         }
@@ -870,6 +1087,7 @@ impl Elab {
             _ => return Ok(None),
         };
         self.class_members(c, l)?;
+        self.check_access(sc, c, &name, l)?;
         let sym = self.classes[c as usize].scope.borrow().tbl.get(&name).cloned();
         let on = match args.first() {
             Some(x) => Some(to_width(self_det(self.expr(sc, x)?), 1)),
@@ -960,7 +1178,21 @@ impl Elab {
                 let done = sys("$__h_proc_done", vec![h], 1, false);
                 return Ok(Inv::S(wait_until(done)));
             }
-            (Builtin::Process, "srandom") => return Ok(Inv::S(Stmt::Null)),
+            (Builtin::Process, "srandom") => {
+                let x = to_width(self.expr(sc, arg(0)?)?, 64);
+                let e = sys("$__h_psrandom", vec![h, x], 32, true);
+                return Ok(Inv::S(self.discard(sc, e, l)));
+            }
+            (Builtin::Process, "get_randstate") => {
+                let mut e = sys("$__h_pgetrs", vec![h], STR_W, false);
+                e.st = true;
+                e
+            }
+            (Builtin::Process, "set_randstate") => {
+                let x = to_width(self.expr(sc, arg(0)?)?, STR_W);
+                let e = sys("$__h_psetrs", vec![h, x], 32, true);
+                return Ok(Inv::S(self.discard(sc, e, l)));
+            }
             _ => return err(l, format!("unsupported method {} of the built-in class {}", m, self.classes[c as usize].name)),
         };
         Ok(self.inv(sc, e, stmt, l))
@@ -1027,9 +1259,13 @@ impl Elab {
             }
             Some(Builtin::Process) => return err(l, "process objects cannot be created with new"),
             None => {
+                if self.classes[c as usize].is_iface {
+                    return err(l, format!("cannot create an object of the interface class {}", self.classes[c as usize].name));
+                }
                 if self.classes[c as usize].is_virtual {
                     return err(l, format!("cannot create an object of the virtual class {}", self.classes[c as usize].name));
                 }
+                self.check_access(sc, c, "new", l)?;
                 match self.classes[c as usize].methods.get("new").cloned() {
                     Some(fe) => {
                         let fid = self.func_ir(&fe)?;
@@ -1170,21 +1406,10 @@ impl Elab {
         for a in args {
             if let Some(v) = self.whole_array(sc, a)? {
                 // a fixed-size array: every element
-                let var = &self.d.vars[v as usize];
-                if var.ct.is_some() || var.kind != VKind::Logic {
+                if self.d.vars[v as usize].ct.is_some() || self.d.vars[v as usize].kind != VKind::Logic {
                     return err(a.loc, "std::randomize of this array type is not supported");
                 }
-                let dims = var.udims.clone();
-                let mut idx: Vec<Vec<i64>> = vec![vec![]];
-                for (l, r) in dims {
-                    let (lo, hi) = (l.min(r), l.max(r));
-                    idx = idx.into_iter().flat_map(|p| (lo..=hi).map(move |k| { let mut q = p.clone(); q.push(k); q })).collect();
-                }
-                let (w, s) = (var.w, var.signed);
-                for ix in idx {
-                    let ie = ix.iter().map(|k| Expr::new(EK::Const(V::from_i64(64, *k)), 64, true)).collect();
-                    vars.push(Expr::new(EK::Elem(v, ie), w, s));
-                }
+                vars.extend(self.fixed_elems(v));
                 continue;
             }
             let (x, _) = self.select(sc, a)?;
@@ -1200,6 +1425,23 @@ impl Elab {
         };
         let rc = RandCall { obj: None, with_this: None, with: items, vars };
         Ok(Expr::new(EK::Randomize(Box::new(rc)), 32, true))
+    }
+
+    /// the elements of fixed-size array variable `v` (constant indices)
+    fn fixed_elems(&self, v: VarId) -> Vec<Expr> {
+        let var = &self.d.vars[v as usize];
+        let mut idx: Vec<Vec<i64>> = vec![vec![]];
+        for &(l, r) in &var.udims {
+            let (lo, hi) = (l.min(r), l.max(r));
+            idx = idx.into_iter().flat_map(|p| (lo..=hi).map(move |k| { let mut q = p.clone(); q.push(k); q })).collect();
+        }
+        let (w, s) = (var.w, var.signed);
+        idx.into_iter()
+            .map(|ix| {
+                let ie = ix.iter().map(|k| Expr::new(EK::Const(V::from_i64(64, *k)), 64, true)).collect();
+                Expr::new(EK::Elem(v, ie), w, s)
+            })
+            .collect()
     }
 
     fn cons_bool(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<Expr> {
@@ -1258,6 +1500,13 @@ impl Elab {
                 ast::Cons::Unique(xs) => {
                     let mut v = Vec::new();
                     for x in xs {
+                        // a fixed-size array variable: its elements
+                        if let Some(av) = self.whole_array(sc, x)? {
+                            if self.d.vars[av as usize].ct.is_none() && self.d.vars[av as usize].kind == VKind::Logic {
+                                v.extend(self.fixed_elems(av));
+                                continue;
+                            }
+                        }
                         let e = match self.cont_arg(sc, x)? {
                             Some((e, _)) => e,
                             None => self.cons_val(sc, x)?,
@@ -1341,6 +1590,25 @@ impl Elab {
                 for (name, items, owner) in cons {
                     self.cons_rt(owner, &name, &items)?;
                 }
+                // interface methods -> implementations
+                if !self.classes[c as usize].is_iface && self.classes[c as usize].imap.is_empty() {
+                    let mut imap = Vec::new();
+                    for i in self.classes[c as usize].ifaces.clone() {
+                        let ims: Vec<(String, Rc<RefCell<FEntry>>)> = self.classes[i as usize].methods.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                        for (name, ife) in ims {
+                            let imp = match self.classes[c as usize].methods.get(&name).cloned() {
+                                Some(m) if !m.borrow().pure_ => m,
+                                _ => continue,
+                            };
+                            let fi = self.func_ir(&ife)?;
+                            let ft = self.func_ir(&imp)?;
+                            if !imap.iter().any(|(x, _)| *x == fi) {
+                                imap.push((fi, ft));
+                            }
+                        }
+                    }
+                    self.classes[c as usize].imap = imap;
+                }
             }
             if self.classes.len() == n {
                 break;
@@ -1392,6 +1660,8 @@ impl Elab {
                 vtable,
                 cons,
                 this_var: ce.this_var.unwrap_or(0),
+                ifaces: ce.ifaces.clone(),
+                imap: ce.imap.clone(),
                 pre_rand: fid("pre_randomize"),
                 post_rand: fid("post_randomize"),
                 builtin: ce.builtin,

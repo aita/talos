@@ -533,7 +533,28 @@ impl<'a, E: Env> Ev<'a, E> {
     // ------------------------------------------------------------ subroutine arguments
 
     pub fn eval_arg(&mut self, e: &Expr) -> R<AV> {
-        Ok(if e.ct.is_some() { AV::O(self.eval_cont(e)?) } else { AV::V(self.eval(e)?) })
+        Ok(match &e.ct {
+            Some(ct) => {
+                let o = self.eval_cont(e)?;
+                // the handles held by a container value are roots until the
+                // statement completes (a later argument may call a function)
+                if ct.econt.is_some() || ct.ecls.is_some() || ct.kcls.is_some() {
+                    let et = ct.econt.clone();
+                    let mut hs: Vec<u64> = crate::heap::handles(&o);
+                    if ct.kcls.is_some() {
+                        if let crate::heap::Obj::Map(m, _) = &o {
+                            hs.extend(m.keys().filter_map(|k| if let crate::heap::Key::Int(k) = k { Some(*k as u64) } else { None }));
+                        }
+                    }
+                    let gc = &mut self.env.heap().gc;
+                    for h in hs {
+                        gc.temps.push((h, if ct.kcls.is_some() { None } else { et.clone() }));
+                    }
+                }
+                AV::O(o)
+            }
+            None => AV::V(self.eval(e)?),
+        })
     }
 
     pub fn put_arg(&mut self, v: VarId, a: AV) -> R<()> {

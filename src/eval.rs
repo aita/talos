@@ -65,6 +65,20 @@ pub trait Env {
         Err("non-blocking assignment not allowed here".into())
     }
     fn trigger(&mut self, _v: VarId) {}
+    /// time of the last trigger of the event variable `v`
+    fn ev_time(&self, _v: VarId) -> Option<u64> {
+        None
+    }
+    /// event property `idx` of object `h` was triggered
+    fn class_event(&mut self, _h: u64, _idx: u32) -> Result<(), String> {
+        Ok(())
+    }
+    /// state of the random generator of the running process (randomize(),
+    /// std::randomize(), $urandom): get_randstate / set_randstate
+    fn rng_get(&mut self) -> u64 {
+        0
+    }
+    fn rng_set(&mut self, _s: u64) {}
     /// %t formatting for a call in `scope`: (scope time unit, $timeformat units,
     /// precision, suffix, minimum width); None = plain decimal
     fn time_format(&self, _scope: &str) -> Option<(i32, i32, usize, String, usize)> {
@@ -87,8 +101,8 @@ pub trait Env {
     fn warn(&mut self, msg: &str) {
         eprintln!("Warning: {}", msg);
     }
-    /// a statement boundary of a loop: garbage may be collected if no function
-    /// call is active (the caller holds no handle in a temporary)
+    /// a statement boundary: garbage may be collected (handles held by the
+    /// evaluator are on the GC shadow stack, see gc.rs)
     fn safe_point(&mut self) {}
 }
 
@@ -150,7 +164,21 @@ impl<'a, E: Env> Ev<'a, E> {
         Ev { env }
     }
 
+    /// evaluate an expression; a class handle is pushed on the GC shadow
+    /// stack (see gc.rs) until the enclosing statement completes
+    #[inline]
     pub fn eval(&mut self, e: &Expr) -> R<V> {
+        let v = self.eval_x(e)?;
+        if e.cls.is_some() {
+            let h = v.lo();
+            if h != 0 {
+                self.env.heap().gc.temps.push((h, None));
+            }
+        }
+        Ok(v)
+    }
+
+    fn eval_x(&mut self, e: &Expr) -> R<V> {
         let w = e.w;
         Ok(match &e.k {
             EK::Const(v) => v.clone(),
@@ -474,6 +502,8 @@ impl<'a, E: Env> Ev<'a, E> {
         }
         // automatic functions: save locals for re-entrancy
         let saved = if func.automatic { Some(self.save_frame(&func)) } else { None };
+        let pins = self.pin_frame(saved.as_ref());
+        let mark = self.temps_mark();
         for l in &func.locals {
             if func.automatic {
                 let init = self.env.var(*l).init.clone();
@@ -491,7 +521,11 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
             }
         }
-        let fl = self.exec(&func.body)?;
+        let fl = self.exec(&func.body);
+        // the temporaries of the body are dead (the caller pushes the result)
+        self.env.heap().gc.temps.truncate(mark);
+        self.env.heap().gc.pins.truncate(pins);
+        let fl = fl?;
         let r = match func.ret {
             Some(rv) if cont => {
                 let h = self.env.get(rv, 0).lo();
@@ -511,6 +545,26 @@ impl<'a, E: Env> Ev<'a, E> {
             return Err("$finish inside a function".into());
         }
         Ok(r)
+    }
+
+    /// the caller's frame saved by a recursive call is a root while the
+    /// callee runs; returns the pin stack's previous length
+    fn pin_frame(&mut self, saved: Option<&Vec<(VarId, Vec<V>)>>) -> usize {
+        let pins = self.env.heap().gc.pins.len();
+        if let Some(saved) = saved {
+            for (v, vals) in saved {
+                let var = self.env.var(*v);
+                if var.kind == VKind::Handle {
+                    let ct = var.ct.clone();
+                    for x in vals {
+                        if x.lo() != 0 {
+                            self.env.heap().gc.pins.push((x.lo(), ct.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        pins
     }
 
     fn save_frame(&mut self, func: &Func) -> Vec<(VarId, Vec<V>)> {
@@ -722,6 +776,18 @@ impl<'a, E: Env> Ev<'a, E> {
                 let (sw, sv) = val::from_str(&s);
                 val::ext(&sv, sw, w, false)
             }
+            "$__ev_trig" => {
+                // an event variable (time of its last trigger kept by the kernel)
+                // or an event property (time + 1 in the high 64 bits)
+                let a = &args[0];
+                let t = self.env.time();
+                let x = self.eval(a)?;
+                let hit = match &a.k {
+                    EK::Var(v) if a.w == 1 => self.env.ev_time(*v) == Some(t),
+                    _ => a.w == 128 && x.a_word(1) == t.wrapping_add(1),
+                };
+                V::bool1(hit)
+            }
             "$__in_cont" => {
                 // is a value among the elements of a container
                 let x = self.eval(&args[0])?;
@@ -889,6 +955,16 @@ impl<'a, E: Env> Ev<'a, E> {
                                         continue;
                                     }
                                     if conv == 'p' || conv == 'P' {
+                                        // a fixed-size array property: its elements
+                                        if let EK::Prop(b, idx) = &x.k {
+                                            let h = self.eval(b)?.lo();
+                                            let el = self.class_of(h).and_then(|c| self.env.classes()[c as usize].fields.get(*idx as usize)).and_then(|f| f.elem.clone());
+                                            if let Some((ew, n, es, _)) = el {
+                                                let el: Vec<String> = (0..n).rev().map(|k| crate::cont::fmt_p(&val::get_bits(&v, x.w, (k * ew) as i64, ew), ew, es, false, false)).collect();
+                                                out.push_str(&format!("'{{{}}}", el.join(", ")));
+                                                continue;
+                                            }
+                                        }
                                         out.push_str(&crate::cont::fmt_p(&v, x.w, x.s, x.st, x.real));
                                         continue;
                                     }
@@ -1066,6 +1142,19 @@ impl<'a, E: Env> Ev<'a, E> {
 
     // ------------------------------------------------------------ statements (no timing)
 
+    /// a loop iteration starts: the temporaries pushed on the GC shadow stack
+    /// by the previous one (above `mark`, the depth when the loop started) are dead
+    #[inline]
+    fn next_iter(&mut self, mark: usize) {
+        self.env.heap().gc.temps.truncate(mark);
+        self.env.safe_point();
+    }
+
+    #[inline]
+    fn temps_mark(&mut self) -> usize {
+        self.env.heap().gc.temps.len()
+    }
+
     pub fn exec(&mut self, s: &Stmt) -> R<Flow> {
         match s {
             Stmt::Line(_, s) => self.exec(s),
@@ -1119,13 +1208,14 @@ impl<'a, E: Env> Ev<'a, E> {
             }
             Stmt::For(init, c, step, body) => {
                 self.exec(init)?;
+                let mark = self.temps_mark();
                 loop {
                     if let Some(c) = c {
                         if self.truth(c)? != Some(true) {
                             break;
                         }
                     }
-                    self.env.safe_point();
+                    self.next_iter(mark);
                     match self.exec(body)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
@@ -1136,8 +1226,9 @@ impl<'a, E: Env> Ev<'a, E> {
                 Ok(Flow::Normal)
             }
             Stmt::While(c, body) => {
+                let mark = self.temps_mark();
                 while self.truth(c)? == Some(true) {
-                    self.env.safe_point();
+                    self.next_iter(mark);
                     match self.exec(body)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
@@ -1147,8 +1238,9 @@ impl<'a, E: Env> Ev<'a, E> {
                 Ok(Flow::Normal)
             }
             Stmt::DoWhile(body, c) => {
+                let mark = self.temps_mark();
                 loop {
-                    self.env.safe_point();
+                    self.next_iter(mark);
                     match self.exec(body)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
@@ -1163,8 +1255,9 @@ impl<'a, E: Env> Ev<'a, E> {
             Stmt::Repeat(c, body) => {
                 let n = self.eval(c)?;
                 let n = to_i64(&n, c.w, c.s).unwrap_or(0);
+                let mark = self.temps_mark();
                 for _ in 0..n.max(0) {
-                    self.env.safe_point();
+                    self.next_iter(mark);
                     match self.exec(body)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
@@ -1173,14 +1266,17 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
                 Ok(Flow::Normal)
             }
-            Stmt::Forever(body) => loop {
-                self.env.safe_point();
-                match self.exec(body)? {
-                    Flow::Normal | Flow::Continue => {}
-                    Flow::Break => return Ok(Flow::Normal),
-                    f => return Ok(f),
+            Stmt::Forever(body) => {
+                let mark = self.temps_mark();
+                loop {
+                    self.next_iter(mark);
+                    match self.exec(body)? {
+                        Flow::Normal | Flow::Continue => {}
+                        Flow::Break => return Ok(Flow::Normal),
+                        f => return Ok(f),
+                    }
                 }
-            },
+            }
             Stmt::Sys(name, args, scope, loc) => self.env.systask(name, args, scope, *loc),
             Stmt::Task(f, ins, outs) => self.task(*f, ins, outs),
             Stmt::VTask(f, slot, ins, outs) => self.vtask(*f, *slot, ins, outs),
@@ -1235,21 +1331,10 @@ impl<'a, E: Env> Ev<'a, E> {
             }
         }
         // the caller's frame saved by a recursive call is a root while the body runs
-        let pins = self.env.heap().gc.pins.len();
-        if let Some(saved) = &saved {
-            for (v, vals) in saved {
-                let var = self.env.var(*v);
-                if var.kind == VKind::Handle {
-                    let ct = var.ct.clone();
-                    for x in vals {
-                        if x.lo() != 0 {
-                            self.env.heap().gc.pins.push((x.lo(), ct.clone()));
-                        }
-                    }
-                }
-            }
-        }
+        let pins = self.pin_frame(saved.as_ref());
+        let mark = self.temps_mark();
         let fl = self.exec(&func.body);
+        self.env.heap().gc.temps.truncate(mark);
         self.env.heap().gc.pins.truncate(pins);
         let fl = fl?;
         let mut outv = Vec::new();

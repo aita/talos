@@ -5,10 +5,13 @@
 //! process objects) are shared by reference and need a collector.
 //!
 //! The collector is a precise mark-and-sweep run by the kernel at safe
-//! points only, when no handle is held by a temporary of the evaluator:
-//! between processes, between the statements of a thread, and at each loop
-//! iteration of a statement executed outside any function (`Env::safe_point`;
-//! automatic tasks pin the frames they save, see `Ev::task_vals`). The kernel supplies the roots: the values of every
+//! points: between processes, between the statements of a thread, and at
+//! each loop iteration (`Env::safe_point`), also inside functions and
+//! constructors. Handles the evaluator holds in Rust temporaries while a
+//! statement runs are rooted through a shadow stack (`GcState::temps`, fed
+//! by `Ev::eval` for every class-typed expression and by `Ev::eval_arg` for
+//! container arguments); automatic functions and tasks pin the frames they
+//! save for re-entrancy (`GcState::pins`). The kernel supplies the roots: the values of every
 //! handle-typed place outside the heap (variables, automatic variables of
 //! threads, pending non-blocking and delayed assignments, covergroup
 //! arguments), each with its static type: a class handle or a container of a
@@ -17,12 +20,11 @@
 //! Marking follows class properties of class or container type, mailbox
 //! messages put as class handles, and the elements and keys of containers
 //! whose element or key type holds handles.  A container is traced with the
-//! type of the place that refers to it; because a stale value (e.g. the
-//! storage of a suspended thread's automatic variable) can name a handle
-//! that was since reused for a container of another type, a container is
-//! traced once per distinct type shape it is reached with rather than once
-//! only.  Mis-typed stale references can thus only keep garbage alive, never
-//! hide live objects.
+//! type of the place that refers to it; a container is traced once per
+//! distinct type shape it is reached with rather than once only (handles are
+//! generation-tagged, see heap.rs, so a stale value cannot name a reused
+//! slot; this is a second line of defence).  Mis-typed references can thus
+//! only keep garbage alive, never hide live objects.
 //!
 //! Sweeping frees the unmarked class-like objects and the containers their
 //! properties own.  Other containers are left to their owners.
@@ -44,14 +46,24 @@ pub struct GcState {
     pub freed: u64,
     /// objects live after the last collection
     pub live: usize,
-    /// handles saved by the evaluator while a statement runs (the caller's
-    /// frame of a recursive automatic task): extra roots
+    /// handles saved by the evaluator while a call runs (the caller's frame
+    /// of a recursive automatic function or task): extra roots
     pub pins: Vec<(u64, Option<Rc<CTy>>)>,
+    /// the shadow stack of temporaries: handles produced by expressions of
+    /// the statements being executed (the arguments of a call evaluated
+    /// before the call, a value returned by a function and not yet stored,
+    /// the object of a property being assigned). What a loop iteration
+    /// pushed is popped when the next iteration starts, what a function or
+    /// task body pushed when it returns; at a safe point outside any
+    /// function call no expression is being evaluated and the stack is
+    /// cleared. Values may thus stay rooted a little longer than needed,
+    /// never shorter.
+    pub temps: Vec<(u64, Option<Rc<CTy>>)>,
 }
 
 impl Default for GcState {
     fn default() -> GcState {
-        GcState { next: MIN_ALLOCS, runs: 0, freed: 0, live: 0, pins: Vec::new() }
+        GcState { next: MIN_ALLOCS, runs: 0, freed: 0, live: 0, pins: Vec::new(), temps: Vec::new() }
     }
 }
 
@@ -84,7 +96,7 @@ pub struct Marker<'a> {
 impl<'a> Marker<'a> {
     pub fn new(heap: &'a Heap, classes: &'a [ClassRt]) -> Marker<'a> {
         let mut m = Marker { heap, classes, live: vec![false; heap.slots()], traced: HashMap::new(), work: Vec::new() };
-        for (h, ct) in &heap.gc.pins {
+        for (h, ct) in heap.gc.pins.iter().chain(heap.gc.temps.iter()) {
             m.root(*h, ct.as_ref());
         }
         m
@@ -92,7 +104,7 @@ impl<'a> Marker<'a> {
 
     /// a handle held by a place of class type (ct = None) or of container type ct
     pub fn root(&mut self, h: u64, ct: Option<&Rc<CTy>>) {
-        if h != 0 && h as usize <= self.live.len() {
+        if self.heap.slot_of(h).is_some() {
             self.work.push((h, ct.cloned()));
             if self.work.len() > 4096 {
                 self.drain();
@@ -107,16 +119,19 @@ impl<'a> Marker<'a> {
     }
 
     fn push(&mut self, h: u64, ct: Option<&Rc<CTy>>) {
-        if h != 0 && h as usize <= self.live.len() {
+        if self.heap.slot_of(h).is_some() {
             self.work.push((h, ct.cloned()));
         }
     }
 
     fn visit(&mut self, h: u64, ct: Option<Rc<CTy>>) {
         let heap = self.heap;
-        let i = h as usize - 1;
+        let i = match heap.slot_of(h) {
+            Some(i) => i,
+            None => return,
+        };
         // dispatch on what the object is, not on what the place says: a stale
-        // place may name a reused handle
+        // place may name a handle reused for a container of another type
         match heap.get(h) {
             None => {}
             Some(Obj::Class(c, f, _)) => {
@@ -204,7 +219,7 @@ impl Heap {
     pub fn sweep(&mut self, live: &[bool], classes: &[ClassRt]) -> usize {
         let mut freed = 0;
         for (i, &l) in live.iter().enumerate() {
-            let h = i as u64 + 1;
+            let h = self.handle_at(i);
             if l || !matches!(self.get(h), Some(Obj::Class(..) | Obj::Mailbox(..) | Obj::Sem(_) | Obj::Process(..))) {
                 continue;
             }
@@ -226,7 +241,11 @@ impl Heap {
     /// free a container owned by a dead object and the containers it owns,
     /// unless something live still refers to them
     fn free_unmarked(&mut self, h: u64, ct: &CTy, live: &[bool]) -> usize {
-        if h == 0 || live.get(h as usize - 1).copied().unwrap_or(true) || !matches!(self.get(h), Some(Obj::Seq(_) | Obj::Map(..))) {
+        let i = match self.slot_of(h) {
+            Some(i) => i,
+            None => return 0,
+        };
+        if live.get(i).copied().unwrap_or(true) || !matches!(self.get(h), Some(Obj::Seq(_) | Obj::Map(..))) {
             return 0;
         }
         let o = self.take(h).unwrap();

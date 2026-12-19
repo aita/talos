@@ -1,0 +1,1 @@
+tests/sv/class_access_err.sv:11: protected member prot of class A is not accessible here

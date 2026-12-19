@@ -840,7 +840,7 @@ impl Parser {
                 let args = self.class_param_args()?;
                 Ok(Some(mkdt(TypeKind::ClassSpec(None, s, args), None, vec![])))
             }
-            Tok::Id(s) if self.is_type_name(&s) => {
+            Tok::Id(s) if self.is_type_name(&s) && !self.at_scoped_type(0) => {
                 self.adv();
                 let signed = if self.accept("signed") { Some(true) } else if self.accept("unsigned") { Some(false) } else { None };
                 let pd = self.packed_dims()?;
@@ -849,6 +849,10 @@ impl Parser {
             Tok::Id(p) if self.at_scoped_type(0) => {
                 self.i += 2;
                 let n = self.ident()?;
+                if self.at("#") {
+                    let args = self.class_param_args()?;
+                    return Ok(Some(mkdt(TypeKind::ClassSpec(Some(p), n, args), None, vec![])));
+                }
                 let pd = self.packed_dims()?;
                 Ok(Some(mkdt(TypeKind::Named(Some(p), n), None, pd)))
             }
@@ -964,7 +968,7 @@ impl Parser {
                 | "static" | "var" | "enum" | "struct" | "union" | "string" | "const" | "real" | "realtime"
                 | "shortreal" | "event",
             ) => true,
-            Tok::Id(s) if self.is_type_name(s) => self.is_id(1) || self.at_k(1, "[") || self.at_k(1, "signed") || self.at_k(1, "unsigned") || self.at_k(1, "#"),
+            Tok::Id(s) if self.is_type_name(s) => self.is_id(1) || self.at_k(1, "[") || self.at_k(1, "signed") || self.at_k(1, "unsigned") || self.at_k(1, "#") || self.at_scoped_type(0),
             Tok::Id(_) if self.at_scoped_type(0) => true,
             _ => false,
         }
@@ -1837,6 +1841,7 @@ impl Parser {
             }
             Tok::Kw("function" | "task") => Ok(vec![Item::Func(self.func()?)]),
             Tok::Id(ref s) if s == "class" || (s == "virtual" && self.word_k(1, "class")) => Ok(vec![Item::Class(std::rc::Rc::new(self.class_decl()?))]),
+            Tok::Kw("interface") if self.word_k(1, "class") => Ok(vec![Item::Class(std::rc::Rc::new(self.class_decl()?))]),
             Tok::Kw("generate") => {
                 self.adv();
                 let mut items = Vec::new();
@@ -2605,7 +2610,7 @@ impl Parser {
         while !matches!(self.tok(), Tok::Eof) {
             if self.at("module") || self.at("macromodule") {
                 mods.push(self.unit(UnitKind::Module)?);
-            } else if self.at("interface") {
+            } else if self.at("interface") && !self.word_k(1, "class") {
                 mods.push(self.unit(UnitKind::Interface)?);
             } else if self.at("package") {
                 let m = self.unit(UnitKind::Package)?;
@@ -2673,11 +2678,13 @@ impl Parser {
         Ok(out)
     }
 
-    /// `[virtual] class name [#(params)] [extends base [#(...)]]; items endclass`
+    /// `[virtual|interface] class name [#(params)] [extends base [#(...)] [(args)]]
+    /// [implements I, ...]; items endclass`
     fn class_decl(&mut self) -> R<ClassDecl> {
         let l = self.loc();
         let is_virtual = self.word_k(0, "virtual");
-        if is_virtual {
+        let is_iface = self.word_k(0, "interface");
+        if is_virtual || is_iface {
             self.adv();
         }
         self.adv(); // class
@@ -2709,18 +2716,40 @@ impl Parser {
             }
             self.expect(")")?;
         }
+        let mut ext_args = None;
+        let mut ifaces = Vec::new();
         let extends = if self.word_k(0, "extends") {
             self.adv();
-            let dt = self.data_type()?;
-            if self.at("(") {
-                return self.err("constructor arguments in an extends clause are not supported");
+            if is_iface {
+                // an interface class extends any number of interface classes
+                loop {
+                    ifaces.push(self.data_type()?);
+                    if !self.accept(",") {
+                        break;
+                    }
+                }
+                None
+            } else {
+                let dt = self.data_type()?;
+                if self.accept("(") {
+                    ext_args = Some(self.call_args()?);
+                }
+                Some(dt)
             }
-            Some(dt)
         } else {
             None
         };
         if self.word_k(0, "implements") {
-            return self.err("interface classes are not supported");
+            if is_iface {
+                return self.err("an interface class cannot implement interface classes (use extends)");
+            }
+            self.adv();
+            loop {
+                ifaces.push(self.data_type()?);
+                if !self.accept(",") {
+                    break;
+                }
+            }
         }
         self.expect(";")?;
         let mut items = Vec::new();
@@ -2732,7 +2761,7 @@ impl Parser {
         }
         self.adv();
         self.end_label();
-        Ok(ClassDecl { name, params, extends, is_virtual, items, loc: l })
+        Ok(ClassDecl { name, params, extends, ext_args, ifaces, is_iface, is_virtual, items, loc: l })
     }
 
     fn class_item(&mut self) -> R<Vec<ClassItem>> {
@@ -2758,18 +2787,17 @@ impl Parser {
             return Ok(out);
         }
         if self.word_k(0, "covergroup") {
-            while !self.word_k(0, "endgroup") && !matches!(self.tok(), Tok::Eof) {
-                self.adv();
-            }
-            self.adv();
-            self.end_label();
-            return Ok(vec![]);
+            return match self.covergroup()? {
+                Item::Covergroup(cg) => Ok(vec![ClassItem::Covergroup(cg)]),
+                _ => Ok(vec![]),
+            };
         }
-        if self.word_k(0, "class") {
-            return self.err("nested classes are not supported");
+        if self.word_k(0, "class") || (self.word_k(0, "virtual") || self.word_k(0, "interface")) && self.word_k(1, "class") {
+            return Ok(vec![ClassItem::Class(std::rc::Rc::new(self.class_decl()?))]);
         }
         // qualifiers
         let (mut is_static, mut is_virtual, mut is_pure, mut is_extern, mut rand) = (false, false, false, false, 0u8);
+        let mut vis = VIS_PUBLIC;
         loop {
             if self.accept("static") {
                 is_static = true;
@@ -2782,8 +2810,12 @@ impl Parser {
             } else if self.word_k(0, "extern") {
                 self.adv();
                 is_extern = true;
-            } else if self.word_k(0, "local") || self.word_k(0, "protected") {
+            } else if self.word_k(0, "local") && !self.at_k(1, "::") {
                 self.adv();
+                vis = VIS_LOCAL;
+            } else if self.word_k(0, "protected") {
+                self.adv();
+                vis = VIS_PROTECTED;
             } else if self.word_k(0, "rand") {
                 self.adv();
                 rand = 1;
@@ -2801,15 +2833,15 @@ impl Parser {
                 return Ok(vec![]);
             }
             let items = self.cons_block()?;
-            return Ok(vec![ClassItem::Constraint(name, items, is_static)]);
+            return Ok(vec![ClassItem::Constraint(name, items, is_static, vis)]);
         }
         if self.at("function") || self.at("task") {
             let proto = is_pure || is_extern;
             let f = self.func_p(proto)?;
-            return Ok(vec![ClassItem::Method(f, is_virtual, is_pure, is_static, is_extern)]);
+            return Ok(vec![ClassItem::Method(f, is_virtual, is_pure, is_static, is_extern, vis)]);
         }
         let ds = self.decl()?;
-        Ok(ds.into_iter().map(|d| ClassItem::Prop(d, is_static, rand)).collect())
+        Ok(ds.into_iter().map(|d| ClassItem::Prop(d, is_static, rand, vis)).collect())
     }
 
     /// `{ constraint items }`

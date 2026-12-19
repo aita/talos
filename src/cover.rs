@@ -117,6 +117,10 @@ pub struct CgType {
     pub opts: OptDefs,
     pub points: Vec<CpDef>,
     pub crosses: Vec<CrossDef>,
+    /// embedded in a class: the first formal is the object (`this`)
+    pub owner: bool,
+    /// embedded covergroup sampled when this event property of its object is triggered
+    pub ev_prop: Option<u32>,
 }
 
 /// a `new` call: the type, a default instance name and the `ref` actuals
@@ -1034,6 +1038,10 @@ fn sample(k: &mut Kernel, c: &mut Cover, ii: usize, sargs: &[V]) -> R<()> {
     if !c.insts[ii].on {
         return Ok(());
     }
+    // an embedded covergroup whose object was collected
+    if ty.owner && k.heap.get(c.insts[ii].args.first().map(|x| x.lo()).unwrap_or(0)).is_none() {
+        return Ok(());
+    }
     // ref actuals are re-read through the `new` call that created the instance
     let refs = Some(&d.cover.sites[c.insts[ii].site].refs[..]);
     let args = c.insts[ii].args.clone();
@@ -1361,6 +1369,24 @@ fn with_cover<T>(k: &mut Kernel, f: impl FnOnce(&mut Kernel, &mut Cover) -> R<T>
 
 fn real(f: f64) -> V {
     V::N(f.to_bits(), 0)
+}
+
+/// event property `idx` of object `h` was triggered: sample the embedded
+/// covergroups of the object that use it as their sampling event
+pub fn class_event(k: &mut Kernel, h: u64, idx: u32) -> Result<(), String> {
+    if k.cover.is_none() {
+        return Ok(());
+    }
+    let d = k.d.clone();
+    with_cover(k, |k, c| {
+        for ii in 0..c.insts.len() {
+            let ty = &d.cover.types[c.insts[ii].ty];
+            if ty.owner && ty.ev_prop == Some(idx) && c.insts[ii].args.first().map(|x| x.lo()) == Some(h) {
+                sample(k, c, ii, &[])?;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// `$__cg_tick(type)`, `$__cg_opt(handle, item, option, value)`

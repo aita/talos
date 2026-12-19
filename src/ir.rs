@@ -389,13 +389,21 @@ pub struct ClassRt {
     pub pre_rand: Option<FuncId>,
     pub post_rand: Option<FuncId>,
     pub builtin: Option<Builtin>,
+    /// interface classes implemented (transitively)
+    pub ifaces: Vec<u32>,
+    /// interface method -> implementation (calls with slot IFACE_SLOT)
+    pub imap: Vec<(FuncId, FuncId)>,
 }
 
+/// the vtable slot of a call through an interface class handle: the method
+/// is found in the object's class interface map
+pub const IFACE_SLOT: u32 = u32::MAX;
+
 impl ClassRt {
-    /// is class `c` this class `d` or derived from it
+    /// is class `c` this class `d`, derived from it or an implementation of interface class `d`
     pub fn derives(classes: &[ClassRt], mut c: u32, d: u32) -> bool {
         loop {
-            if c == d {
+            if c == d || classes.get(c as usize).map(|x| x.ifaces.contains(&d)).unwrap_or(false) {
                 return true;
             }
             match classes.get(c as usize).and_then(|x| x.parent) {

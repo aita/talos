@@ -10,6 +10,20 @@
 //! native expression tree that is evaluated on 128-bit patterns with the
 //! IR's width rules, so a solution satisfies exactly the IR semantics.
 //!
+//! Distribution.  The variables linked by constraints form independent
+//! groups.  A small group (at most 4096 assignments of its propagated
+//! domains, no randc, `dist` or `solve before`) is enumerated and one of its
+//! solutions is drawn uniformly; the other groups are searched one after the
+//! other, so that their choices are independent.  The search is not uniform
+//! over the solutions of a large group.
+//!
+//! Random state.  randomize() of an object uses the object's own generator
+//! once it has one (srandom(), or the first get_randstate(), which seeds it
+//! from the process generator); otherwise the simulation's generator, which
+//! is also the state of `process::get_randstate()` / `set_randstate()`
+//! together with the $urandom seed (processes do not have separate
+//! generators).
+//!
 //! The search assigns one variable at a time: `solve before` order first,
 //! randc variables next, then the smallest domain.  Values are sampled at
 //! random (honouring `dist` weights; randc variables walk their permutation
@@ -336,6 +350,8 @@ struct St {
     changed: Vec<usize>,
     /// bits known from hard constraints (mask, value), used when sampling
     fixed: Vec<(Val, Val)>,
+    /// the variables of the group being searched (None: all)
+    only: Option<Vec<bool>>,
 }
 
 impl St {
@@ -375,6 +391,21 @@ const SIZE_CAP: i128 = 4096;
 impl<'a, E: Env> Ev<'a, E> {
     /// `randomize()`: 1 on success, 0 when the constraints cannot be satisfied
     pub fn randomize(&mut self, rc: &RandCall) -> R<V> {
+        // the hidden `this` variables of inline and class constraints hold the
+        // objects only while randomize() runs: restore them afterwards (to 0,
+        // or to the values of an enclosing randomize()) so that they do not
+        // keep the objects alive
+        let mut hidden: Vec<VarId> = self.env.classes().iter().filter(|c| c.builtin.is_none() && c.this_var != 0).map(|c| c.this_var).collect();
+        hidden.extend(rc.with_this);
+        let saved: Vec<(VarId, V)> = hidden.into_iter().map(|v| (v, self.env.get(v, 0))).collect();
+        let r = self.randomize_x(rc);
+        for (v, x) in saved {
+            self.env.put(v, 0, x);
+        }
+        r
+    }
+
+    fn randomize_x(&mut self, rc: &RandCall) -> R<V> {
         let root = match &rc.obj {
             Some(o) => {
                 let h = self.eval(o)?.lo();
@@ -1696,12 +1727,14 @@ impl<'a, E: Env> Ev<'a, E> {
                 var_cons[*v].push(c);
             }
         }
-        let mut st = St { asg: vec![None; n], doms: Vec::with_capacity(n), trail: Vec::new(), nodes: 0, budget: 0, rng: seed | 1, var_cons, incomplete: false, changed: Vec::new(), fixed: vec![(0, 0); n] };
+        let mut st = St { asg: vec![None; n], doms: Vec::with_capacity(n), trail: Vec::new(), nodes: 0, budget: 0, rng: seed | 1, var_cons, incomplete: false, changed: Vec::new(), fixed: vec![(0, 0); n], only: None };
         for &c in active {
             if !p.cons[c].soft {
                 collect_fixed(&p.cons[c].e, true, &mut st.fixed);
             }
         }
+        let mut enumerated: Vec<(usize, i128)> = Vec::new();
+        let mut comps: Vec<Vec<usize>> = Vec::new();
         for restart in 0..24u64 {
             st.asg = vec![None; n];
             st.doms = (0..n)
@@ -1731,7 +1764,48 @@ impl<'a, E: Env> Ev<'a, E> {
                 return Ok(None);
             }
             st.trail.clear();
-            let r = self.dfs(p, &mut st);
+            // small independent groups of constrained variables: a uniformly
+            // chosen solution of each (drawn once, kept over restarts)
+            if restart == 0 {
+                match self.uniform_groups(p, &mut st, active) {
+                    Some((pre, cs)) => {
+                        enumerated = pre;
+                        comps = cs;
+                    }
+                    None => return Ok(None),
+                }
+            }
+            for &(v, x) in &enumerated {
+                st.asg[v] = Some(x);
+                st.doms[v] = Dom(vec![(x, x)]);
+            }
+            // the other groups are searched one after the other: they are
+            // independent, so a dead end in one never backtracks into
+            // (and biases) the choices made in another
+            let mut r = Some(true);
+            for c in &comps {
+                let mut only = vec![false; n];
+                c.iter().for_each(|v| only[*v] = true);
+                st.only = Some(only);
+                r = self.dfs(p, &mut st);
+                // a dead end after sampled values only: sample this group again
+                while r == Some(false) && st.incomplete {
+                    st.nodes += 1;
+                    if st.nodes > st.budget {
+                        r = None;
+                        break;
+                    }
+                    st.incomplete = false;
+                    r = self.dfs(p, &mut st);
+                }
+                if r != Some(true) {
+                    break;
+                }
+            }
+            st.only = None;
+            if r == Some(true) {
+                r = self.dfs(p, &mut st);
+            }
             if debug() {
                 eprintln!("search: vars={} cons={} restart={} nodes={} result={:?}", n, active.len(), restart, st.nodes, r);
             }
@@ -1747,6 +1821,98 @@ impl<'a, E: Env> Ev<'a, E> {
             }
         }
         Ok(None)
+    }
+
+    /// Uniform distribution over small problems.  The search below picks
+    /// values one variable at a time, which is not uniform over the solution
+    /// set (with `a < b`, a = 0 is as likely as a = 14).  Variables linked by
+    /// the active constraints form independent groups; a group whose
+    /// propagated domains span at most UNIFORM_MAX assignments, with no
+    /// randc variable, `dist` or `solve before` (which define their own
+    /// distribution), is enumerated and one of its solutions is drawn
+    /// uniformly (reservoir sampling); the solution of the whole problem is
+    /// then uniform over the product of the groups.  Larger groups are left
+    /// to the search.  Returns the assignments chosen, or None when a group
+    /// has no solution.
+    fn uniform_groups(&mut self, p: &Prob, st: &mut St, active: &[usize]) -> Option<(Vec<(usize, i128)>, Vec<Vec<usize>>)> {
+        const UNIFORM_MAX: u128 = 4096;
+        let n = p.vars.len();
+        // union-find over the variables of each constraint
+        let mut up: Vec<usize> = (0..n).collect();
+        fn find(up: &mut [usize], mut x: usize) -> usize {
+            while up[x] != x {
+                up[x] = up[up[x]];
+                x = up[x];
+            }
+            x
+        }
+        for &c in active {
+            let vs = &p.cons[c].vars;
+            for w in vs.iter().skip(1) {
+                let (a, b) = (find(&mut up, vs[0]), find(&mut up, *w));
+                if a != b {
+                    up[a] = b;
+                }
+            }
+        }
+        let mut groups: HashMap<usize, (Vec<usize>, Vec<usize>)> = HashMap::new();
+        for &c in active {
+            if let Some(&v0) = p.cons[c].vars.first() {
+                let r = find(&mut up, v0);
+                groups.entry(r).or_default().1.push(c);
+            }
+        }
+        for v in 0..n {
+            let r = find(&mut up, v);
+            if let Some(g) = groups.get_mut(&r) {
+                g.0.push(v);
+            }
+        }
+        let mut keys: Vec<usize> = groups.keys().copied().collect();
+        keys.sort_unstable();
+        let mut out = Vec::new();
+        let mut rest = Vec::new();
+        for k in keys {
+            let (vs, cs) = &groups[&k];
+            if vs.iter().any(|v| p.vars[*v].randc || p.dists.contains_key(v) || p.rank.contains_key(v) || st.asg[*v].is_some()) {
+                rest.push(vs.clone());
+                continue;
+            }
+            let mut total: u128 = 1;
+            for v in vs {
+                total = total.saturating_mul(st.doms[*v].size());
+            }
+            if total > UNIFORM_MAX || total == 0 {
+                rest.push(vs.clone());
+                continue;
+            }
+            let mut asg: Vec<Option<i128>> = vec![None; n];
+            let mut count: u128 = 0;
+            let mut pick: Option<Vec<i128>> = None;
+            for t in 0..total {
+                let mut r = t;
+                for v in vs {
+                    let d = &st.doms[*v];
+                    let sz = d.size();
+                    asg[*v] = Some(d.nth(r % sz));
+                    r /= sz;
+                }
+                if cs.iter().all(|c| self.ev(p, &p.cons[*c].e, &asg) == Some(1)) {
+                    count += 1;
+                    if st.below(count) == 0 {
+                        pick = Some(vs.iter().map(|v| asg[*v].unwrap()).collect());
+                    }
+                }
+            }
+            if debug() {
+                eprintln!("uniform: vars {:?} total {} solutions {} pick {:?}", vs, total, count, pick);
+            }
+            match pick {
+                Some(x) => out.extend(vs.iter().copied().zip(x)),
+                None => return None,
+            }
+        }
+        Some((out, rest))
     }
 
     /// Some(true): solved; Some(false): proven unsatisfiable in this subtree; None: budget exhausted
@@ -1798,7 +1964,7 @@ impl<'a, E: Env> Ev<'a, E> {
     fn pick(&mut self, p: &Prob, st: &St) -> Option<usize> {
         let mut best: Option<(u32, u8, u128, usize)> = None;
         for v in 0..p.vars.len() {
-            if st.asg[v].is_some() {
+            if st.asg[v].is_some() || st.only.as_ref().map(|o| !o[v]).unwrap_or(false) {
                 continue;
             }
             let rank = p.rank.get(&v).copied().unwrap_or(0);
