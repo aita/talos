@@ -14,3 +14,4 @@ build/
 examples/mips/progs/*.hex
 tests/e2/file_input.dat
 tests/sv/file_monitor*.dat
+tests/e1/writemem_range_*.dat

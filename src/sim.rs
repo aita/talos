@@ -3385,14 +3385,21 @@ impl Kernel {
             }
             _ => return Err(format!("line {}: $readmem expects (file, memory)", loc.line)),
         };
-        let mut ev = Ev::new(self);
-        let start = match args.get(2) {
-            Some(SysArg::E(e)) => Some(ev.eval(e)?.lo() as i64),
-            _ => None,
-        };
+        let (start, end) = self.mem_range(args)?;
         let var = self.d.vars[v as usize].clone();
         let (l, r) = var.udims[0];
         let lo = l.min(r);
+        // with a start and an end address the words go from start towards
+        // end, also downwards (IEEE 1800-2017 21.4); only that range is loaded
+        let step = match (start, end) {
+            (Some(s), Some(e)) if s > e => -1,
+            _ => 1,
+        };
+        let (rlo, rhi) = match (start, end) {
+            (Some(s), Some(e)) => (s.min(e), s.max(e)),
+            (Some(s), None) => (s, l.max(r)),
+            _ => (lo, l.max(r)),
+        };
         // a relative name not found as is: the $readmempath directories
         let mut found = std::fs::read_to_string(&fname);
         if found.is_err() && !std::path::Path::new(&fname).is_absolute() {
@@ -3440,14 +3447,27 @@ impl Kernel {
             let _ = (&mut a, &mut b);
             // element offset for this address (first dimension only)
             if var.udims.len() == 1 {
-                if addr >= lo && addr <= l.max(r) {
+                if addr >= lo && addr <= l.max(r) && addr >= rlo && addr <= rhi {
                     let off = (addr - lo) as usize;
                     self.put(v, off, av);
                 }
             }
-            addr += 1;
+            addr += step;
         }
         Ok(())
+    }
+
+    /// the optional start and end addresses (arguments 3 and 4) of
+    /// $readmemh / $readmemb / $writememh / $writememb
+    fn mem_range(&mut self, args: &[SysArg]) -> Result<(Option<i64>, Option<i64>), String> {
+        let mut ev = Ev::new(self);
+        let mut at = |k: usize| -> Result<Option<i64>, String> {
+            match args.get(k) {
+                Some(SysArg::E(e)) => Ok(Some(ev.eval(e)?.lo() as i64)),
+                _ => Ok(None),
+            }
+        };
+        Ok((at(2)?, at(3)?))
     }
 
     fn writemem(&mut self, hex: bool, args: &[SysArg]) -> Result<(), String> {
@@ -3461,9 +3481,23 @@ impl Kernel {
         };
         let n = self.meta[v as usize].elems;
         let w = self.d.vars[v as usize].w;
+        // the words from the start address (default: the lowest one) to the
+        // end address (default: the highest one), also downwards (21.4)
+        let (start, end) = self.mem_range(args)?;
+        let (lo, hi) = match self.d.vars[v as usize].udims[..] {
+            [(l, r)] => (l.min(r), l.max(r)),
+            // several unpacked dimensions: every word in storage order
+            _ => (0, n as i64 - 1),
+        };
+        let a = start.unwrap_or(lo);
+        let b = end.unwrap_or(hi);
+        let addrs: Vec<i64> = if a <= b { (a..=b).collect() } else { (b..=a).rev().collect() };
         let mut s = String::new();
-        for o in 0..n {
-            let x = self.get(v, o);
+        for addr in addrs {
+            if addr < lo || addr > hi || (addr - lo) as usize >= n {
+                continue;
+            }
+            let x = self.get(v, (addr - lo) as usize);
             s.push_str(&fmt::format(if hex { 'h' } else { 'b' }, None, &x, w, false));
             s.push('\n');
         }
