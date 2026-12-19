@@ -189,8 +189,9 @@ impl<'a, E: Env> Ev<'a, E> {
         if f == t {
             return outs.to_vec();
         }
-        let base: Vec<VarId> = self.env.func(f).args.iter().map(|a| a.1).collect();
-        let tgt: Vec<VarId> = self.env.func(t).args.iter().map(|a| a.1).collect();
+        // formals by position; the return variable last
+        let base: Vec<VarId> = self.env.func(f).args.iter().map(|a| a.1).chain(self.env.func(f).ret).collect();
+        let tgt: Vec<VarId> = self.env.func(t).args.iter().map(|a| a.1).chain(self.env.func(t).ret).collect();
         outs.iter()
             .map(|(lv, fv)| {
                 let p = base.iter().position(|x| x == fv).unwrap_or(0);

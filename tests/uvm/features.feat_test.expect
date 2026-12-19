@@ -1,0 +1,93 @@
+UVM_INFO $UVM_HOME/src/base/uvm_root.svh(476) @ 0: reporter [UVM/RELNOTES] 
+  ***********       IMPORTANT RELEASE NOTES         ************
+
+  This implementation of the UVM Library deviates from the 1800.2-2020
+  standard.  See the DEVIATIONS.md file contained in the release
+  for more details.
+
+----------------------------------------------------------------
+Accellera:1800.2:UVM:2020.3.1
+
+All copyright owners for this kit are listed in NOTICE.txt
+All Rights Reserved Worldwide
+----------------------------------------------------------------
+
+      (Specify +UVM_NO_RELNOTES to turn off this notice)
+
+UVM_WARNING $UVM_HOME/src/base/uvm_root.svh(549) @ 0: reporter [NO_DPI_USED] We are thinking of removing support for UVM_NO_DPI.  Please try this test without it and evaluate the impact
+UVM_INFO $UVM_HOME/src/base/uvm_root.svh(552) @ 0: reporter [NO_DPI_TSTNAME] UVM_NO_DPI defined--getting UVM_TESTNAME directly, without DPI
+UVM_INFO @ 0: reporter [RNTST] Running test feat_test...
+UVM_INFO tests/uvm/features.sv(51) @ 0: uvm_test_top [CFG] depth=3
+UVM_INFO $UVM_HOME/src/base/uvm_traversal.svh(345) @ 0: reporter [UVM/COMP/NAMECHECK] This implementation of the component name checks requires DPI to be enabled
+UVM_WARNING $UVM_HOME/src/base/uvm_traversal.svh(314) @ 0: reporter [NO_VISIT_CHECK] Because UVM_REGEX_NO_DPI is defined, no uvm component name constraints will be checked
+-------------------------------------
+Name     Type             Size  Value
+-------------------------------------
+p        pkt              -     @288 
+  addr   integral         8     'h12 
+  data   integral         16    'h201
+  kind   kind_e           2     WRITE
+  tags   queue(integral)  3     -    
+    [0]  integral         4     'h1  
+    [1]  integral         4     'h2  
+    [2]  integral         4     'h3  
+  note   string           5     first
+-------------------------------------
+UVM_INFO tests/uvm/features.sv(61) @ 0: uvm_test_top [SPRINT] p: (pkt@288) { addr: 'h12  data: 'h201  kind: WRITE  tags: { [0]: 'h1  [1]: 'h2  [2]: 'h3  } note: first  } 
+
+UVM_INFO tests/uvm/features.sv(63) @ 0: uvm_test_top [CMP] clone compare=1
+UVM_INFO $UVM_HOME/src/base/uvm_comparer.svh(575) @ 0: reporter [MISCMP] Miscompare for p.data: lhs = 'h201 : rhs = 'h7
+UVM_INFO $UVM_HOME/src/base/uvm_comparer.svh(527) @ 0: reporter [MISCMP] 1 Miscompare(s) for object p@288 vs. p@310
+UVM_INFO tests/uvm/features.sv(65) @ 0: uvm_test_top [CMP] after change compare=0
+UVM_INFO tests/uvm/features.sv(68) @ 0: uvm_test_top [COPY] addr=12 data=201 kind=WRITE tags=3 note=first
+UVM_INFO tests/uvm/features.sv(71) @ 0: uvm_test_top [RAND] addr in range=1 kind=READ
+UVM_INFO tests/uvm/features.sv(86) @ 5: uvm_test_top [FIFO] got x0 data=0 used=3
+UVM_INFO tests/uvm/features.sv(86) @ 10: uvm_test_top [FIFO] got x1 data=1 used=3
+UVM_INFO tests/uvm/features.sv(80) @ 10: uvm_test_top [FIFO] producer done at 10
+UVM_INFO tests/uvm/features.sv(86) @ 15: uvm_test_top [FIFO] got x2 data=2 used=3
+UVM_INFO tests/uvm/features.sv(86) @ 20: uvm_test_top [FIFO] got x3 data=3 used=2
+UVM_INFO tests/uvm/features.sv(86) @ 25: uvm_test_top [FIFO] got x4 data=4 used=1
+UVM_INFO tests/uvm/features.sv(86) @ 30: uvm_test_top [FIFO] got x5 data=5 used=0
+UVM_INFO tests/uvm/features.sv(92) @ 30: uvm_test_top [EV] event at 30
+UVM_INFO tests/uvm/features.sv(95) @ 30: uvm_test_top [DEMOTE] this warning is demoted (demoted)
+UVM_INFO tests/uvm/features.sv(96) @ 30: uvm_test_top [CATCH] caught 1
+UVM_INFO tests/uvm/features.sv(101) @ 30: uvm_test_top [REPORT] warnings=2
+UVM_INFO $UVM_HOME/src/base/uvm_report_catcher.svh(720) @ 30: reporter [UVM/REPORT/CATCHER] 
+--- UVM Report catcher Summary ---
+
+
+Number of demoted UVM_FATAL reports  :    0
+Number of demoted UVM_ERROR reports  :    0
+Number of demoted UVM_WARNING reports:    1
+Number of caught UVM_FATAL reports   :    0
+Number of caught UVM_ERROR reports   :    0
+Number of caught UVM_WARNING reports :    0
+
+UVM_INFO $UVM_HOME/src/base/uvm_report_server.svh(1009) @ 30: reporter [UVM/REPORT/SERVER] 
+--- UVM Report Summary ---
+
+** Report counts by severity
+UVM_INFO :   24
+UVM_WARNING :    2
+UVM_ERROR :    0
+UVM_FATAL :    0
+** Report counts by id
+[CATCH]     1
+[CFG]     1
+[CMP]     2
+[COPY]     1
+[DEMOTE]     1
+[EV]     1
+[FIFO]     7
+[MISCMP]     2
+[NO_DPI_TSTNAME]     1
+[NO_DPI_USED]     1
+[NO_VISIT_CHECK]     1
+[RAND]     1
+[REPORT]     1
+[RNTST]     1
+[SPRINT]     1
+[UVM/COMP/NAMECHECK]     1
+[UVM/RELNOTES]     1
+[UVM/REPORT/CATCHER]     1
+

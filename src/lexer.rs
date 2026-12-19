@@ -42,7 +42,7 @@ pub const KEYWORDS: &[&str] = &[
     "import", "export", "struct", "union", "packed", "string", "foreach", "inside", "assert",
     "assume", "cover", "const", "interface", "endinterface", "modport", "real", "realtime",
     "shortreal", "disable", "type", "event", "iff", "matches", "tagged", "wand", "wor", "uwire",
-    "triand", "trior", "tri0", "tri1", "ref", "null", "timeunit", "timeprecision", "trireg", "scalared", "vectored", "defparam", "primitive", "endprimitive", "table", "endtable", "specify", "endspecify", "program", "endprogram", "force", "release", "deassign",
+    "triand", "trior", "tri0", "tri1", "ref", "null", "timeunit", "timeprecision", "trireg", "scalared", "vectored", "defparam", "primitive", "endprimitive", "table", "endtable", "specify", "endspecify", "program", "endprogram", "force", "release", "deassign", "chandle",
 ];
 
 fn kw(s: &str) -> Option<&'static str> {
@@ -129,7 +129,7 @@ impl Lexer {
     pub fn lex_source(&mut self, name: &str, src: &str, dir: Option<PathBuf>) -> Result<(), LexError> {
         let fid = self.files.len() as u16;
         self.files.push(name.to_string());
-        let mut st = Scan { src: src.as_bytes().to_vec(), i: 0, line: 1, fid, dir, cond: Vec::new() };
+        let mut st = Scan { src: src.as_bytes().to_vec(), i: 0, line: 1, fid, dir, cond: Vec::new(), fixed_line: None };
         self.scan(&mut st)?;
         if !st.cond.is_empty() {
             return Err(LexError { file: name.to_string(), line: st.line, msg: "unterminated `ifdef".into() });
@@ -145,12 +145,23 @@ impl Lexer {
     }
 
     fn err(&self, st: &Scan, msg: impl Into<String>) -> LexError {
-        LexError { file: self.files[st.fid as usize].clone(), line: st.line, msg: msg.into() }
+        LexError { file: self.files[st.fid as usize].clone(), line: st.fixed_line.unwrap_or(st.line), msg: msg.into() }
     }
 
     fn push(&mut self, st: &Scan, t: Tok) {
         if st.active() {
-            self.toks.push(Token { t, line: st.line, file: st.fid });
+            // a size from a macro followed by a based literal: `W'h1
+            if let Tok::Num(n) = &t {
+                if n.starts_with('\'') && n.len() > 1 && !b"01xXzZ".contains(&n.as_bytes()[1]) {
+                    if let Some(Token { t: Tok::Num(p), .. }) = self.toks.last_mut() {
+                        if p.bytes().all(|c| c.is_ascii_digit() || c == b'_') {
+                            p.push_str(n);
+                            return;
+                        }
+                    }
+                }
+            }
+            self.toks.push(Token { t, line: st.fixed_line.unwrap_or(st.line), file: st.fid });
         }
     }
 
@@ -385,42 +396,53 @@ impl Lexer {
                 st.i = e;
                 let mut params = None;
                 if st.i < st.src.len() && st.src[st.i] == b'(' {
-                    let close = st.src[st.i..].iter().position(|&c| c == b')').map(|p| st.i + p);
-                    let close = close.ok_or_else(|| self.err(st, "bad macro parameters"))?;
-                    let inner = st.text(st.i + 1, close);
-                    params = Some(
-                        inner
-                            .split(',')
-                            .map(|p| {
-                                let mut it = p.splitn(2, '=');
-                                let n = it.next().unwrap().trim().to_string();
-                                (n, it.next().map(|d| d.trim().to_string()))
-                            })
-                            .filter(|(n, _)| !n.is_empty())
-                            .collect(),
-                    );
-                    st.i = close + 1;
-                }
-                // body to end of line, with backslash continuation
-                let mut body = Vec::new();
-                while st.i < st.src.len() && st.src[st.i] != b'\n' {
-                    if st.src[st.i] == b'\\' && st.i + 1 < st.src.len() && st.src[st.i + 1] == b'\n' {
-                        body.push(b'\n');
-                        st.i += 2;
-                        st.line += 1;
-                        continue;
-                    }
-                    if st.starts("//") {
-                        while st.i < st.src.len() && st.src[st.i] != b'\n' {
-                            st.i += 1;
+                    // formal arguments with optional defaults; defaults may nest
+                    let mut depth = 0;
+                    let mut p = st.i;
+                    let mut list: Vec<(String, Option<String>)> = Vec::new();
+                    let mut cur = Vec::new();
+                    loop {
+                        if p >= st.src.len() || st.src[p] == b'\n' {
+                            return Err(self.err(st, "bad macro parameters"));
                         }
-                        break;
+                        let ch = st.src[p];
+                        if ch == b'"' {
+                            let e = skip_string(&st.src, p);
+                            cur.extend_from_slice(&st.src[p..e]);
+                            p = e;
+                            continue;
+                        }
+                        if ch == b'(' || ch == b'[' || ch == b'{' {
+                            if depth > 0 {
+                                cur.push(ch);
+                            }
+                            depth += 1;
+                        } else if ch == b')' || ch == b']' || ch == b'}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                list.push(split_formal(&cur));
+                                break;
+                            }
+                            cur.push(ch);
+                        } else if ch == b',' && depth == 1 {
+                            list.push(split_formal(&cur));
+                            cur.clear();
+                        } else {
+                            cur.push(ch);
+                        }
+                        p += 1;
                     }
-                    body.push(st.src[st.i]);
-                    st.i += 1;
+                    if list.len() == 1 && list[0].0.is_empty() {
+                        list.clear();
+                    }
+                    params = Some(list);
+                    st.i = p + 1;
                 }
-                let body = String::from_utf8_lossy(&body).trim().to_string();
+                let body = macro_body(st);
                 self.defines.insert(m, Macro { params, body });
+            }
+            "undefineall" => {
+                self.defines.clear();
             }
             "undef" => {
                 let k = st.skip_ws(st.i);
@@ -477,7 +499,7 @@ impl Lexer {
                 }
             }
             "__LINE__" => {
-                let l = st.line.to_string();
+                let l = st.fixed_line.unwrap_or(st.line).to_string();
                 self.push(st, Tok::Num(l));
             }
             "__FILE__" => {
@@ -485,6 +507,7 @@ impl Lexer {
                 self.push(st, Tok::Str(f));
             }
             _ => {
+                let use_line = st.fixed_line.unwrap_or(st.line);
                 let m = match self.defines.get(&name) {
                     Some(m) => m.clone(),
                     None => return Err(self.err(st, format!("undefined macro `{}", name))),
@@ -500,7 +523,6 @@ impl Lexer {
                     let mut args = Vec::new();
                     let mut cur = Vec::new();
                     let mut p = k;
-                    let mut in_str = false;
                     loop {
                         if p >= st.src.len() {
                             return Err(self.err(st, "unterminated macro arguments"));
@@ -509,18 +531,32 @@ impl Lexer {
                         if ch == b'\n' {
                             st.line += 1;
                         }
-                        if in_str {
-                            cur.push(ch);
-                            if ch == b'\\' {
+                        if ch == b'"' {
+                            let e = skip_string(&st.src, p);
+                            st.line += st.src[p..e].iter().filter(|&&c| c == b'\n').count() as u32;
+                            cur.extend_from_slice(&st.src[p..e]);
+                            p = e;
+                            continue;
+                        }
+                        if ch == b'/' && st.src.get(p + 1) == Some(&b'/') {
+                            while p < st.src.len() && st.src[p] != b'\n' {
                                 p += 1;
-                                cur.push(st.src[p]);
-                            } else if ch == b'"' {
-                                in_str = false;
                             }
-                        } else if ch == b'"' {
-                            in_str = true;
-                            cur.push(ch);
-                        } else if ch == b'(' || ch == b'[' || ch == b'{' {
+                            continue;
+                        }
+                        if ch == b'/' && st.src.get(p + 1) == Some(&b'*') {
+                            p += 2;
+                            while p + 1 < st.src.len() && !(st.src[p] == b'*' && st.src[p + 1] == b'/') {
+                                if st.src[p] == b'\n' {
+                                    st.line += 1;
+                                }
+                                p += 1;
+                            }
+                            p += 2;
+                            cur.push(b' ');
+                            continue;
+                        }
+                        if ch == b'(' || ch == b'[' || ch == b'{' {
                             if depth > 0 {
                                 cur.push(ch);
                             }
@@ -541,40 +577,26 @@ impl Lexer {
                         p += 1;
                     }
                     st.i = p + 1;
-                    let mut out = String::new();
-                    // substitute parameters as whole identifiers
-                    let b = body.as_bytes();
-                    let mut q = 0;
-                    while q < b.len() {
-                        if is_id_start(b[q]) {
-                            let mut e = q;
-                            while e < b.len() && is_id_char(b[e]) {
-                                e += 1;
-                            }
-                            let id = &body[q..e];
-                            match params.iter().position(|(n, _)| n == id) {
-                                Some(ix) => {
-                                    let a = args.get(ix).cloned().filter(|a| !a.is_empty());
-                                    let a = a.or_else(|| params[ix].1.clone()).unwrap_or_default();
-                                    out.push_str(&a)
-                                }
-                                None => out.push_str(id),
-                            }
-                            q = e;
-                        } else if b[q] == b'`' && q + 1 < b.len() && b[q + 1] == b'`' {
-                            q += 2; // token pasting
-                        } else if b[q] == b'`' && q + 1 < b.len() && b[q + 1] == b'"' {
-                            out.push('"');
-                            q += 2;
-                        } else {
-                            out.push(b[q] as char);
-                            q += 1;
+                    if params.is_empty() && args.len() == 1 && args[0].is_empty() {
+                        args.clear();
+                    }
+                    if args.len() > params.len() {
+                        return Err(self.err(st, format!("too many arguments to macro `{}", name)));
+                    }
+                    let mut vals = Vec::new();
+                    for (ix, (pn, def)) in params.iter().enumerate() {
+                        let a = args.get(ix).cloned().filter(|a| !a.is_empty());
+                        match a.or_else(|| def.clone()) {
+                            Some(v) => vals.push(v),
+                            None if ix < args.len() => vals.push(String::new()),
+                            None => return Err(self.err(st, format!("missing argument {} of macro `{}", pn, name))),
                         }
                     }
-                    body = out;
+                    body = substitute(&body, params, &vals);
                 }
                 // lex the expansion in place (same line)
-                let line = st.line;
+                // tokens of the expansion get the line of the macro use
+                let line = use_line;
                 let mut sub = Scan {
                     src: body.into_bytes(),
                     i: 0,
@@ -582,6 +604,7 @@ impl Lexer {
                     fid: st.fid,
                     dir: st.dir.clone(),
                     cond: Vec::new(),
+                    fixed_line: Some(line),
                 };
                 self.scan(&mut sub)?;
             }
@@ -608,6 +631,8 @@ struct Scan {
     fid: u16,
     dir: Option<PathBuf>,
     cond: Vec<Cond>,
+    /// inside a macro expansion: the line of the macro use
+    fixed_line: Option<u32>,
 }
 
 impl Scan {
@@ -660,4 +685,148 @@ impl Scan {
     fn collect(&self, a: usize, b: usize) -> String {
         self.src[a..b].iter().filter(|c| !is_space(**c)).map(|&c| c as char).collect()
     }
+}
+
+/// end (exclusive) of the string literal starting at `p` (a `"`)
+fn skip_string(src: &[u8], mut p: usize) -> usize {
+    p += 1;
+    while p < src.len() && src[p] != b'"' {
+        if src[p] == b'\\' {
+            p += 1;
+        }
+        p += 1;
+    }
+    (p + 1).min(src.len())
+}
+
+/// "name = default" of a macro formal argument
+fn split_formal(b: &[u8]) -> (String, Option<String>) {
+    let s = String::from_utf8_lossy(b);
+    match s.find('=') {
+        Some(e) => (s[..e].trim().to_string(), Some(s[e + 1..].trim().to_string())),
+        None => (s.trim().to_string(), None),
+    }
+}
+
+/// the text of a `define: to the end of the line, with backslash-newline
+/// continuations (kept as newlines); comments are dropped (a // comment
+/// ending in a backslash continues the macro); string literals are kept
+fn macro_body(st: &mut Scan) -> String {
+    let mut body = Vec::new();
+    let src = &st.src;
+    let mut i = st.i;
+    while i < src.len() && src[i] != b'\n' {
+        let c = src[i];
+        if c == b'\\' && (src.get(i + 1) == Some(&b'\n') || (src.get(i + 1) == Some(&b'\r') && src.get(i + 2) == Some(&b'\n'))) {
+            body.push(b'\n');
+            i += if src[i + 1] == b'\r' { 3 } else { 2 };
+            st.line += 1;
+            continue;
+        }
+        if c == b'/' && src.get(i + 1) == Some(&b'/') {
+            let mut e = i;
+            while e < src.len() && src[e] != b'\n' {
+                e += 1;
+            }
+            // continuation at the end of the comment
+            let mut t = e;
+            while t > i && (src[t - 1] == b'\r' || src[t - 1] == b' ' || src[t - 1] == b'\t') {
+                t -= 1;
+            }
+            if t > i + 2 && src[t - 1] == b'\\' && e < src.len() {
+                body.push(b'\n');
+                st.line += 1;
+                i = e + 1;
+                continue;
+            }
+            i = e;
+            break;
+        }
+        if c == b'/' && src.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < src.len() && !(src[i] == b'*' && src[i + 1] == b'/') {
+                if src[i] == b'\n' {
+                    st.line += 1;
+                }
+                i += 1;
+            }
+            i += 2;
+            body.push(b' ');
+            continue;
+        }
+        if c == b'"' {
+            let e = skip_string(src, i);
+            body.extend_from_slice(&src[i..e]);
+            i = e;
+            continue;
+        }
+        body.push(c);
+        i += 1;
+    }
+    st.i = i.min(src.len());
+    String::from_utf8_lossy(&body).trim().to_string()
+}
+
+/// substitute the actual arguments of a macro into its body: identifiers
+/// outside string literals (and inside `" ... `" strings), `` pastes
+/// tokens, `" makes a string quote and `\`" an escaped quote in it
+fn substitute(body: &str, params: &[(String, Option<String>)], vals: &[String]) -> String {
+    let b = body.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut q = 0;
+    while q < b.len() {
+        let c = b[q];
+        if is_id_start(c) {
+            let mut e = q;
+            while e < b.len() && is_id_char(b[e]) {
+                e += 1;
+            }
+            let id = &body[q..e];
+            match params.iter().position(|(n, _)| n == id) {
+                Some(ix) => out.extend_from_slice(vals[ix].as_bytes()),
+                None => out.extend_from_slice(id.as_bytes()),
+            }
+            q = e;
+        } else if c == b'`' && b.get(q + 1) == Some(&b'`') {
+            q += 2;
+        } else if c == b'`' && b.get(q + 1) == Some(&b'"') {
+            out.push(b'"');
+            q += 2;
+        } else if c == b'`' && b.get(q + 1) == Some(&b'\\') && b.get(q + 2) == Some(&b'`') && b.get(q + 3) == Some(&b'"') {
+            out.extend_from_slice(b"\\\"");
+            q += 4;
+        } else if c == b'`' && b.get(q + 1).map_or(false, |&d| is_id_start(d)) {
+            // a macro name: copied verbatim
+            let mut e = q + 1;
+            while e < b.len() && is_id_char(b[e]) {
+                e += 1;
+            }
+            out.extend_from_slice(&b[q..e]);
+            q = e;
+        } else if c == b'"' {
+            let e = skip_string(b, q);
+            out.extend_from_slice(&b[q..e]);
+            q = e;
+        } else if c == b'\\' {
+            // escaped identifier: up to white space
+            let mut e = q + 1;
+            while e < b.len() && !b[e].is_ascii_whitespace() {
+                e += 1;
+            }
+            out.extend_from_slice(&b[q..e]);
+            q = e;
+        } else if c.is_ascii_digit() {
+            // numbers: do not substitute inside 'h1F or 1e3
+            let mut e = q;
+            while e < b.len() && is_id_char(b[e]) {
+                e += 1;
+            }
+            out.extend_from_slice(&b[q..e]);
+            q = e;
+        } else {
+            out.push(c);
+            q += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

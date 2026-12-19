@@ -49,6 +49,10 @@ impl Elab {
 
     /// the DPI type of a formal or result of declared type `dt` (resolved: `t`)
     fn dpi_ty(&mut self, sc: &ScopeRef, dt: &ast::DataType, t: &Ty, what: &str, l: Loc) -> R<(DTy, bool)> {
+        // chandle is a keyword (a base type) or, in older parses, a name
+        if matches!(dt.kind, TypeKind::Base("chandle")) && dt.packed.is_empty() {
+            return Ok((DTy::Chandle, false));
+        }
         if let TypeKind::Named(None, n) = &dt.kind {
             match n.as_str() {
                 "chandle" => return Ok((DTy::Chandle, false)),

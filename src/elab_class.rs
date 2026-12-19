@@ -23,7 +23,7 @@ use super::*;
 
 /// the type of a handle of class `c`
 pub fn handle_ty(c: u32) -> Ty {
-    Ty { w: 64, s: false, two: true, kind: VKind::Handle, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: Some(c) }
+    Ty { w: 64, s: false, two: true, kind: VKind::Handle, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: Some(c), vif: None }
 }
 
 /// property `idx` (of type `t`) of the object `base`
@@ -89,7 +89,7 @@ pub(super) struct ClassEl {
 /// a key identifying a type for specialization
 fn ty_key(t: &Ty) -> String {
     format!(
-        "{}/{}/{}/{:?}/{:?}/{:?}/{:?}/{:?}/{:?}/{:?}",
+        "{}/{}/{}/{:?}/{:?}/{:?}/{:?}/{:?}/{:?}/{:?}/{:?}",
         t.w,
         t.s,
         t.two,
@@ -100,6 +100,7 @@ fn ty_key(t: &Ty) -> String {
         t.strukt.as_ref().map(|e| Rc::as_ptr(e) as usize),
         t.cont.as_ref().map(|e| Rc::as_ptr(e) as usize),
         t.elem.as_ref().map(|e| ty_key(e)),
+        t.vif,
     )
 }
 
@@ -308,16 +309,26 @@ impl Elab {
                 }
             });
         }
+        // the key: the values of all parameters, defaults included, so that
+        // C #(x) and C #(x, <default>) are the same specialization
         let mut key = String::new();
-        for o in &ovs {
-            match o {
-                None => key.push_str("-;"),
-                Some(OverrideVal::Type(t)) => key.push_str(&format!("T{};", ty_key(t))),
-                Some(OverrideVal::Val(e)) => {
-                    let v = self.ceval(e, loc)?;
-                    key.push_str(&format!("V{}:{:?};", e.w, v));
+        {
+            let tsc = new_scope(Some(&g.scope), &hname(&g.scope, &decl.name));
+            let saved = self.auto_locals.take();
+            let r = (|| -> R<()> {
+                for (k, p) in decl.params.iter().enumerate() {
+                    let s = self.param_value(&tsc, p, ovs[k].as_ref())?;
+                    match &s {
+                        Sym::Type(t) => key.push_str(&format!("T{};", ty_key(t))),
+                        Sym::Const(v, t) => key.push_str(&format!("V{}:{:?}:{:?};", t.w, t.kind, v)),
+                        _ => key.push_str("-;"),
+                    }
+                    tsc.borrow_mut().tbl.insert(p.name.clone(), s);
                 }
-            }
+                Ok(())
+            })();
+            self.auto_locals = saved;
+            r?;
         }
         if let Some((_, c)) = g.specs.borrow().iter().find(|(k, _)| *k == key) {
             return Ok(*c);
@@ -403,6 +414,8 @@ impl Elab {
         let cls = match outer.unwrap_or_else(|| lookup(sc, p)) {
             Some(Sym::Class(c)) => Some(c),
             Some(Sym::ClassGen(g)) => Some(self.specialize(sc, &g, &[], loc)?),
+            // a typedef or type parameter naming a class
+            Some(Sym::Type(t)) if t.kind == VKind::Handle && t.cls.is_some() => t.cls,
             None if p == "process" && !self.packages.contains_key(p) => Some(self.builtin_class("process", None)),
             _ => None,
         };
@@ -419,6 +432,18 @@ impl Elab {
             return Ok(self.classes[c as usize].scope.borrow().tbl.get(n).cloned());
         }
         self.pkg_lookup(p, n, loc)
+    }
+
+    /// `T::n` with T a (class) type
+    pub(super) fn tscoped_lookup(&mut self, sc: &ScopeRef, t: &ast::DataType, n: &str, loc: Loc) -> R<Option<Sym>> {
+        let ty = self.resolve_type(sc, t)?;
+        match ty.cls {
+            Some(c) if ty.kind == VKind::Handle => {
+                self.class_members(c, loc)?;
+                Ok(self.classes[c as usize].scope.borrow().tbl.get(n).cloned())
+            }
+            _ => err(loc, format!("{} is not a class type", crate::elab::type_text(t))),
+        }
     }
 
     // ------------------------------------------------------------ members
@@ -548,6 +573,7 @@ impl Elab {
         let mut inits: Vec<(String, ast::Expr, Loc)> = Vec::new();
         let mut ctor_def: Option<ast::Func> = None;
         let mut cgs = Vec::new();
+        let mut statics = Vec::new();
         for it in &decl.items {
             match it {
                 ast::ClassItem::Prop(..) | ast::ClassItem::Constraint(..) | ast::ClassItem::Covergroup(_) if decl.is_iface => {
@@ -558,9 +584,10 @@ impl Elab {
                     return err(l, format!("interface class {} may only declare pure virtual methods, parameters and types", decl.name));
                 }
                 ast::ClassItem::Prop(d, true, _, v) => {
+                    // declared once the methods are known: the initializer may call them
                     scope.borrow_mut().tbl.remove(&d.name);
                     set_vis(&mut vis, &d.name, *v);
-                    self.elab_items(&scope, &[Item::Decl(d.clone())], &HashMap::new(), &mut HashMap::new())?;
+                    statics.push(d.clone());
                 }
                 ast::ClassItem::Prop(d, false, rand, v) => {
                     let (b, tun) = self.resolve_type_un(&scope, &d.dt)?;
@@ -710,6 +737,9 @@ impl Elab {
         ce.ifaces = ifaces;
         ce.vis = vis;
         ce.this_var = Some(this_var);
+        for d in statics {
+            self.elab_items(&scope, &[Item::Decl(d)], &HashMap::new(), &mut HashMap::new())?;
+        }
         // embedded covergroups: their bodies see every member
         for cg in cgs {
             self.cover_body(&scope, &cg)?;
@@ -811,6 +841,10 @@ impl Elab {
                 _ => None,
             },
             AK::Scoped(p, n) => match self.scoped_lookup(sc, p, n, l)? {
+                Some(Sym::Var(v)) => self.var_ty[v as usize].cls.map(|c| (self.var_expr(v).0, c, false)),
+                _ => None,
+            },
+            AK::TScoped(t, n) => match self.tscoped_lookup(sc, t, n, l)? {
                 Some(Sym::Var(v)) => self.var_ty[v as usize].cls.map(|c| (self.var_expr(v).0, c, false)),
                 _ => None,
             },
@@ -944,7 +978,10 @@ impl Elab {
         let fid = self.func_ir(fe)?;
         let func = self.d.funcs[fid as usize].clone();
         let skip = if is_static { 0 } else { 1 };
-        let (mut ins, outs) = self.bind_args(sc, fe, &func, args, skip, l)?;
+        self.bind_this = if is_static { None } else { this.clone() };
+        let r = self.bind_args(sc, fe, &func, args, skip, l);
+        self.bind_this = None;
+        let (mut ins, outs) = r?;
         if !is_static {
             let t = match this {
                 Some(t) => t,
@@ -967,7 +1004,19 @@ impl Elab {
                 _ => return err(l, format!("void function or task {} used in an expression", fe.borrow().def.name)),
             };
             if !outs.is_empty() {
-                return err(l, format!("function {} with output arguments used in an expression", fe.borrow().def.name));
+                // call as a statement copying the result into a temporary too
+                let t = self.var_ty[ret as usize].clone();
+                self.tmp_count += 1;
+                let tmp = self.make_var(sc, &format!("$ret{}", self.tmp_count), &t, vec![], false, l);
+                let mut outs = outs;
+                outs.push((LV::Var(tmp), ret));
+                let st = match vs {
+                    Some(s) => Stmt::VTask(fid, s, ins, outs),
+                    None => Stmt::Task(fid, ins, outs),
+                };
+                let mut x = self.ret_expr(EK::Var(tmp), ret);
+                x.k = EK::Seq(Box::new(st), Box::new(self.var_expr(tmp).0));
+                return Ok(Inv::E(x));
             }
             let k = match vs {
                 Some(s) => EK::VCall(fid, s, ins),
@@ -991,7 +1040,7 @@ impl Elab {
         let (this, virt) = match &f.k {
             _ if is_static => (None, false),
             AK::Id(n) => (Some(self.this_for(sc, n, l)?), true),
-            AK::Scoped(_, n) => (Some(self.this_for(sc, n, l)?), false),
+            AK::Scoped(_, n) | AK::TScoped(_, n) => (Some(self.this_for(sc, n, l)?), false),
             _ => (None, false),
         };
         self.invoke(sc, fe, this, virt, args, stmt, l)
@@ -1239,6 +1288,8 @@ impl Elab {
                     return err(l, "incompatible value assigned to a class handle");
                 }
                 if let Some(ec) = e.cls {
+                    // the base classes of ec are known once its members are
+                    self.class_members(ec, l)?;
                     let bi = self.classes[c as usize].builtin.is_some() || self.classes[ec as usize].builtin.is_some();
                     if !bi && !self.derives(ec, c) {
                         return err(l, format!("a handle of class {} cannot be assigned to a handle of class {} (use $cast)", self.classes[ec as usize].name, self.classes[c as usize].name));

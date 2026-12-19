@@ -1,0 +1,9 @@
+null=1 same=1
+15 b0 sees a0
+15 b1 sees b1
+16 d0 drove a0 on bus 10
+16 d1 drove b1 on bus 11
+pool[0].id=10
+pool[1].id=11
+45 b1 sees b1
+45 pulse done valid=1

@@ -300,6 +300,9 @@ pub enum EK {
     DynCast(Box<LV>, Box<Expr>, CastTo),
     /// `randomize()` call
     Randomize(Box<RandCall>),
+    /// a statement executed for its effects, then the value of the expression
+    /// (a function call with output arguments inside an expression)
+    Seq(Box<Stmt>, Box<Expr>),
 }
 
 /// target of a dynamic cast
@@ -629,6 +632,12 @@ pub struct Design {
     pub str_of: std::collections::HashMap<VarId, VarId>,
     /// DPI-C imports and exports
     pub dpi: crate::dpi::DpiDesign,
+    /// processes that run non-constant variable initializers: started
+    /// before all other processes (static initialization)
+    pub static_init: Vec<u32>,
+    /// branches of `fork ... join_none` statements inside functions: run as
+    /// new threads by `$__spawn(k)` (a function cannot suspend)
+    pub fn_forks: Vec<Vec<Stmt>>,
 }
 
 /// declared type class of a variable (selects its VPI object type)
@@ -828,6 +837,10 @@ pub fn expr_reads(e: &Expr, out: &mut Vec<Sens>, des: &Design) {
         EK::DynCast(l, a, _) => {
             lv_reads(l, out, des);
             expr_reads(a, out, des);
+        }
+        EK::Seq(st, x) => {
+            stmt_reads_depth(st, out, des, 1);
+            expr_reads(x, out, des);
         }
         EK::Randomize(rc) => {
             if let Some(o) = &rc.obj {

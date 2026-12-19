@@ -1,0 +1,67 @@
+UVM_INFO $UVM_HOME/src/base/uvm_root.svh(476) @ 0: reporter [UVM/RELNOTES] 
+  ***********       IMPORTANT RELEASE NOTES         ************
+
+  This implementation of the UVM Library deviates from the 1800.2-2020
+  standard.  See the DEVIATIONS.md file contained in the release
+  for more details.
+
+----------------------------------------------------------------
+Accellera:1800.2:UVM:2020.3.1
+
+All copyright owners for this kit are listed in NOTICE.txt
+All Rights Reserved Worldwide
+----------------------------------------------------------------
+
+      (Specify +UVM_NO_RELNOTES to turn off this notice)
+
+UVM_WARNING $UVM_HOME/src/base/uvm_root.svh(549) @ 0: reporter [NO_DPI_USED] We are thinking of removing support for UVM_NO_DPI.  Please try this test without it and evaluate the impact
+UVM_INFO $UVM_HOME/src/base/uvm_root.svh(552) @ 0: reporter [NO_DPI_TSTNAME] UVM_NO_DPI defined--getting UVM_TESTNAME directly, without DPI
+UVM_INFO @ 0: reporter [RNTST] Running test add_test...
+UVM_INFO $UVM_HOME/src/base/uvm_root.svh(699) @ 0: reporter [UVMTOP] UVM testbench topology:
+----------------------------------------------------------------
+Name                         Type                    Size  Value
+----------------------------------------------------------------
+<unnamed>                    uvm_root                -     @61  
+  uvm_test_top               add_test                -     @154 
+    env                      add_env                 -     @223 
+      agt                    add_agent               -     @231 
+        drv                  add_driver              -     @380 
+          rsp_port           uvm_analysis_port       -     @397 
+          seq_item_port      uvm_seq_item_pull_port  -     @388 
+        mon                  add_monitor             -     @406 
+          ap                 uvm_analysis_port       -     @414 
+        sqr                  uvm_sequencer           -     @257 
+          rsp_export         uvm_analysis_export     -     @265 
+          seq_item_export    uvm_seq_item_pull_imp   -     @371 
+          arbitration_queue  array                   0     -    
+          lock_queue         array                   0     -    
+          num_last_reqs      integral                32    'd1  
+          num_last_rsps      integral                32    'd1  
+      sb                     add_scoreboard          -     @239 
+        imp                  uvm_analysis_imp        -     @247 
+----------------------------------------------------------------
+UVM_INFO $UVM_HOME/src/base/uvm_traversal.svh(345) @ 0: reporter [UVM/COMP/NAMECHECK] This implementation of the component name checks requires DPI to be enabled
+UVM_WARNING $UVM_HOME/src/base/uvm_traversal.svh(314) @ 0: reporter [NO_VISIT_CHECK] Because UVM_REGEX_NO_DPI is defined, no uvm component name constraints will be checked
+UVM_INFO tests/uvm/adder_env.sv(127) @ 20: uvm_test_top.env.sb [SB] ok: a=1 b=200 sum=201
+UVM_INFO tests/uvm/adder_env.sv(127) @ 40: uvm_test_top.env.sb [SB] ok: a=11 b=201 sum=212
+UVM_INFO tests/uvm/adder_env.sv(127) @ 60: uvm_test_top.env.sb [SB] ok: a=21 b=202 sum=223
+UVM_INFO tests/uvm/adder_env.sv(127) @ 80: uvm_test_top.env.sb [SB] ok: a=31 b=203 sum=234
+UVM_INFO tests/uvm/adder_env.sv(134) @ 100: uvm_test_top.env.sb [SB] 4 transactions checked, 0 errors
+UVM_INFO $UVM_HOME/src/base/uvm_report_server.svh(1009) @ 100: reporter [UVM/REPORT/SERVER] 
+--- UVM Report Summary ---
+
+** Report counts by severity
+UVM_INFO :   10
+UVM_WARNING :    2
+UVM_ERROR :    0
+UVM_FATAL :    0
+** Report counts by id
+[NO_DPI_TSTNAME]     1
+[NO_DPI_USED]     1
+[NO_VISIT_CHECK]     1
+[RNTST]     1
+[SB]     5
+[UVM/COMP/NAMECHECK]     1
+[UVM/RELNOTES]     1
+[UVMTOP]     1
+

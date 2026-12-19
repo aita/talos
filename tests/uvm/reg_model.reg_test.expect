@@ -1,0 +1,52 @@
+UVM_INFO $UVM_HOME/src/base/uvm_root.svh(476) @ 0: reporter [UVM/RELNOTES] 
+  ***********       IMPORTANT RELEASE NOTES         ************
+
+  This implementation of the UVM Library deviates from the 1800.2-2020
+  standard.  See the DEVIATIONS.md file contained in the release
+  for more details.
+
+----------------------------------------------------------------
+Accellera:1800.2:UVM:2020.3.1
+
+All copyright owners for this kit are listed in NOTICE.txt
+All Rights Reserved Worldwide
+----------------------------------------------------------------
+
+      (Specify +UVM_NO_RELNOTES to turn off this notice)
+
+UVM_WARNING $UVM_HOME/src/base/uvm_root.svh(549) @ 0: reporter [NO_DPI_USED] We are thinking of removing support for UVM_NO_DPI.  Please try this test without it and evaluate the impact
+UVM_INFO $UVM_HOME/src/base/uvm_root.svh(552) @ 0: reporter [NO_DPI_TSTNAME] UVM_NO_DPI defined--getting UVM_TESTNAME directly, without DPI
+UVM_INFO @ 0: reporter [RNTST] Running test reg_test...
+UVM_INFO $UVM_HOME/src/base/uvm_traversal.svh(345) @ 0: reporter [UVM/COMP/NAMECHECK] This implementation of the component name checks requires DPI to be enabled
+UVM_WARNING $UVM_HOME/src/base/uvm_traversal.svh(314) @ 0: reporter [NO_VISIT_CHECK] Because UVM_REGEX_NO_DPI is defined, no uvm component name constraints will be checked
+UVM_INFO tests/uvm/reg_model.sv(124) @ 0: uvm_test_top [MODEL] blk.ctrl at 0000000000000000 reset=0000000000000504
+UVM_INFO tests/uvm/reg_model.sv(124) @ 0: uvm_test_top [MODEL] blk.data at 0000000000000004 reset=00000000deadbeef
+UVM_INFO tests/uvm/reg_model.sv(27) @ 10: uvm_test_top.drv [BUS] WR addr=00 data=00000007
+UVM_INFO tests/uvm/reg_model.sv(126) @ 10: uvm_test_top [REG] ctrl write status=UVM_IS_OK mirrored=0000000000000007
+UVM_INFO tests/uvm/reg_model.sv(27) @ 20: uvm_test_top.drv [BUS] WR addr=04 data=12345678
+UVM_INFO tests/uvm/reg_model.sv(27) @ 30: uvm_test_top.drv [BUS] RD addr=04 data=12345678
+UVM_INFO tests/uvm/reg_model.sv(129) @ 30: uvm_test_top [REG] data read 0000000012345678 status=UVM_IS_OK
+UVM_INFO tests/uvm/reg_model.sv(131) @ 30: uvm_test_top [REG] desired=000000000000000b mirrored=0000000000000007 needs_update=1
+UVM_INFO tests/uvm/reg_model.sv(27) @ 40: uvm_test_top.drv [BUS] WR addr=00 data=0000000b
+UVM_INFO tests/uvm/reg_model.sv(27) @ 50: uvm_test_top.drv [BUS] RD addr=00 data=0000000b
+UVM_INFO tests/uvm/reg_model.sv(134) @ 50: uvm_test_top [REG] after update mode=0000000000000005 enable=0000000000000001
+UVM_INFO tests/uvm/reg_model.sv(136) @ 50: uvm_test_top [REG] after reset ctrl=0000000000000504 data=00000000deadbeef
+UVM_INFO $UVM_HOME/src/base/uvm_report_server.svh(1009) @ 50: reporter [UVM/REPORT/SERVER] 
+--- UVM Report Summary ---
+
+** Report counts by severity
+UVM_INFO :   16
+UVM_WARNING :    2
+UVM_ERROR :    0
+UVM_FATAL :    0
+** Report counts by id
+[BUS]     5
+[MODEL]     2
+[NO_DPI_TSTNAME]     1
+[NO_DPI_USED]     1
+[NO_VISIT_CHECK]     1
+[REG]     5
+[RNTST]     1
+[UVM/COMP/NAMECHECK]     1
+[UVM/RELNOTES]     1
+

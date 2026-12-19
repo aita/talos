@@ -1,0 +1,10 @@
+0: started
+1: worker 1 branch a k=11
+2: worker 1 branch b
+2: worker 2 branch a k=21
+3: worker 2 branch b
+5: joined branch
+5: after join
+6: any 1
+6: after join_any
+16: log='{1, 2}

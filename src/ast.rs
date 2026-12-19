@@ -44,6 +44,8 @@ pub enum ExprKind {
     Id(String),
     /// pkg::name
     Scoped(String, String),
+    /// a name in the scope of a (class) type: `C #(args)::name`, `A::B::name`
+    TScoped(Box<DataType>, String),
     Index(Box<Expr>, Box<Expr>),
     Range(Box<Expr>, Box<Expr>, Box<Expr>),
     /// base, start, width, true = +:
@@ -80,6 +82,10 @@ pub enum ExprKind {
     ClassNew(Vec<Option<Expr>>),
     /// shallow copy `new h`
     NewCopy(Box<Expr>),
+    /// an omitted argument of a method call `m(a, , c)`
+    Omitted,
+    /// a named argument `.name(expr)` of a call (bound by name)
+    NamedArg(String, Option<Box<Expr>>),
     /// `randomize(...) with [(ids)] { constraints }`: the call and the inline constraints
     RandWith(Box<Expr>, Option<Vec<String>>, Vec<Cons>),
 }
@@ -173,6 +179,10 @@ pub enum TypeKind {
     Event,
     /// implicit type: only signing / packed dims given
     Implicit,
+    /// a type declared in the scope of a class type: `C #(args)::T`, `A::B::T`
+    Scoped(Box<DataType>, String),
+    /// `virtual [interface] name[.modport]`: interface name
+    VirtualIf(String),
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +215,8 @@ pub enum UDim {
 pub enum DKind {
     Var,
     Net,
+    /// a typedef in a function or block (name = type name, dt + udims = type)
+    Typedef,
 }
 
 /// drive strength (strength of a 0, strength of a 1: 0 = highz .. 7 = supply)
@@ -225,6 +237,8 @@ pub struct Decl {
     pub loc: Loc,
     pub is_const: bool,
     pub automatic: bool,
+    /// declared `static` (a static variable inside an automatic function or block)
+    pub is_static: bool,
     /// nets: drive strength and delay of the declaration assignment
     pub drive: Drive,
 }

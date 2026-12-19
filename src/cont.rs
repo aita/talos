@@ -43,6 +43,17 @@ fn ctx(e: &Expr) -> R<Rc<CTy>> {
 pub fn key_of(ct: &CTy, v: &V, ie: &Expr) -> Option<Key> {
     match &ct.kind {
         CKind::Dyn | CKind::Queue(_) => to_i64(v, ie.w, ie.s).filter(|x| *x >= 0).map(|x| Key::Int(x as i128)),
+        CKind::Assoc(AKey::Int { w, .. }) if *w > 64 => {
+            // wide keys: big-endian bytes, one char each (ordered as the
+            // unsigned value)
+            if v.has_xz() {
+                return None;
+            }
+            let x = val::ext(v, ie.w, *w, ie.s);
+            let nb = (*w as usize).div_ceil(8);
+            let bytes: String = (0..nb).rev().map(|i| char::from(val::get_bits(&x, *w, (i * 8) as i64, 8).lo() as u8)).collect();
+            Some(Key::Str(bytes))
+        }
         CKind::Assoc(AKey::Int { w, s }) => {
             if v.has_xz() {
                 return None;
@@ -67,6 +78,15 @@ pub fn key_val(ct: &CTy, k: &Key) -> (V, u32) {
         (Key::Int(i), CKind::Assoc(AKey::Int { w, .. })) => (V::from_u64(*w, *i as u64), *w),
         (Key::Int(i), CKind::Assoc(AKey::Wild)) => (V::from_u64(64, *i as u64), 64),
         (Key::Int(i), _) => (V::from_i64(32, *i as i64), 32),
+        (Key::Str(s), CKind::Assoc(AKey::Int { w, .. })) => {
+            let mut x = V::zero(*w);
+            let n = s.chars().count();
+            for (k, c) in s.chars().enumerate() {
+                let i = (n - 1 - k) * 8;
+                val::set_bits(&mut x, *w, i as i64, 8.min(*w - i as u32), &V::from_u64(8, c as u64));
+            }
+            (x, *w)
+        }
         (Key::Str(s), _) => {
             let (w, v) = val::from_str(s);
             (val::ext(&v, w, STR_W, false), STR_W)
@@ -483,8 +503,100 @@ impl<'a, E: Env> Ev<'a, E> {
                     self.eval_cont(b)?
                 }
             }
+            EK::Sys(n, _) if n == "$__cpack" => {
+                let bits = self.stream_bits(e)?;
+                Obj::Seq(bits.into_iter().map(|(a, b)| V::from_words(1, &[a as u64], &[b as u64])).collect())
+            }
+            EK::Sys(n, a) if n == "$__cunpack" => {
+                // fill elements from the stream, most significant bit first;
+                // the last element is padded with zeros on the right
+                let bits = self.stream_bits(&a[0])?;
+                let ew = if ct.est { 8 } else { ct.ew.max(1) } as usize;
+                let mut q = VecDeque::new();
+                for chunk in bits.chunks(ew) {
+                    let mut x = bits_value(chunk, ew as u32);
+                    if ct.est {
+                        let c = x.lo() as u8;
+                        let (sw, sv) = val::from_str(&(c as char).to_string());
+                        x = val::ext(&sv, sw, STR_W, false);
+                    }
+                    q.push_back(x);
+                }
+                if let CKind::Queue(Some(max)) = ct.kind {
+                    q.truncate(max as usize + 1);
+                }
+                Obj::Seq(q)
+            }
             _ => return Err("unsupported container expression".into()),
         })
+    }
+
+    /// the bits of a `$__cpack` stream (4-state: value bit, x/z bit), first
+    /// bit = most significant
+    pub fn stream_bits(&mut self, e: &Expr) -> R<Vec<(bool, bool)>> {
+        let args = match &e.k {
+            EK::Sys(n, a) if n == "$__cpack" => a,
+            _ => {
+                // a container of bits
+                let ct = ctx(e)?;
+                let mut out = Vec::new();
+                let o = self.eval_cont(e)?;
+                push_obj_bits(&o, &ct, &mut out);
+                return Ok(out);
+            }
+        };
+        let left = self.eval(&args[0])?.lo() != 0;
+        let n = (self.eval(&args[1])?.lo() as usize).max(1);
+        let mut bits = Vec::new();
+        for it in &args[2..] {
+            if let Some(ct) = it.ct.clone() {
+                if matches!(&it.k, EK::Sys(n, _) if n == "$__cpack") {
+                    bits.extend(self.stream_bits(it)?);
+                } else {
+                    let o = self.eval_cont(it)?;
+                    push_obj_bits(&o, &ct, &mut bits);
+                }
+            } else if it.st {
+                let v = self.eval(it)?;
+                push_str_bits(&val::to_str(it.w, &v), &mut bits);
+            } else {
+                let v = self.eval(it)?;
+                push_val_bits(&v, it.w, &mut bits);
+            }
+        }
+        if left {
+            // reverse the order of the n-bit slices (the last one may be shorter)
+            let chunks: Vec<Vec<(bool, bool)>> = bits.chunks(n).map(|c| c.to_vec()).collect();
+            bits = chunks.into_iter().rev().flatten().collect();
+        }
+        Ok(bits)
+    }
+
+    /// equality of two containers: same keys / sizes and equal elements
+    pub fn cont_equal(&mut self, a: &Expr, b: &Expr) -> R<bool> {
+        let (cta, ctb) = (ctx(a)?, ctx(b)?);
+        let ra = self.cref(a)?;
+        let rb = self.cref(b)?;
+        let ea = self.elems(&ra);
+        let eb = self.elems(&rb);
+        if ea.len() != eb.len() {
+            return Ok(false);
+        }
+        let w = cta.ew.max(ctb.ew);
+        for ((ka, va), (kb, vb)) in ea.iter().zip(eb.iter()) {
+            if cta.is_assoc() && ka != kb {
+                return Ok(false);
+            }
+            let same = if cta.est || cta.ereal || cta.econt.is_some() || cta.ecls.is_some() {
+                va == vb
+            } else {
+                val::ceq(w, &val::ext(va, cta.ew, w, cta.es), &val::ext(vb, ctb.ew, w, ctb.es))
+            };
+            if !same {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn clit(&mut self, ct: &Rc<CTy>, items: &[CItem]) -> R<Obj> {
@@ -1065,4 +1177,51 @@ pub fn slot_root(s: &Slot) -> Option<VarId> {
         Slot::Var(v, _) | Slot::El(v, _, _) => Some(*v),
         Slot::Tmp(_) | Slot::Prop(..) => None,
     }
+}
+
+fn push_val_bits(v: &V, w: u32, out: &mut Vec<(bool, bool)>) {
+    for i in (0..w).rev() {
+        out.push(v.bit(i));
+    }
+}
+
+fn push_str_bits(s: &str, out: &mut Vec<(bool, bool)>) {
+    for c in s.bytes() {
+        for i in (0..8).rev() {
+            out.push(((c >> i) & 1 != 0, false));
+        }
+    }
+}
+
+fn push_obj_bits(o: &Obj, ct: &CTy, out: &mut Vec<(bool, bool)>) {
+    let vals: Vec<&V> = match o {
+        Obj::Seq(q) => q.iter().collect(),
+        Obj::Map(m, _) => m.values().collect(),
+        _ => Vec::new(),
+    };
+    for v in vals {
+        if ct.est {
+            push_str_bits(&val::to_str(STR_W, v), out);
+        } else {
+            push_val_bits(v, ct.ew, out);
+        }
+    }
+}
+
+/// a value of width w from stream bits (most significant first), padded
+/// with zeros on the right
+pub fn bits_value(bits: &[(bool, bool)], w: u32) -> V {
+    let n = val::nwords(w).max(1);
+    let mut a = vec![0u64; n];
+    let mut b = vec![0u64; n];
+    for (k, (x, z)) in bits.iter().take(w as usize).enumerate() {
+        let i = w as usize - 1 - k;
+        if *x {
+            a[i / 64] |= 1 << (i % 64);
+        }
+        if *z {
+            b[i / 64] |= 1 << (i % 64);
+        }
+    }
+    V::from_words(w, &a, &b)
 }

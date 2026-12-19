@@ -124,6 +124,8 @@ pub struct Parser {
     interfaces: HashSet<String>,
     /// type parameter names in the current module
     type_params: HashSet<String>,
+    /// type parameters of each class (for `C::T` and out-of-class methods)
+    class_tparams: std::collections::HashMap<String, HashSet<String>>,
     /// `timescale changes from the lexer
     pub ts_marks: Vec<(usize, Option<(i32, i32)>)>,
 }
@@ -163,14 +165,14 @@ const ASSIGN_OPS: &[(&str, &str)] = &[
 ];
 const TYPE_KWS: &[&str] = &[
     "logic", "reg", "bit", "int", "integer", "byte", "shortint", "longint", "wire", "tri", "supply0",
-    "supply1", "time", "wand", "wor", "uwire", "triand", "trior", "tri0", "tri1", "trireg",
+    "supply1", "time", "wand", "wor", "uwire", "triand", "trior", "tri0", "tri1", "trireg", "chandle",
 ];
 const NET_KWS: &[&str] = &["wire", "tri", "supply0", "supply1", "wand", "wor", "uwire", "triand", "trior", "tri0", "tri1", "trireg"];
 pub const GATES: &[&str] = &[
     "and", "nand", "or", "nor", "xor", "xnor", "buf", "not", "bufif0", "bufif1", "notif0", "notif1", "pullup", "pulldown",
     "tran", "tranif0", "tranif1", "rtran", "rtranif0", "rtranif1", "nmos", "pmos", "rnmos", "rpmos", "cmos", "rcmos",
 ];
-const VAR_TYPE_KWS: &[&str] = &["logic", "reg", "bit", "int", "integer", "byte", "shortint", "longint", "time"];
+const VAR_TYPE_KWS: &[&str] = &["logic", "reg", "bit", "int", "integer", "byte", "shortint", "longint", "time", "chandle"];
 
 fn tok_text(t: &Tok) -> String {
     match t {
@@ -189,6 +191,7 @@ impl Parser {
             packages: ["std".to_string()].into_iter().collect(),
             interfaces: HashSet::new(),
             type_params: HashSet::new(),
+            class_tparams: Default::default(),
             ts_marks: Vec::new(),
         }
     }
@@ -282,8 +285,108 @@ impl Parser {
     fn at_scoped_type(&self, k: usize) -> bool {
         match (self.peek(k), self.peek(k + 2)) {
             (Tok::Id(p), Tok::Id(n)) if p == "std" => self.at_k(k + 1, "::") && matches!(n.as_str(), "mailbox" | "semaphore" | "process"),
-            (Tok::Id(p), Tok::Id(n)) => (self.packages.contains(p) || self.typedefs.contains(p) && self.typedefs.contains(n)) && self.at_k(k + 1, "::"),
+            (Tok::Id(p), Tok::Id(n)) => {
+                (self.packages.contains(p) || self.typedefs.contains(p))
+                    && (self.typedefs.contains(n) || self.class_tparams.get(p).map_or(false, |t| t.contains(n)))
+                    && self.at_k(k + 1, "::")
+            }
             _ => false,
+        }
+    }
+
+    /// end of a balanced `( ... )` starting at token offset k (the `(`)
+    fn paren_close(&self, k: usize) -> Option<usize> {
+        let mut depth = 0;
+        let mut j = k;
+        loop {
+            match self.peek(j) {
+                Tok::Eof => return None,
+                Tok::Op("(") => depth += 1,
+                Tok::Op(")") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(j + 1);
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+    }
+
+    /// offset just past the `]` matching the `[` at offset k
+    fn bracket_close(&self, k: usize) -> Option<usize> {
+        let mut depth = 0;
+        let mut j = k;
+        loop {
+            match self.peek(j) {
+                Tok::Eof => return None,
+                Tok::Op("[") => depth += 1,
+                Tok::Op("]") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(j + 1);
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+    }
+
+    /// end of a scoped name `a [#(..)] :: b [#(..)] :: c` starting at k
+    /// (an identifier); None if there is no `::` or `#(` in it
+    fn scoped_chain_end(&self, k: usize) -> Option<usize> {
+        if !self.is_id(k) {
+            return None;
+        }
+        let mut j = k + 1;
+        let mut scoped = false;
+        loop {
+            if self.at_k(j, "#") && self.at_k(j + 1, "(") {
+                j = self.paren_close(j + 1)?;
+                scoped = true;
+            }
+            if self.at_k(j, "::") && self.is_id(j + 1) {
+                j += 2;
+                scoped = true;
+                continue;
+            }
+            break;
+        }
+        if scoped { Some(j) } else { None }
+    }
+
+    /// a possibly scoped name in an expression: `x`, `p::x`, `C #(..)::x`, `A::B::x`
+    fn scoped_name(&mut self) -> R<Expr> {
+        let l = self.loc();
+        let name = self.ident()?;
+        let mut e = mk(ExprKind::Id(name), l);
+        loop {
+            if self.at("#") && self.at_k(1, "(") && matches!(&e.k, ExprKind::Id(_) | ExprKind::Scoped(..) | ExprKind::TScoped(..)) {
+                let args = self.class_param_args()?;
+                let kind = match e.k {
+                    ExprKind::Id(n) => TypeKind::ClassSpec(None, n, args),
+                    ExprKind::Scoped(p, n) => TypeKind::ClassSpec(Some(p), n, args),
+                    _ => return self.err("parameterized nested class specializations are not supported"),
+                };
+                let dt = DataType { kind, signed: None, packed: vec![], loc: l };
+                if !self.at("::") {
+                    return self.err("expected '::' after a class specialization in an expression");
+                }
+                e = mk(ExprKind::Type(Box::new(dt)), l);
+                continue;
+            }
+            if self.at("::") && self.is_id(1) {
+                self.adv();
+                let n = self.ident()?;
+                e = match e.k {
+                    ExprKind::Id(p) => mk(ExprKind::Scoped(p, n), l),
+                    other => mk(ExprKind::TScoped(Box::new(expr_as_type(other, l)), n), l),
+                };
+                continue;
+            }
+            return Ok(e);
         }
     }
 
@@ -378,12 +481,14 @@ impl Parser {
                 if self.at(",") || self.at(")") {
                     args.push(None);
                 } else if self.at(".") && self.is_id(1) {
-                    // named argument binding: treat positionally (rare)
-                    self.i += 2;
+                    // named argument binding
+                    let l = self.loc();
+                    self.adv();
+                    let n = self.ident()?;
                     self.expect("(")?;
-                    let e = if self.at(")") { None } else { Some(self.expr()?) };
+                    let e = if self.at(")") { None } else { Some(Box::new(self.expr()?)) };
                     self.expect(")")?;
-                    args.push(e);
+                    args.push(Some(mk(ExprKind::NamedArg(n, e), l)));
                 } else {
                     args.push(Some(self.expr()?));
                 }
@@ -396,7 +501,17 @@ impl Parser {
         Ok(args)
     }
 
+    /// `virtual [interface] name` starting a virtual interface type
+    fn at_virtual_if(&self) -> bool {
+        self.word_k(0, "virtual")
+            && (self.word_k(1, "interface") || matches!(self.peek(1), Tok::Id(_)))
+            && !["class", "function", "task", "protected", "local", "static", "extern", "pure", "automatic"].iter().any(|w| self.word_k(1, w))
+    }
+
     fn at_type_start(&self) -> bool {
+        if self.at_virtual_if() {
+            return true;
+        }
         match self.tok() {
             Tok::Kw(k) => TYPE_KWS.contains(k) || matches!(*k, "string" | "struct" | "union" | "enum" | "real"),
             Tok::Id(s) => self.is_type_name(s) && !self.at_k(1, "(") && !self.at_k(1, "::") || self.at_scoped_type(0),
@@ -555,7 +670,7 @@ impl Parser {
                 let c = if k == "signed" { Cast::Signed } else { Cast::Unsigned };
                 mk(ExprKind::Cast(Box::new(c), Box::new(e)), l)
             }
-            Tok::Kw(k) if (TYPE_KWS.contains(&k) || k == "string") && self.at_k(1, "'") => {
+            Tok::Kw(k) if (TYPE_KWS.contains(&k) || matches!(k, "string" | "real" | "realtime" | "shortreal")) && self.at_k(1, "'") => {
                 let dt = self.data_type()?;
                 self.expect("'")?;
                 self.expect("(")?;
@@ -567,23 +682,9 @@ impl Parser {
                 self.adv();
                 mk(ExprKind::Null, l)
             }
-            Tok::Id(name) => {
-                self.adv();
-                let base = if self.at("::") && self.is_id(1) {
-                    self.adv();
-                    let mut p = name;
-                    let mut n = self.ident()?;
-                    // nested class scopes: Outer::Inner::name (scope "Outer::Inner")
-                    while self.at("::") && self.is_id(1) {
-                        self.adv();
-                        p = format!("{}::{}", p, n);
-                        n = self.ident()?;
-                    }
-                    mk(ExprKind::Scoped(p, n), l)
-                } else {
-                    mk(ExprKind::Id(name), l)
-                };
-                if self.at("'") && self.at_k(1, "(") {
+            Tok::Id(_) => {
+                let base = self.scoped_name()?;
+                if self.at("'") && self.at_k(1, "(") && matches!(base.k, ExprKind::Id(_) | ExprKind::Scoped(..)) {
                     self.i += 2;
                     let e = self.expr()?;
                     self.expect(")")?;
@@ -725,7 +826,7 @@ impl Parser {
                 if self.at("(") {
                     self.adv();
                     let args = self.call_args()?;
-                    let args = args.into_iter().flatten().collect();
+                    let args = method_args(args, l);
                     e = mk(ExprKind::MethodCall(Box::new(e), n, args), l);
                     e = self.rand_with(e)?;
                 } else if n == "randomize" {
@@ -734,7 +835,7 @@ impl Parser {
                 } else {
                     e = mk(ExprKind::Member(Box::new(e), n), l);
                 }
-            } else if self.at("(") && matches!(e.k, ExprKind::Id(_) | ExprKind::Scoped(..) | ExprKind::Member(..)) {
+            } else if self.at("(") && matches!(e.k, ExprKind::Id(_) | ExprKind::Scoped(..) | ExprKind::TScoped(..) | ExprKind::Member(..)) {
                 self.adv();
                 let args = self.call_args()?;
                 e = mk(ExprKind::Call(Box::new(e), args), l);
@@ -778,6 +879,34 @@ impl Parser {
     pub fn opt_dtype(&mut self, default_logic: bool) -> R<Option<DataType>> {
         let l = self.loc();
         let mkdt = |kind, signed, packed| DataType { kind, signed, packed, loc: l };
+        if self.at_virtual_if() {
+            self.adv();
+            if self.word_k(0, "interface") {
+                self.adv();
+            }
+            let name = self.ident()?;
+            // interface parameters do not change the type here
+            if self.at("#") {
+                self.adv();
+                self.expect("(")?;
+                let mut depth = 1;
+                while depth > 0 {
+                    match self.tok() {
+                        Tok::Eof => return self.err("unterminated interface parameters"),
+                        Tok::Op("(") => depth += 1,
+                        Tok::Op(")") => depth -= 1,
+                        _ => {}
+                    }
+                    self.adv();
+                }
+            }
+            // a modport restricts access only
+            if self.at(".") {
+                self.adv();
+                self.ident()?;
+            }
+            return Ok(Some(mkdt(TypeKind::VirtualIf(name), None, vec![])));
+        }
         match self.tok().clone() {
             Tok::Kw("enum") => {
                 self.adv();
@@ -848,7 +977,8 @@ impl Parser {
             Tok::Id(s) if self.is_type_name(&s) && self.at_k(1, "#") => {
                 self.adv();
                 let args = self.class_param_args()?;
-                Ok(Some(mkdt(TypeKind::ClassSpec(None, s, args), None, vec![])))
+                let dt = mkdt(TypeKind::ClassSpec(None, s, args), None, vec![]);
+                Ok(Some(self.type_chain(dt)?))
             }
             Tok::Id(s) if self.is_type_name(&s) && !self.at_scoped_type(0) => {
                 self.adv();
@@ -868,7 +998,12 @@ impl Parser {
                 }
                 if self.at("#") {
                     let args = self.class_param_args()?;
-                    return Ok(Some(mkdt(TypeKind::ClassSpec(Some(p), n, args), None, vec![])));
+                    let dt = mkdt(TypeKind::ClassSpec(Some(p), n, args), None, vec![]);
+                    return Ok(Some(self.type_chain(dt)?));
+                }
+                if self.at("::") && self.id_at(1).map_or(false, |x| self.typedefs.contains(x)) {
+                    let dt = mkdt(TypeKind::Named(Some(p), n), None, vec![]);
+                    return Ok(Some(self.type_chain(dt)?));
                 }
                 let pd = self.packed_dims()?;
                 Ok(Some(mkdt(TypeKind::Named(Some(p), n), None, pd)))
@@ -905,6 +1040,18 @@ impl Parser {
                 }
             }
         }
+    }
+
+    /// `::T` suffixes of a class type naming nested types
+    fn type_chain(&mut self, mut dt: DataType) -> R<DataType> {
+        while self.at("::") && self.id_at(1).map_or(false, |x| self.typedefs.contains(x)) {
+            self.adv();
+            let n = self.ident()?;
+            let l = dt.loc;
+            dt = DataType { kind: TypeKind::Scoped(Box::new(dt), n), signed: None, packed: vec![], loc: l };
+        }
+        dt.packed = self.packed_dims()?;
+        Ok(dt)
     }
 
     fn udims(&mut self) -> R<Vec<UDim>> {
@@ -978,15 +1125,34 @@ impl Parser {
         Ok(Item::Typedef(name, dt, ud))
     }
 
+    /// a typedef among the declarations of a function or block
+    fn local_typedef(&mut self) -> R<Option<Decl>> {
+        let l = self.loc();
+        Ok(match self.typedef()? {
+            Item::Typedef(name, dt, udims) => Some(Decl { kind: DKind::Typedef, dt, name, udims, init: None, loc: l, is_const: false, automatic: false, is_static: false, drive: Default::default() }),
+            _ => None,
+        })
+    }
+
     fn is_decl_start(&self) -> bool {
+        if self.at_virtual_if() {
+            return true;
+        }
         match self.tok() {
             Tok::Kw(
                 "logic" | "reg" | "bit" | "int" | "integer" | "byte" | "shortint" | "longint" | "time" | "automatic"
                 | "static" | "var" | "enum" | "struct" | "union" | "string" | "const" | "real" | "realtime"
-                | "shortreal" | "event",
+                | "shortreal" | "event" | "chandle",
             ) => true,
-            Tok::Id(s) if self.is_type_name(s) => self.is_id(1) || self.at_k(1, "[") || self.at_k(1, "signed") || self.at_k(1, "unsigned") || self.at_k(1, "#") || self.at_scoped_type(0),
-            Tok::Id(_) if self.at_scoped_type(0) => true,
+            Tok::Id(s) if self.is_type_name(s) && (self.at_k(1, "#") || self.at_k(1, "::")) => match self.scoped_chain_end(0) {
+                Some(e) => self.is_id(e) || self.at_k(e, "[") && self.id_at(e - 1).map_or(false, |n| self.typedefs.contains(n)),
+                None => false,
+            },
+            Tok::Id(s) if self.is_type_name(s) => self.is_id(1) || self.at_k(1, "[") || self.at_k(1, "signed") || self.at_k(1, "unsigned"),
+            Tok::Id(_) if self.at_scoped_type(0) => match self.scoped_chain_end(0) {
+                Some(e) => self.is_id(e) || self.at_k(e, "[") && self.id_at(e - 1).map_or(false, |n| self.typedefs.contains(n)),
+                None => false,
+            },
             _ => false,
         }
     }
@@ -1068,7 +1234,7 @@ impl Parser {
         let is_const = self.accept("const");
         let _ = self.accept("var");
         let automatic = self.accept("automatic");
-        let _ = self.accept("static");
+        let is_static = self.accept("static");
         let mut drive = Drive::default();
         let dt = if kind == DKind::Net && (self.at_k(1, "(") || self.at_k(1, "scalared") || self.at_k(1, "vectored")) {
             // net type, strength, then the data type
@@ -1105,7 +1271,7 @@ impl Parser {
             let name = self.ident()?;
             let ud = self.udims()?;
             let init = if self.accept("=") { Some(self.expr()?) } else { None };
-            out.push(Decl { kind, dt: dt.clone(), name, udims: ud, init, loc: l, is_const, automatic, drive: drive.clone() });
+            out.push(Decl { kind, dt: dt.clone(), name, udims: ud, init, loc: l, is_const, automatic, is_static, drive: drive.clone() });
             if !self.accept(",") {
                 break;
             }
@@ -1135,15 +1301,7 @@ impl Parser {
             let items = self.pattern_items()?;
             return Ok(mk(ExprKind::Pattern(items), l));
         }
-        let l = self.loc();
-        let name = self.ident()?;
-        let base = if self.at("::") && self.is_id(1) {
-            self.adv();
-            let n = self.ident()?;
-            mk(ExprKind::Scoped(name, n), l)
-        } else {
-            mk(ExprKind::Id(name), l)
-        };
+        let base = self.scoped_name()?;
         self.lv_postfix(base)
     }
 
@@ -1378,6 +1536,7 @@ impl Parser {
                                 loc: l,
                                 is_const: false,
                                 automatic: true,
+                                is_static: false,
                                 drive: Drive::default(),
                             });
                             init.push(mks(StmtKind::Assign(mk(ExprKind::Id(n), l), v, false, None)));
@@ -1415,12 +1574,20 @@ impl Parser {
                 self.expect("(")?;
                 // arr[i, j]
                 let al = self.loc();
-                let name = self.ident()?;
-                let mut arr = mk(ExprKind::Id(name), al);
-                while self.at(".") && self.is_id(1) {
-                    self.adv();
-                    let m = self.ident()?;
-                    arr = mk(ExprKind::Member(Box::new(arr), m), al);
+                let mut arr = self.scoped_name()?;
+                loop {
+                    if self.at(".") && self.is_member(1) {
+                        self.adv();
+                        let m = self.member_name()?;
+                        arr = mk(ExprKind::Member(Box::new(arr), m), al);
+                    } else if self.at("[") && !self.at_k(self.bracket_close(0).unwrap_or(0), ")") {
+                        self.adv();
+                        let ix = self.expr()?;
+                        self.expect("]")?;
+                        arr = mk(ExprKind::Index(Box::new(arr), Box::new(ix)), al);
+                    } else {
+                        break;
+                    }
                 }
                 self.expect("[")?;
                 let mut vars = Vec::new();
@@ -1542,10 +1709,8 @@ impl Parser {
                 // `->>`: a nonblocking trigger, with an optional delay
                 let nb = self.accept(">");
                 let delay = if nb && self.accept("#") { Some(self.delay_value()?) } else { None };
-                let el = self.loc();
-                // an event, a hierarchical / member name or an element: e, a.b.e, e[i], o.q[i]
-                let n = self.ident()?;
-                let e = self.lv_postfix(mk(ExprKind::Id(n), el))?;
+                // an event, a hierarchical / scoped / member name or an element: e, a.b.e, p::e, e[i], o.q[i]
+                let e = self.lvalue()?;
                 self.expect(";")?;
                 Ok(mks(StmtKind::Trigger(e, nb, delay)))
             }
@@ -1619,8 +1784,11 @@ impl Parser {
         let mut decls = Vec::new();
         let mut stmts = Vec::new();
         while !self.at("end") {
-            if self.at("typedef") {
-                return self.err("typedef inside a procedural block is not supported");
+            if self.at("typedef") && stmts.is_empty() {
+                if let Some(d) = self.local_typedef()? {
+                    decls.push(d);
+                }
+                continue;
             }
             if self.is_decl_start() && stmts.is_empty() {
                 decls.extend(self.decl()?);
@@ -1656,9 +1824,12 @@ impl Parser {
                         j += 2;
                         continue;
                     }
-                    if self.at_k(j + 1, "::") && self.is_id(j + 2) {
-                        j += 2;
-                        continue;
+                    if let Some(e) = self.scoped_chain_end(j) {
+                        if self.at_k(e, ".") && self.is_id(e + 1) {
+                            j = e + 1;
+                            continue;
+                        }
+                        break Some(e);
                     }
                     break Some(j + 1);
                 }
@@ -1686,9 +1857,9 @@ impl Parser {
         let lhs = self.lvalue()?;
         // method call on a selected element: q[i].push_back(x);
         if let ExprKind::Member(ob, m) = &lhs.k {
-            if self.at("(") || self.at(";") {
+            if self.at("(") || self.at(";") || self.word_k(0, "with") && self.at_k(1, "(") {
                 let (ob, m) = (ob.clone(), m.clone());
-                let args = if self.accept("(") { self.call_args()?.into_iter().flatten().collect() } else { vec![] };
+                let args = if self.accept("(") { method_args(self.call_args()?, l) } else { vec![] };
                 let e = self.with_clause(mk(ExprKind::MethodCall(ob, m, args), l))?;
                 return Ok(match e.k {
                     ExprKind::MethodCall(o, m, a) => mks(StmtKind::MethodCall(*o, m, a)),
@@ -1726,20 +1897,7 @@ impl Parser {
     /// name / hier.name / pkg::name, optionally followed by a call
     fn primary_call(&mut self) -> R<Expr> {
         let l = self.loc();
-        let n = self.ident()?;
-        let mut e = if self.at("::") {
-            self.adv();
-            let mut p = n;
-            let mut m = self.ident()?;
-            while self.at("::") && self.is_id(1) {
-                self.adv();
-                p = format!("{}::{}", p, m);
-                m = self.ident()?;
-            }
-            mk(ExprKind::Scoped(p, m), l)
-        } else {
-            mk(ExprKind::Id(n), l)
-        };
+        let mut e = self.scoped_name()?;
         loop {
             if self.at(".") && self.is_member(1) {
                 self.adv();
@@ -1747,7 +1905,7 @@ impl Parser {
                 if self.at("(") {
                     self.adv();
                     let args = self.call_args()?;
-                    let args: Vec<Expr> = args.into_iter().flatten().collect();
+                    let args: Vec<Expr> = method_args(args, l);
                     // method call or hierarchical task call: decide in elab
                     e = mk(ExprKind::MethodCall(Box::new(e), m, args), l);
                     return self.with_clause(e);
@@ -2252,13 +2410,24 @@ impl Parser {
         let mut cls = None;
         // out-of-class method body `function C::m`
         // (nested classes: `function Outer::Inner::m`, class "Outer::Inner")
+        let outer_tparams = self.type_params.clone();
         while self.accept("::") {
+            if let Some(t) = self.class_tparams.get(&name) {
+                self.type_params.extend(t.iter().cloned());
+            }
             cls = Some(match cls {
                 Some(c) => format!("{}::{}", c, name),
                 None => name,
             });
             name = self.ident()?;
         }
+        let r = self.func_rest(l, is_task, automatic, rtype, name, cls, proto);
+        self.type_params = outer_tparams;
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn func_rest(&mut self, l: Loc, is_task: bool, automatic: bool, rtype: Option<DataType>, name: String, cls: Option<String>, proto: bool) -> R<Func> {
         let rtype = if name == "new" { None } else { rtype };
         let mut args = Vec::new();
         let mut decls = Vec::new();
@@ -2319,7 +2488,11 @@ impl Parser {
                     }
                     self.expect(";")?;
                 }
-                Tok::Kw("typedef") => return self.err("typedef inside a function is not supported"),
+                Tok::Kw("typedef") if stmts.is_empty() => {
+                    if let Some(d) = self.local_typedef()? {
+                        decls.push(d);
+                    }
+                }
                 _ => {
                     if self.is_decl_start() && stmts.is_empty() {
                         decls.extend(self.decl()?);
@@ -2737,6 +2910,27 @@ impl Parser {
 }
 
 /// a call of `randomize` (method, scope or std::)
+/// arguments of a method call: omitted ones (`f(a, , c)`) are kept as
+/// `Omitted` unless trailing (`f()`)
+fn method_args(args: Vec<Option<Expr>>, l: Loc) -> Vec<Expr> {
+    if args.len() == 1 && args[0].is_none() {
+        return vec![];
+    }
+    args.into_iter().map(|a| a.unwrap_or_else(|| mk(ExprKind::Omitted, l))).collect()
+}
+
+/// the type named by a scope prefix expression
+fn expr_as_type(e: ExprKind, l: Loc) -> DataType {
+    let kind = match e {
+        ExprKind::Id(n) => TypeKind::Named(None, n),
+        ExprKind::Scoped(p, n) => TypeKind::Named(Some(p), n),
+        ExprKind::TScoped(t, n) => TypeKind::Scoped(t, n),
+        ExprKind::Type(t) => return *t,
+        _ => TypeKind::Implicit,
+    };
+    DataType { kind, signed: None, packed: vec![], loc: l }
+}
+
 fn is_randomize_call(e: &Expr) -> bool {
     match &e.k {
         ExprKind::MethodCall(_, m, _) => m == "randomize",
@@ -2763,7 +2957,7 @@ impl Parser {
                 name = Some(self.ident()?);
                 self.expect("(")?;
             }
-            let a = if self.at_type_start() && !self.is_value_id() || self.kw_in(&["string", "real", "event"]) {
+            let a = if self.at_virtual_if() || self.at_type_start() && !self.is_value_id() || self.kw_in(&["string", "real", "event"]) {
                 ParamArg::Type(self.data_type()?)
             } else {
                 ParamArg::Val(self.expr()?)
@@ -2792,6 +2986,15 @@ impl Parser {
         self.adv(); // class
         let name = self.ident()?;
         self.typedefs.insert(name.clone());
+        let outer_tparams = self.type_params.clone();
+        let r = self.class_decl_rest(l, name.clone(), is_virtual, is_iface);
+        let mine: HashSet<String> = self.type_params.difference(&outer_tparams).cloned().collect();
+        self.class_tparams.insert(name, mine);
+        self.type_params = outer_tparams;
+        r
+    }
+
+    fn class_decl_rest(&mut self, l: Loc, name: String, is_virtual: bool, is_iface: bool) -> R<ClassDecl> {
         let mut params = Vec::new();
         if self.accept("#") {
             self.expect("(")?;
@@ -2835,6 +3038,12 @@ impl Parser {
                 let dt = self.data_type()?;
                 if self.accept("(") {
                     ext_args = Some(self.call_args()?);
+                }
+                // type parameters of the base class are visible here
+                if let TypeKind::Named(_, b) | TypeKind::ClassSpec(_, b, _) = &dt.kind {
+                    if let Some(t) = self.class_tparams.get(b) {
+                        self.type_params.extend(t.iter().cloned());
+                    }
                 }
                 Some(dt)
             }
@@ -2900,10 +3109,13 @@ impl Parser {
         // qualifiers
         let (mut is_static, mut is_virtual, mut is_pure, mut is_extern, mut rand) = (false, false, false, false, 0u8);
         let mut vis = VIS_PUBLIC;
+        let mut is_const = false;
         loop {
-            if self.accept("static") {
+            if self.accept("const") {
+                is_const = true;
+            } else if self.accept("static") {
                 is_static = true;
-            } else if self.word_k(0, "virtual") {
+            } else if self.word_k(0, "virtual") && !self.at_virtual_if() {
                 self.adv();
                 is_virtual = true;
             } else if self.word_k(0, "pure") {
@@ -2943,7 +3155,10 @@ impl Parser {
             return Ok(vec![ClassItem::Method(f, is_virtual, is_pure, is_static, is_extern, vis)]);
         }
         let ds = self.decl()?;
-        Ok(ds.into_iter().map(|d| ClassItem::Prop(d, is_static, rand, vis)).collect())
+        Ok(ds.into_iter().map(|mut d| {
+            d.is_const |= is_const;
+            ClassItem::Prop(d, is_static, rand, vis)
+        }).collect())
     }
 
     /// `{ constraint items }`

@@ -1,4 +1,4 @@
 '{1, 2, 3, 4}
 '{10, 11, 12, 13}
 '{7, 8, 9, 10}
-error at time 0: top.initial: assignment of 2 elements to the fixed-size unpacked array top.a of 4 elements
+error at time 0: top.initial: assignment of 2 elements to the fixed-size unpacked array top.a of 4 elements (tests/sv/fixed_from_dyn.sv:26)

@@ -111,6 +111,13 @@ pub trait Env {
     /// a statement boundary: garbage may be collected (handles held by the
     /// evaluator are on the GC shadow stack, see gc.rs)
     fn safe_point(&mut self) {}
+    /// the frame of automatic function `f` is about to end (threads forked
+    /// by it capture its automatic variables now)
+    fn frame_end(&mut self, _f: FuncId) {}
+    /// `disable fork`: end the child threads of the running thread
+    fn disable_fork(&mut self) -> Result<(), String> {
+        Err("disable fork outside a process".into())
+    }
 }
 
 pub type R<T> = Result<T, String>;
@@ -390,6 +397,10 @@ impl<'a, E: Env> Ev<'a, E> {
             },
             EK::DynCast(lv, src, to) => self.dyncast(lv, src, to)?,
             EK::Randomize(rc) => self.randomize(rc)?,
+            EK::Seq(st, x) => {
+                self.exec(st)?;
+                self.eval(x)?
+            }
             EK::AssignE(lv, rhs, old) => {
                 let o = match old {
                     Some(o) => Some(self.eval(o)?),
@@ -570,6 +581,9 @@ impl<'a, E: Env> Ev<'a, E> {
     /// targets and their formals
     pub fn call_vals_outs(&mut self, f: FuncId, vals: Vec<crate::cont::AV>, cont: bool, outs: &[(LV, VarId)]) -> R<crate::cont::AV> {
         let func = self.env.func(f).clone();
+        if trace_calls() {
+            eprintln!("call {} depth {}", func.name, *self.env.call_depth());
+        }
         {
             let d = self.env.call_depth();
             *d += 1;
@@ -615,6 +629,7 @@ impl<'a, E: Env> Ev<'a, E> {
             outv.push(self.read_formal(*fv));
         }
         if let Some(saved) = saved {
+            self.env.frame_end(f);
             self.restore_frame(saved);
         }
         *self.env.call_depth() -= 1;
@@ -680,6 +695,12 @@ impl<'a, E: Env> Ev<'a, E> {
         let w = e.w;
         let arg = |i: usize| args.get(i).ok_or_else(|| format!("{} needs more arguments", name));
         Ok(match name {
+            n if n.starts_with("$__fill") => match n.as_bytes().get(7) {
+                Some(b'0') => V::zero(w),
+                Some(b'1') => V::ones(w),
+                Some(b'x') => V::xall(w),
+                _ => V::zall(w),
+            },
             "$time" | "$stime" => V::from_u64(w, self.env.time()),
             "$realtime" => real_v(self.env.time() as f64),
             "$__time" | "$__stime" | "$__realtime" => {
@@ -926,6 +947,32 @@ impl<'a, E: Env> Ev<'a, E> {
                     let x = self.eval(a)?;
                     out.push_str(&val::to_str(a.w, &x));
                 }
+                let (sw, sv) = val::from_str(&out);
+                if sw > w {
+                    val::get_bits(&sv, sw, 0, w)
+                } else {
+                    val::ext(&sv, sw, w, false)
+                }
+            }
+            "$__ceq" => V::bool1(self.cont_equal(arg(0)?, arg(1)?)?),
+            "$__cpack_val" => {
+                let bits = self.stream_bits(arg(0)?)?;
+                crate::cont::bits_value(&bits, w)
+            }
+            "$__cpack_str" => {
+                let bits = self.stream_bits(arg(0)?)?;
+                let bytes: Vec<u8> = bits.chunks(8).map(|c| crate::cont::bits_value(c, 8).lo() as u8).filter(|c| *c != 0).collect();
+                let (sw, sv) = val::from_str(&String::from_utf8_lossy(&bytes));
+                if sw > w {
+                    val::get_bits(&sv, sw, 0, w)
+                } else {
+                    val::ext(&sv, sw, w, false)
+                }
+            }
+            "$__strrepl" => {
+                let n = to_i64(&self.eval(arg(0)?)?, args[0].w, args[0].s).unwrap_or(0).max(0) as usize;
+                let x = self.eval(arg(1)?)?;
+                let out = val::to_str(args[1].w, &x).repeat(n);
                 let (sw, sv) = val::from_str(&out);
                 if sw > w {
                     val::get_bits(&sv, sw, 0, w)
@@ -1276,7 +1323,14 @@ impl<'a, E: Env> Ev<'a, E> {
 
     pub fn exec(&mut self, s: &Stmt) -> R<Flow> {
         match s {
-            Stmt::Line(_, s) => self.exec(s),
+            Stmt::Line(l, s) => self.exec(s).map_err(|e| {
+                // the innermost source location of a run-time error
+                if e.contains(" [at file ") {
+                    e
+                } else {
+                    format!("{} [at file {} line {}]", e, l.file, l.line)
+                }
+            }),
             Stmt::Block(id, l) => {
                 for x in l {
                     match self.exec(x)? {
@@ -1426,7 +1480,11 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
                 Ok(Flow::Normal)
             }
-            Stmt::Timed(..) | Stmt::Wait(..) | Stmt::Fork(..) | Stmt::WaitFork | Stmt::DisableFork => {
+            Stmt::DisableFork => {
+                self.env.disable_fork()?;
+                Ok(Flow::Normal)
+            }
+            Stmt::Timed(..) | Stmt::Wait(..) | Stmt::Fork(..) | Stmt::WaitFork => {
                 Err("timing control in a context that cannot suspend (function or static process)".into())
             }
         }
@@ -1443,6 +1501,9 @@ impl<'a, E: Env> Ev<'a, E> {
     /// call a task with evaluated inputs
     pub fn task_vals(&mut self, f: FuncId, vals: Vec<crate::cont::AV>, outs: &[(LV, VarId)]) -> R<Flow> {
         let func = self.env.func(f).clone();
+        if trace_calls() {
+            eprintln!("call {} (void) at {}", func.name, self.env.time());
+        }
         let saved = if func.automatic { Some(self.save_frame(&func)) } else { None };
         if func.automatic {
             for l in func.locals.iter().chain(func.args.iter().filter(|a| a.0 == "output").map(|a| &a.1)) {
@@ -1469,6 +1530,7 @@ impl<'a, E: Env> Ev<'a, E> {
             outv.push(self.read_formal(*fv));
         }
         if let Some(saved) = saved {
+            self.env.frame_end(f);
             self.restore_frame(saved);
         }
         for ((lv, fv), v) in outs.iter().zip(outv) {
@@ -1499,6 +1561,12 @@ impl<'a, E: Env> Ev<'a, E> {
             }
         }
     }
+}
+
+/// debugging aid: TALOS_TRACE_CALLS=1 prints every function call
+pub fn trace_calls() -> bool {
+    thread_local!(static ON: bool = std::env::var_os("TALOS_TRACE_CALLS").is_some());
+    ON.with(|x| *x)
 }
 
 pub fn is_string_lit(e: &Expr) -> bool {

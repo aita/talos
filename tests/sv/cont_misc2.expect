@@ -1,0 +1,15 @@
+bq='{17, 34, 51, 68}
+bits8 size=4 first=44
+back=11223344
+eq=1
+eq=0 ne=1
+m[0][0]=5
+m[0][1]=6
+m[1][0]=7
+items[1].vals[0]=0
+items[1].vals[1]=1
+items[1].vals[2]=4
+sorted='{2, 3, -1}
+wa size=2 big=big small=small
+r=103 o=2
+order='{1, 2}

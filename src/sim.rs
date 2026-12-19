@@ -279,6 +279,7 @@ impl<'a> Lower<'a> {
         for b in branches {
             stmt_reads(b, &mut r, self.d);
             stmt_writes(b, &mut r, self.d);
+            timing_reads(b, &mut r, self.d);
         }
         let mut out: Vec<VarId> = r.into_iter().map(|s| s.var).filter(|v| self.d.vars[*v as usize].automatic).collect();
         out.sort_unstable();
@@ -310,6 +311,58 @@ impl<'a> Lower<'a> {
 const LABEL_BASE: usize = usize::MAX / 2;
 thread_local! {
     static LABELS: std::cell::RefCell<Vec<usize>> = std::cell::RefCell::new(Vec::new());
+}
+
+/// variables read by the delays and event controls of a statement (not part
+/// of stmt_reads, which gives the sensitivity of `@*`)
+fn timing_reads(s: &Stmt, out: &mut Vec<Sens>, d: &Design) {
+    match s {
+        Stmt::Timed(t, b) => {
+            match t {
+                Timing::Delay(e) => expr_reads(e, out, d),
+                Timing::Event(terms) => {
+                    for t in terms {
+                        expr_reads(&t.e, out, d);
+                        if let Some(c) = &t.iff {
+                            expr_reads(c, out, d);
+                        }
+                    }
+                }
+            }
+            timing_reads(b, out, d);
+        }
+        Stmt::Block(_, l) | Stmt::Fork(_, l) => l.iter().for_each(|x| timing_reads(x, out, d)),
+        Stmt::If(_, a, b) => {
+            timing_reads(a, out, d);
+            timing_reads(b, out, d);
+        }
+        Stmt::Case(_, _, items, x) => {
+            items.iter().for_each(|(_, b)| timing_reads(b, out, d));
+            timing_reads(x, out, d);
+        }
+        Stmt::For(a, _, b, c) => {
+            timing_reads(a, out, d);
+            timing_reads(b, out, d);
+            timing_reads(c, out, d);
+        }
+        Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Repeat(_, b) | Stmt::Forever(b) | Stmt::Wait(_, b) | Stmt::Line(_, b) => timing_reads(b, out, d),
+        _ => {}
+    }
+}
+
+impl Thread {
+    /// child `c` of this thread ended: the pending join (if any) completes
+    fn join_done(&mut self, c: ThreadId) -> bool {
+        let Some(i) = self.join_set.iter().position(|x| *x == c) else {
+            return false;
+        };
+        self.join_set.swap_remove(i);
+        match self.join {
+            Some(ForkKind::All) => self.join_set.is_empty(),
+            Some(ForkKind::Any) => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -345,7 +398,11 @@ fn case_cond(kind: CaseKind, sel: &Expr, labels: &[InsideItem]) -> Expr {
     Expr::new(EK::Sys(k.into(), args), 1, false)
 }
 
-pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>, HashMap<FuncId, usize>) {
+/// entries of the branches of a `fork ... join_none` in a function, and the
+/// automatic variables they refer to
+pub type FnFork = (Vec<usize>, Rc<Vec<VarId>>);
+
+pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>, HashMap<FuncId, usize>, Vec<FnFork>) {
     LABELS.with(|l| l.borrow_mut().clear());
     let mut lw = Lower { d, code: Vec::new(), funcs: &d.funcs, task_entry: HashMap::new(), pending_tasks: Vec::new() };
     let mut fix = Vec::new();
@@ -371,6 +428,17 @@ pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>, HashMap<FuncId
                 lw.pending_tasks.push(f);
             }
         }
+    }
+    // branches of `fork ... join_none` in functions (see Design::fn_forks)
+    let mut fn_forks = Vec::new();
+    for branches in &d.fn_forks {
+        let mut entries = Vec::new();
+        for b in branches {
+            entries.push(lw.here());
+            lw.stmt(b, &Ctx::default(), &mut fix);
+            lw.emit(Op::End);
+        }
+        fn_forks.push((entries, Rc::new(lw.fork_autos(branches))));
     }
     // tasks with timing
     while let Some(f) = lw.pending_tasks.pop() {
@@ -409,7 +477,7 @@ pub fn lower_program(d: &Design) -> (Vec<Op>, Vec<Option<usize>>, HashMap<FuncId
         }
     }
     let _ = fix;
-    (code, entries, entries_map)
+    (code, entries, entries_map, fn_forks)
 }
 
 // ------------------------------------------------------------------ kernel state
@@ -444,6 +512,8 @@ struct Thread {
     /// children still running (for join / wait fork)
     children: Vec<ThreadId>,
     join: Option<ForkKind>,
+    /// the children of the fork statement being joined (join / join_any)
+    join_set: Vec<ThreadId>,
     waiting_fork: bool,
     alive: bool,
     /// generation of the current wait; stale waiter entries are ignored
@@ -587,11 +657,17 @@ pub struct Kernel {
     meta: Vec<VarMeta>,
     pub slab: Vec<u64>,
     code: Rc<Vec<Op>>,
+    /// see lower_program
+    fn_forks: Vec<FnFork>,
+    /// automatic variables of threads forked by functions still running
+    fn_fork_pending: Vec<Vec<(VarId, Cell)>>,
     entries: Vec<Option<usize>>,
     /// entry points of tasks with timing
     task_entry: HashMap<FuncId, usize>,
     /// threads that ended (or were killed) since the last process status check
     pub thread_serial: Vec<u64>,
+    /// the handle returned by process::self() for a process (by serial)
+    proc_handles: HashMap<u64, u64>,
     next_serial: u64,
     /// process objects exist: thread ends notify the heap pseudo variable
     pub procs_used: bool,
@@ -775,7 +851,7 @@ impl Kernel {
                 }
             }
         }
-        let (code, entries, task_entry) = lower_program(&d);
+        let (code, entries, task_entry, fn_forks) = lower_program(&d);
         let comb_level = crate::ir::comb_levels(&d);
         let nvars = d.vars.len();
         let nprocs = d.procs.len();
@@ -785,7 +861,10 @@ impl Kernel {
             code: Rc::new(code),
             entries,
             task_entry,
+            fn_forks,
+            fn_fork_pending: Vec::new(),
             thread_serial: Vec::new(),
+            proc_handles: HashMap::new(),
             next_serial: 1,
             procs_used: false,
             killed: Default::default(),
@@ -1105,6 +1184,7 @@ impl Kernel {
             parent,
             children: Vec::new(),
             join: None,
+            join_set: Vec::new(),
             waiting_fork: false,
             alive: true,
             gen: 0,
@@ -1384,7 +1464,11 @@ impl Kernel {
                 }
             }
         }
-        for i in 0..self.d.procs.len() {
+        // static initializers first, then the other processes
+        let first: Vec<usize> = self.d.static_init.iter().map(|x| *x as usize).collect();
+        let is_first: std::collections::HashSet<usize> = first.iter().copied().collect();
+        let order: Vec<usize> = first.into_iter().chain((0..self.d.procs.len()).filter(|i| !is_first.contains(i))).collect();
+        for i in order {
             let p = &self.d.procs[i];
             if p.kind == PK::Final {
                 continue;
@@ -1759,13 +1843,10 @@ impl Kernel {
         if let Some(p) = parent {
             let pt = &mut self.threads[p as usize];
             pt.children.retain(|c| *c != tid);
-            let resume = match pt.join {
-                Some(ForkKind::All) => pt.children.is_empty(),
-                Some(ForkKind::Any) => true,
-                _ => false,
-            } || (pt.waiting_fork && pt.children.is_empty());
+            let resume = pt.join_done(tid) || (pt.waiting_fork && pt.children.is_empty());
             if resume && pt.alive {
                 pt.join = None;
+                pt.join_set.clear();
                 pt.waiting_fork = false;
                 self.ready(p);
             }
@@ -1824,6 +1905,34 @@ impl Kernel {
         self.threads[tid as usize].autos = autos;
     }
 
+    /// start the branches of a `fork ... join_none` executed by a function
+    /// (the function cannot suspend: the branches get copies of its automatic
+    /// variables and run as children of the calling thread, if any)
+    fn spawn_fn_fork(&mut self, k: usize) {
+        let (entries, autos) = self.fn_forks[k].clone();
+        let parent = if self.running { self.cur_thread } else { None };
+        let name: Rc<str> = match parent {
+            Some(p) => self.threads[p as usize].name.clone(),
+            None => Rc::from("fork"),
+        };
+        let mut cells: Vec<(VarId, Cell)> = Vec::with_capacity(autos.len());
+        for &v in autos.iter() {
+            cells.push((v, self.new_cell(v)));
+        }
+        if !cells.is_empty() {
+            // the values are taken when the function returns (see frame_end)
+            self.fn_fork_pending.push(cells.clone());
+        }
+        for e in entries {
+            let c = self.spawn(e, parent, name.clone());
+            self.threads[c as usize].autos = cells.clone();
+            self.ready(c);
+            if let Some(p) = parent {
+                self.threads[p as usize].children.push(c);
+            }
+        }
+    }
+
     fn owned_cell(&self, tid: ThreadId, v: VarId) -> Option<usize> {
         self.threads[tid as usize].autos.iter().position(|(x, _)| *x == v)
     }
@@ -1859,7 +1968,12 @@ impl Kernel {
         if self.threads[tid as usize].autos.is_empty() || self.cur_thread == Some(tid) && self.running {
             return self.eval_quiet(e);
         }
-        let autos: Vec<(VarId, Cell)> = self.threads[tid as usize].autos.clone();
+        let mut autos: Vec<(VarId, Cell)> = self.threads[tid as usize].autos.clone();
+        // a cell shared with the running thread: its current value is in the slab
+        if let (Some(cur), true) = (self.cur_thread, self.running) {
+            let mine = &self.threads[cur as usize].autos;
+            autos.retain(|(v, c)| !mine.iter().any(|(w, d)| w == v && Rc::ptr_eq(c, d)));
+        }
         let stash: Vec<Vec<V>> = autos.iter().map(|(v, _)| self.raw_read(*v)).collect();
         for (v, c) in &autos {
             let vals = c.borrow().clone();
@@ -2093,6 +2207,7 @@ impl Kernel {
                                 continue;
                             }
                             t.join = Some(*kind);
+                            t.join_set = kids;
                             self.stats.thread_steps += steps;
                             return Ok(());
                         }
@@ -2178,6 +2293,9 @@ impl Kernel {
                     };
                     let (f, entry) = (&f, &entry);
                     let func = &self.d.funcs[*f as usize];
+                    if crate::eval::trace_calls() {
+                        eprintln!("call {} (task) at {} thread {}", func.name, self.time, tid);
+                    }
                     let args: Vec<(&'static str, VarId)> = func.args.clone();
                     let automatic = func.automatic;
                     let vals = match pre {
@@ -2518,6 +2636,13 @@ impl Kernel {
                     watched.extend(extra);
                 }
                 self.monitor = Some(Monitor { args: watched, fmt_args: a, scope: Rc::from(scope), conv, last: None });
+            }
+            "$__spawn" => {
+                let k = match args.first() {
+                    Some(SysArg::E(Expr { k: EK::Const(v), .. })) => v.lo() as usize,
+                    _ => 0,
+                };
+                self.spawn_fn_fork(k);
             }
             "$monitoron" => self.monitor_on = true,
             "$monitoroff" => self.monitor_on = false,
@@ -3417,7 +3542,15 @@ impl Env for Kernel {
                 self.procs_used = true;
                 let tid = self.cur_thread.unwrap_or(0);
                 let serial = self.thread_serial.get(tid as usize).copied().unwrap_or(0);
-                Ok(V::from_u64(64, self.heap.alloc(crate::heap::Obj::Process(tid, serial))))
+                // one handle per process: process::self() == process::self()
+                if let Some(&h) = self.proc_handles.get(&serial) {
+                    if matches!(self.heap.get(h), Some(crate::heap::Obj::Process(t, s)) if *t == tid && *s == serial) {
+                        return Ok(V::from_u64(64, h));
+                    }
+                }
+                let h = self.heap.alloc(crate::heap::Obj::Process(tid, serial));
+                self.proc_handles.insert(serial, h);
+                Ok(V::from_u64(64, h))
             }
             "$__h_proc_status" | "$__h_proc_done" | "$__h_proc_kill" => {
                 let mut ev = Ev::new(self);
@@ -3442,13 +3575,10 @@ impl Env for Kernel {
                                 self.kill_tree(tid);
                                 if let Some(p) = parent {
                                     let pt = &mut self.threads[p as usize];
-                                    let resume = match pt.join {
-                                        Some(ForkKind::All) => pt.children.is_empty(),
-                                        Some(ForkKind::Any) => true,
-                                        _ => false,
-                                    } || (pt.waiting_fork && pt.children.is_empty());
+                                    let resume = pt.join_done(tid) || (pt.waiting_fork && pt.children.is_empty());
                                     if resume && pt.alive && Some(p) != self.cur_thread {
                                         pt.join = None;
+                                        pt.join_set.clear();
                                         pt.waiting_fork = false;
                                         self.ready(p);
                                     }
@@ -3519,6 +3649,40 @@ impl Env for Kernel {
     fn rng_set(&mut self, h: Option<u64>, s: u64) {
         *self.proc_rs_of(h) = Rs { x: ((s >> 32) as u32).max(1), ur: s as u32 as i32 };
     }
+    fn disable_fork(&mut self) -> Result<(), String> {
+        if let (Some(tid), true) = (self.cur_thread, self.running) {
+            let kids = std::mem::take(&mut self.threads[tid as usize].children);
+            for c in kids {
+                self.kill_tree(c);
+            }
+        }
+        Ok(())
+    }
+    fn frame_end(&mut self, f: FuncId) {
+        if self.fn_fork_pending.is_empty() {
+            return;
+        }
+        let func = &self.d.funcs[f as usize];
+        let mine = |v: VarId| func.args.iter().any(|a| a.1 == v) || func.locals.contains(&v) || func.ret == Some(v);
+        let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.fn_fork_pending).into_iter().partition(|cells| cells.iter().any(|(v, _)| mine(*v)));
+        self.fn_fork_pending = keep;
+        for cells in done {
+            for (v, c) in cells {
+                let mut vals = self.raw_read(v);
+                // the frame goes away: the threads get their own containers
+                if let Some(ct) = self.d.vars[v as usize].ct.clone() {
+                    for x in vals.iter_mut() {
+                        let h = x.lo();
+                        if h != 0 {
+                            let o = self.heap.copy_of(h, &ct);
+                            *x = V::from_u64(64, self.heap.alloc(o));
+                        }
+                    }
+                }
+                *c.borrow_mut() = vals;
+            }
+        }
+    }
     fn call_depth(&mut self) -> &mut u32 {
         &mut self.call_depth
     }
@@ -3560,6 +3724,11 @@ impl Env for Kernel {
     }
 }
 
+/// the leading characters of `s` (after white space) accepted by `f`, without `_`
+fn leading(s: &str, f: impl Fn(char) -> bool) -> String {
+    s.trim_start().chars().take_while(|c| f(*c)).filter(|c| *c != '_').collect()
+}
+
 impl Kernel {
     fn string_method(&mut self, m: &str, args: &[Expr], w: u32) -> Result<V, String> {
         let mut ev = Ev::new(self);
@@ -3587,9 +3756,29 @@ impl Kernel {
                 }
             }
             "getc" => V::from_u64(w, s.as_bytes().get(num(0) as usize).copied().unwrap_or(0) as u64),
-            "atoi" => V::from_i64(w, s.trim().parse::<i64>().unwrap_or(0)),
-            "atohex" => V::from_u64(w, u64::from_str_radix(s.trim(), 16).unwrap_or(0)),
-            "atobin" => V::from_u64(w, u64::from_str_radix(s.trim(), 2).unwrap_or(0)),
+            "atoi" => {
+                let t = s.trim_start();
+                let neg = t.starts_with('-');
+                let d = leading(t.trim_start_matches(['-', '+']), |c| c.is_ascii_digit() || c == '_');
+                let v = d.parse::<i64>().unwrap_or(0);
+                V::from_i64(w, if neg { -v } else { v })
+            }
+            "atohex" => V::from_u64(w, u64::from_str_radix(&leading(&s, |c| c.is_ascii_hexdigit() || c == '_'), 16).unwrap_or(0)),
+            "atobin" => V::from_u64(w, u64::from_str_radix(&leading(&s, |c| matches!(c, '0' | '1' | '_')), 2).unwrap_or(0)),
+            "atooct" => V::from_u64(w, u64::from_str_radix(&leading(&s, |c| matches!(c, '0'..='7' | '_')), 8).unwrap_or(0)),
+            "atoreal" => {
+                let t = s.trim().replace('_', "");
+                let n = t.char_indices().take_while(|(i, c)| c.is_ascii_digit() || *c == '.' || (*i == 0 && (*c == '-' || *c == '+')) || *c == 'e' || *c == 'E').count();
+                V::from_u64(64, t[..n].parse::<f64>().unwrap_or(0.0).to_bits())
+            }
+            "putc" => {
+                let mut b = s.clone().into_bytes();
+                let (i, c) = (num(0), num(1));
+                if i >= 0 && (i as usize) < b.len() && c != 0 {
+                    b[i as usize] = c as u8;
+                }
+                mkstr(&String::from_utf8_lossy(&b))
+            }
             "compare" | "icompare" => {
                 let o = rest.first().map(|(x, e)| val::to_str(e.w, x)).unwrap_or_default();
                 let (a, b) = if m == "icompare" { (s.to_lowercase(), o.to_lowercase()) } else { (s.clone(), o) };

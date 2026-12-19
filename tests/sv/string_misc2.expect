@@ -1,0 +1,17 @@
+last=c dot at 7
+UVm_pkg.abc Vm
+itoa -42
+hextoa ff
+octtoa 10
+bintoa 101
+realtoa 2.5
+atoi 123
+atohex 255
+atobin 5
+atooct 15
+atoreal 3.250000
+repl ababab
+swrite 7-x
+sformat <ab>
+enum GREEN BLUE
+long 160 cdabcdabcd

@@ -378,6 +378,24 @@ fn parse_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<ast::Module>, Vec<Strin
     }
     let ts_marks = std::mem::take(&mut lx.ts_marks);
     let (toks, names) = lx.finish();
+    if std::env::var_os("TALOS_PP").is_some() {
+        // debugging aid: the preprocessed token stream, one source line per line
+        let mut last = (u16::MAX, 0);
+        let mut out = String::new();
+        for t in &toks {
+            if (t.file, t.line) != last {
+                last = (t.file, t.line);
+                out.push_str(&format!("\n{}:{}: ", names[t.file as usize], t.line));
+            }
+            match &t.t {
+                lexer::Tok::Str(s) => out.push_str(&format!("{:?} ", s)),
+                lexer::Tok::Id(s) | lexer::Tok::Num(s) | lexer::Tok::Sys(s) | lexer::Tok::Time(s) => out.push_str(&format!("{} ", s)),
+                lexer::Tok::Kw(s) | lexer::Tok::Op(s) => out.push_str(&format!("{} ", s)),
+                lexer::Tok::Eof => {}
+            }
+        }
+        eprintln!("{}", out);
+    }
     let mut p = parser::Parser::new(toks);
     p.ts_marks = ts_marks;
     if let Some(ts) = o.timescale {
@@ -520,6 +538,7 @@ fn main() {
                         if o.two_state && !o.jit {
                             eprintln!("warning: --two-state has no effect without --jit");
                         }
+                        let d_files = d.files.clone();
                         let mut k = sim::Kernel::new(d, sim::SimOptions { two_state: o.two_state && o.jit, max_time: o.max_time, plusargs: o.plusargs.clone() });
                         if o.jit {
                             match jit::install(&mut k) {
@@ -563,6 +582,20 @@ fn main() {
                         match r {
                             Ok(()) => 0,
                             Err(e) => {
+                                // name the file of a run-time error location
+                                let e = match e.find(" [at file ") {
+                                    Some(p) => {
+                                        let rest = &e[p + 10..];
+                                        let mut it = rest.trim_end_matches(']').splitn(3, ' ');
+                                        let f: usize = it.next().and_then(|x| x.parse().ok()).unwrap_or(usize::MAX);
+                                        let line = it.nth(1).unwrap_or("?");
+                                        match d_files.get(f) {
+                                            Some(n) => format!("{} ({}:{})", &e[..p], n, line),
+                                            None => e.clone(),
+                                        }
+                                    }
+                                    None => e,
+                                };
                                 eprintln!("error at time {}: {}", k.time, e);
                                 1
                             }

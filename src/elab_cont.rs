@@ -12,6 +12,16 @@ fn int_expr(k: EK) -> Expr {
     Expr::new(k, 32, true)
 }
 
+/// the runtime type of a stream of bits (a queue of single bits)
+pub(super) fn bit_queue_ct() -> Rc<CTy> {
+    Rc::new(CTy { kind: CKind::Queue(None), ew: 1, es: false, ereal: false, est: false, einit: V::zero(1), econt: None, ecls: None, eev: false, ehh: false, eenm: None, kcls: None })
+}
+
+/// is `e` a stream of containers
+pub(super) fn is_cpack(e: &Expr) -> bool {
+    matches!(&e.k, EK::Sys(n, _) if n == "$__cpack")
+}
+
 impl Elab {
     /// the size of a container as an int expression
     pub(super) fn cont_size(&self, base: Expr) -> Expr {
@@ -22,7 +32,8 @@ impl Elab {
     pub(super) fn whole_array(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Option<VarId>> {
         let sym = match &x.k {
             AK::Id(n) => lookup(sc, n),
-            AK::Scoped(p, n) => self.pkg_lookup(p, n, x.loc)?,
+            AK::Scoped(p, n) => self.scoped_lookup(sc, p, n, x.loc)?,
+            AK::TScoped(t, n) => self.tscoped_lookup(sc, t, n, x.loc)?,
             AK::Member(b, n) => match self.scope_of(sc, b)? {
                 Some(s) => s.borrow().tbl.get(n).cloned(),
                 None => None,
@@ -59,7 +70,7 @@ impl Elab {
                 Some(Sym::Prop(_, t)) if t.cont.is_some() => Ok(Some(self.select(sc, x)?)),
                 _ => Ok(None),
             },
-            AK::Index(..) | AK::Member(..) | AK::Range(..) | AK::MethodCall(..) | AK::With(..) | AK::Call(..) => match self.select_or_expr(sc, x) {
+            AK::Index(..) | AK::Member(..) | AK::Range(..) | AK::MethodCall(..) | AK::With(..) | AK::Call(..) | AK::Scoped(..) | AK::TScoped(..) => match self.select_or_expr(sc, x) {
                 Ok((e, t)) if e.ct.is_some() => Ok(Some((e, t))),
                 _ => Ok(None),
             },
@@ -183,6 +194,12 @@ impl Elab {
         };
         let l = rhs.loc;
         match &rhs.k {
+            AK::Stream(left, slice, items) => {
+                // the stream as a bit queue, unpacked into the elements of the target
+                let n = self.stream_slice(sc, slice)?;
+                let e = self.stream_cont(sc, *left, n, items, l)?;
+                self.stream_to(e, t, l)
+            }
             AK::Pattern(items) => {
                 let mut out = Vec::new();
                 for it in items {
@@ -530,14 +547,82 @@ impl Elab {
         })
     }
 
+    /// does a streaming concatenation contain unpacked arrays, queues or
+    /// dynamic arrays (a stream of a size known only at run time)
+    fn stream_has_cont(&mut self, sc: &ScopeRef, items: &[ast::Expr]) -> R<bool> {
+        for x in items {
+            if let AK::Stream(_, _, inner) = &x.k {
+                if self.stream_has_cont(sc, inner)? {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if let AK::Cast(c, _) = &x.k {
+                if let ast::Cast::Type(dt) = &**c {
+                    if self.resolve_type(sc, dt)?.cont.is_some() {
+                        return Ok(true);
+                    }
+                }
+                continue;
+            }
+            if self.cont_arg(sc, x)?.is_some() || self.whole_array(sc, x)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// a stream of containers: `$__cpack(left, slice, items...)`, a queue of bits
+    fn stream_cont(&mut self, sc: &ScopeRef, left: bool, n: u32, items: &[ast::Expr], l: Loc) -> R<Expr> {
+        let mut its = vec![Expr::int32(left as i64), Expr::int32(n as i64)];
+        for x in items {
+            if let Some((ce, _)) = self.cont_arg(sc, x)? {
+                if ce.ct.as_ref().map_or(false, |c| c.econt.is_some() || c.ecls.is_some() || c.ereal) {
+                    return err(x.loc, "streaming of containers of containers, class handles or reals is not supported");
+                }
+                its.push(ce);
+            } else if let Some(v) = self.whole_array(sc, x)? {
+                its.push(self.fixed_as_cont(v, x.loc)?.0);
+            } else {
+                let e = self.expr(sc, x)?;
+                if e.real {
+                    return err(x.loc, "streaming of a real value");
+                }
+                its.push(if e.st || e.ct.is_some() { e } else { self_det(e) });
+            }
+        }
+        let mut e = Expr::new(EK::Sys("$__cpack".into(), its), 64, false);
+        e.ct = Some(bit_queue_ct());
+        let _ = l;
+        Ok(e)
+    }
+
+    /// convert a stream of containers to a value of type `t`
+    pub(super) fn stream_to(&mut self, e: Expr, t: &Rc<Ty>, l: Loc) -> R<Expr> {
+        if let Some(info) = &t.cont {
+            if info.ct.econt.is_some() || info.ct.ecls.is_some() || info.ct.ereal || info.ct.is_assoc() {
+                return err(l, "streaming into this kind of container is not supported");
+            }
+            let mut x = Expr::new(EK::Sys("$__cunpack".into(), vec![e]), 64, false);
+            x.ct = Some(info.ct.clone());
+            return Ok(x);
+        }
+        if t.cls.is_some() || t.kind == VKind::Real {
+            return err(l, "a stream assigned to a class handle or real");
+        }
+        let mut x = Expr::new(EK::Sys(if t.kind == VKind::Str { "$__cpack_str" } else { "$__cpack_val" }.into(), vec![e]), t.w, false);
+        x.st = t.kind == VKind::Str;
+        Ok(x)
+    }
+
     /// `{<< N {a, b}}` / `{>> {a, b}}` as a value
     pub(super) fn stream_expr(&mut self, sc: &ScopeRef, left: bool, slice: &Option<Box<ast::Expr>>, items: &[ast::Expr], l: Loc) -> R<Expr> {
         let n = self.stream_slice(sc, slice)?;
+        if self.stream_has_cont(sc, items)? {
+            return self.stream_cont(sc, left, n, items, l);
+        }
         let mut ps = Vec::new();
         for x in items {
-            if self.cont_arg(sc, x)?.is_some() || self.whole_array(sc, x)?.is_some() {
-                return err(x.loc, "streaming of unpacked arrays, queues and dynamic arrays is not supported");
-            }
             let e = self.expr(sc, x)?;
             if e.real {
                 return err(x.loc, "streaming of a real value");
@@ -558,10 +643,36 @@ impl Elab {
     /// `{<< N {a, b}} = rhs` / `{>> {a, b}} = rhs`
     pub(super) fn stream_assign(&mut self, sc: &ScopeRef, left: bool, slice: &Option<Box<ast::Expr>>, items: &[ast::Expr], rhs: &ast::Expr, nb: bool, l: Loc) -> R<Stmt> {
         let n = self.stream_slice(sc, slice)?;
+        if self.stream_has_cont(sc, items)? {
+            // a single container target takes the whole stream
+            let (lv, t) = match items {
+                [x] => self.lval(sc, x)?,
+                _ => return err(l, "streaming into several targets including a dynamic array or queue is not supported"),
+            };
+            if t.cont.is_none() || nb {
+                return err(l, "unsupported streaming target");
+            }
+            let r = self.expr(sc, rhs)?;
+            if r.real {
+                return err(rhs.loc, "streaming of a real value");
+            }
+            let r = if r.st || r.ct.is_some() { r } else { self_det(r) };
+            let mut pk = Expr::new(EK::Sys("$__cpack".into(), vec![Expr::int32(left as i64), Expr::int32(n as i64), r]), 64, false);
+            pk.ct = Some(bit_queue_ct());
+            let x = self.stream_to(pk, &t, l)?;
+            return Ok(Stmt::Assign(lv, x));
+        }
         let cat = ast::mk(AK::Concat(items.to_vec()), l);
         let (lv, t) = self.lval(sc, &cat)?;
         let tw = t.w;
         let r = self.expr(sc, rhs)?;
+        if r.ct.is_some() && !nb {
+            // the bits of the container, reordered by the stream, fill the targets from the left
+            let mut pk = Expr::new(EK::Sys("$__cpack".into(), vec![Expr::int32(left as i64), Expr::int32(n as i64), r]), 64, false);
+            pk.ct = Some(bit_queue_ct());
+            let x = self.stream_to(pk, &Rc::new(Ty::bits(tw, false, false)), l)?;
+            return Ok(Stmt::Assign(lv, x));
+        }
         if r.ct.is_some() || r.real {
             return err(rhs.loc, "streaming from a container or real value is not supported");
         }
@@ -621,12 +732,12 @@ impl Elab {
 
 /// an elaboration type for a container expression known only by its runtime type
 pub(super) fn ty_from_ct(ct: &Rc<CTy>) -> Rc<Ty> {
-    let str_ty = || Ty { w: STR_W, s: false, two: true, kind: VKind::Str, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: None };
+    let str_ty = || Ty { w: STR_W, s: false, two: true, kind: VKind::Str, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: None, vif: None };
     let elem = match &ct.econt {
         Some(c) => ty_from_ct(c),
         None if ct.ecls.is_some() => Rc::new(elab_class::handle_ty(ct.ecls.unwrap())),
         None if ct.est => Rc::new(str_ty()),
-        None if ct.ereal => Rc::new(Ty { w: 64, s: true, two: true, kind: VKind::Real, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: None }),
+        None if ct.ereal => Rc::new(Ty { w: 64, s: true, two: true, kind: VKind::Real, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: None, vif: None }),
         None => {
             let mut t = Ty::bits(ct.ew, ct.es, !ct.einit.has_xz());
             t.enm = ct.eenm.clone();
@@ -639,7 +750,7 @@ pub(super) fn ty_from_ct(ct: &Rc<CTy>) -> Rc<Ty> {
         _ => None,
     };
     let info = CInfo { ct: ct.clone(), elem, key };
-    Rc::new(Ty { w: 64, s: false, two: true, kind: VKind::Handle, dims: vec![], elem: None, strukt: None, enm: None, cont: Some(Rc::new(info)), un: vec![], cls: None })
+    Rc::new(Ty { w: 64, s: false, two: true, kind: VKind::Handle, dims: vec![], elem: None, strukt: None, enm: None, cont: Some(Rc::new(info)), un: vec![], cls: None, vif: None })
 }
 
 /// the leftmost `w` bits of `e` (padded with zeros on the right if narrower)
