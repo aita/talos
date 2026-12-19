@@ -1898,7 +1898,10 @@ impl Elab {
                         (Some(e), [d]) if t.cont.is_none() && t.strukt.is_none() && e.w * dim_len(*d) as u32 == t.w => Some((e.w, dim_len(*d) as u32, e.s, e.enm.clone())),
                         _ => None,
                     };
-                    FieldRt { name: name.clone(), w: t.w, s: t.s, kind: t.kind, ct: t.cont.as_ref().map(|c| c.ct.clone()), cls: t.cls, enm: t.enm.clone(), init, rand: *rand, elem, desc }
+                    let udim = if elem.is_some() { t.dims.first().copied() } else { None };
+                    let et = t.cont.as_ref().map(|c| c.elem.clone()).or_else(|| if elem.is_some() { t.elem.clone() } else { None });
+                    let (decl, edecl) = (decl_kind(t), et.as_deref().map_or(DeclKind::Other, decl_kind));
+                    FieldRt { name: name.clone(), w: t.w, s: t.s, kind: t.kind, ct: t.cont.as_ref().map(|c| c.ct.clone()), cls: t.cls, enm: t.enm.clone(), init, rand: *rand, elem, desc, decl, edecl, udim }
                 })
                 .collect();
             let vtable = ce.vslots.iter().map(|fe| if fe.borrow().pure_ { u32::MAX } else { fe.borrow().id.unwrap_or(u32::MAX) }).collect();
@@ -2080,4 +2083,34 @@ pub(super) fn check_rand_decls(items: &[Item]) -> R<()> {
         }
     }
     Ok(())
+}
+
+/// declared type class of a class property (or of the elements of an array
+/// property) for VPI: from the type, as `record_var_decls` does for variables
+fn decl_kind(t: &Ty) -> DeclKind {
+    if t.cont.is_some() || t.kind == VKind::Event || t.kind == VKind::Handle {
+        DeclKind::Other
+    } else if t.cls.is_some() {
+        DeclKind::Class
+    } else if t.kind == VKind::Real {
+        DeclKind::Real
+    } else if t.kind == VKind::Str {
+        DeclKind::Str
+    } else if t.strukt.is_some() {
+        DeclKind::Struct
+    } else if t.enm.is_some() {
+        DeclKind::Enum
+    } else {
+        match t.tn {
+            Some("integer") => DeclKind::Integer,
+            Some("time") => DeclKind::Time,
+            Some("int") => DeclKind::Int,
+            Some("byte") => DeclKind::Byte,
+            Some("shortint") => DeclKind::ShortInt,
+            Some("longint") => DeclKind::LongInt,
+            Some(_) => DeclKind::Other,
+            None if t.two => DeclKind::Bit,
+            None => DeclKind::Logic,
+        }
+    }
 }

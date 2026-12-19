@@ -1,0 +1,35 @@
+sv: sum 5 twice 8
+it:
+  vpiIntVar i size 32 signed 1: -5
+  vpiByteVar b size 8 signed 1: 127
+  vpiShortIntVar si size 16 signed 1: 300
+  vpiLongIntVar li size 64 signed 1: 123456789012
+  vpiBitVar bt size 1 signed 0: 1
+  vpiBitVar nib size 4 signed 0: 10
+  vpiLogicVar lg size 1 signed 0: 0
+  vpiIntegerVar ig size 32 signed 1: 17
+  vpiTimeVar tm size 64 signed 0: 99
+  vpiEnumVar col size 2 signed 0: 2
+  vpiStructVar pr size 8 signed 0: 90
+  vpiRealVar r size 64 signed 0: 2.5
+  vpiStringVar s size 3 signed 0: str
+  vpiArrayVar fa size 3 signed 0 arraytype 1: fa[0](vpiIntVar)= 10 fa[1](vpiIntVar)= 20 fa[2](vpiIntVar)= 30
+  vpiArrayVar fb size 3 signed 0 arraytype 1: fb[2](vpiByteVar)= 1 fb[1](vpiByteVar)= 2 fb[0](vpiByteVar)= 3
+  vpiArrayVar da size 2 signed 0 arraytype 2: da[0](vpiIntVar)= 7 da[1](vpiIntVar)= 8
+  vpiArrayVar q size 3 signed 0 arraytype 4: q[0](vpiIntVar)= 4 q[1](vpiIntVar)= 5 q[2](vpiIntVar)= 6
+  vpiArrayVar aa size 2 signed 0 arraytype 3: aa[-1](vpiIntVar)= 11 aa[3](vpiIntVar)= 33
+  vpiArrayVar sq size 2 signed 0 arraytype 4: sq[0](vpiStringVar)= x sq[1](vpiStringVar)= yz
+  vpiArrayVar kids size 1 signed 0 arraytype 4: kids[0](vpiClassVar)= object
+  vpiIntVar ri size 32 signed 1 rand 2 randomized 1: 0
+  vpiBitVar rc size 2 signed 0 rand 3 randomized 1: 0
+class Item methods: vpiFunction Item::new(virtual 0) vpiFunction Item::sum(virtual 0) vpiFunction Item::twice(virtual 0) vpiTask Item::tick(virtual 1)
+  constraints of the class: Item::c_lo
+  constraints of the object: c_lo(vpiConstraint, enabled 1)
+class Derived methods: vpiFunction Derived::new(virtual 0) vpiTask Derived::tick(virtual 1)
+  constraints of the class: Derived::c_hi
+  constraints of the object: c_lo(vpiConstraint, enabled 0) c_hi(vpiConstraint, enabled 1)
+dv.ri: rand 2 randomized 0
+fb[0] = fb[0] 3; fb[3]: null
+aa[5]: null
+kids[0]: vpiClassVar class Derived
+sv: fa '{10, 20, 31} fb '{1, 2, -9} da '{7, 81} q '{41, 5, 6} aa '{-1:11, 3:34} sq '{"x", "new"}

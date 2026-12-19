@@ -21,6 +21,7 @@ static const char *tname(int t) {
     case vpiRealVar: return "vpiRealVar";
     case vpiStringVar: return "vpiStringVar";
     case vpiIntVar: return "vpiIntVar";
+    case vpiRegArray: return "vpiArrayVar";
     default: return "other";
     }
 }
@@ -38,6 +39,8 @@ static void show_obj(const char *label, vpiHandle obj) {
         if (t == vpiClassVar) {
             vpiHandle o = vpi_handle(vpiClassObj, p);
             printf(" %s\n", o ? "object" : "null");
+        } else if (t == vpiRegArray) {
+            printf(" array\n");
         } else {
             v.format = t == vpiStringVar ? vpiStringVal : t == vpiRealVar ? vpiRealVal : vpiHexStrVal;
             vpi_get_value(p, &v);

@@ -143,11 +143,13 @@ which removes the regular-expression and backdoor helpers.
 
 - Class objects are exposed as `vpiClassVar` (variables of class type),
   `vpiClassObj` (`vpi_handle(vpiClassObj, var)`), their properties
-  (`vpi_iterate(vpiVariables, obj)`) and `vpiClassDefn` (name). Properties
-  are `vpiReg`, `vpiRealVar`, `vpiStringVar` or `vpiClassVar`; every integral
-  property is reported as `vpiReg`, properties that are containers or
-  fixed-size arrays are not listed, and methods and constraints are not
-  exposed. A handle of an object stays valid only while the object lives.
+  (`vpi_iterate(vpiVariables, obj)`, with their declared types; array
+  properties as `vpiArrayVar` with `vpiArrayType` and their elements),
+  `vpiClassDefn`, methods (`vpiMethods`: the methods the design elaborated;
+  a non-virtual method that is never called has no code and is not listed)
+  and constraint blocks (`vpiConstraint`: name, `vpiIsConstraintEnabled`;
+  their expressions are not exposed). A handle of an object stays valid
+  only while the object lives.
 - `vpi_put_value` with `vpiStrengthVal` writes the logic value and, for a
   net with strength, its strength; a variable is always strong. A write is
   overwritten by the net's drivers at their next change, as for any write.

@@ -376,6 +376,11 @@ pub struct FieldRt {
     pub elem: Option<(u32, u32, bool, Option<Rc<EnumInfo>>)>,
     /// descriptor used for writes (element width, init)
     pub desc: Rc<CTy>,
+    /// declared type class, for VPI (of the elements of an array property:
+    /// `edecl`), and the declared range of a fixed-size array property
+    pub decl: DeclKind,
+    pub edecl: DeclKind,
+    pub udim: Option<(i64, i64)>,
 }
 
 /// a constraint block at run time

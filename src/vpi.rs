@@ -39,6 +39,10 @@ use std::rc::Rc;
 
 pub type Handle = *mut c_void;
 
+#[path = "vpi_class.rs"]
+mod cls;
+use cls::{vpiConstraint, vpiIsConstraintEnabled, vpiIsRandomized, vpiMethods, vpiRandType, vpiVirtual};
+
 // ------------------------------------------------------------------ vpi_user.h
 
 const vpiConstant: i32 = 7;
@@ -350,6 +354,12 @@ enum Obj {
     ClassDefn(u32),
     /// property `idx` of the class object `h` of class `c`
     Prop { h: u64, c: u32, idx: u32 },
+    /// element `i` (in index order) of the array property `idx` of `h`
+    PropElem { h: u64, c: u32, idx: u32, i: u32 },
+    /// method (function or task `f`) declared in class `c`
+    Method { c: u32, f: u32 },
+    /// constraint block `i` of class `c` (of object `h`; 0: of the class definition)
+    Cons { h: u64, c: u32, i: u32 },
 }
 
 enum Ent {
@@ -859,13 +869,16 @@ fn obj_type(s: &State, d: &Design, o: Obj) -> i32 {
         }
         Obj::ClassObj { .. } => vpiClassObj,
         Obj::ClassDefn(_) => vpiClassDefn,
-        Obj::Prop { c, idx, .. } => match d.classes[c as usize].fields.get(idx as usize) {
-            Some(f) if f.cls.is_some() && f.ct.is_none() => vpiClassVar,
-            Some(f) if f.kind == VKind::Real => vpiRealVar,
-            Some(f) if f.kind == VKind::Str => vpiStringVar,
-            Some(f) if f.kind == VKind::Logic && f.ct.is_none() && f.elem.is_none() => vpiReg,
-            _ => vpiUndefined,
-        },
+        Obj::Prop { c, idx, .. } => cls::field(d, c, idx).map_or(vpiUndefined, cls::prop_type),
+        Obj::PropElem { c, idx, .. } => cls::field(d, c, idx).map_or(vpiUndefined, cls::elem_type),
+        Obj::Method { f, .. } => {
+            if d.funcs[f as usize].is_task {
+                vpiTask
+            } else {
+                vpiFunction
+            }
+        }
+        Obj::Cons { .. } => vpiConstraint,
         Obj::Param { .. } => vpiParameter,
         Obj::Range { .. } => vpiRange,
         Obj::Int(_) => vpiConstant,
@@ -934,6 +947,7 @@ fn type_name(t: i32) -> &'static str {
         vpiClassVar => "vpiClassVar",
         vpiClassObj => "vpiClassObj",
         vpiClassDefn => "vpiClassDefn",
+        vpiConstraint => "vpiConstraint",
         _ => "vpiUnknown",
     }
 }
@@ -995,6 +1009,26 @@ fn obj_name(s: &State, d: &Design, o: Obj, full: bool) -> Option<String> {
                 f.name.clone()
             }
         }
+        Obj::PropElem { h, c, idx, i } => {
+            let l = cls::label(kernel()?, h, c, idx, i)?;
+            format!("{}[{}]", obj_name(s, d, Obj::Prop { h, c, idx }, full)?, l)
+        }
+        Obj::Method { f, .. } => {
+            let n = &d.funcs[f as usize].name;
+            if full {
+                n.clone()
+            } else {
+                n.rsplit("::").next().unwrap_or(n).to_string()
+            }
+        }
+        Obj::Cons { c, i, .. } => {
+            let n = cls::cons_name(d, c, i)?;
+            if full {
+                format!("{}::{}", d.classes[c as usize].name, n)
+            } else {
+                n
+            }
+        }
         Obj::Systf(i) => s.systfs[i as usize].name.clone(),
         Obj::Call(c) => s.systfs[s.calls[c as usize].systf as usize].name.clone(),
         Obj::Port { scope, i } => {
@@ -1041,6 +1075,7 @@ fn obj_read(k: &mut Kernel, o: Obj) -> Option<(V, u32, bool, bool, bool)> {
             };
             Some((x, f.w.max(1), f.s, f.kind == VKind::Real, f.kind == VKind::Str))
         }
+        Obj::PropElem { h, c, idx, i } => cls::read(k, h, c, idx, i),
         Obj::Param { scope, i } => {
             let p = with(|s| s.scopes[scope as usize].params[i as usize].clone());
             Some((p.val.clone(), p.w.max(1), p.signed, p.real, p.string))
@@ -2057,6 +2092,7 @@ fn lookup_name(s: &State, d: &Design, name: &str) -> Option<Obj> {
 }
 
 fn by_index(s: &State, d: &Design, o: Obj, idx: i64) -> Option<Obj> {
+    let x = idx;
     match o {
         Obj::Var { nv, depth, pre } => {
             let var = &d.vars[s.nvars[nv as usize].var as usize];
@@ -2076,6 +2112,7 @@ fn by_index(s: &State, d: &Design, o: Obj, idx: i64) -> Option<Obj> {
                 Some(Obj::Bit { nv, pre, idx })
             }
         }
+        Obj::Prop { h, c, idx } if cls::field(d, c, idx).is_some_and(cls::is_array) => cls::by_index(kernel()?, h, c, idx, x).map(|i| Obj::PropElem { h, c, idx, i }),
         _ => None,
     }
 }
@@ -2200,14 +2237,22 @@ fn children(s: &State, d: &Design, o: Option<Obj>, ty: i32) -> Option<Vec<Obj>> 
                 return None;
             }
         }
-        // the properties of a class object, as variables
-        Some(Obj::ClassObj { h, c }) if ty == vpiVariables => {
+        // the properties of a class object, as variables (arrays included)
+        Some(Obj::ClassObj { h, c }) if ty == vpiVariables || ty == vpiRegArray => {
             for (idx, f) in d.classes[c as usize].fields.iter().enumerate() {
-                if f.ct.is_none() && f.elem.is_none() {
+                let t = cls::prop_type(f);
+                if t != vpiUndefined && (ty == vpiVariables || t == ty) {
                     out.push(Obj::Prop { h, c, idx: idx as u32 });
                 }
             }
         }
+        // the elements of an array property
+        Some(Obj::Prop { h, c, idx }) if cls::field(d, c, idx).is_some_and(|f| cls::is_array(f) && matches!(ty, vpiReg | vpiMemoryWord | vpiVariables) || ty == cls::elem_type(f)) => {
+            out = cls::elems(kernel()?, h, c, idx);
+        }
+        Some(Obj::ClassObj { c, .. } | Obj::ClassDefn(c)) if ty == vpiMethods => out = cls::methods(d, c),
+        Some(Obj::ClassObj { h, c }) if ty == vpiConstraint => out = cls::constraints(d, c, h),
+        Some(Obj::ClassDefn(c)) if ty == vpiConstraint => out = cls::constraints(d, c, 0),
         Some(Obj::Call(c)) if ty == vpiArgument => {
             let call = &s.calls[c as usize];
             for (i, a) in call.args.iter().enumerate() {
@@ -2540,6 +2585,11 @@ pub unsafe extern "C" fn vpi_handle(ty: i32, r: Handle) -> Handle {
                 d.var_decls.get(v as usize).and_then(|x| x.cls).map(Obj::ClassDefn)
             }
             (vpiParent, Obj::Prop { h, c, .. }) => Some(Obj::ClassObj { h, c }),
+            (vpiParent, Obj::PropElem { h, c, idx, .. }) => Some(Obj::Prop { h, c, idx }),
+            (vpiClassObj, Obj::PropElem { h, c, idx, i }) => cls::elem_obj(kernel()?, h, c, idx, i),
+            (vpiClassDefn | vpiParent, Obj::Method { c, .. } | Obj::Cons { c, h: 0, .. }) => Some(Obj::ClassDefn(c)),
+            (vpiParent, Obj::Cons { c, h, .. }) => Some(Obj::ClassObj { h, c }),
+            (vpiClassDefn, Obj::Cons { c, .. }) => Some(Obj::ClassDefn(c)),
             (vpiModule, _) => {
                 let mut sc = match o {
                     Obj::Scope(i) => Some(i),
@@ -2824,12 +2874,18 @@ pub unsafe extern "C" fn vpi_get(prop: i32, h: Handle) -> i32 {
                     _ => vpiUndefined,
                 },
                 Obj::Port { scope, i } => port_var(s, &d, scope, i).map(|v| d.vars[v as usize].w as i32).unwrap_or(vpiUndefined),
-                Obj::Prop { c, idx, .. } => match d.classes[c as usize].fields.get(idx as usize) {
+                Obj::Prop { h, c, idx } => match d.classes[c as usize].fields.get(idx as usize) {
+                    Some(f) if cls::is_array(f) => cls::len(k, h, c, idx).map_or(vpiUndefined, |n| n as i32),
                     Some(f) if f.kind == VKind::Str => obj_read(k, o).map(|r| val::to_str(r.1, &r.0).len() as i32).unwrap_or(0),
                     Some(f) => f.w as i32,
                     None => vpiUndefined,
                 },
-                Obj::Scope(_) | Obj::Systf(_) | Obj::ClassObj { .. } | Obj::ClassDefn(_) => vpiUndefined,
+                Obj::PropElem { .. } => match obj_read(k, o) {
+                    Some((x, w, _, _, true)) => val::to_str(w, &x).len() as i32,
+                    Some((_, w, ..)) => w as i32,
+                    None => vpiUndefined,
+                },
+                Obj::Scope(_) | Obj::Systf(_) | Obj::ClassObj { .. } | Obj::ClassDefn(_) | Obj::Method { .. } | Obj::Cons { .. } => vpiUndefined,
             },
             vpiVector | vpiScalar if matches!(o, Obj::Port { .. }) => match o {
                 Obj::Port { scope, i } => match port_var(s, &d, scope, i) {
@@ -2860,12 +2916,43 @@ pub unsafe extern "C" fn vpi_get(prop: i32, h: Handle) -> i32 {
             },
             vpiSigned => match o {
                 Obj::Var { .. } => var_of(o).map(|v| d.vars[v as usize].signed as i32).unwrap_or(0),
+                Obj::Prop { c, idx, .. } => cls::field(&d, c, idx).map_or(0, |f| (f.s && !cls::is_array(f) && f.kind == VKind::Logic) as i32),
+                Obj::PropElem { .. } => obj_read(k, o).map_or(0, |r| (r.2 && !r.3 && !r.4) as i32),
                 Obj::Param { scope, i } => s.scopes[scope as usize].params[i as usize].signed as i32,
                 Obj::Int(_) => 1,
                 Obj::Arg { call, i } => match s.calls[call as usize].args.get(i as usize) {
                     Some(SysArg::E(e)) => e.s as i32,
                     _ => 0,
                 },
+                _ => 0,
+            },
+            vpiArray if matches!(o, Obj::Prop { .. }) => match o {
+                Obj::Prop { c, idx, .. } => cls::field(&d, c, idx).map_or(0, |f| cls::is_array(f) as i32),
+                _ => 0,
+            },
+            vpiArrayType if matches!(o, Obj::Prop { .. }) => match o {
+                Obj::Prop { c, idx, .. } => cls::field(&d, c, idx).filter(|f| cls::is_array(f)).map_or(vpiUndefined, cls::array_type),
+                _ => vpiUndefined,
+            },
+            vpiRandType => match o {
+                Obj::Prop { c, idx, .. } => cls::field(&d, c, idx).map_or(vpiUndefined, cls::rand_type),
+                _ => vpiUndefined,
+            },
+            vpiIsRandomized => match o {
+                Obj::Prop { h, c, idx } => cls::is_randomized(k, h, c, idx),
+                _ => vpiUndefined,
+            },
+            vpiIsConstraintEnabled => match o {
+                Obj::Cons { h, c, i } if h != 0 => cls::cons_enabled(k, h, c, i),
+                Obj::Cons { .. } => 1,
+                _ => vpiUndefined,
+            },
+            vpiVirtual => match o {
+                Obj::Method { c, f } => cls::is_virtual(&d, c, f) as i32,
+                _ => vpiUndefined,
+            },
+            vpiAutomatic if matches!(o, Obj::Method { .. }) => match o {
+                Obj::Method { f, .. } => d.funcs[f as usize].automatic as i32,
                 _ => 0,
             },
             vpiArray | vpiIsMemory => match o {
@@ -2950,7 +3037,13 @@ pub unsafe extern "C" fn vpi_get(prop: i32, h: Handle) -> i32 {
             },
             vpiFuncType => match o {
                 Obj::Call(c) => s.systfs[s.calls[c as usize].systf as usize].functype,
-                Obj::Scope(sc) => match s.scopes[sc as usize].func.map(|f| &d.funcs[f as usize]) {
+                Obj::Scope(_) | Obj::Method { .. } => match (match o {
+                    Obj::Scope(sc) => s.scopes[sc as usize].func,
+                    Obj::Method { f, .. } => Some(f),
+                    _ => None,
+                })
+                .map(|f| &d.funcs[f as usize])
+                {
                     Some(f) if !f.is_task => match f.ret.map(|r| &d.vars[r as usize]) {
                         Some(r) if r.kind == VKind::Real => vpiRealFunc,
                         Some(_) if matches!(d.var_decls.get(f.ret.unwrap() as usize).map(|x| x.kind), Some(DeclKind::Integer | DeclKind::Int)) => vpiIntFunc,
@@ -3062,6 +3155,20 @@ pub unsafe extern "C" fn vpi_put_value(h: Handle, p: *mut SVpiValue, t: *mut SVp
         return std::ptr::null_mut();
     }
     let d = k.d.clone();
+    // an element of an array property
+    if let Obj::PropElem { h, c, idx, i } = o {
+        let ok = match cls::write_fmt(&d, c, idx) {
+            Some((w, sg, real, st)) => match from_value(&*p, w, sg, real, st) {
+                Some(x) => cls::write(k, h, c, idx, i, x),
+                None => false,
+            },
+            None => false,
+        };
+        if !ok {
+            set_err(vpiError, "vpi_put_value: bad value or the element no longer exists".into());
+        }
+        return std::ptr::null_mut();
+    }
     // a property of a class object
     if let Obj::Prop { h, c, idx } = o {
         let f = match d.classes[c as usize].fields.get(idx as usize) {

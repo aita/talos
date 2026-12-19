@@ -18,6 +18,8 @@
 #     tests/vpi/ext.sv, compared with tests/vpi/ext.expect;
 #     tests/vpi/cls_vpi.c (class variables / objects / properties) on
 #     tests/vpi/cls.sv, compared with tests/vpi/cls.expect;
+#     tests/vpi/clsx_vpi.c (declared property types, array properties,
+#     methods, constraints) on tests/vpi/clsx.sv, with tests/vpi/clsx.expect;
 #  2. cocotb tests (tests/vpi/cocotb) on talos (JIT, --no-jit, and with
 #     COCOTB_TRUST_INERTIAL_WRITES=1) and on Icarus: all must pass with the
 #     same simulated times.
@@ -120,6 +122,14 @@ else
     timeout ${TEST_TIMEOUT:-20} "$TALOS" run $mode -M "$OUT" -m cls tests/vpi/cls.sv > "$OUT/$tag.out" 2>&1
     if diff -q tests/vpi/cls.expect "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
   done
+  # declared types of class properties, array properties and their
+  # elements, methods and constraints (compared with tests/vpi/clsx.expect)
+  cc -shared -fPIC -I"$inc" -o "$OUT/clsx.vpi" tests/vpi/clsx_vpi.c || bad "cc clsx_vpi.c"
+  for mode in "" "--no-jit" "--two-state"; do
+    tag=clsx${mode// /}
+    timeout ${TEST_TIMEOUT:-20} "$TALOS" run $mode -M "$OUT" -m clsx tests/vpi/clsx.sv > "$OUT/$tag.out" 2>&1
+    if diff -q tests/vpi/clsx.expect "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
+  done
 fi
 
 # ---------------------------------------------------------------- cocotb
@@ -164,6 +174,7 @@ for n in "${failed[@]}"; do
     more*) diff tests/vpi/more.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
     props*) diff "$OUT/props.ref" "$OUT/$n.out" | head -${DIFFN:-10} ;;
     misc*) diff tests/vpi/misc.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
+    clsx*) diff tests/vpi/clsx.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
     cls*) diff tests/vpi/cls.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
     ext*) diff tests/vpi/ext.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
     force*) { diff tests/vpi/force.expect "$OUT/$n.out"; nochange "$OUT/$n.out" | diff "$OUT/force.ref" -; } | head -${DIFFN:-10} ;;
