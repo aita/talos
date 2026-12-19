@@ -450,6 +450,10 @@ fn run(o: &Opts) -> Result<i32, String> {
         if !d.dpi.imports.is_empty() || !d.dpi.exports.is_empty() || !libs.is_empty() {
             dpi::load(&d, &libs)?;
         }
+        // DPI libraries may use VPI (vpi_handle_by_name, vpi_put_value, ...)
+        if !libs.is_empty() {
+            vpi::enable();
+        }
     }
     for n in &d.notes {
         eprintln!("note: {}", n);

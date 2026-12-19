@@ -13,6 +13,12 @@ All notable changes to Talos are documented here. The format follows
   member greedily and leaves later ones empty.
 - `sort` / `rsort` with a `with` clause on arrays whose elements are
   containers (7.12.2).
+- VPI: `vpi_handle_by_name` finds part selects (`r[7:4]`, `r[2+:4]`,
+  `r[5-:2]`, also of array elements; `vpiPartSelect` objects that are read,
+  written, forced, released and watched), package members and parameters
+  (`pkg::name`) and names with a leading `$root.`. VPI routines can be
+  called from DPI-C code without a VPI module; `contrib/dpi` has
+  `vpi_user.h`, `sv_vpi_user.h` and `veriuser.h` for them.
 - DPI: exported tasks take open array arguments (`int a[]`); C passes the
   svOpenArrayHandle of a running import (IEEE 1800-2017 35.5.6.1). An
   open array with a descending range reaches the formal left to right, as
@@ -157,6 +163,8 @@ All notable changes to Talos are documented here. The format follows
 ### Fixed
 - A static task first called from an automatic function no longer loses its
   arguments and variables when the function returns.
+- VPI: `vpi_put_value` with `vpiReleaseFlag` returns the value after the
+  release in `value_p` (IEEE 1800-2017 38.34) and reads no value from it.
 - A bit or part select of a variable, or of a net of a user-defined nettype,
   is an error as the target of `force`/`release`, and any select is an
   error as the target of a procedural `assign`/`deassign` (IEEE 1800-2017

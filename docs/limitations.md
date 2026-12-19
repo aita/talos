@@ -198,6 +198,12 @@ which removes the regular-expression and backdoor helpers.
   have to restore the whole simulation (compiled code, DPI libraries and VPI
   modules with their own state, the heap and the initial blocks), which the
   standard leaves to the simulator (`$reset` is not part of IEEE 1800).
+- `vpi_handle_by_name` takes full names with element indices and bit or
+  part selects (`[l:r]` in the declared direction, `[b+:w]`, `[b-:w]`;
+  objects of type `vpiPartSelect`), package members (`pkg::name` or
+  `pkg.name`, parameters included) and a leading `$root.`. VPI routines can
+  be called from DPI-C code as soon as a DPI library is loaded
+  (`vpi_user.h` and `sv_vpi_user.h` are in `contrib/dpi`).
 - Forced elements of unpacked arrays keep the forced bits against writes
   until released; like other variables they keep their value after a
   release until the next write (nets of an array: the last driven value).

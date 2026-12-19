@@ -44,6 +44,8 @@ mod cls;
 use cls::{vpiConstraint, vpiIsConstraintEnabled, vpiIsRandomized, vpiMethods, vpiRandType, vpiVirtual};
 #[path = "vpi_stmt.rs"]
 mod stm;
+#[path = "vpi_part.rs"]
+mod part;
 pub use stm::{exec_stmt, op_stmt};
 use stm::{vpiAlwaysType, vpiBlocking, vpiElseStmt, vpiProcess, vpiStmt, OWN_FUNC};
 
@@ -342,6 +344,8 @@ enum Obj {
     Var { nv: u32, depth: u8, pre: u32 },
     /// bit `idx` (declared index) of element `pre` of named variable nv
     Bit { nv: u32, pre: u32, idx: i64 },
+    /// part select `[l:r]` (declared indices) of element `pre` of nv (vpi_part.rs)
+    Part { nv: u32, pre: u32, l: i64, r: i64 },
     Param { scope: u32, i: u32 },
     /// a range: unpacked dimension `dim` of nv, or its packed range (dim = 255)
     Range { nv: u32, dim: u8 },
@@ -896,6 +900,7 @@ fn obj_type(s: &State, d: &Design, o: Obj) -> i32 {
                 vpiRegBit
             }
         }
+        Obj::Part { .. } => part::obj_type(),
         Obj::ClassObj { .. } => vpiClassObj,
         Obj::ClassDefn(_) => vpiClassDefn,
         Obj::Prop { c, idx, .. } => cls::field(d, c, idx).map_or(vpiUndefined, cls::prop_type),
@@ -938,6 +943,7 @@ fn type_name(t: i32) -> &'static str {
         vpiModule => "vpiModule",
         vpiNet => "vpiNet",
         vpiNetBit => "vpiNetBit",
+        part::vpiPartSelect => "vpiPartSelect",
         vpiOperation => "vpiOperation",
         vpiParameter => "vpiParameter",
         vpiRealVar => "vpiRealVar",
@@ -1022,6 +1028,7 @@ fn obj_name(s: &State, d: &Design, o: Obj, full: bool) -> Option<String> {
             x.push_str(&format!("[{}]", idx));
             x
         }
+        Obj::Part { nv, pre, l, r } => part::name(s, d, nv, pre, l, r, full)?,
         Obj::Param { scope, i } => {
             let sc = &s.scopes[scope as usize];
             let p = &sc.params[i as usize];
@@ -1095,6 +1102,7 @@ fn obj_read(k: &mut Kernel, o: Obj) -> Option<(V, u32, bool, bool, bool)> {
             let pos = bit_pos(&d, v, idx)?;
             Some((val::get_bits(&x, var.w, pos, 1), 1, false, false, false))
         }
+        Obj::Part { .. } => part::read(k, o),
         Obj::Prop { h, c, idx } => {
             let f = d.classes[c as usize].fields.get(idx as usize)?;
             if f.ct.is_some() || f.elem.is_some() {
@@ -1574,7 +1582,7 @@ fn scope_unit(d: &Design, path: &str) -> i32 {
 fn obj_scope_path(s: &State, o: Obj) -> Option<String> {
     match o {
         Obj::Scope(i) => Some(s.scopes[i as usize].path.clone()),
-        Obj::Var { nv, .. } | Obj::Bit { nv, .. } | Obj::Range { nv, .. } => Some(s.scopes[s.nvars[nv as usize].scope as usize].path.clone()),
+        Obj::Var { nv, .. } | Obj::Bit { nv, .. } | Obj::Part { nv, .. } | Obj::Range { nv, .. } => Some(s.scopes[s.nvars[nv as usize].scope as usize].path.clone()),
         Obj::Param { scope, .. } => Some(s.scopes[scope as usize].path.clone()),
         _ => None,
     }
@@ -1715,6 +1723,11 @@ pub fn load_module(path: &std::path::Path, entry: Option<&str>) -> Result<(), St
         }
     }
     Ok(())
+}
+
+/// make VPI available without a VPI module (for DPI libraries that use it)
+pub fn enable() {
+    with(|s| s.loaded = true);
 }
 
 /// a module was loaded
@@ -2011,6 +2024,10 @@ fn dispatch_changes(k: &mut Kernel) {
                         let at = bit_pos(&k.d, var, idx).map(|p| val::get_bits(&x, w, p, 1));
                         (pre as usize == off, at)
                     }
+                    Obj::Part { pre, .. } => {
+                        let at = with(|s| part::bits(s, &k.d, target)).map(|(v, _, lo, n)| val::get_bits(&x, k.d.vars[v as usize].w, lo, n));
+                        (pre as usize == off, at)
+                    }
                     _ => (true, None),
                 };
                 if !elem_ok {
@@ -2121,6 +2138,9 @@ pub fn call_systf(k: &mut Kernel, name: &str, args: &[SysArg], func_w: Option<u3
 
 fn lookup_name(s: &State, d: &Design, name: &str) -> Option<Obj> {
     let name = name.trim();
+    if let Some(n) = part::alias(name) {
+        return lookup_name(s, d, &n);
+    }
     if let Some(&i) = s.scope_by_path.get(name) {
         return Some(Obj::Scope(i));
     }
@@ -2135,7 +2155,10 @@ fn lookup_name(s: &State, d: &Design, name: &str) -> Option<Obj> {
             }
         }
     }
-    // trailing index
+    // trailing part select or index
+    if let Some(o) = part::lookup(s, d, name) {
+        return Some(o);
+    }
     if name.ends_with(']') {
         let open = name.rfind('[')?;
         let idx: i64 = name[open + 1..name.len() - 1].trim().parse().ok()?;
@@ -2418,7 +2441,7 @@ pub unsafe extern "C" fn vpi_register_cb(p: *mut SCbData) -> Handle {
     };
     if (reason == cbValueChange && is_event(target)) || reason == cbForce || reason == cbRelease {
         let var = match target {
-            Some(Obj::Var { nv, .. }) | Some(Obj::Bit { nv, .. }) => Some(with(|s| s.nvars[nv as usize].var)),
+            Some(Obj::Var { nv, .. }) | Some(Obj::Bit { nv, .. }) | Some(Obj::Part { nv, .. }) => Some(with(|s| s.nvars[nv as usize].var)),
             None if reason != cbValueChange => None,
             _ => {
                 set_err(vpiError, "vpi_register_cb: cbForce / cbRelease need a variable, net or NULL".into());
@@ -2439,7 +2462,7 @@ pub unsafe extern "C" fn vpi_register_cb(p: *mut SCbData) -> Handle {
     }
     if reason == cbValueChange {
         let var = match target {
-            Some(Obj::Var { nv, .. }) | Some(Obj::Bit { nv, .. }) => with(|s| s.nvars[nv as usize].var),
+            Some(Obj::Var { nv, .. }) | Some(Obj::Bit { nv, .. }) | Some(Obj::Part { nv, .. }) => with(|s| s.nvars[nv as usize].var),
             _ => {
                 set_err(vpiError, "vpi_register_cb: cbValueChange needs a variable or net".into());
                 return std::ptr::null_mut();
@@ -2656,7 +2679,7 @@ pub unsafe extern "C" fn vpi_handle(ty: i32, r: Handle) -> Handle {
         match (ty, o) {
             (vpiScope, Obj::Scope(i)) => s.scopes[i as usize].parent.map(Obj::Scope),
             (vpiScope, Obj::Call(c)) => s.scope_by_path.get(&s.calls[c as usize].scope).map(|x| Obj::Scope(*x)),
-            (vpiScope | vpiModule, Obj::Var { nv, .. } | Obj::Bit { nv, .. }) if ty == vpiScope => Some(Obj::Scope(s.nvars[nv as usize].scope)),
+            (vpiScope | vpiModule, Obj::Var { nv, .. } | Obj::Bit { nv, .. } | Obj::Part { nv, .. }) if ty == vpiScope => Some(Obj::Scope(s.nvars[nv as usize].scope)),
             (vpiScope, Obj::Param { scope, .. }) => Some(Obj::Scope(scope)),
             // class objects (IEEE 1800-2017 37.29): the object a class variable
             // or class-typed property refers to, and its class definition
@@ -2714,7 +2737,7 @@ pub unsafe extern "C" fn vpi_handle(ty: i32, r: Handle) -> Handle {
             (vpiModule, _) => {
                 let mut sc = match o {
                     Obj::Scope(i) => Some(i),
-                    Obj::Var { nv, .. } | Obj::Bit { nv, .. } => Some(s.nvars[nv as usize].scope),
+                    Obj::Var { nv, .. } | Obj::Bit { nv, .. } | Obj::Part { nv, .. } => Some(s.nvars[nv as usize].scope),
                     Obj::Param { scope, .. } | Obj::Port { scope, .. } => Some(scope),
                     Obj::Call(c) => s.scope_by_path.get(&s.calls[c as usize].scope).copied(),
                     _ => None,
@@ -2736,6 +2759,9 @@ pub unsafe extern "C" fn vpi_handle(ty: i32, r: Handle) -> Handle {
                 let v = s.nvars[nv as usize].var;
                 Some(Obj::Var { nv, depth: d.vars[v as usize].udims.len() as u8, pre })
             }
+            (vpiParent, Obj::Part { nv, pre, .. }) => Some(part::parent(s, d, nv, pre)),
+            (vpiLeftRange, Obj::Part { l, .. }) => Some(Obj::Int(l)),
+            (vpiRightRange, Obj::Part { r, .. }) => Some(Obj::Int(r)),
             (vpiLeftRange | vpiRightRange, Obj::Var { nv, depth, .. }) | (vpiLeftRange | vpiRightRange, Obj::Range { nv, dim: depth }) => {
                 let v = s.nvars[nv as usize].var;
                 let dims = &d.vars[v as usize].udims;
@@ -2963,7 +2989,7 @@ pub unsafe extern "C" fn vpi_get(prop: i32, h: Handle) -> i32 {
     with(|s| {
         let var_of = |o: Obj| -> Option<VarId> {
             match o {
-                Obj::Var { nv, .. } | Obj::Bit { nv, .. } | Obj::Range { nv, .. } => Some(s.nvars[nv as usize].var),
+                Obj::Var { nv, .. } | Obj::Bit { nv, .. } | Obj::Part { nv, .. } | Obj::Range { nv, .. } => Some(s.nvars[nv as usize].var),
                 _ => None,
             }
         };
@@ -2982,6 +3008,7 @@ pub unsafe extern "C" fn vpi_get(prop: i32, h: Handle) -> i32 {
                     }
                 }
                 Obj::Bit { .. } => 1,
+                Obj::Part { .. } => part::bits(s, &d, o).map_or(vpiUndefined, |b| b.3 as i32),
                 Obj::Param { scope, i } => s.scopes[scope as usize].params[i as usize].w as i32,
                 Obj::Range { nv, dim } => {
                     let v = s.nvars[nv as usize].var;
@@ -3025,6 +3052,7 @@ pub unsafe extern "C" fn vpi_get(prop: i32, h: Handle) -> i32 {
                     ((depth as usize) >= d.vars[v as usize].udims.len() && is_vector(&d, v)) as i32
                 }
                 Obj::Param { scope, i } => (s.scopes[scope as usize].params[i as usize].w > 1) as i32,
+                Obj::Part { .. } => 1,
                 _ => 0,
             },
             vpiScalar => match o {
@@ -3230,7 +3258,7 @@ pub unsafe extern "C" fn vpi_get_str(prop: i32, h: Handle) -> *mut c_char {
             vpiFile | vpiDefFile => {
                 let loc = match o {
                     Obj::Scope(i) => s.scopes[i as usize].inst.map(|ii| d.insts[ii].loc),
-                    Obj::Var { nv, .. } | Obj::Bit { nv, .. } => Some(d.vars[s.nvars[nv as usize].var as usize].loc),
+                    Obj::Var { nv, .. } | Obj::Bit { nv, .. } | Obj::Part { nv, .. } => Some(d.vars[s.nvars[nv as usize].var as usize].loc),
                     Obj::Call(c) => Some(s.calls[c as usize].loc),
                     Obj::Port { scope, .. } => s.scopes[scope as usize].inst.map(|ii| d.insts[ii].loc),
                     Obj::Proc(p) => Some(d.procs[p as usize].loc),
@@ -3346,6 +3374,7 @@ pub unsafe extern "C" fn vpi_put_value(h: Handle, p: *mut SVpiValue, t: *mut SVp
             let v = with(|s| s.nvars[nv as usize].var);
             bit_pos(&d, v, idx).map(|pos| (v, pre as usize, pos, 1))
         }
+        Obj::Part { .. } => with(|s| part::bits(s, &d, o)),
         Obj::Arg { call, i } => {
             let e = with(|s| match s.calls[call as usize].args.get(i as usize) {
                 Some(SysArg::E(e)) => Some(e.clone()),
@@ -3379,7 +3408,10 @@ pub unsafe extern "C" fn vpi_put_value(h: Handle, p: *mut SVpiValue, t: *mut SVp
     // vpiStrengthVal: one s_vpi_strengthval per bit, LSB first; the value
     // of each bit is its logic, the strength goes to the net's strength variable
     let mut str_put: Option<Vec<Option<(i8, i8)>>> = None;
-    let x = if (*p).format == vpiStrengthVal {
+    let x = if flag == vpiReleaseFlag {
+        // a release reads no value (IEEE 1800-2017 38.34)
+        V::zero(n)
+    } else if (*p).format == vpiStrengthVal {
         let sp = (*p).value.strength;
         if sp.is_null() || var.kind != VKind::Logic {
             set_err(vpiError, "vpi_put_value: vpiStrengthVal needs a vector or net and a strength array".into());
@@ -3418,6 +3450,11 @@ pub unsafe extern "C" fn vpi_put_value(h: Handle, p: *mut SVpiValue, t: *mut SVp
                 k.vpi_force_elem(v, off, lo, n, &x, flag == vpiReleaseFlag);
             } else {
                 k.vpi_force(v, lo, n, &x, flag == vpiReleaseFlag);
+            }
+            // value_p receives the value after the release (38.34), as from
+            // vpi_get_value
+            if flag == vpiReleaseFlag {
+                vpi_get_value(h, p);
             }
         }
         vpiInertialDelay | vpiTransportDelay | vpiPureTransportDelay => {

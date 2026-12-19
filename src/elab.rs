@@ -6198,6 +6198,17 @@ impl Elab {
             self.packages.insert(m.name.clone(), sc.clone());
         }
         self.elab_items(&sc, &m.items, &HashMap::new(), &mut HashMap::new())?;
+        // the package's parameters, for VPI (`pkg::NAME`)
+        if m.name != "$unit" {
+            for it in &m.items {
+                if let Item::Param(p) = it {
+                    if let (false, Some(Sym::Const(v, t))) = (p.is_type, sc.borrow().tbl.get(&p.name)) {
+                        let pi = ParamInfo { name: p.name.clone(), val: v.clone(), w: t.w, signed: t.s, real: t.kind == VKind::Real, string: t.kind == VKind::Str, local: p.local };
+                        self.d.scope_params.push((m.name.clone(), pi));
+                    }
+                }
+            }
+        }
         // `export p::*` / `export *::*`: the names of the wildcard-imported
         // packages become visible to the importers of this one
         for it in &m.items {
