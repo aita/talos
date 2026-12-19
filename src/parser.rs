@@ -809,9 +809,9 @@ impl Parser {
                     Some(Box::new(self.expr()?))
                 };
                 self.expect("{")?;
-                let mut items = vec![self.expr()?];
+                let mut items = vec![self.stream_item()?];
                 while self.accept(",") {
-                    items.push(self.expr()?);
+                    items.push(self.stream_item()?);
                 }
                 self.expect("}")?;
                 self.expect("}")?;
@@ -1076,6 +1076,34 @@ impl Parser {
             }
         }
         Ok(ds)
+    }
+
+    /// an item of a streaming concatenation: `expression [with
+    /// [array_range_expression]]` (11.4.14.4); the range is kept as a
+    /// `With` of the item and the slice `item[a:b]` (`item[i]` for a single
+    /// index)
+    fn stream_item(&mut self) -> R<Expr> {
+        let e = self.expr()?;
+        if !((self.at("with") || self.id_kw(0, "with")) && self.at_k(1, "[")) {
+            return Ok(e);
+        }
+        let l = self.loc();
+        self.i += 2;
+        let a = self.expr()?;
+        let b = Box::new(e.clone());
+        let r = if self.accept(":") {
+            let hi = self.expr()?;
+            mk(ExprKind::Range(b, Box::new(a), Box::new(hi)), l)
+        } else if self.at("+:") || self.at("-:") {
+            let up = self.at("+:");
+            self.adv();
+            let w = self.expr()?;
+            mk(ExprKind::IdxRange(b, Box::new(a), Box::new(w), up), l)
+        } else {
+            mk(ExprKind::Range(b, Box::new(a.clone()), Box::new(a)), l)
+        };
+        self.expect("]")?;
+        Ok(mk(ExprKind::With(Box::new(e), Box::new(r)), l))
     }
 
     /// an integral number in an enum member range (6.19.2)

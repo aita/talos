@@ -860,6 +860,7 @@ impl Elab {
 
     /// a stream of containers: `$__cpack(left, slice, items...)`, a queue of bits
     fn stream_cont(&mut self, sc: &ScopeRef, left: bool, n: u32, items: &[ast::Expr], l: Loc) -> R<Expr> {
+        let items = &self.stream_pack_items(sc, items)?[..];
         let mut its = vec![Expr::int32(left as i64), Expr::int32(n as i64)];
         for x in items {
             if let Some((ce, _)) = self.cont_arg(sc, x)? {
@@ -868,7 +869,7 @@ impl Elab {
                 }
                 its.push(ce);
             } else if let Some(v) = self.whole_array(sc, x)? {
-                its.push(self.fixed_as_cont(v, x.loc)?.0);
+                its.push(self.fixed_stream_item(v, x.loc)?);
             } else {
                 let e = self.expr(sc, x)?;
                 if e.real {
@@ -907,10 +908,6 @@ impl Elab {
     /// on the right
     pub(super) fn fixed_from_bits(&mut self, sc: &ScopeRef, v: VarId, s: Expr, nb: bool, l: Loc) -> R<Stmt> {
         let var = self.d.vars[v as usize].clone();
-        let (lb, rb) = match var.udims.as_slice() {
-            [d] => *d,
-            _ => return err(l, "streaming into a multi-dimensional unpacked array is not supported"),
-        };
         let et = self.var_ty[v as usize].clone();
         if et.kind == VKind::Real || et.kind == VKind::Str || et.cls.is_some() || et.cont.is_some() {
             return err(l, "streaming into an array of this element type is not supported");
@@ -928,18 +925,84 @@ impl Elab {
         self.tmp_count += 1;
         let tmp = self.make_var(sc, &format!("$tmp{}", self.tmp_count), &Rc::new(Ty::bits(tw, false, false)), vec![], false, l);
         let mut stmts = vec![Stmt::Assign(LV::Var(tmp), s)];
-        let step = if lb <= rb { 1 } else { -1 };
-        for k in 0..n {
-            let ix = lb + step * k as i64;
+        // the elements in row-major order, the left index of each dimension first
+        for (k, ix) in all_indices(&var.udims).into_iter().enumerate() {
+            let k = k as u32;
             let src = Expr::new(EK::Slice { base: Box::new(Expr::new(EK::Var(tmp), tw, false)), idx: None, mul: 0, c: (tw - (k + 1) * var.w) as i64 }, var.w, false);
-            let lv = LV::Elem(v, vec![Expr::int32(ix)]);
+            let lv = LV::Elem(v, ix.iter().map(|i| Expr::int32(*i)).collect());
             stmts.push(if nb { Stmt::Nba(lv, src, None) } else { Stmt::Assign(lv, src) });
         }
         Ok(Stmt::Block(None, stmts))
     }
 
+    /// a whole fixed-size array streamed: a container of its elements (one
+    /// dimension), or the concatenation of its integral elements in
+    /// row-major order (several dimensions)
+    pub(super) fn fixed_stream_item(&mut self, v: VarId, l: Loc) -> R<Expr> {
+        let var = self.d.vars[v as usize].clone();
+        if var.udims.len() == 1 {
+            return Ok(self.fixed_as_cont(v, l)?.0);
+        }
+        let et = self.var_ty[v as usize].clone();
+        if et.kind != VKind::Logic || et.cls.is_some() || et.cont.is_some() {
+            return err(l, "streaming of a multi-dimensional array of this element type is not supported");
+        }
+        let parts: Vec<Expr> = all_indices(&var.udims)
+            .into_iter()
+            .map(|ix| {
+                let (mut e, _) = self.var_expr(v);
+                e.k = EK::Elem(v, ix.iter().map(|i| Expr::int32(*i)).collect());
+                e.s = false;
+                e
+            })
+            .collect();
+        let w = var.w * parts.len() as u32;
+        Ok(Expr::new(EK::Concat(parts), w, false))
+    }
+
+    /// the right-hand side of an assignment to a stream: a whole
+    /// fixed-size array is streamed as its elements
+    fn stream_rhs(&mut self, sc: &ScopeRef, rhs: &ast::Expr) -> R<Expr> {
+        if let Some(v) = self.whole_array(sc, rhs)? {
+            return self.fixed_stream_item(v, rhs.loc);
+        }
+        self.expr(sc, rhs)
+    }
+
+    /// the items of a stream that is packed: `x with [range]` is the slice
+    /// of `x` given by the range (11.4.14.4)
+    fn stream_pack_items(&mut self, sc: &ScopeRef, items: &[ast::Expr]) -> R<Vec<ast::Expr>> {
+        let mut out = Vec::new();
+        for x in items {
+            out.push(match &x.k {
+                AK::With(b, r) if matches!(r.k, AK::Range(..) | AK::IdxRange(..)) => self.with_slice(sc, b, r)?,
+                _ => x.clone(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// the slice `b[range]` of a `b with [range]` stream item: an indexed
+    /// part-select of a container is written as a range
+    fn with_slice(&mut self, sc: &ScopeRef, b: &ast::Expr, r: &ast::Expr) -> R<ast::Expr> {
+        if let AK::IdxRange(_, a, w, up) = &r.k {
+            if self.cont_arg(sc, b)?.is_some() {
+                let one = ast::mk(AK::Num(crate::parser::parse_number(r.loc, "1").unwrap()), r.loc);
+                let span = ast::mk(AK::Binop("-", w.clone(), Box::new(one)), r.loc);
+                let (lo, hi) = if *up {
+                    ((**a).clone(), ast::mk(AK::Binop("+", a.clone(), Box::new(span)), r.loc))
+                } else {
+                    (ast::mk(AK::Binop("-", a.clone(), Box::new(span)), r.loc), (**a).clone())
+                };
+                return Ok(ast::mk(AK::Range(Box::new(b.clone()), Box::new(lo), Box::new(hi)), r.loc));
+            }
+        }
+        Ok(r.clone())
+    }
+
     /// `{<< N {a, b}}` / `{>> {a, b}}` as a value
     pub(super) fn stream_expr(&mut self, sc: &ScopeRef, left: bool, slice: &Option<Box<ast::Expr>>, items: &[ast::Expr], l: Loc) -> R<Expr> {
+        let items = &self.stream_pack_items(sc, items)?[..];
         let n = self.stream_slice(sc, slice)?;
         if self.stream_has_cont(sc, items)? {
             return self.stream_cont(sc, left, n, items, l);
@@ -966,6 +1029,12 @@ impl Elab {
     /// `{<< N {a, b}} = rhs` / `{>> {a, b}} = rhs`
     pub(super) fn stream_assign(&mut self, sc: &ScopeRef, left: bool, slice: &Option<Box<ast::Expr>>, items: &[ast::Expr], rhs: &ast::Expr, nb: bool, l: Loc) -> R<Stmt> {
         let n = self.stream_slice(sc, slice)?;
+        if items.iter().any(|x| matches!(x.k, AK::With(..))) || (items.len() > 1 && self.stream_has_cont(sc, items)?) {
+            if nb {
+                return err(l, "nonblocking assignment to a stream of several targets including an unpacked array");
+            }
+            return self.stream_unpack_seq(sc, left, n, items, rhs, l);
+        }
         if self.stream_has_cont(sc, items)? {
             // a single container target takes the whole stream
             if let [x] = items {
@@ -973,7 +1042,7 @@ impl Elab {
                     // `{<< N {fixed_array}} = rhs`: the leftmost bits of
                     // the rhs, reordered by the stream
                     let tw = self.d.vars[v as usize].elems() as u32 * self.d.vars[v as usize].w;
-                    let r = self.expr(sc, rhs)?;
+                    let r = self.stream_rhs(sc, rhs)?;
                     if r.real {
                         return err(rhs.loc, "streaming of a real value");
                     }
@@ -1002,7 +1071,7 @@ impl Elab {
             if t.cont.is_none() || nb {
                 return err(l, "unsupported streaming target");
             }
-            let r = self.expr(sc, rhs)?;
+            let r = self.stream_rhs(sc, rhs)?;
             if r.real {
                 return err(rhs.loc, "streaming of a real value");
             }
@@ -1018,7 +1087,7 @@ impl Elab {
         self.stream_lv = false;
         let (lv, t) = r?;
         let tw = t.w;
-        let r = self.expr(sc, rhs)?;
+        let r = self.stream_rhs(sc, rhs)?;
         if r.ct.is_some() && !nb {
             // the bits of the container, reordered by the stream, fill the targets from the left
             let mut pk = Expr::new(EK::Sys("$__cpack".into(), vec![Expr::int32(left as i64), Expr::int32(n as i64), r]), 64, false);
@@ -1033,6 +1102,146 @@ impl Elab {
         let r = left_justify(r, tw);
         let r = if left && n < tw { Expr::new(EK::Sys("$__unstream".into(), vec![r, Expr::int32(n as i64)]), tw, false) } else { r };
         Ok(if nb { Stmt::Nba(lv, r, None) } else { Stmt::Assign(lv, r) })
+    }
+
+    /// `{<< N {a, b, ...}} = rhs` where the targets include unpacked arrays
+    /// (dynamic arrays, queues, fixed-size arrays) or `with [range]` items
+    /// (11.4.14.4): the bits of the rhs, reordered by the stream, are put in
+    /// a queue of bits and the targets take them from the left one after
+    /// the other. A dynamic array or queue without a range takes all the
+    /// bits left except those of the fixed-size targets after it (the
+    /// first one only; the others are left empty). A range is evaluated
+    /// just before its target is unpacked, so it can use the values of the
+    /// targets before it.
+    fn stream_unpack_seq(&mut self, sc: &ScopeRef, left: bool, n: u32, items: &[ast::Expr], rhs: &ast::Expr, l: Loc) -> R<Stmt> {
+        let r = self.stream_rhs(sc, rhs)?;
+        if r.real {
+            return err(rhs.loc, "streaming of a real value");
+        }
+        let r = if r.st || r.ct.is_some() { r } else { self_det(r) };
+        let mut pk = Expr::new(EK::Sys("$__cpack".into(), vec![Expr::int32(left as i64), Expr::int32(n as i64), r]), 64, false);
+        pk.ct = Some(bit_queue_ct());
+        let bsc = new_scope(Some(sc), &sc.borrow().path.clone());
+        let qt = self.cont_ty(&UD::Queue(None), Rc::new(Ty::bits(1, false, false)), l)?;
+        let qv = self.tmp_var(&bsc, "$sq", &qt, l);
+        let qn = format!("$sq{}", self.tmp_count);
+        bsc.borrow_mut().tbl.insert(qn.clone(), Sym::Var(qv));
+        let pv = self.tmp_var(&bsc, "$sp", &int_ty(), l);
+        let pn = format!("$sp{}", self.tmp_count);
+        bsc.borrow_mut().tbl.insert(pn.clone(), Sym::Var(pv));
+        let mut out = vec![Stmt::Assign(LV::Var(qv), pk), Stmt::Assign(LV::Var(pv), Expr::int32(0))];
+        // the targets: (item, element width if an unpacked array, fixed
+        // width in bits if known at elaboration)
+        enum Tg {
+            Packed(u32),
+            Fixed(u32, u32),
+            Cont(u32),
+        }
+        let mut tgs = Vec::new();
+        for x in items {
+            let base = match &x.k {
+                AK::With(b, _) => &**b,
+                _ => x,
+            };
+            let k = if let Some((_, t)) = self.cont_arg(sc, base)? {
+                let ct = t.cont.as_ref().unwrap().ct.clone();
+                if ct.is_assoc() || ct.econt.is_some() || ct.ecls.is_some() || ct.ereal {
+                    return err(x.loc, "streaming into this kind of container is not supported");
+                }
+                Tg::Cont(if ct.est { 8 } else { ct.ew.max(1) })
+            } else if let Some(v) = self.whole_array(sc, base)? {
+                let var = &self.d.vars[v as usize];
+                if var.udims.len() != 1 {
+                    return err(x.loc, "streaming into a multi-dimensional unpacked array among several targets is not supported");
+                }
+                Tg::Fixed(var.w, var.elems() as u32)
+            } else {
+                if matches!(x.k, AK::With(..)) {
+                    return err(x.loc, "`with [range]` needs an unpacked array");
+                }
+                let (_, t) = self.lval(sc, x)?;
+                if t.kind == VKind::Real || t.cls.is_some() || t.cont.is_some() {
+                    return err(x.loc, "unsupported streaming target");
+                }
+                Tg::Packed(t.w)
+            };
+            tgs.push(k);
+        }
+        let num = |i: i64| ast::mk(AK::Num(crate::parser::parse_number(l, &i.to_string()).unwrap()), l);
+        let id = |n: &str| ast::mk(AK::Id(n.to_string()), l);
+        let bin = |op: &'static str, a: ast::Expr, b: ast::Expr| ast::mk(AK::Binop(op, Box::new(a), Box::new(b)), l);
+        let st = |s: SK| ast::Stmt { s, loc: l };
+        // `{>> {target}} = q[p : p + bits - 1]; p += bits;`
+        let take = |target: ast::Expr, bits: ast::Expr| -> Vec<ast::Stmt> {
+            let hi = bin("-", bin("+", id(&pn), bits.clone()), num(1));
+            let src = ast::mk(AK::Range(Box::new(id(&qn)), Box::new(id(&pn)), Box::new(hi)), l);
+            let lhs = ast::mk(AK::Stream(false, None, vec![target]), l);
+            vec![st(SK::Assign(lhs, src, false, None)), st(SK::OpAssign(id(&pn), "+", bits))]
+        };
+        let mut greedy_done = false;
+        for (i, (x, k)) in items.iter().zip(&tgs).enumerate() {
+            // the bits of the fixed-size targets after this one
+            let after: u32 = tgs[i + 1..]
+                .iter()
+                .zip(&items[i + 1..])
+                .map(|(t, y)| match (t, &y.k) {
+                    (Tg::Packed(w), _) => *w,
+                    (Tg::Fixed(w, n), k2) if !matches!(k2, AK::With(..)) => w * n,
+                    _ => 0,
+                })
+                .sum();
+            let stmts: Vec<ast::Stmt> = match (k, &x.k) {
+                (Tg::Packed(w), _) => take(x.clone(), num(*w as i64)),
+                (Tg::Fixed(w, _) | Tg::Cont(w), AK::With(b, r)) => {
+                    // the range: low index and number of elements
+                    let (lo, cnt) = match &r.k {
+                        AK::Range(_, a, z) => ((**a).clone(), bin("+", bin("-", (**z).clone(), (**a).clone()), num(1))),
+                        AK::IdxRange(_, a, wd, true) => ((**a).clone(), (**wd).clone()),
+                        AK::IdxRange(_, a, wd, false) => (bin("+", bin("-", (**a).clone(), (**wd).clone()), num(1)), (**wd).clone()),
+                        _ => return err(r.loc, "bad range of a `with` stream item"),
+                    };
+                    match k {
+                        Tg::Cont(_) => {
+                            if !matches!(&lo.k, AK::Num(nn) if nn.a.bits() == 0 && nn.b.bits() == 0) {
+                                return err(r.loc, "`with [range]` on a dynamic array or queue target must start at index 0");
+                            }
+                            take((**b).clone(), bin("*", cnt, num(*w as i64)))
+                        }
+                        _ => {
+                            // element by element: b[lo + k] for k < cnt
+                            self.tmp_count += 1;
+                            let kn = format!("$sk{}", self.tmp_count);
+                            let kv = self.make_var(&bsc, &kn, &int_ty(), vec![], false, l);
+                            bsc.borrow_mut().tbl.insert(kn.clone(), Sym::Var(kv));
+                            let el = ast::mk(AK::Index(b.clone(), Box::new(bin("+", lo, id(&kn)))), l);
+                            let body = st(SK::Block(None, vec![], take(el, num(*w as i64))));
+                            let init = st(SK::Assign(id(&kn), num(0), false, None));
+                            let step = st(SK::IncDec(id(&kn), "++"));
+                            vec![st(SK::For(vec![init], Some(bin("<", id(&kn), cnt)), vec![step], Box::new(body)))]
+                        }
+                    }
+                }
+                (Tg::Fixed(w, n), _) => take(x.clone(), num((*w * *n) as i64)),
+                (Tg::Cont(w), _) => {
+                    // all the bits left but those of the fixed-size targets
+                    // after it, in whole elements; later ones get none
+                    let bits = if greedy_done {
+                        num(0)
+                    } else {
+                        greedy_done = true;
+                        let size = ast::mk(AK::MethodCall(Box::new(id(&qn)), "size".into(), vec![]), l);
+                        let avail = bin("-", bin("-", size, id(&pn)), num(after as i64));
+                        let avail = ast::mk(AK::Cond(Box::new(bin("<", avail.clone(), num(0))), Box::new(num(0)), Box::new(avail)), l);
+                        bin("*", bin("/", avail, num(*w as i64)), num(*w as i64))
+                    };
+                    take(x.clone(), bits)
+                }
+            };
+            for s in stmts {
+                out.push(self.stmt(&bsc, &s)?);
+            }
+        }
+        Ok(Stmt::Line(l, Box::new(Stmt::Block(None, out))))
     }
 
     /// foreach over a container (one loop variable)
