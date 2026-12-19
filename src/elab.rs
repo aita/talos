@@ -4124,10 +4124,11 @@ impl Elab {
         let rest = &dims[1..];
         let n = dim_len((lft, rgt)) as usize;
         let step: i64 = if lft >= rgt { -1 } else { 1 };
-        if let (AK::Str(s), true) = (&e.k, rest.is_empty() && et.w == 8 && et.kind == VKind::Logic && et.cont.is_none() && et.cls.is_none()) {
+        if let (AK::Str(s), true) = (&e.k, rest.is_empty() && et.w == 8 && et.two && et.kind == VKind::Logic && et.cont.is_none() && et.cls.is_none()) {
             // a string literal into an unpacked array of bytes (IEEE
-            // 1800-2017 5.9): one character per element from the left,
-            // truncated or padded with zeros on the right
+            // 1800-2017 5.9; elements of a 2-state 8-bit type): one
+            // character per element from the left, truncated or padded
+            // with zeros on the right
             let b = s.as_bytes();
             for k in 0..n {
                 out.push(Expr::konst(8, et.s, V::from_u64(8, b.get(k).copied().unwrap_or(0) as u64)));

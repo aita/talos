@@ -1,0 +1,1 @@
+tests/sv/err_string_to_logic_array.sv:4: an unpacked array needs an assignment pattern or an array of the same shape
