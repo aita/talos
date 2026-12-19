@@ -283,9 +283,8 @@ $dumpports
 pD 6 0 <0
 pUDNU 6 6 <1
 pXXXX 6 6 <2
-pF 0 0 <3
-$end
 p? 6 6 <3
+$end
 #5
 pU 0 6 <0
 pHLXH 6 6 <2

@@ -1694,10 +1694,28 @@ impl Kernel {
                 }
             }
         }
-        // static initializers first, then the other processes
+        // static initializers first, then the continuous assignments (see
+        // start_procs), then the other processes
         let first: Vec<usize> = self.d.static_init.iter().map(|x| *x as usize).collect();
         let is_first: std::collections::HashSet<usize> = first.iter().copied().collect();
-        let order: Vec<usize> = first.into_iter().chain((0..self.d.procs.len()).filter(|i| !is_first.contains(i))).collect();
+        let assigns = (0..self.d.procs.len()).filter(|i| !is_first.contains(i) && early_assign(&self.d.procs[*i]));
+        let order: Vec<usize> = first.iter().copied().chain(assigns).collect();
+        self.start_procs(order);
+    }
+
+    /// Start the procedures that are not static initializers or continuous
+    /// assignments. Called after the initial evaluation of the continuous
+    /// assignments has settled, so that initial procedures see the values
+    /// of nets driven from constants and initialized variables at time 0
+    /// (the relative order is not defined by IEEE 1800-2017 4.7; this is
+    /// the order of iverilog and of other simulators).
+    fn start_rest(&mut self) {
+        let early: std::collections::HashSet<usize> = self.d.static_init.iter().map(|x| *x as usize).collect();
+        let order: Vec<usize> = (0..self.d.procs.len()).filter(|i| !early.contains(i) && !early_assign(&self.d.procs[*i])).collect();
+        self.start_procs(order);
+    }
+
+    fn start_procs(&mut self, order: Vec<usize>) {
         for i in order {
             let p = &self.d.procs[i];
             if p.kind == PK::Final {
@@ -1784,6 +1802,66 @@ impl Kernel {
             let _ = f.flush();
         }
         Ok(())
+    }
+
+    /// time 0, before the procedures start: run the static initializers and
+    /// the first evaluation of the continuous assignments (and what they
+    /// wake) until the active and combinational queues are empty
+    /// Returns the other processes woken meanwhile.
+    fn settle_start(&mut self) -> Result<Vec<ProcId>, String> {
+        let mut woken = Vec::new();
+        loop {
+            if let Some(it) = self.active.pop_front() {
+                match it {
+                    Item::Proc(p) => {
+                        self.proc_scheduled[p as usize] = false;
+                        if self.starts_early(p) {
+                            self.run_proc(p)?;
+                        } else {
+                            woken.push(p);
+                        }
+                    }
+                    Item::Thread(t, g) => {
+                        if self.threads[t as usize].gen == g {
+                            self.run_thread(t)?
+                        }
+                    }
+                }
+            } else if self.comb_pending > 0 {
+                while self.comb_q[self.comb_min].is_empty() {
+                    self.comb_min += 1;
+                }
+                let p = self.comb_q[self.comb_min].pop().unwrap();
+                self.comb_pending -= 1;
+                if self.comb_pending == 0 {
+                    self.comb_min = usize::MAX;
+                }
+                self.proc_scheduled[p as usize] = false;
+                if self.starts_early(p) {
+                    self.run_proc(p)?;
+                } else {
+                    woken.push(p);
+                }
+            } else {
+                return Ok(woken);
+            }
+            self.safe_point();
+            if !self.vpi_changes.is_empty() {
+                crate::vpi::value_changes(self);
+            }
+            if !self.to_check.is_empty() {
+                self.check_waits();
+            }
+            if self.finished {
+                return Ok(woken);
+            }
+        }
+    }
+
+    /// whether process `p`, woken before the procedures start, runs then
+    /// (the others run once the procedures have started)
+    fn starts_early(&self, p: ProcId) -> bool {
+        self.d.procs.get(p as usize).map_or(true, early_assign)
     }
 
     fn run_finals(&mut self) -> Result<(), String> {
@@ -4934,7 +5012,20 @@ impl Kernel {
             crate::vpi::start_of_simulation(self);
         }
         self.init();
-        let r = if self.finished { Ok(()) } else { self.run() };
+        let r = match self.settle_start() {
+            Ok(woken) => {
+                self.start_rest();
+                for p in woken {
+                    self.schedule_proc(p);
+                }
+                if self.finished {
+                    Ok(())
+                } else {
+                    self.run()
+                }
+            }
+            Err(e) => Err(e),
+        };
         if self.vpi_on {
             crate::vpi::end_of_simulation(self);
         }
@@ -4943,6 +5034,17 @@ impl Kernel {
             None => r,
         }
     }
+}
+
+/// a continuous assignment evaluated before the procedures start (see
+/// Kernel::start_rest); not the module path delay processes of specify
+/// blocks: an $sdf_annotate at the start of an initial procedure applies
+/// to the first update of a path output
+fn early_assign(p: &Proc) -> bool {
+    if p.kind != PK::Assign {
+        return false;
+    }
+    !matches!(&p.body, Stmt::If(c, ..) if matches!(&c.k, EK::Sys(n, _) if n == "$__sp_path"))
 }
 
 fn expr_as_lv(e: &Expr) -> Option<LV> {
