@@ -505,6 +505,7 @@ impl<'a> Checker<'a> {
             }
             (Real, Base(_)) | (Base(_), Real) | (String, Base(_)) | (Base(_), String) | (Real, String) | (String, Real) => return true,
             (Named(_, x), Real) | (Real, Named(_, x)) if x == "shortreal" => return true,
+            (Named(_, x), Base(_) | String) | (Base(_) | String, Named(_, x)) if x == "realtime" => return true,
             (Named(_, x), Named(_, y)) if x != y => {
                 if x == "shortreal" || y == "shortreal" {
                     return true;

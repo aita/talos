@@ -1003,12 +1003,12 @@ impl Elab {
 
 /// an elaboration type for a container expression known only by its runtime type
 pub(super) fn ty_from_ct(ct: &Rc<CTy>) -> Rc<Ty> {
-    let str_ty = || Ty { w: STR_W, s: false, two: true, kind: VKind::Str, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: None, vif: None };
+    let str_ty = || Ty { w: STR_W, s: false, two: true, kind: VKind::Str, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: None, vif: None, tn: None };
     let elem = match &ct.econt {
         Some(c) => ty_from_ct(c),
         None if ct.ecls.is_some() => Rc::new(elab_class::handle_ty(ct.ecls.unwrap())),
         None if ct.est => Rc::new(str_ty()),
-        None if ct.ereal => Rc::new(Ty { w: 64, s: true, two: true, kind: VKind::Real, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: None, vif: None }),
+        None if ct.ereal => Rc::new(Ty { w: 64, s: true, two: true, kind: VKind::Real, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: None, vif: None, tn: None }),
         None => {
             let mut t = Ty::bits(ct.ew, ct.es, !ct.einit.has_xz());
             t.enm = ct.eenm.clone();
@@ -1021,7 +1021,7 @@ pub(super) fn ty_from_ct(ct: &Rc<CTy>) -> Rc<Ty> {
         _ => None,
     };
     let info = CInfo { ct: ct.clone(), elem, key };
-    Rc::new(Ty { w: 64, s: false, two: true, kind: VKind::Handle, dims: vec![], elem: None, strukt: None, enm: None, cont: Some(Rc::new(info)), un: vec![], cls: None, vif: None })
+    Rc::new(Ty { w: 64, s: false, two: true, kind: VKind::Handle, dims: vec![], elem: None, strukt: None, enm: None, cont: Some(Rc::new(info)), un: vec![], cls: None, vif: None, tn: None })
 }
 
 /// the leftmost `w` bits of `e` (padded with zeros on the right if narrower)

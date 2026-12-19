@@ -23,7 +23,7 @@ use super::*;
 
 /// the type of a handle of class `c`
 pub fn handle_ty(c: u32) -> Ty {
-    Ty { w: 64, s: false, two: true, kind: VKind::Handle, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: Some(c), vif: None }
+    Ty { w: 64, s: false, two: true, kind: VKind::Handle, dims: vec![], elem: None, strukt: None, enm: None, cont: None, un: vec![], cls: Some(c), vif: None, tn: None }
 }
 
 /// property `idx` (of type `t`) of the object `base`

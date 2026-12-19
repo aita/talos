@@ -1,0 +1,1 @@
+tests/sv/err_repl_zero_alone2.sv:3: a zero replication needs another operand of positive size in its concatenation

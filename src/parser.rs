@@ -586,7 +586,7 @@ impl Parser {
             return true;
         }
         match self.tok() {
-            Tok::Kw(k) => TYPE_KWS.contains(k) || matches!(*k, "string" | "struct" | "union" | "enum" | "real"),
+            Tok::Kw(k) => TYPE_KWS.contains(k) || matches!(*k, "string" | "struct" | "union" | "enum" | "real" | "realtime" | "shortreal" | "chandle"),
             Tok::Id(s) => self.is_type_name(s) && !self.at_k(1, "(") && !self.at_k(1, "::") || self.at_scoped_type(0),
             _ => false,
         }
@@ -1079,7 +1079,7 @@ impl Parser {
                 self.adv();
                 // shortreal is a built-in named type (it is a real in expressions;
                 // DPI passes it as a C float)
-                Ok(Some(mkdt(if k == "shortreal" { TypeKind::Named(None, "shortreal".into()) } else { TypeKind::Real }, None, vec![])))
+                Ok(Some(mkdt(if k != "real" { TypeKind::Named(None, k.into()) } else { TypeKind::Real }, None, vec![])))
             }
             Tok::Kw("event") => {
                 self.adv();

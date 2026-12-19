@@ -1,0 +1,42 @@
+bit[2:0]
+int
+$unit::ab_t$[0:9]
+$unit::ab_t
+$unit::en_t
+$unit::le_t
+enum{Q=0,R=1}
+struct{int a;byte b;}
+shortreal
+realtime
+real
+byte
+int
+shortint
+longint
+integer
+time
+bit
+logic
+logic[3:0]
+logic signed[3:0]
+bit[3:0]
+string
+chandle
+event
+$unit::en_t$[3:0]
+$unit::en_t[1:0]
+int$[0:3]
+int$[$]
+int$[]
+int$[string]
+byte$[0:1][0:2]
+bit[9:1]
+P::pe_t
+bit[9:1]
+P::pe_t
+bit
+$unit::ab_t
+shortreal
+int unsigned
+byte unsigned
+arg int$[0:3]
