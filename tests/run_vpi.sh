@@ -16,6 +16,7 @@ TALOS=${TALOS:-$ROOT/target/release/talos}
 case "$TALOS" in /*) ;; *) TALOS=$ROOT/$TALOS ;; esac
 OUT=${OUT:-/tmp/talos-vpi}; mkdir -p "$OUT"
 pass=0; fail=0; skip=0; failed=()
+# TEST_TIMEOUT=S: timeout of each simulator run in seconds (default 20)
 # RESULTS=FILE: also append one "PASS name" / "FAIL name" line per test to FILE
 # ("NAME (what)" is written as NAME:what)
 rec() { [ -n "$RESULTS" ] && echo "$1 $(printf %s "$2" | sed -e 's/ (\(.*\))$/:\1/' -e 's/ /_/g')" >> "$RESULTS"; return 0; }
@@ -32,13 +33,13 @@ if [ -z "$inc" ]; then
 else
   cc -shared -fPIC -I"$inc" -o "$OUT/basic.vpi" tests/vpi/basic_vpi.c || bad "cc basic_vpi.c"
   if command -v vvp >/dev/null && iverilog -o "$OUT/basic.vvp" tests/vpi/basic.v 2>/dev/null; then
-    (cd "$OUT" && timeout 20 vvp -M"$OUT" -mbasic basic.vvp 2>&1) | grep -v -E '\$finish called' > "$OUT/basic.ref"
+    (cd "$OUT" && timeout ${TEST_TIMEOUT:-20} vvp -M"$OUT" -mbasic basic.vvp 2>&1) | grep -v -E '\$finish called' > "$OUT/basic.ref"
   else
     cp tests/vpi/basic.expect "$OUT/basic.ref"
   fi
   for mode in "" "--jit" "--jit --two-state"; do
     tag=basic${mode// /}
-    timeout 20 "$TALOS" run $mode -M "$OUT" -m basic tests/vpi/basic.v > "$OUT/$tag.out" 2>&1
+    timeout ${TEST_TIMEOUT:-20} "$TALOS" run $mode -M "$OUT" -m basic tests/vpi/basic.v > "$OUT/$tag.out" 2>&1
     if diff -q "$OUT/basic.ref" "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
   done
   # strengths, ports, named events, tasks / functions, cbForce / cbRelease
@@ -46,7 +47,7 @@ else
   cc -shared -fPIC -I"$inc" -o "$OUT/more.vpi" tests/vpi/more_vpi.c || bad "cc more_vpi.c"
   for mode in "" "--jit" "--jit --two-state"; do
     tag=more${mode// /}
-    timeout 20 "$TALOS" run $mode -M "$OUT" -m more tests/vpi/more.v > "$OUT/$tag.out" 2>&1
+    timeout ${TEST_TIMEOUT:-20} "$TALOS" run $mode -M "$OUT" -m more tests/vpi/more.v > "$OUT/$tag.out" 2>&1
     if diff -q tests/vpi/more.expect "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
   done
 fi

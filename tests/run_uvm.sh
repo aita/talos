@@ -22,7 +22,7 @@ for f in tests/uvm/*.sv; do
   for t in $tests; do
     if [ "$t" = - ]; then id=$n; targs=; else id=$n.$t; targs=+UVM_TESTNAME=$t; fi
     for mode in int jit; do
-      flag=; [ $mode = jit ] && flag=--jit
+      flag=--no-jit; [ $mode = jit ] && flag=--jit
       timeout ${UVM_TIMEOUT:-120} $TALOS run $flag +incdir+"$UVM_HOME/src" -DUVM_NO_DPI "$UVM_HOME/src/uvm_pkg.sv" "$f" $targs 2>&1 \
         | grep -v '^note: ' | sed "s|$UVM_HOME|\$UVM_HOME|g" > "$OUT/$id.$mode"
       if diff -q "tests/uvm/$id.expect" "$OUT/$id.$mode" >/dev/null 2>&1; then pass=$((pass+1)); rec PASS "$id.$mode"; else fail=$((fail+1)); failed+=("$id.$mode"); rec FAIL "$id.$mode"; fi

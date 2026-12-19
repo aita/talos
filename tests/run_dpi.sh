@@ -14,6 +14,7 @@ case "$TALOS" in /*) ;; *) TALOS=$(pwd)/$TALOS ;; esac
 OUT=${OUT:-/tmp/talos-dpi}; mkdir -p "$OUT"
 CC=${CC:-cc}
 pass=0; fail=0; failed=()
+# TEST_TIMEOUT=S: timeout of each simulator run in seconds (default 20)
 # RESULTS=FILE: also append one "PASS name" / "FAIL name" line per test to FILE
 # ("NAME (what)" is written as NAME:what)
 rec() { [ -n "$RESULTS" ] && echo "$1 $(printf %s "$2" | sed -e 's/ (\(.*\))$/:\1/' -e 's/ /_/g')" >> "$RESULTS"; return 0; }
@@ -25,13 +26,13 @@ for f in tests/dpi/*.sv; do
   # the generated prototypes agree with the C definitions
   if $TALOS check --dpi-header "$OUT/${n}_dpi.h" "$f" > /dev/null 2>&1 \
      && $CC -fsyntax-only -Icontrib/dpi -include "$OUT/${n}_dpi.h" "tests/dpi/$n.c" 2> "$OUT/$n.hdr.err"; then ok "$n (header)"; else bad "$n (header)"; fi
-  (cd "$OUT" && timeout 20 $TALOS run $FLAGS "$OLDPWD/$f" --sv-lib "$OUT/$n.so" > "$OUT/$n.out" 2>&1)
+  (cd "$OUT" && timeout ${TEST_TIMEOUT:-20} $TALOS run $FLAGS "$OLDPWD/$f" --sv-lib "$OUT/$n.so" > "$OUT/$n.out" 2>&1)
   if diff -q "tests/dpi/$n.expect" "$OUT/$n.out" > /dev/null; then ok "$n"; else bad "$n"; fi
   if [ -n "$VERILATOR" ] && ! head -1 "$f" | grep -q talos-only; then
     d="$OUT/vl_$n"; rm -rf "$d"; mkdir -p "$d"
     (cd "$d" && verilator --binary -Wno-fatal -Wno-lint -Wno-style --top-module top "$OLDPWD/$f" "$OLDPWD/tests/dpi/$n.c" -o v > build.log 2>&1 \
        && ./obj_dir/v 2>&1 | grep -v -E '^- .*Verilog \$finish' | sed 's/TOP\.//g' > vl.out)
-    (cd "$OUT" && timeout 20 $TALOS run $FLAGS -DVERILATOR "$OLDPWD/$f" --sv-lib "$OUT/$n.so" > "$d/talos.out" 2>&1)
+    (cd "$OUT" && timeout ${TEST_TIMEOUT:-20} $TALOS run $FLAGS -DVERILATOR "$OLDPWD/$f" --sv-lib "$OUT/$n.so" > "$d/talos.out" 2>&1)
     if [ -s "$d/vl.out" ] && diff -q "$d/vl.out" "$d/talos.out" > /dev/null; then ok "$n (verilator)"; else bad "$n (verilator)"; fi
   fi
 done
@@ -42,7 +43,7 @@ module top;
   initial $display("%0d", no_such_c_function(1));
 endmodule
 SV
-(cd "$OUT" && timeout 20 $TALOS run $FLAGS missing.sv > missing.out 2>&1)
+(cd "$OUT" && timeout ${TEST_TIMEOUT:-20} $TALOS run $FLAGS missing.sv > missing.out 2>&1)
 if grep -q "no C function no_such_c_function" "$OUT/missing.out"; then ok missing; else bad missing; fi
 echo "DPI: $pass passed, $fail failed"
 for n in "${failed[@]}"; do

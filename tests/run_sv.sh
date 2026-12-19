@@ -5,17 +5,18 @@ cd "$(dirname "$0")/.."
 TALOS=${TALOS:-./target/release/talos}
 OUT=${OUT:-/tmp/talos-sv}; mkdir -p "$OUT"
 pass=0; fail=0; failed=()
+# TEST_TIMEOUT=S: timeout of each simulator run in seconds (default 20)
 # RESULTS=FILE: also append one "PASS name" / "FAIL name" line per test to FILE
 rec() { [ -n "$RESULTS" ] && echo "$1 $2" >> "$RESULTS"; return 0; }
 for f in tests/sv/*.sv; do
   n=$(basename "$f" .sv)
   if [ -f "tests/sv/$n.expect" ]; then cp "tests/sv/$n.expect" "$OUT/$n.ref"; else
-    iverilog -g2012 -o "$OUT/$n.vvp" "$f" 2>"$OUT/$n.ivl.err" && timeout 20 vvp -n "$OUT/$n.vvp" 2>&1 | grep -v -E '\$finish called|^VCD info' > "$OUT/$n.ref" || echo "(iverilog failed)" > "$OUT/$n.ref"; fi
+    iverilog -g2012 -o "$OUT/$n.vvp" "$f" 2>"$OUT/$n.ivl.err" && timeout ${TEST_TIMEOUT:-20} vvp -n "$OUT/$n.vvp" 2>&1 | grep -v -E '\$finish called|^VCD info' > "$OUT/$n.ref" || echo "(iverilog failed)" > "$OUT/$n.ref"; fi
   # extra options: a `// talos-flags: ...` line in the test
   extra=$(sed -n 's,^// talos-flags: ,,p' "$f" | head -1)
   for mode in int jit; do
     flag=--no-jit; [ $mode = jit ] && flag=--jit
-    timeout 20 $TALOS run $flag $extra "$f" > "$OUT/$n.$mode" 2>&1
+    timeout ${TEST_TIMEOUT:-20} $TALOS run $flag $extra "$f" > "$OUT/$n.$mode" 2>&1
     if diff -q "$OUT/$n.ref" "$OUT/$n.$mode" >/dev/null; then pass=$((pass+1)); rec PASS "$n.$mode"; else fail=$((fail+1)); failed+=("$n.$mode"); rec FAIL "$n.$mode"; fi
   done
 done
