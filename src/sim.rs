@@ -785,6 +785,8 @@ pub struct Kernel {
     /// running when the force came, or commits a clock domain handed back to
     /// the interpreter), with their values before: see jit_force_fix
     pub jit_fix: Vec<(VarId, V)>,
+    /// the same for forced elements of arrays (variable, element, value)
+    pub jit_fix_el: Vec<(VarId, usize, V)>,
     /// per variable: written by a continuous assignment (computed at the
     /// first release, see released_bit)
     cont_driven: Option<Vec<bool>>,
@@ -856,6 +858,8 @@ pub struct Kernel {
     /// per variable: has forced / procedurally assigned bits
     forced: Vec<bool>,
     force_state: HashMap<VarId, ForceState>,
+    /// elements of unpacked arrays forced through VPI
+    elem_force: HashMap<(VarId, usize), ElemForce>,
     /// forced variables written or (re)forced in this time slot: like
     /// iverilog, $monitor reports them even when the value is unchanged
     force_poked: Vec<VarId>,
@@ -1007,6 +1011,7 @@ impl Kernel {
             jit_deopt: Vec::new(),
             jit_on: false,
             jit_fix: Vec::new(),
+            jit_fix_el: Vec::new(),
             cont_driven: None,
             future: BTreeMap::new(),
             future_pool: Vec::new(),
@@ -1052,6 +1057,7 @@ impl Kernel {
             ca_pend: HashMap::new(),
             forced: vec![false; nvars],
             force_state: HashMap::new(),
+            elem_force: HashMap::new(),
             force_poked: Vec::new(),
             seed_random: 0,
             cover: None,
@@ -3942,6 +3948,64 @@ impl Kernel {
         }
     }
 
+    /// a write to an element of an array with forced bits: the written
+    /// value is kept as the underlying value, the forced bits win
+    fn put_elem_forced(&mut self, v: VarId, off: usize, x: V) {
+        let w = self.d.vars[v as usize].w;
+        let Some(ef) = self.elem_force.get_mut(&(v, off)) else { return };
+        ef.under = x.clone();
+        let mut y = x;
+        for i in 0..w as usize {
+            if ef.fbits[i] {
+                val::set_bits(&mut y, w, i as i64, 1, &val::get_bits(&ef.fval, w, i as i64, 1));
+            }
+        }
+        self.put_raw(v, off, y);
+    }
+
+    /// force / release bits `lo..lo+n` of element `off` of the array `v` through VPI
+    pub fn vpi_force_elem(&mut self, v: VarId, off: usize, lo: i64, n: u32, x: &V, release: bool) {
+        let w = self.d.vars[v as usize].w;
+        let key = (v, off);
+        if !self.elem_force.contains_key(&key) {
+            if release {
+                return;
+            }
+            let under = self.get(v, off);
+            self.elem_force.insert(key, ElemForce { fbits: vec![false; w as usize], fval: V::zero(w), under });
+        }
+        let reverts = self.release_reverts(v);
+        let cur = self.get(v, off);
+        let ef = self.elem_force.get_mut(&key).unwrap();
+        let (a, b) = (lo.max(0) as usize, ((lo + n as i64).max(0) as usize).min(w as usize));
+        let mut y = cur;
+        if release {
+            for i in a..b {
+                if ef.fbits[i] {
+                    ef.fbits[i] = false;
+                    if reverts {
+                        val::set_bits(&mut y, w, i as i64, 1, &val::get_bits(&ef.under, w, i as i64, 1));
+                    }
+                }
+            }
+            if !ef.fbits.iter().any(|f| *f) {
+                self.elem_force.remove(&key);
+            }
+        } else {
+            val::set_bits(&mut ef.fval, w, lo, n, x);
+            for i in a..b {
+                ef.fbits[i] = true;
+            }
+            val::set_bits(&mut y, w, lo, n, x);
+        }
+        self.put_raw(v, off, y);
+        self.vpi_forces.push((v, release));
+        self.vpi_changes.push((VarId::MAX, 0));
+        if !release && self.jit_on {
+            self.jit_force_hit(v);
+        }
+    }
+
     /// whether released bits of `v` go back to the value of its driver at
     /// once (a net, or a variable written by a continuous assignment) rather
     /// than keeping their value until the next assignment (IEEE 1800-2017 10.6.2)
@@ -3984,6 +4048,15 @@ impl Kernel {
     /// remember the values of the variables of `vars` that have forced bits,
     /// before compiled code that may write them runs (see jit_force_fix)
     pub fn jit_snapshot_forced(&mut self, vars: &[VarId]) {
+        if !self.elem_force.is_empty() {
+            let keys: Vec<(VarId, usize)> = self.elem_force.keys().filter(|k| vars.contains(&k.0)).copied().collect();
+            for (v, off) in keys {
+                if !self.jit_fix_el.iter().any(|f| f.0 == v && f.1 == off) {
+                    let x = self.get(v, off);
+                    self.jit_fix_el.push((v, off, x));
+                }
+            }
+        }
         for &v in vars {
             if self.forced[v as usize] && !self.jit_fix.iter().any(|f| f.0 == v) {
                 let x = self.get(v, 0);
@@ -3997,6 +4070,16 @@ impl Kernel {
     /// by the interpreter (put_forced), and the forced bits are restored;
     /// changes (of bits not forced) are reported now
     pub fn jit_force_fix(&mut self) {
+        for (v, off, before) in std::mem::take(&mut self.jit_fix_el) {
+            let wrote = self.get(v, off);
+            let m = &self.meta[v as usize];
+            let o = m.base + off * m.stride;
+            for k in 0..m.nw {
+                self.slab[o + k] = before.a_word(k);
+                self.slab[o + m.nw + k] = before.b_word(k);
+            }
+            self.put_elem_forced(v, off, wrote);
+        }
         for (v, before) in std::mem::take(&mut self.jit_fix) {
             let wrote = self.get(v, 0);
             let m = &self.meta[v as usize];
@@ -4008,6 +4091,16 @@ impl Kernel {
             self.put_forced(v, wrote);
         }
     }
+}
+
+/// an element of an unpacked array with bits forced through VPI
+struct ElemForce {
+    /// per bit: forced
+    fbits: Vec<bool>,
+    /// the forced values (of the forced bits)
+    fval: V,
+    /// the value written by ordinary assignments / drivers
+    under: V,
 }
 
 struct ForceState {
@@ -4107,11 +4200,20 @@ impl Env for Kernel {
         if self.forced[v as usize] {
             return self.put_forced(v, x);
         }
+        if !self.elem_force.is_empty() && self.elem_force.contains_key(&(v, off)) {
+            return self.put_elem_forced(v, off, x);
+        }
         self.put_raw(v, off, x)
     }
     fn put_bits(&mut self, v: VarId, off: usize, lo: i64, n: u32, x: &V) {
         let w = self.d.vars[v as usize].w;
-        let mut cur = if self.forced[v as usize] { self.force_state[&v].under.clone() } else { self.get(v, off) };
+        let mut cur = if self.forced[v as usize] {
+            self.force_state[&v].under.clone()
+        } else if let Some(ef) = self.elem_force.get(&(v, off)) {
+            ef.under.clone()
+        } else {
+            self.get(v, off)
+        };
         val::set_bits(&mut cur, w, lo, n, x);
         self.put(v, off, cur);
     }

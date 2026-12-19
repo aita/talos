@@ -131,6 +131,9 @@ const vpiSigned: i32 = 65;
 const vpiLocalParam: i32 = 70;
 const vpiIsMemory: i32 = 73;
 const vpiPacked: i32 = 630;
+const vpiClassVar: i32 = 615;
+const vpiClassObj: i32 = 621;
+const vpiClassDefn: i32 = 652;
 const vpiArrayType: i32 = 606;
 
 const vpiDecConst: i32 = 1;
@@ -159,6 +162,11 @@ const vpiStrengthVal: i32 = 10;
 const vpiTimeVal: i32 = 11;
 const vpiObjTypeVal: i32 = 12;
 const vpiSuppressVal: i32 = 13;
+const vpiShortIntVal: i32 = 14;
+const vpiLongIntVal: i32 = 15;
+const vpiShortRealVal: i32 = 16;
+const vpiRawTwoStateVal: i32 = 17;
+const vpiRawFourStateVal: i32 = 18;
 
 const vpiNoDelay: i32 = 1;
 const vpiInertialDelay: i32 = 2;
@@ -185,6 +193,7 @@ const vpiWarning: i32 = 2;
 const vpiError: i32 = 3;
 
 const cbValueChange: i32 = 1;
+const cbStmt: i32 = 2;
 const cbForce: i32 = 3;
 const cbRelease: i32 = 4;
 const cbAtStartOfSimTime: i32 = 5;
@@ -195,6 +204,8 @@ const cbAfterDelay: i32 = 9;
 const cbEndOfCompile: i32 = 10;
 const cbStartOfSimulation: i32 = 11;
 const cbEndOfSimulation: i32 = 12;
+const cbError: i32 = 13;
+const cbUnresolvedSystf: i32 = 24;
 const cbNBASynch: i32 = 30;
 const cbAtEndOfSimTime: i32 = 31;
 
@@ -333,6 +344,12 @@ enum Obj {
     Arg { call: u32, i: u32 },
     /// port i of the module instance of scope `scope`
     Port { scope: u32, i: u32 },
+    /// a class object (heap handle `h` of class `c`)
+    ClassObj { h: u64, c: u32 },
+    /// a class definition
+    ClassDefn(u32),
+    /// property `idx` of the class object `h` of class `c`
+    Prop { h: u64, c: u32, idx: u32 },
 }
 
 enum Ent {
@@ -792,6 +809,7 @@ fn var_type(d: &Design, v: VarId, is_elem_of_array: bool) -> i32 {
                 vpiEnumVar
             }
         }
+        DeclKind::Class => vpiClassVar,
         DeclKind::Other => vpiUndefined,
     }
 }
@@ -839,6 +857,15 @@ fn obj_type(s: &State, d: &Design, o: Obj) -> i32 {
                 vpiRegBit
             }
         }
+        Obj::ClassObj { .. } => vpiClassObj,
+        Obj::ClassDefn(_) => vpiClassDefn,
+        Obj::Prop { c, idx, .. } => match d.classes[c as usize].fields.get(idx as usize) {
+            Some(f) if f.cls.is_some() && f.ct.is_none() => vpiClassVar,
+            Some(f) if f.kind == VKind::Real => vpiRealVar,
+            Some(f) if f.kind == VKind::Str => vpiStringVar,
+            Some(f) if f.kind == VKind::Logic && f.ct.is_none() && f.elem.is_none() => vpiReg,
+            _ => vpiUndefined,
+        },
         Obj::Param { .. } => vpiParameter,
         Obj::Range { .. } => vpiRange,
         Obj::Int(_) => vpiConstant,
@@ -904,6 +931,9 @@ fn type_name(t: i32) -> &'static str {
         vpiTask => "vpiTask",
         vpiFunction => "vpiFunction",
         vpiPort => "vpiPort",
+        vpiClassVar => "vpiClassVar",
+        vpiClassObj => "vpiClassObj",
+        vpiClassDefn => "vpiClassDefn",
         _ => "vpiUnknown",
     }
 }
@@ -956,6 +986,15 @@ fn obj_name(s: &State, d: &Design, o: Obj, full: bool) -> Option<String> {
                 p.name.clone()
             }
         }
+        Obj::ClassDefn(c) | Obj::ClassObj { c, .. } => d.classes[c as usize].name.clone(),
+        Obj::Prop { c, idx, .. } => {
+            let f = d.classes[c as usize].fields.get(idx as usize)?;
+            if full {
+                format!("{}::{}", d.classes[c as usize].name, f.name)
+            } else {
+                f.name.clone()
+            }
+        }
         Obj::Systf(i) => s.systfs[i as usize].name.clone(),
         Obj::Call(c) => s.systfs[s.calls[c as usize].systf as usize].name.clone(),
         Obj::Port { scope, i } => {
@@ -990,6 +1029,17 @@ fn obj_read(k: &mut Kernel, o: Obj) -> Option<(V, u32, bool, bool, bool)> {
             let x = k.get(v, pre as usize);
             let pos = bit_pos(&d, v, idx)?;
             Some((val::get_bits(&x, var.w, pos, 1), 1, false, false, false))
+        }
+        Obj::Prop { h, c, idx } => {
+            let f = d.classes[c as usize].fields.get(idx as usize)?;
+            if f.ct.is_some() || f.elem.is_some() {
+                return None;
+            }
+            let x = match k.heap().get(h) {
+                Some(crate::heap::Obj::Class(cc, fl, _)) if *cc == c => fl.get(idx as usize)?.clone(),
+                _ => return None,
+            };
+            Some((x, f.w.max(1), f.s, f.kind == VKind::Real, f.kind == VKind::Str))
         }
         Obj::Param { scope, i } => {
             let p = with(|s| s.scopes[scope as usize].params[i as usize].clone());
@@ -1227,12 +1277,63 @@ fn get_value(k: &mut Kernel, o: Obj, out: &mut SVpiValue) -> bool {
             out.value.time = with(|st| ring_buf(st, bytes)) as *mut SVpiTime;
         }
         vpiSuppressVal => {}
+        // (extensions of the s_vpi_value union, as for vpi_get_value_array:
+        // a short integer in `integer`, a long integer in the eight bytes of
+        // the union, raw vectors as bytes behind `misc`)
+        vpiShortIntVal => out.value.integer = int_val(&x, w, s) as i16 as i32,
+        vpiLongIntVal => {
+            out.value = ValueU { real: 0.0 };
+            unsafe { *(&mut out.value as *mut ValueU as *mut i64) = if real { rv.round() as i64 } else { int_val(&x, w, s) } };
+        }
+        vpiShortRealVal => {
+            out.value = ValueU { real: 0.0 };
+            unsafe { *(&mut out.value as *mut ValueU as *mut f32) = rv as f32 };
+        }
+        vpiRawTwoStateVal | vpiRawFourStateVal => {
+            let bytes = raw_bytes(&x, w, fmt == vpiRawFourStateVal);
+            out.value.misc = with(|st| ring_buf(st, bytes)) as *mut c_char;
+        }
         _ => {
             set_err(vpiError, format!("vpi_get_value: unsupported format {}", fmt));
             return false;
         }
     }
     true
+}
+
+/// the raw bytes of a vector: ceil(w/8) bytes, least significant first
+/// (x and z read as 0 in the two-state format); the four-state format has
+/// the a plane bytes followed by the b plane bytes (1 in b: x or z; a is
+/// then 1 for x and 0 for z)
+fn raw_bytes(x: &V, w: u32, four: bool) -> Vec<u8> {
+    let n = w.div_ceil(8).max(1) as usize;
+    let plane = |f: &dyn Fn(usize) -> u64| -> Vec<u8> { (0..n).map(|i| (f(i / 8) >> (8 * (i % 8))) as u8).collect() };
+    let m = |i: usize| if (i + 1) * 64 <= w as usize { u64::MAX } else { val::mask(w - (i as u32) * 64) };
+    if four {
+        let mut o = plane(&|i| x.a_word(i) & m(i));
+        o.extend(plane(&|i| x.b_word(i) & m(i)));
+        o
+    } else {
+        plane(&|i| x.a_word(i) & !x.b_word(i) & m(i))
+    }
+}
+
+/// a vector of width w from raw bytes (see raw_bytes)
+unsafe fn raw_vec(p: *const u8, w: u32, four: bool) -> V {
+    let n = w.div_ceil(8).max(1) as usize;
+    let nw = val::nwords(w).max(1);
+    let (mut a, mut b) = (vec![0u64; nw], vec![0u64; nw]);
+    for i in 0..n {
+        a[i / 8] |= (*p.add(i) as u64) << (8 * (i % 8));
+        if four {
+            b[i / 8] |= (*p.add(n + i) as u64) << (8 * (i % 8));
+        }
+    }
+    if w % 64 != 0 {
+        a[nw - 1] &= val::mask(w % 64);
+        b[nw - 1] &= val::mask(w % 64);
+    }
+    V::from_words(w, &a, &b)
 }
 
 fn parse_radix(t: &[u8], w: u32, bits: u32) -> V {
@@ -1346,6 +1447,29 @@ unsafe fn from_value(p: &SVpiValue, w: u32, s: bool, real: bool, string: bool) -
                 return None;
             }
             V::from_u64(w, ((*t).high as u64) << 32 | (*t).low as u64)
+        }
+        vpiShortIntVal => V::from_i64(w, p.value.integer as i16 as i64),
+        vpiLongIntVal => {
+            let l = *(&p.value as *const ValueU as *const i64);
+            if real {
+                V::N((l as f64).to_bits(), 0)
+            } else {
+                V::from_i64(w, l)
+            }
+        }
+        vpiShortRealVal => {
+            let f = *(&p.value as *const ValueU as *const f32) as f64;
+            if real {
+                V::N(f.to_bits(), 0)
+            } else {
+                val::from_f64(w, f)
+            }
+        }
+        vpiRawTwoStateVal | vpiRawFourStateVal => {
+            if p.value.misc.is_null() {
+                return None;
+            }
+            raw_vec(p.value.misc as *const u8, w, p.format == vpiRawFourStateVal)
         }
         _ => return None,
     })
@@ -2063,6 +2187,14 @@ fn children(s: &State, d: &Design, o: Option<Obj>, ty: i32) -> Option<Vec<Obj>> 
                 return None;
             }
         }
+        // the properties of a class object, as variables
+        Some(Obj::ClassObj { h, c }) if ty == vpiVariables => {
+            for (idx, f) in d.classes[c as usize].fields.iter().enumerate() {
+                if f.ct.is_none() && f.elem.is_none() {
+                    out.push(Obj::Prop { h, c, idx: idx as u32 });
+                }
+            }
+        }
         Some(Obj::Call(c)) if ty == vpiArgument => {
             let call = &s.calls[c as usize];
             for (i, a) in call.args.iter().enumerate() {
@@ -2115,6 +2247,21 @@ pub unsafe extern "C" fn vpi_register_cb(p: *mut SCbData) -> Handle {
     let tt = if p.time.is_null() { vpiSuppressTime } else { (*p.time).type_ };
     let vf = if p.value.is_null() { None } else { Some((*p.value).format) };
     let reason = p.reason;
+    // callbacks that cannot be delivered are refused rather than accepted
+    // and never called: statement callbacks need statement handles (which
+    // are not exposed), errors are not reported through VPI, and the
+    // simulator-specific reasons (>= 600) are not known
+    if matches!(reason, cbStmt | cbError | cbUnresolvedSystf) || !(1..=31).contains(&reason) {
+        let what = match reason {
+            cbStmt => "cbStmt: statement-level callbacks are not supported (statements are not exposed as VPI objects)",
+            cbError => "cbError is not supported",
+            cbUnresolvedSystf => "cbUnresolvedSystf is not supported (an unknown system task is an elaboration error)",
+            _ => "unknown or unsupported callback reason",
+        };
+        set_err(vpiError, format!("vpi_register_cb: {} ({})", what, reason));
+        eprintln!("error: vpi_register_cb: {} ({})", what, reason);
+        return std::ptr::null_mut();
+    }
     let is_event = |o: Option<Obj>| -> bool {
         match (o, kernel()) {
             (Some(Obj::Var { nv, .. }), Some(k)) => k.d.vars[with(|s| s.nvars[nv as usize].var) as usize].kind == VKind::Event,
@@ -2347,6 +2494,39 @@ pub unsafe extern "C" fn vpi_handle(ty: i32, r: Handle) -> Handle {
             (vpiScope, Obj::Call(c)) => s.scope_by_path.get(&s.calls[c as usize].scope).map(|x| Obj::Scope(*x)),
             (vpiScope | vpiModule, Obj::Var { nv, .. } | Obj::Bit { nv, .. }) if ty == vpiScope => Some(Obj::Scope(s.nvars[nv as usize].scope)),
             (vpiScope, Obj::Param { scope, .. }) => Some(Obj::Scope(scope)),
+            // class objects (IEEE 1800-2017 37.29): the object a class variable
+            // or class-typed property refers to, and its class definition
+            (vpiClassObj, Obj::Var { nv, depth, pre }) => {
+                let v = s.nvars[nv as usize].var;
+                if d.var_decls.get(v as usize).map(|x| x.kind) != Some(DeclKind::Class) || depth as usize != d.vars[v as usize].udims.len() {
+                    return None;
+                }
+                let k = kernel()?;
+                let h = k.get(v, pre as usize).lo();
+                match k.heap().get(h) {
+                    Some(crate::heap::Obj::Class(c, ..)) => Some(Obj::ClassObj { h, c: *c }),
+                    _ => None,
+                }
+            }
+            (vpiClassObj, Obj::Prop { h, c, idx }) => {
+                let f = d.classes[c as usize].fields.get(idx as usize)?;
+                f.cls?;
+                let k = kernel()?;
+                let x = match k.heap().get(h) {
+                    Some(crate::heap::Obj::Class(cc, fl, _)) if *cc == c => fl.get(idx as usize)?.lo(),
+                    _ => return None,
+                };
+                match k.heap().get(x) {
+                    Some(crate::heap::Obj::Class(c2, ..)) => Some(Obj::ClassObj { h: x, c: *c2 }),
+                    _ => None,
+                }
+            }
+            (vpiClassDefn, Obj::ClassObj { c, .. }) => Some(Obj::ClassDefn(c)),
+            (vpiClassDefn, Obj::Var { nv, .. }) => {
+                let v = s.nvars[nv as usize].var;
+                d.var_decls.get(v as usize).and_then(|x| x.cls).map(Obj::ClassDefn)
+            }
+            (vpiParent, Obj::Prop { h, c, .. }) => Some(Obj::ClassObj { h, c }),
             (vpiModule, _) => {
                 let mut sc = match o {
                     Obj::Scope(i) => Some(i),
@@ -2631,7 +2811,12 @@ pub unsafe extern "C" fn vpi_get(prop: i32, h: Handle) -> i32 {
                     _ => vpiUndefined,
                 },
                 Obj::Port { scope, i } => port_var(s, &d, scope, i).map(|v| d.vars[v as usize].w as i32).unwrap_or(vpiUndefined),
-                Obj::Scope(_) | Obj::Systf(_) => vpiUndefined,
+                Obj::Prop { c, idx, .. } => match d.classes[c as usize].fields.get(idx as usize) {
+                    Some(f) if f.kind == VKind::Str => obj_read(k, o).map(|r| val::to_str(r.1, &r.0).len() as i32).unwrap_or(0),
+                    Some(f) => f.w as i32,
+                    None => vpiUndefined,
+                },
+                Obj::Scope(_) | Obj::Systf(_) | Obj::ClassObj { .. } | Obj::ClassDefn(_) => vpiUndefined,
             },
             vpiVector | vpiScalar if matches!(o, Obj::Port { .. }) => match o {
                 Obj::Port { scope, i } => match port_var(s, &d, scope, i) {
@@ -2864,6 +3049,25 @@ pub unsafe extern "C" fn vpi_put_value(h: Handle, p: *mut SVpiValue, t: *mut SVp
         return std::ptr::null_mut();
     }
     let d = k.d.clone();
+    // a property of a class object
+    if let Obj::Prop { h, c, idx } = o {
+        let f = match d.classes[c as usize].fields.get(idx as usize) {
+            Some(f) if f.ct.is_none() && f.elem.is_none() => f,
+            _ => {
+                set_err(vpiError, "vpi_put_value: this property cannot be written".into());
+                return std::ptr::null_mut();
+            }
+        };
+        match from_value(&*p, f.w, f.s, f.kind == VKind::Real, f.kind == VKind::Str) {
+            Some(x) if matches!(k.heap().get(h), Some(crate::heap::Obj::Class(cc, ..)) if *cc == c) => {
+                let mut ev = Ev::new(k);
+                ev.prop_set(h, idx, x);
+                ev.heap_touch();
+            }
+            _ => set_err(vpiError, "vpi_put_value: bad value or the object no longer exists".into()),
+        }
+        return std::ptr::null_mut();
+    }
     // writing a named event triggers it
     if let Obj::Var { nv, depth, pre } = o {
         let v = with(|s| s.nvars[nv as usize].var);
@@ -2919,19 +3123,46 @@ pub unsafe extern "C" fn vpi_put_value(h: Handle, p: *mut SVpiValue, t: *mut SVp
     };
     let var = &d.vars[v as usize];
     let real = var.kind == VKind::Real && n == var.w;
-    let x = match from_value(&*p, n, var.signed, real, var.kind == VKind::Str) {
-        Some(x) => x,
-        None => {
-            set_err(vpiError, format!("vpi_put_value: unsupported value format {}", (*p).format));
+    // vpiStrengthVal: one s_vpi_strengthval per bit, LSB first; the value
+    // of each bit is its logic, the strength goes to the net's strength variable
+    let mut str_put: Option<Vec<Option<(i8, i8)>>> = None;
+    let x = if (*p).format == vpiStrengthVal {
+        let sp = (*p).value.strength;
+        if sp.is_null() || var.kind != VKind::Logic {
+            set_err(vpiError, "vpi_put_value: vpiStrengthVal needs a vector or net and a strength array".into());
             return std::ptr::null_mut();
+        }
+        // the strongest level named by a VPI strength constant
+        let lvl = |c: i32| -> i8 { (0..8i8).rev().find(|b| c & (1 << b) != 0).unwrap_or(0) };
+        let mut x = V::zero(n);
+        let mut rs = Vec::with_capacity(n as usize);
+        for i in 0..n as usize {
+            let st = &*sp.add(i);
+            let (bit, rg) = match st.logic {
+                vpi0 => ((false, false), Some((-lvl(st.s0), -lvl(st.s0)))),
+                vpi1 => ((true, false), Some((lvl(st.s1), lvl(st.s1)))),
+                vpiZ => ((false, true), None),
+                _ => ((true, true), Some((-lvl(st.s0), lvl(st.s1)))),
+            };
+            val::set_bits(&mut x, n, i as i64, 1, &V::N(bit.0 as u64, bit.1 as u64));
+            rs.push(rg);
+        }
+        str_put = Some(rs);
+        x
+    } else {
+        match from_value(&*p, n, var.signed, real, var.kind == VKind::Str) {
+            Some(x) => x,
+            None => {
+                set_err(vpiError, format!("vpi_put_value: unsupported value format {}", (*p).format));
+                return std::ptr::null_mut();
+            }
         }
     };
     let full = lo == 0 && n == var.w;
     match flag {
         vpiForceFlag | vpiReleaseFlag => {
-            if off != 0 || var.is_array() {
-                set_err(vpiWarning, "vpi_put_value: force of an array element is not supported".into());
-                k.put(v, off, x);
+            if var.is_array() {
+                k.vpi_force_elem(v, off, lo, n, &x, flag == vpiReleaseFlag);
             } else {
                 k.vpi_force(v, lo, n, &x, flag == vpiReleaseFlag);
             }
@@ -2948,9 +3179,190 @@ pub unsafe extern "C" fn vpi_put_value(h: Handle, p: *mut SVpiValue, t: *mut SVp
             } else {
                 k.put_bits(v, off, lo, n, &x);
             }
+            if let (Some(rs), Some(&sv)) = (&str_put, d.str_of.get(&v)) {
+                let w8 = var.w * 8;
+                let mut sx = k.get(sv, off);
+                val::set_bits(&mut sx, w8, lo * 8, n * 8, &crate::switch::enc_vec(rs));
+                k.put(sv, off, sx);
+            }
         }
     }
     std::ptr::null_mut()
+}
+
+const vpiUserAllocFlag: u32 = 0x2000;
+
+#[repr(C)]
+pub struct SVpiArrayValue {
+    pub format: u32,
+    pub flags: u32,
+    /// integers, shortints, longints, rawvals, vectors, times, reals or shortreals
+    pub value: *mut c_void,
+}
+
+/// the elements `num` of the array `h` (an array of variables, indices of
+/// the dimensions that are left in `index_p`, row-major order from there)
+unsafe fn array_elems(h: Handle, index_p: *const i32, num: u32) -> Option<(Vec<Obj>, u32)> {
+    let k = kernel()?;
+    let d = k.d.clone();
+    let mut o = get_obj(h)?;
+    let (nv, depth) = match o {
+        Obj::Var { nv, depth, .. } => (nv, depth as usize),
+        _ => return None,
+    };
+    let var = with(|s| d.vars[s.nvars[nv as usize].var as usize].clone());
+    if depth >= var.udims.len() {
+        return None;
+    }
+    // the first element, by the indices of the remaining dimensions
+    for i in 0..var.udims.len() - depth {
+        let idx = if index_p.is_null() { var.udims[depth + i].0.min(var.udims[depth + i].1) } else { *index_p.add(i) as i64 };
+        o = with(|s| by_index(s, &d, o, idx))?;
+    }
+    let (first, total) = match o {
+        Obj::Var { pre, .. } => {
+            // elements left in the array from the first one: those of the
+            // sub-array the handle names (its prefix)
+            let inner: u32 = var.udims[depth..].iter().map(|&(l, r)| dim_size(l, r)).product();
+            let base = match get_obj(h) {
+                Some(Obj::Var { pre, .. }) => pre,
+                _ => 0,
+            };
+            (pre, base * inner + inner)
+        }
+        _ => return None,
+    };
+    let n = num.min(total.saturating_sub(first));
+    let elems = (0..n).map(|i| Obj::Var { nv, depth: var.udims.len() as u8, pre: first + i }).collect();
+    let w = var.w;
+    Some((elems, w))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vpi_get_value_array(h: Handle, p: *mut SVpiArrayValue, index_p: *mut i32, num: u32) {
+    if p.is_null() {
+        return;
+    }
+    let (elems, w) = match array_elems(h, index_p, num) {
+        Some(x) => x,
+        None => {
+            set_err(vpiError, "vpi_get_value_array: the object is not an array of variables".into());
+            return;
+        }
+    };
+    let k = match kernel() {
+        Some(k) => k,
+        None => return,
+    };
+    let fmt = (*p).format as i32;
+    let mut buf: Vec<u8> = Vec::new();
+    for o in elems {
+        let mut tmp = SVpiValue { format: fmt, value: ValueU { real: 0.0 } };
+        if !get_value(k, o, &mut tmp) {
+            return;
+        }
+        match fmt {
+            vpiIntVal | vpiShortIntVal => {
+                let x = tmp.value.integer;
+                if fmt == vpiIntVal {
+                    buf.extend(x.to_le_bytes());
+                } else {
+                    buf.extend((x as i16).to_le_bytes());
+                }
+            }
+            vpiLongIntVal => buf.extend((*(&tmp.value as *const ValueU as *const i64)).to_le_bytes()),
+            vpiRealVal => buf.extend(tmp.value.real.to_le_bytes()),
+            vpiShortRealVal => buf.extend((*(&tmp.value as *const ValueU as *const f32)).to_le_bytes()),
+            vpiVectorVal => {
+                let n = w.div_ceil(32).max(1) as usize;
+                buf.extend(std::slice::from_raw_parts(tmp.value.vector as *const u8, n * 8));
+            }
+            vpiRawTwoStateVal | vpiRawFourStateVal => {
+                let n = w.div_ceil(8).max(1) as usize * if fmt == vpiRawFourStateVal { 2 } else { 1 };
+                buf.extend(std::slice::from_raw_parts(tmp.value.misc as *const u8, n));
+            }
+            vpiTimeVal => buf.extend(std::slice::from_raw_parts(tmp.value.time as *const u8, std::mem::size_of::<SVpiTime>())),
+            _ => {
+                set_err(vpiError, format!("vpi_get_value_array: unsupported format {}", fmt));
+                return;
+            }
+        }
+    }
+    if (*p).flags & vpiUserAllocFlag != 0 && !(*p).value.is_null() {
+        std::ptr::copy_nonoverlapping(buf.as_ptr(), (*p).value as *mut u8, buf.len());
+    } else {
+        (*p).value = with(|st| ring_buf(st, buf)) as *mut c_void;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vpi_put_value_array(h: Handle, p: *mut SVpiArrayValue, index_p: *mut i32, num: u32) {
+    if p.is_null() || (*p).value.is_null() {
+        return;
+    }
+    let (elems, w) = match array_elems(h, index_p, num) {
+        Some(x) => x,
+        None => {
+            set_err(vpiError, "vpi_put_value_array: the object is not an array of variables".into());
+            return;
+        }
+    };
+    let fmt = (*p).format as i32;
+    let src = (*p).value as *const u8;
+    let mut at = 0usize;
+    for o in elems {
+        let mut tmp = SVpiValue { format: fmt, value: ValueU { real: 0.0 } };
+        let mut vec_buf: Vec<SVpiVecval> = Vec::new();
+        let mut time_buf = SVpiTime { type_: vpiSimTime, high: 0, low: 0, real: 0.0 };
+        match fmt {
+            vpiIntVal => {
+                tmp.value.integer = std::ptr::read_unaligned(src.add(at) as *const i32);
+                at += 4;
+            }
+            vpiShortIntVal => {
+                tmp.value.integer = std::ptr::read_unaligned(src.add(at) as *const i16) as i32;
+                at += 2;
+            }
+            vpiLongIntVal => {
+                *(&mut tmp.value as *mut ValueU as *mut i64) = std::ptr::read_unaligned(src.add(at) as *const i64);
+                at += 8;
+            }
+            vpiRealVal => {
+                tmp.value.real = std::ptr::read_unaligned(src.add(at) as *const f64);
+                at += 8;
+            }
+            vpiShortRealVal => {
+                *(&mut tmp.value as *mut ValueU as *mut f32) = std::ptr::read_unaligned(src.add(at) as *const f32);
+                at += 4;
+            }
+            vpiVectorVal => {
+                let n = w.div_ceil(32).max(1) as usize;
+                for i in 0..n {
+                    vec_buf.push(std::ptr::read_unaligned(src.add(at + 8 * i) as *const SVpiVecval));
+                }
+                at += 8 * n;
+                tmp.value.vector = vec_buf.as_mut_ptr();
+            }
+            vpiRawTwoStateVal | vpiRawFourStateVal => {
+                let n = w.div_ceil(8).max(1) as usize * if fmt == vpiRawFourStateVal { 2 } else { 1 };
+                tmp.value.misc = src.add(at) as *mut c_char;
+                at += n;
+            }
+            vpiTimeVal => {
+                time_buf.high = std::ptr::read_unaligned(src.add(at + 4) as *const u32);
+                time_buf.low = std::ptr::read_unaligned(src.add(at + 8) as *const u32);
+                at += std::mem::size_of::<SVpiTime>();
+                tmp.value.time = &mut time_buf;
+            }
+            _ => {
+                set_err(vpiError, format!("vpi_put_value_array: unsupported format {}", fmt));
+                return;
+            }
+        }
+        let eh = handle_of(o);
+        vpi_put_value(eh, &mut tmp, std::ptr::null_mut(), vpiNoDelay);
+        vpi_free_object(eh);
+    }
 }
 
 #[no_mangle]
@@ -3131,7 +3543,14 @@ pub unsafe extern "C" fn talos_vpi_control(op: i32, _arg: i32) -> i32 {
             }
             1
         }
-        vpiReset => 0,
+        // the state of the whole simulation (compiled code, DPI libraries,
+        // VPI modules, the heap) cannot be rewound: refused, as a simulator
+        // without $reset support does (vpi_control returns 0)
+        vpiReset => {
+            set_err(vpiWarning, "vpi_control(vpiReset): resetting the simulation is not supported".into());
+            eprintln!("warning: vpi_control(vpiReset): resetting the simulation is not supported");
+            0
+        }
         _ => 0,
     }
 }
@@ -3187,6 +3606,8 @@ fn keep_exports() -> usize {
         vpi_get_value as *const () as usize,
         vpi_put_value as *const () as usize,
         vpi_get_time as *const () as usize,
+        vpi_get_value_array as *const () as usize,
+        vpi_put_value_array as *const () as usize,
         vpi_get_vlog_info as *const () as usize,
         vpi_chk_error as *const () as usize,
         vpi_put_userdata as *const () as usize,

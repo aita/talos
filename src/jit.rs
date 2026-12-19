@@ -3325,7 +3325,7 @@ impl Jit {
     /// Kernel::jit_force_hit)
     #[inline]
     fn after(&mut self, k: &mut Kernel) {
-        if !k.jit_deopt.is_empty() || !k.jit_fix.is_empty() {
+        if !k.jit_deopt.is_empty() || !k.jit_fix.is_empty() || !k.jit_fix_el.is_empty() {
             self.after_force(k);
         }
     }

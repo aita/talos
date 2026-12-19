@@ -13,6 +13,11 @@
 #     of what compiled code writes) on tests/vpi/force.sv, compared with
 #     tests/vpi/force.expect and, but for value-change callbacks (Icarus
 #     orders them differently and reports writes of forced variables), vvp;
+#     tests/vpi/ext_vpi.c (raw / short / long integer value formats, value
+#     arrays, strength writes, forced array elements, refused callbacks) on
+#     tests/vpi/ext.sv, compared with tests/vpi/ext.expect;
+#     tests/vpi/cls_vpi.c (class variables / objects / properties) on
+#     tests/vpi/cls.sv, compared with tests/vpi/cls.expect;
 #  2. cocotb tests (tests/vpi/cocotb) on talos (JIT, --no-jit, and with
 #     COCOTB_TRUST_INERTIAL_WRITES=1) and on Icarus: all must pass with the
 #     same simulated times.
@@ -97,6 +102,24 @@ else
     env $lazy timeout ${TEST_TIMEOUT:-20} "$TALOS" run ${mode#lazy0} -M "$OUT" -m force tests/vpi/force.sv > "$OUT/$tag.out" 2>&1
     if diff -q tests/vpi/force.expect "$OUT/$tag.out" >/dev/null && nochange "$OUT/$tag.out" | diff -q "$OUT/force.ref" - >/dev/null; then ok "$tag"; else bad "$tag"; fi
   done
+  # value formats beyond Icarus (short / long integers, raw vectors, value
+  # arrays), strength writes, forced array elements, refused callbacks and
+  # vpiReset: compared with tests/vpi/ext.expect; not in --two-state (x / z)
+  cc -shared -fPIC -I"$inc" -o "$OUT/ext.vpi" tests/vpi/ext_vpi.c || bad "cc ext_vpi.c"
+  for mode in "" "--no-jit" "lazy0"; do
+    tag=ext${mode// /}
+    lazy=; [ "$mode" = lazy0 ] && lazy=TALOS_JIT_LAZY=0
+    env $lazy timeout ${TEST_TIMEOUT:-20} "$TALOS" run ${mode#lazy0} -M "$OUT" -m ext tests/vpi/ext.sv > "$OUT/$tag.out" 2>&1
+    if diff -q tests/vpi/ext.expect "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
+  done
+  # class variables, class objects, their properties and class definitions
+  # (beyond Icarus: compared with tests/vpi/cls.expect)
+  cc -shared -fPIC -I"$inc" -o "$OUT/cls.vpi" tests/vpi/cls_vpi.c || bad "cc cls_vpi.c"
+  for mode in "" "--no-jit" "--two-state"; do
+    tag=cls${mode// /}
+    timeout ${TEST_TIMEOUT:-20} "$TALOS" run $mode -M "$OUT" -m cls tests/vpi/cls.sv > "$OUT/$tag.out" 2>&1
+    if diff -q tests/vpi/cls.expect "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
+  done
 fi
 
 # ---------------------------------------------------------------- cocotb
@@ -141,6 +164,8 @@ for n in "${failed[@]}"; do
     more*) diff tests/vpi/more.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
     props*) diff "$OUT/props.ref" "$OUT/$n.out" | head -${DIFFN:-10} ;;
     misc*) diff tests/vpi/misc.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
+    cls*) diff tests/vpi/cls.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
+    ext*) diff tests/vpi/ext.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
     force*) { diff tests/vpi/force.expect "$OUT/$n.out"; nochange "$OUT/$n.out" | diff "$OUT/force.ref" -; } | head -${DIFFN:-10} ;;
     cocotb*) { [ -n "$ref" ] && diff "$ref" "$OUT/$n.rows"; tail -5 "$OUT/$n.log"; } | head -${DIFFN:-20} ;;
   esac

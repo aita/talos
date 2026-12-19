@@ -1,0 +1,20 @@
+top variable head: vpiClassVar
+top variable tail: vpiClassVar
+top variable none: vpiClassVar
+top variable plain: vpiIntVar
+head: type vpiClassObj class Node (vpiClassDefn)
+  vpiReg id size 32: 0000002a
+  vpiStringVar tag size 4: head
+  vpiReg data size 8: a5
+  vpiRealVar weight size 64: 1.5
+  vpiClassVar next size 64: object
+head.next: type vpiClassObj class Node (vpiClassDefn)
+  vpiReg id size 32: 00000007
+  vpiStringVar tag size 4: base
+  vpiReg data size 8: 3c
+  vpiRealVar weight size 64: 1.5
+  vpiClassVar next size 64: null
+none: null
+plain: null
+sv: head.id=42 tag=head data=a5 weight=1.5
+sv: head.id=99 tag=poked data=a5 weight=1.5 tail.data=ee

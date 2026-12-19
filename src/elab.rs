@@ -5416,7 +5416,9 @@ impl Elab {
                     continue;
                 }
             };
-            let kind = if t.cont.is_some() || t.cls.is_some() || v.kind == VKind::Event || v.kind == VKind::Handle {
+            let kind = if t.cls.is_some() && t.cont.is_none() && v.ct.is_none() {
+                DeclKind::Class
+            } else if t.cont.is_some() || t.cls.is_some() || v.kind == VKind::Event || v.kind == VKind::Handle {
                 DeclKind::Other
             } else if v.kind == VKind::Real {
                 DeclKind::Real
@@ -5455,7 +5457,7 @@ impl Elab {
                 DeclKind::Logic
             };
             let range = if matches!(kind, DeclKind::Logic | DeclKind::Bit | DeclKind::Struct | DeclKind::Enum) { t.dims.first().copied() } else { None };
-            out.push(VarDecl { kind, range });
+            out.push(VarDecl { kind, range, cls: if kind == DeclKind::Class { t.cls } else { None } });
         }
         self.d.var_decls = out;
     }

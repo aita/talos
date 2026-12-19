@@ -697,7 +697,9 @@ pub enum DeclKind {
     Str,
     Struct,
     Enum,
-    /// events, containers, class handles: not visible through VPI
+    /// a class handle (see VarDecl::cls)
+    Class,
+    /// events, containers: not visible through VPI
     Other,
 }
 
@@ -708,6 +710,8 @@ pub struct VarDecl {
     /// outermost packed range [left:right] of a vector (None: scalar or a
     /// built-in integer type, whose range is [w-1:0])
     pub range: Option<(i64, i64)>,
+    /// the class of a class handle variable
+    pub cls: Option<u32>,
 }
 
 /// a parameter or localparam of an instance, for VPI
