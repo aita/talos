@@ -66,7 +66,6 @@ pub struct Ctx {
 }
 const OFF_SLAB: i32 = 0;
 const OFF_FLAGS: i32 = 16;
-const OFF_FMASK: i32 = 24;
 const OFF_SHADOW: i32 = 32;
 const OFF_TIME: i32 = 48;
 
@@ -1139,7 +1138,7 @@ impl<'a, 'b> Cg<'a, 'b> {
             } else if let Some(c) = self.iconst_of(v) {
                 self.b.ins().iconst(I64, c & mk(w))
             } else {
-                self.b.ins().band_imm(v, mk(w))
+                self.b.ins().band_imm_u(v, mk(w))
             }
         } else if w >= 128 {
             v
@@ -1207,7 +1206,7 @@ impl<'a, 'b> Cg<'a, 'b> {
             let z = self.cw(w, 0);
             self.b.ins().icmp(IntCC::NotEqual, v, z)
         } else {
-            self.b.ins().icmp_imm(IntCC::NotEqual, v, 0)
+            self.b.ins().icmp_imm_s(IntCC::NotEqual, v, 0)
         }
     }
     fn popc(&mut self, v: Value, w: u32) -> Value {
@@ -1230,10 +1229,10 @@ impl<'a, 'b> Cg<'a, 'b> {
         let base = self.base[v as usize] as i64;
         let stride = if self.d.vars[v as usize].w > 64 { 32 } else { 16 };
         match off {
-            None => self.b.ins().iadd_imm(self.slab, base * 8),
+            None => self.b.ins().iadd_imm_s(self.slab, base * 8),
             Some(o) => {
-                let t = self.b.ins().imul_imm(o, stride);
-                let t = self.b.ins().iadd_imm(t, base * 8);
+                let t = self.b.ins().imul_imm_s(o, stride);
+                let t = self.b.ins().iadd_imm_s(t, base * 8);
                 self.b.ins().iadd(self.slab, t)
             }
         }
@@ -1259,19 +1258,19 @@ impl<'a, 'b> Cg<'a, 'b> {
     }
     fn lsb(&mut self, v: Value, w: u32) -> Value {
         let v = if w > 64 { self.b.ins().ireduce(I64, v) } else { v };
-        self.b.ins().band_imm(v, 1)
+        self.b.ins().band_imm_u(v, 1)
     }
     /// shift left by a signed 64-bit amount (right for negative), 0 when out of range;
     /// x has the type of width w
     fn shift(&mut self, x: Value, o: Value, w: u32) -> Value {
         let bits = Self::bits(w) as i64;
-        let neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, o, 0);
+        let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, o, 0);
         let no = self.b.ins().ineg(o);
         let amt = self.b.ins().select(neg, no, o);
         let l = self.b.ins().ishl(x, amt);
         let r = self.b.ins().ushr(x, amt);
         let res = self.b.ins().select(neg, r, l);
-        let big = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, amt, bits);
+        let big = self.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, amt, bits);
         let z = self.cw(w, 0);
         self.b.ins().select(big, z, res)
     }
@@ -1323,16 +1322,6 @@ impl<'a, 'b> Cg<'a, 'b> {
         match y {
             Some(y) => self.b.ins().band_not(x, y),
             None => x,
-        }
-    }
-    /// all bits x (zero in 2-state code)
-    fn xall(&mut self, w: u32) -> P {
-        if self.four {
-            let m = self.cw(w, mkw(w));
-            P { a: m, b: Some(m) }
-        } else {
-            let z = self.cw(w, 0);
-            P::known(z)
         }
     }
     /// p, or all x where the flag f (i8) is set
@@ -1417,7 +1406,7 @@ impl<'a, 'b> Cg<'a, 'b> {
     }
     /// logical negation of a 1-bit value (x stays x)
     fn not1(&mut self, p: P) -> P {
-        let t = self.b.ins().bxor_imm(p.a, 1);
+        let t = self.b.ins().bxor_imm_u(p.a, 1);
         let a = self.or_o(t, p.b);
         P { a, b: p.b }
     }
@@ -1488,7 +1477,7 @@ impl<'a, 'b> Cg<'a, 'b> {
             let z = self.cw(w, 0);
             self.b.ins().icmp(IntCC::Equal, t, z)
         } else {
-            self.b.ins().icmp_imm(IntCC::Equal, t, 0)
+            self.b.ins().icmp_imm_s(IntCC::Equal, t, 0)
         };
         let unk = match x.b {
             None => None,
@@ -1601,8 +1590,8 @@ impl<'a, 'b> Cg<'a, 'b> {
             let size = ((l - r).unsigned_abs() + 1) as i64;
             let lo = *l.min(r);
             let (i, xf) = self.to_i64(&idx[k]);
-            let rel = self.b.ins().iadd_imm(i, -lo);
-            let mut inb = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, rel, size);
+            let rel = self.b.ins().iadd_imm_s(i, -lo);
+            let mut inb = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, rel, size);
             if let Some(f) = xf {
                 inb = self.b.ins().band_not(inb, f);
             }
@@ -1610,10 +1599,10 @@ impl<'a, 'b> Cg<'a, 'b> {
                 None => inb,
                 Some(o) => self.b.ins().band(o, inb),
             });
-            let t = self.b.ins().imul_imm(off, size);
+            let t = self.b.ins().imul_imm_s(off, size);
             off = self.b.ins().iadd(t, rel);
         }
-        let ok = ok.unwrap_or_else(|| self.b.ins().icmp_imm(IntCC::Equal, off, 0));
+        let ok = ok.unwrap_or_else(|| self.b.ins().icmp_imm_s(IntCC::Equal, off, 0));
         let z = self.c(0);
         let off = self.b.ins().select(ok, off, z);
         (ok, off)
@@ -1624,8 +1613,8 @@ impl<'a, 'b> Cg<'a, 'b> {
             None => (self.c(c), None),
             Some(i) => {
                 let (iv, f) = self.to_i64(i);
-                let t = if mul == 1 { iv } else { self.b.ins().imul_imm(iv, mul) };
-                (self.b.ins().iadd_imm(t, c), f)
+                let t = if mul == 1 { iv } else { self.b.ins().imul_imm_s(iv, mul) };
+                (self.b.ins().iadd_imm_s(t, c), f)
             }
         }
     }
@@ -1770,8 +1759,8 @@ impl<'a, 'b> Cg<'a, 'b> {
                     }
                     UOp::RXor | UOp::RXnor => {
                         let t = self.popc(av.a, aw);
-                        let t = self.b.ins().band_imm(t, 1);
-                        let t = if *op == UOp::RXnor { self.b.ins().bxor_imm(t, 1) } else { t };
+                        let t = self.b.ins().band_imm_u(t, 1);
+                        let t = if *op == UOp::RXnor { self.b.ins().bxor_imm_u(t, 1) } else { t };
                         let f = self.xf(av, aw);
                         self.poison(P::known(t), f, 1)
                     }
@@ -1873,7 +1862,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                     let x = self.e(&args[0]);
                     let p = self.b.ins().popcnt(x.a);
                     let cc = if n == "$onehot" { IntCC::Equal } else { IntCC::UnsignedLessThanOrEqual };
-                    let mut t = self.b.ins().icmp_imm(cc, p, 1);
+                    let mut t = self.b.ins().icmp_imm_s(cc, p, 1);
                     if let Some(f) = self.xf(x, args[0].w) {
                         t = self.b.ins().band_not(t, f);
                     }
@@ -1882,11 +1871,11 @@ impl<'a, 'b> Cg<'a, 'b> {
                 "$clog2" => {
                     let xp = self.e(&args[0]);
                     let x = xp.a;
-                    let x1 = self.b.ins().iadd_imm(x, -1);
+                    let x1 = self.b.ins().iadd_imm_s(x, -1);
                     let lz = self.b.ins().clz(x1);
                     let c64 = self.c(64);
                     let r = self.b.ins().isub(c64, lz);
-                    let small = self.b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, x, 1);
+                    let small = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, x, 1);
                     let z = self.c(0);
                     let r = self.b.ins().select(small, z, r);
                     let r = self.fit(r, 64, w, false);
@@ -2003,12 +1992,12 @@ impl<'a, 'b> Cg<'a, 'b> {
         self.b.append_block_param(join, I64);
         let (cond, sv) = match op {
             // known 0 / known 1 / known 0 decides the result
-            BOp::LAnd => (self.b.ins().icmp_imm(IntCC::Equal, x.a, 0), 0),
+            BOp::LAnd => (self.b.ins().icmp_imm_s(IntCC::Equal, x.a, 0), 0),
             BOp::LOr => {
                 let t = self.andn_o(x.a, x.b);
-                (self.b.ins().icmp_imm(IntCC::NotEqual, t, 0), 1)
+                (self.b.ins().icmp_imm_s(IntCC::NotEqual, t, 0), 1)
             }
-            _ => (self.b.ins().icmp_imm(IntCC::Equal, x.a, 0), 1),
+            _ => (self.b.ins().icmp_imm_s(IntCC::Equal, x.a, 0), 1),
         };
         self.b.ins().brif(cond, skip, &[], cont, &[]);
         self.b.switch_to_block(skip);
@@ -2068,14 +2057,14 @@ impl<'a, 'b> Cg<'a, 'b> {
             }
             BOp::Div | BOp::Mod => {
                 let (av, bv) = (av.a, bv.a);
-                let zero = self.b.ins().icmp_imm(IntCC::Equal, bv, 0);
+                let zero = self.b.ins().icmp_imm_s(IntCC::Equal, bv, 0);
                 let one = self.c(1);
                 let dv = self.b.ins().select(zero, one, bv);
                 let r = if e.s {
                     let x = self.sext(av, w);
                     let y = self.sext(dv, w);
                     // avoid the MIN / -1 trap: x / -1 = -x, x % -1 = 0
-                    let m1 = self.b.ins().icmp_imm(IntCC::Equal, y, -1);
+                    let m1 = self.b.ins().icmp_imm_s(IntCC::Equal, y, -1);
                     let y1 = self.b.ins().select(m1, one, y);
                     let q = if op == BOp::Div { self.b.ins().sdiv(x, y1) } else { self.b.ins().srem(x, y1) };
                     let alt = if op == BOp::Div { self.b.ins().ineg(x) } else { self.c(0) };
@@ -2102,8 +2091,8 @@ impl<'a, 'b> Cg<'a, 'b> {
                 if self.four && bb.s {
                     // 0 ** negative is x
                     let sb = self.sext(bv.a, bw);
-                    let neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, sb, 0);
-                    let za = self.b.ins().icmp_imm(IntCC::Equal, av.a, 0);
+                    let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, sb, 0);
+                    let za = self.b.ins().icmp_imm_s(IntCC::Equal, av.a, 0);
                     let t = self.b.ins().band(neg, za);
                     f = self.orf(f, Some(t));
                 }
@@ -2117,7 +2106,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                     let hi = self.shr_c(bv, 64);
                     let hi = self.b.ins().ireduce(I64, hi);
                     let lo = self.b.ins().ireduce(I64, bv);
-                    let big = self.b.ins().icmp_imm(IntCC::NotEqual, hi, 0);
+                    let big = self.b.ins().icmp_imm_s(IntCC::NotEqual, hi, 0);
                     let m = self.c(-1);
                     self.b.ins().select(big, m, lo)
                 } else {
@@ -2125,7 +2114,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                 };
                 let r = if op == BOp::Ashr && e.s {
                     let bits = Self::bits(w) as i64;
-                    let big = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, amt, bits - 1);
+                    let big = self.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, amt, bits - 1);
                     let cm = self.c(bits - 1);
                     let n = self.b.ins().select(big, cm, amt);
                     self.planes(x, |cg, v| {
@@ -2134,7 +2123,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                         cg.mask(t, w)
                     })
                 } else {
-                    let big = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, amt, w as i64);
+                    let big = self.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, amt, w as i64);
                     let right = matches!(op, BOp::Shr | BOp::Ashr);
                     self.planes(x, |cg, v| {
                         let t = if right { cg.b.ins().ushr(v, amt) } else { cg.b.ins().ishl(v, amt) };
@@ -2274,7 +2263,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                 match self.orf(u1, u2) {
                     None => {
                         let out = self.b.ins().bor(below, above);
-                        let may1 = self.b.ins().bxor_imm(out, 1);
+                        let may1 = self.b.ins().bxor_imm_u(out, 1);
                         self.tri(may1, None)
                     }
                     Some(u) => {
@@ -2282,7 +2271,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                         let k1 = self.andn_o(below, u1);
                         let k2 = self.andn_o(above, u2);
                         let out = self.b.ins().bor(k1, k2);
-                        let may1 = self.b.ins().bxor_imm(out, 1);
+                        let may1 = self.b.ins().bxor_imm_u(out, 1);
                         let unk = self.b.ins().band(may1, u);
                         self.tri(may1, Some(unk))
                     }
@@ -2308,8 +2297,8 @@ impl<'a, 'b> Cg<'a, 'b> {
                         if yb & !dc != 0 {
                             return self.c(0);
                         }
-                        let t = self.b.ins().band_imm(sv.a, !dc as i64);
-                        let r = self.b.ins().icmp_imm(IntCC::Equal, t, (ya & !dc) as i64);
+                        let t = self.b.ins().band_imm_u(sv.a, !dc as i64);
+                        let r = self.b.ins().icmp_imm_s(IntCC::Equal, t, (ya & !dc) as i64);
                         return self.b2i(r);
                     }
                     Some(_) => {
@@ -2358,7 +2347,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                 self.andn_o(t, y.b)
             }
         };
-        let r = self.b.ins().icmp_imm(IntCC::Equal, t, 0);
+        let r = self.b.ins().icmp_imm_s(IntCC::Equal, t, 0);
         self.b2i(r)
     }
 
@@ -2495,7 +2484,7 @@ impl<'a, 'b> Cg<'a, 'b> {
         if nba {
             // scalar in a clock domain: the shadow collects the written bits
             // (value and mask); the commit merges them into the variable
-            let sh = self.b.ins().iadd_imm(self.shadow, self.slots[&x] * SHADOW_STRIDE);
+            let sh = self.b.ins().iadd_imm_s(self.shadow, self.slots[&x] * SHADOW_STRIDE);
             if self.ginputs.contains_key(&x) || self.nba_multi[x as usize] {
                 self.nba_dirty(x, sh, m, va, vb);
             }
@@ -2544,7 +2533,7 @@ impl<'a, 'b> Cg<'a, 'b> {
         // (only while some reader has not been woken: bit 3 of the flags; or
         // for a variable assigned more than once, while it is observed)
         let f = self.b.ins().uload8(I64, Self::fl(), self.flags, x as i32);
-        let t = self.b.ins().band_imm(f, if self.nba_multi[x as usize] { self.fmask | 8 } else { 8 });
+        let t = self.b.ins().band_imm_u(f, if self.nba_multi[x as usize] { self.fmask | 8 } else { 8 });
         let (track, done) = (self.block(), self.block());
         self.b.ins().brif(t, track, &[], done, &[]);
         self.b.switch_to_block(track);
@@ -2602,7 +2591,7 @@ impl<'a, 'b> Cg<'a, 'b> {
         };
         let f = self.b.ins().uload8(I64, Self::fl(), self.flags, x as i32);
         // (bit 3: an input of a settled process not yet woken, see jit_started)
-        let t = self.b.ins().band_imm(f, self.fmask | 8);
+        let t = self.b.ins().band_imm_u(f, self.fmask | 8);
         let (watched, notify, cont) = (self.block(), self.block(), self.block());
         // unobserved variable (the common case): plain store
         // (the stores also keep the new value computed here: in a branch
@@ -2628,10 +2617,10 @@ impl<'a, 'b> Cg<'a, 'b> {
         let mut new2 = self.lsb(na, vw);
         if let Some((ob, nb)) = bb {
             let o = self.lsb(ob, vw);
-            let o = self.b.ins().ishl_imm(o, 1);
+            let o = self.b.ins().ishl_imm_u(o, 1);
             old2 = self.b.ins().bor(old2, o);
             let n = self.lsb(nb, vw);
-            let n = self.b.ins().ishl_imm(n, 1);
+            let n = self.b.ins().ishl_imm_u(n, 1);
             new2 = self.b.ins().bor(new2, n);
         }
         self.b.ins().call(self.h.changed, &[self.ctx, xv, offv, old2, new2]);
@@ -2960,7 +2949,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(head);
                 let k = self.b.ins().stack_load(I64, I64, slot, 0);
-                let more = self.b.ins().icmp_imm(IntCC::SignedGreaterThan, k, 0);
+                let more = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, k, 0);
                 self.b.ins().brif(more, bb, &[], exit, &[]);
                 self.b.switch_to_block(bb);
                 self.loops.push((cont, exit));
@@ -2969,7 +2958,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                 self.b.ins().jump(cont, &[]);
                 self.b.switch_to_block(cont);
                 let k = self.b.ins().stack_load(I64, I64, slot, 0);
-                let k1 = self.b.ins().iadd_imm(k, -1);
+                let k1 = self.b.ins().iadd_imm_s(k, -1);
                 self.b.ins().stack_store(I64, k1, slot, 0);
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(exit);
@@ -3207,7 +3196,6 @@ pub struct Jit {
     /// processes the kernel runs once after the first settle pass (see install)
     first_run: Vec<ProcId>,
     ctx: Box<Ctx>,
-    pub report: Vec<String>,
     /// thread code statements (Kernel::jit_ops), by pc: entries run by the
     /// interpreter, then the compiled function
     ops: Vec<(u32, Option<Fun>)>,
@@ -3483,7 +3471,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     jb.symbol("rt_respec", rt_respec as *const u8);
     jb.symbol("rt_start", rt_start as *const u8);
     let mut module = JITModule::new(jb);
-    let mut decl = |module: &mut JITModule, name: &str, nargs: usize, ret: bool| -> FuncId {
+    let decl = |module: &mut JITModule, name: &str, nargs: usize, ret: bool| -> FuncId {
         let mut sig = module.make_signature();
         for _ in 0..nargs {
             sig.params.push(AbiParam::new(I64));
@@ -3773,7 +3761,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         inbox: std::ptr::null_mut(),
         lazy: &mut *lazy as *mut Lazy,
     });
-    k.jit = Some(Box::new(Jit { lazy, nprocs, first_domain, procs, domains, settle, first_run, ctx, report: Vec::new(), ops }));
+    k.jit = Some(Box::new(Jit { lazy, nprocs, first_domain, procs, domains, settle, first_run, ctx, ops }));
     Ok(report)
 }
 
@@ -3925,7 +3913,7 @@ impl Gen {
                 };
                 for (slot, &v) in commit.iter().enumerate() {
                     let vw = d.vars[v as usize].w;
-                    let sh = cg.b.ins().iadd_imm(shadow, slot as i64 * SHADOW_STRIDE);
+                    let sh = cg.b.ins().iadd_imm_s(shadow, slot as i64 * SHADOW_STRIDE);
                     let valid = cg.b.ins().load(I64, Cg::fl(), sh, SH_VALID);
                     let (yes, next) = (cg.block(), cg.block());
                     cg.b.ins().brif(valid, yes, &[], next, &[]);
@@ -3963,9 +3951,9 @@ impl Gen {
                     let count_respec = |cg: &mut Cg, sp: &Spec| {
                         let cell = cg.c(sp.cell as i64);
                         let n = cg.b.ins().load(I64, Cg::fl(), cell, 0);
-                        let n = cg.b.ins().iadd_imm(n, 1);
+                        let n = cg.b.ins().iadd_imm_s(n, 1);
                         cg.b.ins().store(Cg::fl(), n, cell, 0);
-                        let due = cg.b.ins().icmp_imm(IntCC::Equal, n, respec_after);
+                        let due = cg.b.ins().icmp_imm_s(IntCC::Equal, n, respec_after);
                         let (call, next) = (cg.block(), cg.block());
                         cg.b.ins().brif(due, call, &[], next, &[]);
                         cg.b.switch_to_block(call);
@@ -3980,7 +3968,7 @@ impl Gen {
                         (Some(sp), Some(_)) => {
                             let cell = cg.c(sp.cell as i64);
                             let n = cg.b.ins().load(I64, Cg::fl(), cell, 8);
-                            let n = cg.b.ins().iadd_imm(n, 1);
+                            let n = cg.b.ins().iadd_imm_s(n, 1);
                             cg.b.ins().store(Cg::fl(), n, cell, 8);
                         }
                         _ => {}
@@ -4015,14 +4003,14 @@ impl Gen {
                             for &at in &unit_guards {
                                 let a = cg.c(at);
                                 let f = cg.b.ins().uload8(I64, Cg::fl(), a, 0);
-                                let f = cg.b.ins().bxor_imm(f, 1);
+                                let f = cg.b.ins().bxor_imm_u(f, 1);
                                 acc = cg.b.ins().bor(acc, f);
                             }
                             let mut vs: Vec<VarId> = dirty_keys.iter().map(|k| k.0).collect();
                             vs.dedup();
                             for v in vs {
                                 let f = cg.b.ins().uload8(I64, Cg::fl(), flags, v as i32);
-                                let f = cg.b.ins().band_imm(f, 8);
+                                let f = cg.b.ins().band_imm_u(f, 8);
                                 acc = cg.b.ins().bor(acc, f);
                             }
                             let check = cg.block();
@@ -4039,7 +4027,7 @@ impl Gen {
                             let (skip, check) = (cg.block(), cg.block());
                             cg.b.ins().brif(left, skip, &[], check, &[]);
                             cg.b.switch_to_block(skip);
-                            let l1 = cg.b.ins().iadd_imm(left, -1);
+                            let l1 = cg.b.ins().iadd_imm_s(left, -1);
                             cg.b.ins().store(Cg::fl(), l1, cell, 0);
                             cg.b.ins().jump(general, &[]);
                             cg.b.switch_to_block(check);
@@ -4077,7 +4065,7 @@ impl Gen {
                         if !single {
                             let cell = cg.c(cells.last().unwrap().as_ptr() as i64);
                             let n = cg.b.ins().load(I64, Cg::fl(), cell, 8);
-                            let n = cg.b.ins().iadd_imm(n, 1);
+                            let n = cg.b.ins().iadd_imm_s(n, 1);
                             let lim = cg.c(UNIT_RETRY);
                             let n = cg.b.ins().umin(n, lim);
                             cg.b.ins().store(Cg::fl(), n, cell, 0);
@@ -4238,7 +4226,7 @@ fn write_first(d: &Design, bodies: &[&Stmt], keys: &[(VarId, u32)], guards: &Has
     }
     // true: written first, false: read (or possibly read) first
     let mut first: HashMap<(VarId, u32), bool> = HashMap::new();
-    let mut read = |first: &mut HashMap<(VarId, u32), bool>, v: VarId, elem: Option<u32>| {
+    let read = |first: &mut HashMap<(VarId, u32), bool>, v: VarId, elem: Option<u32>| {
         for k in by_var.get(&v).map(|l| l.as_slice()).unwrap_or(&[]) {
             if elem.map_or(true, |e| e == k.1) {
                 first.entry(*k).or_insert(false);
@@ -4350,7 +4338,7 @@ fn path_writes(s: &Stmt, d: &Design, nba: bool, out: &mut HashMap<(VarId, u32), 
         }
         add(out, m, 1);
     }
-    let mut looped = |x: &Stmt, out: &mut HashMap<(VarId, u32), u8>| {
+    let looped = |x: &Stmt, out: &mut HashMap<(VarId, u32), u8>| {
         let mut a = HashMap::new();
         path_writes(x, d, nba, &mut a);
         add(out, a, 2);
