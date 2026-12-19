@@ -567,6 +567,9 @@ pub struct Func {
     /// formals passed by reference (`ref`, `const ref`): aliases of their
     /// actuals while the call runs (IEEE 1800-2017 13.5.2)
     pub refs: Vec<VarId>,
+    /// static variables declared in the subroutine (not in `locals`: they
+    /// keep their values between calls)
+    pub statics: Vec<VarId>,
 }
 
 impl Func {
@@ -885,14 +888,17 @@ pub fn expr_reads(e: &Expr, out: &mut Vec<Sens>, des: &Design) {
                     _ => expr_reads(x, out, des),
                 }
             }
-            // a function reads globals referenced in its body
+            // a function reads globals referenced in its body (not the
+            // variables it declares, static ones included: IEEE 1800-2017
+            // 9.2.2.2.1; a continuous assignment of f(a) where f counts with
+            // a static loop variable would wake itself up forever)
             if !first_visit(0, *f) {
                 return;
             }
             if let Some(func) = des.funcs.get(*f as usize) {
                 let mut inner = Vec::new();
                 stmt_reads_depth(&func.body, &mut inner, des, 1);
-                let own: Vec<VarId> = func.args.iter().map(|a| a.1).chain(func.locals.iter().copied()).chain(func.ret).collect();
+                let own: Vec<VarId> = func.args.iter().map(|a| a.1).chain(func.locals.iter().copied()).chain(func.statics.iter().copied()).chain(func.ret).collect();
                 out.extend(inner.into_iter().filter(|s| !own.contains(&s.var)));
             }
         }
@@ -1104,7 +1110,7 @@ fn stmt_reads_depth(s: &Stmt, out: &mut Vec<Sens>, des: &Design, depth: u32) {
             if let Some(func) = des.funcs.get(*f as usize) {
                 let mut inner = Vec::new();
                 stmt_reads_depth(&func.body, &mut inner, des, depth + 1);
-                let own: Vec<VarId> = func.args.iter().map(|a| a.1).chain(func.locals.iter().copied()).collect();
+                let own: Vec<VarId> = func.args.iter().map(|a| a.1).chain(func.locals.iter().copied()).chain(func.statics.iter().copied()).collect();
                 out.extend(inner.into_iter().filter(|s| !own.contains(&s.var)));
             }
         }

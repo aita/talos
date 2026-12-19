@@ -2788,7 +2788,7 @@ impl Elab {
             Some(c) => format!("{}::{}", self.classes[c as usize].name, def.name),
             None => def.name.clone(),
         };
-        self.d.funcs.push(Func { name: fname, ret: None, args: vec![], locals: vec![], body: Stmt::Null, is_task: def.is_task, automatic: def.automatic, autos: vec![], refs: vec![] });
+        self.d.funcs.push(Func { name: fname, ret: None, args: vec![], locals: vec![], body: Stmt::Null, is_task: def.is_task, automatic: def.automatic, autos: vec![], refs: vec![], statics: vec![] });
         fe.borrow_mut().id = Some(id);
         if mcls.is_none() && self.dpi.import_of(&def).is_none() {
             self.d.func_scopes.push((fsc.borrow().path.clone(), id));
@@ -2842,6 +2842,7 @@ impl Elab {
             args.push((a.dir, v));
         }
         let mut locals = Vec::new();
+        let mut statics = Vec::new();
         let mut inits = Vec::new();
         for d in &def.decls {
             if d.kind == DKind::Typedef {
@@ -2860,6 +2861,7 @@ impl Elab {
             if d.is_static || (!def.automatic && !d.automatic) {
                 // a static variable: initialized once, before all processes
                 // (IEEE 1800-2017 6.21)
+                statics.push(v);
                 if let Some(e) = &d.init {
                     self.static_local_init(&fsc, v, e, d.loc)?;
                 }
@@ -2877,6 +2879,7 @@ impl Elab {
             f.ret = ret;
             f.args = args.clone();
             f.locals = locals.clone();
+            f.statics = statics;
         }
         for v in ret.iter().chain(args.iter().map(|a| &a.1)).chain(locals.iter()) {
             self.d.vars[*v as usize].automatic = def.automatic;
