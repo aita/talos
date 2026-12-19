@@ -61,6 +61,41 @@ impl Ty {
     pub fn hh(&self) -> bool {
         self.kind == VKind::Logic && self.cont.is_none() && self.cls.is_none() && self.has_handles()
     }
+    /// bit offsets (lsb) of the event handles inside a value of this type
+    /// that is a struct or a fixed-size array holding events (each a new
+    /// event object when a variable, element or property is created); empty
+    /// for other types (plain events are handled by kind)
+    pub fn ev_offs(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        if self.hh() {
+            self.ev_offs_at(0, &mut out);
+        }
+        out
+    }
+    fn ev_offs_at(&self, base: u32, out: &mut Vec<u32>) {
+        if self.cont.is_some() || self.cls.is_some() {
+            return;
+        }
+        if let Some(si) = &self.strukt {
+            // members of a union overlap: their events are not created
+            let union = si.fields.len() > 1 && si.fields.iter().all(|f| f.1 == 0);
+            if !union {
+                for f in &si.fields {
+                    f.2.ev_offs_at(base + f.1 as u32, out);
+                }
+            }
+        } else if let Some(e) = &self.elem {
+            if e.w > 0 {
+                for i in 0..self.w / e.w {
+                    e.ev_offs_at(base + i * e.w, out);
+                }
+            }
+        } else if self.kind == VKind::Event {
+            for i in 0..self.w / 64 {
+                out.push(base + i * 64);
+            }
+        }
+    }
     fn has_handles(&self) -> bool {
         self.kind == VKind::Event
             || self.cls.is_some()
@@ -605,6 +640,7 @@ impl Elab {
             fork_local: false,
             ct: t.cont.as_ref().map(|c| c.ct.clone()),
             hh: t.hh(),
+            evo: t.ev_offs(),
         });
         if let Some(l) = &mut self.auto_locals {
             l.push(id);
@@ -837,7 +873,7 @@ impl Elab {
         };
         let kcls = key.as_ref().and_then(|k| k.cls);
         let ct = match &et.cont {
-            Some(c) => CTy { kind, ew: 64, es: false, ereal: false, est: false, einit: V::zero(64), econt: Some(c.ct.clone()), ecls: None, eev: false, ehh: false, eenm: None, kcls },
+            Some(c) => CTy { kind, ew: 64, es: false, ereal: false, est: false, einit: V::zero(64), econt: Some(c.ct.clone()), ecls: None, eev: false, ehh: false, eevo: vec![], eenm: None, kcls },
             None => {
                 let einit = if et.kind == VKind::Real {
                     V::N(0f64.to_bits(), 0)
@@ -847,7 +883,7 @@ impl Elab {
                     V::xall(et.w)
                 };
                 let eev = et.kind == VKind::Event && et.elem.is_none();
-                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eev, ehh: et.hh(), eenm: et.enm.clone(), kcls }
+                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eev, ehh: et.hh(), eevo: et.ev_offs(), eenm: et.enm.clone(), kcls }
             }
         };
         let info = CInfo { ct: Rc::new(ct), elem: et, key };
@@ -3124,6 +3160,13 @@ impl Elab {
                     let v = self.declare_local(&bsc, d)?;
                     if self.d.vars[v as usize].automatic {
                         self.d.vars[v as usize].fork_local = true;
+                        // every activation gets its own events (also those
+                        // inside structs)
+                        let var = &self.d.vars[v as usize];
+                        if (var.kind == VKind::Event && var.ct.is_none()) || !var.evo.is_empty() {
+                            let id = Expr::konst(32, false, V::from_u64(32, v as u64));
+                            pre.push(Stmt::Sys("$__init_local".into(), vec![SysArg::E(id)], "".into(), l));
+                        }
                     }
                     if let Some(e) = &d.init {
                         if let Some(s) = self.array_assign(&bsc, v, e, false)? {
@@ -5042,6 +5085,7 @@ impl Elab {
                     fork_local: false,
                     ct: None,
                     hh: false,
+                    evo: vec![],
                 });
                 self.var_ty.push(ty.clone());
                 stmt_rewrite(&mut self.d.procs[p].body, v as VarId, id);
@@ -5107,6 +5151,7 @@ impl Elab {
             fork_local: false,
             ct: None,
             hh: false,
+                    evo: vec![],
         };
         self.d.vars.push(nv);
         self.var_ty.push(Rc::new(Ty::bits(8 * w, false, false)));
@@ -5157,6 +5202,7 @@ impl Elab {
             fork_local: false,
             ct: None,
             hh: false,
+                    evo: vec![],
         });
         self.var_ty.push(Rc::new(Ty::bits(8, false, false)));
         self.d.four_state.push(id);
@@ -5259,6 +5305,7 @@ impl Elab {
                         fork_local: false,
                         ct: None,
                         hh: false,
+                    evo: vec![],
                     });
                     self.var_ty.push(ty.clone());
                     stmt_rewrite(&mut self.d.procs[p].body, m as VarId, id);

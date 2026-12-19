@@ -781,8 +781,14 @@ impl<'a, E: Env> Ev<'a, E> {
                 hc = self.env.heap().alloc(Obj::empty(&ct));
                 self.cslot_set(h, idx, hc);
             }
+            let have = match self.env.heap().get(hc) {
+                Some(Obj::Seq(q)) => q.len(),
+                _ => n,
+            };
+            let fresh: Vec<V> = (have..n).map(|_| self.fresh_celem(&ct)).collect();
             if let Some(Obj::Seq(q)) = self.env.heap().get_mut(hc) {
-                q.resize(n, ct.einit.clone());
+                q.truncate(n);
+                q.extend(fresh);
             }
             let mut elems = Vec::new();
             for k in 0..n {

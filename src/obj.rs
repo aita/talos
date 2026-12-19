@@ -31,13 +31,60 @@ impl<'a, E: Env> Ev<'a, E> {
         V::from_words(w, &words, &vec![0; words.len()])
     }
 
+    /// `x` (of width `w`) with a new event object at each of the bit
+    /// offsets `offs` (the events of a struct holding events)
+    pub fn with_new_events(&mut self, x: &V, w: u32, offs: &[u32]) -> V {
+        let mut x = x.clone();
+        for &o in offs {
+            let h = V::from_u64(64, self.new_event());
+            val::set_bits(&mut x, w, o as i64, 64, &h);
+        }
+        x
+    }
+
+    /// a new value of variable `l`'s element type: its initial value, with
+    /// new event objects for events (also those inside structs)
+    pub fn fresh_elem(&mut self, l: VarId) -> V {
+        let var = self.env.var(l);
+        if var.kind == VKind::Event && var.ct.is_none() {
+            let w = var.w;
+            return self.new_events(w);
+        }
+        let (init, w) = (var.init.clone(), var.w);
+        if var.evo.is_empty() {
+            return init;
+        }
+        let offs = var.evo.clone();
+        self.with_new_events(&init, w, &offs)
+    }
+
+    /// a new element of a container of type `ct` (events, also those inside
+    /// structs, refer to new event objects)
+    pub fn fresh_celem(&mut self, ct: &CTy) -> V {
+        if ct.eev {
+            V::from_u64(64, self.new_event())
+        } else if !ct.eevo.is_empty() {
+            self.with_new_events(&ct.einit, ct.ew, &ct.eevo)
+        } else {
+            ct.einit.clone()
+        }
+    }
+
+    /// does element `k` of container `h` exist
+    pub fn elem_exists(&mut self, h: u64, k: &Key) -> bool {
+        match (self.env.heap().get(h), k) {
+            (Some(Obj::Seq(q)), Key::Int(i)) => (*i as usize) < q.len(),
+            (Some(Obj::Map(m, _)), _) => m.contains_key(k),
+            _ => true,
+        }
+    }
+
     /// set an automatic variable to its initial value at the start of a call
     /// (events refer to new event objects)
     pub fn init_local(&mut self, l: VarId) {
-        let var = self.env.var(l);
-        let (init, n, ev, w) = (var.init.clone(), var.elems(), var.kind == VKind::Event && var.ct.is_none(), var.w);
+        let n = self.env.var(l).elems();
         for o in 0..n {
-            let x = if ev { self.new_events(w) } else { init.clone() };
+            let x = self.fresh_elem(l);
             self.env.put(l, o, x);
         }
     }
@@ -102,12 +149,14 @@ impl<'a, E: Env> Ev<'a, E> {
             vals.push(self.eval_arg(a)?);
         }
         let (mut f, evs): (Vec<V>, Vec<(usize, u32)>) = match self.env.classes().get(c as usize) {
-            Some(cl) => (cl.fields.iter().map(|f| f.init.clone()).collect(), cl.fields.iter().enumerate().filter(|(_, f)| f.kind == VKind::Event && f.ct.is_none()).map(|(i, f)| (i, f.w)).collect()),
+            Some(cl) => (cl.fields.iter().map(|f| f.init.clone()).collect(), cl.fields.iter().enumerate().filter(|(_, f)| (f.kind == VKind::Event && f.ct.is_none()) || !f.desc.eevo.is_empty()).map(|(i, f)| (i, f.w)).collect()),
             None => return Err("unknown class".into()),
         };
-        // every event property refers to a new event object
+        // every event property (and every event inside a struct property)
+        // refers to a new event object
         for (i, w) in evs {
-            f[i] = self.new_events(w);
+            let desc = self.env.classes()[c as usize].fields[i].desc.clone();
+            f[i] = if desc.eevo.is_empty() { self.new_events(w) } else { self.with_new_events(&f[i], w, &desc.eevo) };
         }
         // an object that can be randomized gets its own generator, seeded
         // with the next value of the creating process's (IEEE 1800-2017 §18.14.1)

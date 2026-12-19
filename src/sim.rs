@@ -308,46 +308,48 @@ impl<'a> Lower<'a> {
     }
 }
 
-const LABEL_BASE: usize = usize::MAX / 2;
-thread_local! {
-    static LABELS: std::cell::RefCell<Vec<usize>> = std::cell::RefCell::new(Vec::new());
-}
-
-/// variables read by the delays and event controls of a statement (not part
-/// of stmt_reads, which gives the sensitivity of `@*`)
+/// variables read by the delays and event controls inside a statement
+/// (not sensitivities: the automatic variables a fork branch refers to)
 fn timing_reads(s: &Stmt, out: &mut Vec<Sens>, d: &Design) {
-    match s {
-        Stmt::Timed(t, b) => {
-            match t {
-                Timing::Delay(e) => expr_reads(e, out, d),
-                Timing::Event(terms) => {
-                    for t in terms {
-                        expr_reads(&t.e, out, d);
-                        if let Some(c) = &t.iff {
-                            expr_reads(c, out, d);
-                        }
-                    }
+    let t = |tm: &Timing, out: &mut Vec<Sens>| match tm {
+        Timing::Delay(e) => expr_reads(e, out, d),
+        Timing::Event(terms) => {
+            for x in terms {
+                expr_reads(&x.e, out, d);
+                if let Some(i) = &x.iff {
+                    expr_reads(i, out, d);
                 }
             }
+        }
+    };
+    match s {
+        Stmt::Timed(tm, b) => {
+            t(tm, out);
             timing_reads(b, out, d);
         }
+        Stmt::Nba(_, _, Some(tm)) => t(tm, out),
         Stmt::Block(_, l) | Stmt::Fork(_, l) => l.iter().for_each(|x| timing_reads(x, out, d)),
         Stmt::If(_, a, b) => {
             timing_reads(a, out, d);
             timing_reads(b, out, d);
         }
-        Stmt::Case(_, _, items, x) => {
-            items.iter().for_each(|(_, b)| timing_reads(b, out, d));
-            timing_reads(x, out, d);
+        Stmt::Case(_, _, items, df) => {
+            items.iter().for_each(|x| timing_reads(&x.1, out, d));
+            timing_reads(df, out, d);
         }
-        Stmt::For(a, _, b, c) => {
+        Stmt::For(a, _, b, body) => {
             timing_reads(a, out, d);
             timing_reads(b, out, d);
-            timing_reads(c, out, d);
+            timing_reads(body, out, d);
         }
-        Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Repeat(_, b) | Stmt::Forever(b) | Stmt::Wait(_, b) | Stmt::Line(_, b) => timing_reads(b, out, d),
+        Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Repeat(_, b) | Stmt::Wait(_, b) | Stmt::Forever(b) | Stmt::Line(_, b) => timing_reads(b, out, d),
         _ => {}
     }
+}
+
+const LABEL_BASE: usize = usize::MAX / 2;
+thread_local! {
+    static LABELS: std::cell::RefCell<Vec<usize>> = std::cell::RefCell::new(Vec::new());
 }
 
 impl Thread {
@@ -1453,6 +1455,17 @@ impl Kernel {
         // refers to its own event object
         for vi in 0..self.d.vars.len() {
             let v = &self.d.vars[vi];
+            if !v.evo.is_empty() {
+                // a struct (or an array of structs) holding events
+                let (n, w, offs) = (v.elems(), v.w, v.evo.clone());
+                let mut ev = Ev::new(self);
+                for e in 0..n {
+                    let x = ev.env.get(vi as VarId, e);
+                    let x = ev.with_new_events(&x, w, &offs);
+                    ev.env.put(vi as VarId, e, x);
+                }
+                continue;
+            }
             if v.kind != VKind::Event || v.ct.is_some() {
                 continue;
             }
@@ -2327,11 +2340,11 @@ impl Kernel {
                                 None => self.threads[tid as usize].autos.push((v, c)),
                             }
                             let var = &self.d.vars[v as usize];
-                            let init = if var.kind == VKind::Event && var.ct.is_none() {
-                                // events refer to new event objects
-                                let (n, w) = (var.elems(), var.w);
+                            let init = if (var.kind == VKind::Event && var.ct.is_none()) || !var.evo.is_empty() {
+                                // events (also those inside structs) refer to new event objects
+                                let n = var.elems();
                                 let mut ev = Ev::new(self);
-                                (0..n).map(|_| ev.new_events(w)).collect()
+                                (0..n).map(|_| ev.fresh_elem(v)).collect()
                             } else {
                                 vec![var.init.clone(); var.elems()]
                             };

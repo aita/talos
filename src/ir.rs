@@ -59,6 +59,9 @@ pub struct CTy {
     /// elements are structs holding handles (events, class handles) at
     /// arbitrary bit offsets: the collector scans their bits
     pub ehh: bool,
+    /// bit offsets of the events inside an element that is a struct (or an
+    /// array of structs) holding events: a new element gets new event objects
+    pub eevo: Vec<u32>,
     /// elements are of this enum type
     pub eenm: Option<Rc<EnumInfo>>,
     /// keys of an associative array are handles of objects of this class
@@ -174,6 +177,9 @@ pub struct Var {
     pub ct: Option<Rc<CTy>>,
     /// a struct (or array of structs) holding handles: the collector scans its bits
     pub hh: bool,
+    /// bit offsets of the events inside each element of a struct (or array
+    /// of structs) holding events: each gets a new event object at creation
+    pub evo: Vec<u32>,
 }
 
 impl Var {

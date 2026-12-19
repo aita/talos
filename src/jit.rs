@@ -344,7 +344,8 @@ impl<'a> Check<'a> {
                 }
                 for v in func.args.iter().map(|a| a.1).chain(func.ret).chain(func.locals.iter().copied()) {
                     let var = &self.d.vars[v as usize];
-                    if var.is_array() || !var_ok(var) {
+                    // (a struct holding events gets new event objects per call)
+                    if var.is_array() || !var_ok(var) || !var.evo.is_empty() {
                         return Err(format!("function {} variable {}", func.name, var.name));
                     }
                 }

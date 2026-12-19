@@ -661,6 +661,12 @@ impl<'a, E: Env> Ev<'a, E> {
                     for x in vals {
                         crate::gc::ev_words(x, w, |h| self.env.heap().gc.pins.push((h, None)));
                     }
+                } else if var.hh {
+                    // structs holding handles at any bit offset
+                    let w = var.w;
+                    for x in vals {
+                        crate::gc::any_handles(x, w, |h| self.env.heap().gc.pins.push((h, None)));
+                    }
                 }
             }
         }
@@ -1271,7 +1277,10 @@ impl<'a, E: Env> Ev<'a, E> {
             return;
         }
         if let Some((h, k, ct)) = &t.cel {
-            self.store_elem(*h, k, t.var, t.lo, t.n, t.full, x, ct.ew, Some(ct.einit.clone()));
+            // a partial write may create the element: one of a struct type
+            // holding events gets new event objects
+            let einit = if !t.full && !ct.eevo.is_empty() && !self.elem_exists(*h, k) { self.fresh_celem(ct) } else { ct.einit.clone() };
+            self.store_elem(*h, k, t.var, t.lo, t.n, t.full, x, ct.ew, Some(einit));
             return;
         }
         if t.full {
@@ -1449,6 +1458,16 @@ impl<'a, E: Env> Ev<'a, E> {
                         f => return Ok(f),
                     }
                 }
+            }
+            Stmt::Sys(name, args, _, _) if &**name == "$__init_local" => {
+                // a fresh instance of an automatic variable declared in a
+                // fork block: its events refer to new event objects
+                if let Some(SysArg::E(e)) = args.first() {
+                    if let EK::Const(v) = &e.k {
+                        self.init_local(v.lo() as VarId);
+                    }
+                }
+                Ok(Flow::Normal)
             }
             Stmt::Sys(name, args, scope, loc) => self.env.systask(name, args, scope, *loc),
             Stmt::Task(f, ins, outs) => self.task(*f, ins, outs),
