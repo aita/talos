@@ -1,0 +1,1 @@
+tests/sv/type_param_restrict_bad.sv:6: type parameter T must be a union type, got struct

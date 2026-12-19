@@ -336,6 +336,9 @@ pub struct Param {
     pub local: bool,
     pub is_type: bool,
     pub type_val: Option<DataType>,
+    /// a type parameter restricted to a kind of type (IEEE 1800-2023
+    /// 6.20.3): "enum", "struct", "union", "class" or "interface class"
+    pub type_restrict: Option<&'static str>,
     pub loc: Loc,
 }
 

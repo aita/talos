@@ -138,6 +138,8 @@ pub struct Parser {
     uniq: u32,
     /// which value of a min:typ:max expression is used: 0 min, 1 typ, 2 max
     pub mtm: u8,
+    /// the forward type after the last `type` keyword of a type parameter
+    type_restrict: Option<&'static str>,
 }
 
 fn binprec(o: &str) -> i32 {
@@ -207,7 +209,29 @@ impl Parser {
             defined_types: HashSet::new(),
             uniq: 0,
             mtm: 1,
+            type_restrict: None,
         }
+    }
+
+    /// `type [forward_type]` starting a type parameter declaration: the
+    /// restriction is kept for the parameters that follow
+    fn accept_type_kw(&mut self) -> bool {
+        if !self.accept("type") {
+            return false;
+        }
+        self.type_restrict = None;
+        for k in ["enum", "struct", "union", "class"] {
+            if self.word_k(0, k) {
+                self.i += 1;
+                self.type_restrict = Some(k);
+                return true;
+            }
+        }
+        if self.word_k(0, "interface") && self.word_k(1, "class") {
+            self.i += 2;
+            self.type_restrict = Some("interface class");
+        }
+        true
     }
 
     /// `e` or `e : typ : max` (a mintypmax_expression): the selected value
@@ -2127,10 +2151,10 @@ impl Parser {
         if is_type {
             self.type_params.insert(name.clone());
             let tv = if self.accept("=") { Some(self.data_type()?) } else { None };
-            return Ok(Param { name, dt: None, udims, val: None, local, is_type: true, type_val: tv, loc: l });
+            return Ok(Param { name, dt: None, udims, val: None, local, is_type: true, type_val: tv, type_restrict: self.type_restrict, loc: l });
         }
         let val = if self.accept("=") { Some(self.mintypmax()?) } else { None };
-        Ok(Param { name, dt, udims, val, local, is_type: false, type_val: None, loc: l })
+        Ok(Param { name, dt, udims, val, local, is_type: false, type_val: None, type_restrict: None, loc: l })
     }
 
     fn module_item(&mut self) -> R<Vec<Item>> {
@@ -2163,7 +2187,7 @@ impl Parser {
             }
             Tok::Kw(k @ ("parameter" | "localparam")) => {
                 self.adv();
-                let is_type = self.accept("type");
+                let is_type = self.accept_type_kw();
                 let dt = if is_type { None } else { self.opt_dtype(false)? };
                 let mut out = vec![Item::Param(self.param_assign(dt.clone(), k == "localparam", is_type)?)];
                 while self.accept(",") {
@@ -2545,7 +2569,7 @@ impl Parser {
                 if self.accept("(") {
                     let e = if self.at(")") {
                         None
-                    } else if params && self.at_type_start() && !self.is_value_id() {
+                    } else if params && (self.at_virtual_if() || self.at_type_start() && !self.is_value_id()) {
                         let dt = self.data_type()?;
                         Some(mk(ExprKind::Type(Box::new(dt)), l))
                     } else {
@@ -2556,7 +2580,7 @@ impl Parser {
                 } else {
                     out.push(Conn::Named(n.clone(), Some(mk(ExprKind::Id(n), l))));
                 }
-            } else if params && self.at_type_start() && !self.is_value_id() {
+            } else if params && (self.at_virtual_if() || self.at_type_start() && !self.is_value_id()) {
                 let l = self.loc();
                 let dt = self.data_type()?;
                 out.push(Conn::Positional(mk(ExprKind::Type(Box::new(dt)), l)));
@@ -3028,9 +3052,9 @@ impl Parser {
                     if self.at("localparam") || self.at("parameter") {
                         local = self.at("localparam");
                         self.adv();
-                        is_type = self.accept("type");
+                        is_type = self.accept_type_kw();
                         dt = if is_type { None } else { self.opt_dtype(false)? };
-                    } else if self.accept("type") {
+                    } else if self.accept_type_kw() {
                         is_type = true;
                         dt = None;
                     } else if !(self.is_id(0) && (self.at_k(1, "=") || self.at_k(1, ",") || self.at_k(1, ")"))) {
@@ -3231,9 +3255,9 @@ impl Parser {
                 if self.at("localparam") || self.at("parameter") {
                     local = self.at("localparam");
                     self.adv();
-                    is_type = self.accept("type");
+                    is_type = self.accept_type_kw();
                     dt = if is_type { None } else { self.opt_dtype(false)? };
-                } else if self.accept("type") {
+                } else if self.accept_type_kw() {
                     is_type = true;
                     dt = None;
                 } else if !(self.is_id(0) && (self.at_k(1, "=") || self.at_k(1, ",") || self.at_k(1, ")"))) {
@@ -3314,7 +3338,7 @@ impl Parser {
         if self.at("parameter") || self.at("localparam") {
             let local = self.at("localparam");
             self.adv();
-            let is_type = self.accept("type");
+            let is_type = self.accept_type_kw();
             let dt = if is_type { None } else { self.opt_dtype(false)? };
             let mut out = vec![ClassItem::Param(self.param_assign(dt.clone(), local, is_type)?)];
             while self.accept(",") {

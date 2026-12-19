@@ -51,6 +51,7 @@ fn err<T>(loc: Loc, msg: impl Into<String>) -> R<T> {
 pub struct StructInfo {
     /// name, lsb offset, type
     pub fields: Vec<(String, i64, Rc<Ty>)>,
+    pub union: bool,
 }
 
 impl Ty {
@@ -946,7 +947,7 @@ impl Elab {
                 }
                 let two = out.iter().all(|f| f.2.two);
                 let s = dt.signed.unwrap_or(false);
-                Rc::new(Ty { w: total, s, two, kind: VKind::Logic, dims: vec![], elem: None, strukt: Some(Rc::new(StructInfo { fields: out })), enm: None, cont: None, un: vec![], cls: None, vif: None })
+                Rc::new(Ty { w: total, s, two, kind: VKind::Logic, dims: vec![], elem: None, strukt: Some(Rc::new(StructInfo { fields: out, union: *union })), enm: None, cont: None, un: vec![], cls: None, vif: None })
             }
             TypeKind::ClassSpec(pkg, n, args) => self.class_spec_type(sc, pkg.as_deref(), n, args, dt.loc)?,
             TypeKind::Scoped(..) | TypeKind::Named(..) => {
@@ -2222,8 +2223,8 @@ impl Elab {
         if let Some(e) = &t.enm {
             return if e.name.is_empty() { "enum".into() } else { e.name.clone() };
         }
-        if t.strukt.is_some() {
-            return "struct".into();
+        if let Some(si) = &t.strukt {
+            return if si.union { "union" } else { "struct" }.into();
         }
         if t.dims.is_empty() {
             match (t.w, t.s, t.two) {
@@ -4513,6 +4514,27 @@ impl Elab {
                     None => return err(p.loc, format!("type parameter {} has no default", p.name)),
                 },
             };
+            if let Some(r) = p.type_restrict {
+                // IEEE 1800-2023 6.20.3: the type must be of the restricted kind
+                let plain = t.dims.is_empty() && t.un.is_empty();
+                let ok = match r {
+                    "enum" => t.un.is_empty() && t.enm.is_some(),
+                    "struct" => plain && t.strukt.as_ref().is_some_and(|s| !s.union),
+                    "union" => plain && t.strukt.as_ref().is_some_and(|s| s.union),
+                    "class" => t.cls.is_some_and(|c| !self.classes[c as usize].is_iface),
+                    _ => t.cls.is_some_and(|c| self.classes[c as usize].is_iface),
+                };
+                if !ok {
+                    let want = match r {
+                        "enum" => "an enum",
+                        "struct" => "a struct",
+                        "union" => "a union",
+                        "class" => "a class",
+                        _ => "an interface class",
+                    };
+                    return err(p.loc, format!("type parameter {} must be {} type, got {}", p.name, want, self.ty_name(&t)));
+                }
+            }
             return Ok(Sym::Type(t));
         }
         if ov.is_none() && matches!(p.val.as_ref().map(|e| &e.k), Some(AK::Dollar)) {
