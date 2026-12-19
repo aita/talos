@@ -40,6 +40,15 @@ with a `note:`).
   with more than one loop variable are not supported. The solver is not
   guaranteed to produce the same sequences as other simulators; randomization
   is deterministic for a given `--seed`.
+- **Not implemented**: `process::suspend`/`resume`; tagged unions and
+  `matches`; clocking blocks and procedural `##n` cycle delays;
+  `type(expr)'(x)` casts; the `%+d` format flag; streaming into
+  multi-dimensional unpacked arrays and `{>>{f}} = g` with a whole fixed array
+  on the right-hand side.
+- **`unique` / `priority`** are parsed but violations are not reported.
+- **Language versions**: under a 1364 keyword set (`--std`, `` `begin_keywords ``)
+  SystemVerilog-only syntax is still accepted rather than reported, and
+  `chandle` is always treated as a type name.
 - **Timing**: specify blocks, timing checks and `$sdf_annotate` are only
   active with `--specify`.
 
