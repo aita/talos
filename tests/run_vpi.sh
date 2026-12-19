@@ -7,7 +7,9 @@
 #     functions, cbForce / cbRelease) on tests/vpi/more.v, compared with
 #     tests/vpi/more.expect, tests/vpi/misc_vpi.c (user data, info
 #     routines, vpi_mcd_*) on tests/vpi/misc.v, compared with
-#     tests/vpi/misc.expect, and tests/vpi/force_vpi.c (VPI force / release
+#     tests/vpi/misc.expect, tests/vpi/props_vpi.c (object properties,
+#     vpi_put_value formats) on tests/vpi/props.v, compared with vvp (or
+#     tests/vpi/props.expect), and tests/vpi/force_vpi.c (VPI force / release
 #     of what compiled code writes) on tests/vpi/force.sv, compared with
 #     tests/vpi/force.expect and, but for value-change callbacks (Icarus
 #     orders them differently and reports writes of forced variables), vvp;
@@ -63,6 +65,20 @@ else
     tag=misc${mode// /}
     timeout ${TEST_TIMEOUT:-20} "$TALOS" run $mode -M "$OUT" -m misc tests/vpi/misc.v > "$OUT/$tag.out" 2>&1
     if diff -q tests/vpi/misc.expect "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
+  done
+  # object properties, vpi_put_value in each string format: compared with
+  # vvp (or tests/vpi/props.expect); not in --two-state, where x / z put
+  # by the module read back as 0
+  cc -shared -fPIC -I"$inc" -o "$OUT/props.vpi" tests/vpi/props_vpi.c || bad "cc props_vpi.c"
+  if command -v vvp >/dev/null && iverilog -o "$OUT/props.vvp" tests/vpi/props.v 2>/dev/null; then
+    (cd "$OUT" && timeout ${TEST_TIMEOUT:-20} vvp -M"$OUT" -mprops props.vvp 2>&1) > "$OUT/props.ref"
+  else
+    cp tests/vpi/props.expect "$OUT/props.ref"
+  fi
+  for mode in "" "--no-jit"; do
+    tag=props${mode// /}
+    timeout ${TEST_TIMEOUT:-20} "$TALOS" run $mode -M "$OUT" -m props tests/vpi/props.v > "$OUT/$tag.out" 2>&1
+    if diff -q "$OUT/props.ref" "$OUT/$tag.out" >/dev/null; then ok "$tag"; else bad "$tag"; fi
   done
   # VPI force / release of variables and nets compiled code writes
   # (TALOS_JIT_LAZY=0: compiled at once, so that the force also comes while
@@ -123,6 +139,7 @@ for n in "${failed[@]}"; do
   case $n in
     basic*) diff "$OUT/basic.ref" "$OUT/$n.out" | head -${DIFFN:-10} ;;
     more*) diff tests/vpi/more.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
+    props*) diff "$OUT/props.ref" "$OUT/$n.out" | head -${DIFFN:-10} ;;
     misc*) diff tests/vpi/misc.expect "$OUT/$n.out" | head -${DIFFN:-10} ;;
     force*) { diff tests/vpi/force.expect "$OUT/$n.out"; nochange "$OUT/$n.out" | diff "$OUT/force.ref" -; } | head -${DIFFN:-10} ;;
     cocotb*) { [ -n "$ref" ] && diff "$ref" "$OUT/$n.rows"; tail -5 "$OUT/$n.log"; } | head -${DIFFN:-20} ;;

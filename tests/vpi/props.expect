@@ -1,0 +1,15 @@
+top.r8: vpiReg size 8 vector 1 scalar 0 signed 0
+top.r1: vpiReg size 1 vector 0 scalar 1 signed 0
+top.rs: vpiReg size 12 vector 1 scalar 0 signed 1
+top.n: vpiIntegerVar size 32 vector 1 scalar 0 signed 1
+top.w4: vpiNet size 4 vector 1 scalar 0 signed 0
+top.w1: vpiNet size 1 vector 0 scalar 1 signed 0
+top.P: vpiParameter size 32 signed 1
+top.PV: vpiParameter size 8 signed 0
+top: top 1 unit -9 precision -12
+u: top 0 def sub
+port a index 0 input size 4
+port y index 1 output size 1
+port w index 2 inout size 1
+r8=00001x0z rs=-17 r1=1 n=127 f=2.5
+r8=11111111 rs=100 r1=z n=-3
