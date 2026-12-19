@@ -102,6 +102,12 @@ with a `note:`).
   a module or block that are not formal arguments are looked up where the
   `let` is used, not where it is declared (package `let`s resolve them in
   the package).
+- **Ports and connections**: the members of a concatenation port
+  (`.b({hi, lo})`) are connected through copies, without net collapsing or
+  port coercion; `` `unconnected_drive `` is ignored (unconnected inputs
+  float to `z`).
+- **`$unit` declarations** that follow a module in the source are visible
+  in it.
 - **Tagged unions** (7.3.2, 11.9) use the packed layout also when unpacked
   (tag in the most significant bits, the member right-justified, zero
   padding written by `tagged` expressions). Reading or writing a member that

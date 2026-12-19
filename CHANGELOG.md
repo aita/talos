@@ -27,6 +27,23 @@ All notable changes to Talos are documented here. The format follows
   `$stable`, `$changed`, `$sampled`) of expressions reading local variables:
   the previous value is the one of the same thread at the previous clock
   tick.
+- Name lookup: a type and a value of the same name hide each other by
+  scope and declaration order (3.13, 6.18, 23.9), so type names can be
+  reused as port, parameter, function, net, variable and instance names;
+  upward lookup of tasks and functions (23.8); hierarchical references
+  into named blocks and through assertion labels; package `export`;
+  nested modules and programs (23.4).
+- Ports: explicit and concatenation ports (`.a(x)`, `.b({hi, lo})`), blank
+  ordered connections, implicit nets in connections, interface port
+  arrays and interfaces declared after their use; `.*` connects only names
+  declared before the instance (all names with
+  `--relaxed-declaration-order`); a port without a modport connected to a
+  modport port keeps its restrictions.
+- Typed assignment patterns `T'{...}`, soft packed unions (1800-2023), any
+  expression as a timing check condition.
+- Checks: duplicate port names, non-constant port defaults, hierarchical
+  references to automatic variables, a type used as a value, `.*` with
+  nothing to connect.
 
 ### Fixed
 - An `output` port declared without a data type is a net (IEEE 1800-2017

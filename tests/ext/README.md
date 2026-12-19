@@ -81,19 +81,19 @@ Each test runs in a scratch directory with a 20 s timeout (`--timeout`).
 that fails today with a reason, grouped by category. `tests/regress.sh ext`
 exits non-zero on a failure that is not listed (a regression) and reports
 listed tests that now pass as `xpass` (remove their lines). Counts are for
-sv-tests (1028 tests, 1026 pass) and ivtest master (1539 run, 1250 pass,
+sv-tests (1028 tests, 1026 pass) and ivtest master (1539 run, 1293 pass,
 303 skipped):
 
 | category | sv-tests | ivtest |
 |---|---:|---:|
-| Not implemented in Talos | 1 | 61 |
+| Not implemented in Talos | 1 | 7 |
 | Known Talos bug | 0 | 0 |
 | Invalid code accepted: compile-time check missing in Talos | 0 | 0 |
 | Test expectation unsatisfiable or contradicts the LRM | 1 | 0 |
-| iverilog-specific behaviour or diagnostics (not required by IEEE 1800-2017) | 0 | 135 |
+| iverilog-specific behaviour or diagnostics (not required by IEEE 1800-2017) | 0 | 146 |
 | SDF annotation, INTERCONNECT and specify/timing checks | 0 | 67 |
 | Verilog-AMS and iverilog extensions | 0 | 26 |
-| **total** | 2 | 289 |
+| **total** | 2 | 246 |
 
 The categories are root-cause buckets: *not implemented* (a named feature),
 *known bug* (wrong result, see the reason), *compile-time check missing*
