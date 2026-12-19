@@ -523,6 +523,11 @@ class Gen:
             items.append(f'      default: $display("{t} default");')
         # $unsigned: iverilog matches a signed selector against several
         # unsigned items wrongly (case (s) with s = 3'sb111 misses 5'b00111)
+        # iverilog also mismatches $unsigned($signed(x)) of a 1-bit x against
+        # wider items (casez ($unsigned($signed(1'b1))) matches 8'b0?111?1?);
+        # a concatenation makes that operand unsigned instead
+        if sel.startswith("$signed("):
+            sel = "{" + sel + "}"
         return f"    {kw} ($unsigned({sel}))\n" + "\n".join(items) + "\n    endcase"
 
 
