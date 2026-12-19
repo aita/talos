@@ -2805,6 +2805,10 @@ impl Elab {
                 self.typedef(&fsc, &d.name, &d.dt, &d.udims)?;
                 continue;
             }
+            if d.kind == DKind::Param {
+                self.local_param(&fsc, d)?;
+                continue;
+            }
             let v = self.declare_local(&fsc, d)?;
             if d.is_static {
                 if let Some(e) = &d.init {
@@ -2884,6 +2888,14 @@ impl Elab {
             self.typedef_decls.insert(Rc::as_ptr(&t), (t.clone(), dt.clone(), sc.clone()));
         }
         self.declare(sc, n, Sym::Type(t), dt.loc)
+    }
+
+    /// a parameter declared in a block or function: a named constant
+    fn local_param(&mut self, sc: &ScopeRef, d: &ast::Decl) -> R<()> {
+        let explicit = !(matches!(d.dt.kind, TypeKind::Implicit) && d.dt.packed.is_empty() && d.dt.signed.is_none());
+        let p = ast::Param { name: d.name.clone(), dt: explicit.then(|| d.dt.clone()), udims: d.udims.clone(), val: d.init.clone(), local: true, is_type: false, type_val: None, type_restrict: None, loc: d.loc };
+        let s = self.param_value(sc, &p, None)?;
+        self.declare(sc, &d.name, s, d.loc)
     }
 
     fn declare_local(&mut self, sc: &ScopeRef, d: &ast::Decl) -> R<VarId> {
@@ -3713,6 +3725,10 @@ impl Elab {
                         self.typedef(&bsc, &d.name, &d.dt, &d.udims)?;
                         continue;
                     }
+                    if d.kind == DKind::Param {
+                        self.local_param(&bsc, d)?;
+                        continue;
+                    }
                     if let Some(s) = self.cover_local_decl(&bsc, d)? {
                         out.push(s);
                         continue;
@@ -4162,6 +4178,10 @@ impl Elab {
                 for d in decls {
                     if d.kind == DKind::Typedef {
                         self.typedef(&bsc, &d.name, &d.dt, &d.udims)?;
+                        continue;
+                    }
+                    if d.kind == DKind::Param {
+                        self.local_param(&bsc, d)?;
                         continue;
                     }
                     let v = self.declare_local(&bsc, d)?;
@@ -5154,7 +5174,7 @@ impl Elab {
                     let name = format!("{}.final", sc.borrow().path);
                     self.add_proc(Proc { kind: PK::Final, body: b, name, loc: body.loc, sens: None, run_at_start: false });
                 }
-                Item::Ignored("forward class typedef", _) => {}
+                Item::Ignored("forward class typedef" | "forward typedef", _) => {}
                 Item::Ignored(what, l) => self.d.notes.push(format!("line {}: {} ignored", l.line, what)),
                 Item::Covergroup(cg) => self.cover_body(sc, cg)?,
                 Item::Assertion(a) => match self.sva_assert(sc, a) {

@@ -599,7 +599,7 @@ impl Parser {
             Tok::Num(s) => {
                 self.adv();
                 if s.contains('.') || ((s.contains('e') || s.contains('E')) && !s.contains('\'')) {
-                    mk(ExprKind::Real(s.parse::<f64>().map_err(|_| ParseError { loc: l, msg: "bad real".into() })?), l)
+                    mk(ExprKind::Real(s.replace('_', "").parse::<f64>().map_err(|_| ParseError { loc: l, msg: "bad real".into() })?), l)
                 } else {
                     mk(ExprKind::Num(parse_number(l, &s)?), l)
                 }
@@ -1214,16 +1214,17 @@ impl Parser {
 
     fn typedef(&mut self) -> R<Item> {
         self.expect("typedef")?;
-        if self.word_k(0, "class") && self.is_id(1) && self.at_k(2, ";") {
-            self.adv();
+        let iface_class = self.word_k(0, "interface") && self.word_k(1, "class");
+        if (self.word_k(0, "class") && self.is_id(1) && self.at_k(2, ";")) || (iface_class && self.is_id(2) && self.at_k(3, ";")) {
+            self.i += if iface_class { 2 } else { 1 };
             let n = self.ident()?;
             self.expect(";")?;
             self.fwd_types.push((n.clone(), self.loc()));
             self.typedefs.insert(n);
             return Ok(Item::Ignored("forward class typedef", self.loc()));
         }
-        // forward typedef: typedef [enum|struct] name;
-        if (self.is_id(0) && self.at_k(1, ";")) || ((self.at("enum") || self.at("struct")) && self.is_id(1) && self.at_k(2, ";")) {
+        // forward typedef: typedef [enum|struct|union] name;
+        if (self.is_id(0) && self.at_k(1, ";")) || ((self.at("enum") || self.at("struct") || self.at("union")) && self.is_id(1) && self.at_k(2, ";")) {
             if !self.is_id(0) {
                 self.adv();
             }
@@ -1249,6 +1250,31 @@ impl Parser {
             Item::Typedef(name, dt, udims) => Some(Decl { kind: DKind::Typedef, dt, name, udims, init: None, loc: l, is_const: false, automatic: false, is_static: false, drive: Default::default() }),
             _ => None,
         })
+    }
+
+    /// parameter / localparam declarations among the declarations of a
+    /// block or function (block_item_declaration): local constants
+    fn local_params(&mut self) -> R<Vec<Decl>> {
+        let l = self.loc();
+        self.adv();
+        if self.at("type") {
+            return self.err("type parameters in blocks are not supported");
+        }
+        let dt = self.opt_dtype(false)?;
+        let mut out = Vec::new();
+        loop {
+            let p = self.param_assign(dt.clone(), true, false)?;
+            let Some(v) = p.val else {
+                return self.err(format!("parameter {} needs a value", p.name));
+            };
+            let dt = p.dt.unwrap_or(DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: l });
+            out.push(Decl { kind: DKind::Param, dt, name: p.name, udims: p.udims, init: Some(v), loc: p.loc, is_const: true, automatic: false, is_static: false, drive: Default::default() });
+            if !self.accept(",") {
+                break;
+            }
+        }
+        self.expect(";")?;
+        Ok(out)
     }
 
     fn is_decl_start(&self) -> bool {
@@ -1467,7 +1493,7 @@ impl Parser {
             Tok::Num(s) => {
                 self.adv();
                 if s.contains('.') {
-                    return Ok(mk(ExprKind::Real(s.parse().unwrap_or(0.0)), l));
+                    return Ok(mk(ExprKind::Real(s.replace('_', "").parse().unwrap_or(0.0)), l));
                 }
                 Ok(mk(ExprKind::Num(parse_number(l, &s)?), l))
             }
@@ -1656,10 +1682,19 @@ impl Parser {
                 let mut init = Vec::new();
                 let mut decls = Vec::new();
                 if !self.at(";") {
+                    // after a declaration, `, name = value` declares another
+                    // variable of the same type (for_variable_declaration)
+                    let mut prev: Option<DataType> = None;
                     loop {
-                        if self.is_decl_start() {
-                            let _ = self.accept("automatic");
-                            let dt = self.data_type()?;
+                        let is_decl = self.at("var") || self.is_decl_start();
+                        if is_decl || (prev.is_some() && self.is_id(0) && self.at_k(1, "=")) {
+                            let dt = if is_decl {
+                                let _ = self.accept("var") || self.accept("automatic");
+                                self.data_type()?
+                            } else {
+                                prev.clone().unwrap()
+                            };
+                            prev = Some(dt.clone());
                             let n = self.ident()?;
                             self.expect("=")?;
                             let v = self.expr()?;
@@ -2000,6 +2035,10 @@ impl Parser {
                 if let Some(d) = self.local_typedef()? {
                     decls.push(d);
                 }
+                continue;
+            }
+            if (self.at("parameter") || self.at("localparam")) && stmts.is_empty() {
+                decls.extend(self.local_params()?);
                 continue;
             }
             if self.is_decl_start() && stmts.is_empty() {
@@ -2713,6 +2752,7 @@ impl Parser {
                         decls.push(d);
                     }
                 }
+                Tok::Kw("parameter" | "localparam") if stmts.is_empty() => decls.extend(self.local_params()?),
                 _ => {
                     if self.is_decl_start() && stmts.is_empty() {
                         decls.extend(self.decl()?);
@@ -3126,7 +3166,7 @@ impl Parser {
         let mut unit_items = Vec::new();
         let l0 = self.loc();
         while !matches!(self.tok(), Tok::Eof) {
-            if self.at("module") || self.at("macromodule") {
+            if self.at("module") || self.word_k(0, "macromodule") {
                 mods.push(self.unit(UnitKind::Module)?);
             } else if self.at("interface") && !self.word_k(1, "class") {
                 mods.push(self.unit(UnitKind::Interface)?);

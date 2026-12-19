@@ -231,6 +231,8 @@ pub enum DKind {
     Net,
     /// a typedef in a function or block (name = type name, dt + udims = type)
     Typedef,
+    /// a parameter / localparam in a function or block (init = its value)
+    Param,
 }
 
 /// drive strength (strength of a 0, strength of a 1: 0 = highz .. 7 = supply)

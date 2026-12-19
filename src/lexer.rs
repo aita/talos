@@ -412,6 +412,21 @@ impl Lexer {
                             b't' => buf.push(b'\t'),
                             b'\\' => buf.push(b'\\'),
                             b'"' => buf.push(b'"'),
+                            b'v' => buf.push(0x0b),
+                            b'f' => buf.push(0x0c),
+                            b'a' => buf.push(0x07),
+                            b'x' if st.src.get(st.i + 2).is_some_and(|c| c.is_ascii_hexdigit()) => {
+                                // \xdd: one or two hex digits (IEEE 1800-2017 5.9.1)
+                                let mut v = 0u32;
+                                let mut k = 0;
+                                while k < 2 && st.src.get(st.i + 2 + k).is_some_and(|c| c.is_ascii_hexdigit()) {
+                                    v = v * 16 + (st.src[st.i + 2 + k] as char).to_digit(16).unwrap();
+                                    k += 1;
+                                }
+                                buf.push(v as u8);
+                                st.i += 2 + k;
+                                continue;
+                            }
                             b'\n' => st.line += 1,
                             b'0'..=b'7' => {
                                 let mut v = 0u32;
@@ -421,7 +436,7 @@ impl Lexer {
                                     k += 1;
                                 }
                                 buf.push(v as u8);
-                                st.i += 2 + k;
+                                st.i += 1 + k;
                                 continue;
                             }
                             _ => {
@@ -570,6 +585,26 @@ impl Lexer {
                     }
                     match self.defines.get(&cur[q + 1..e]) {
                         Some(m) if m.params.is_none() => out.push_str(&m.body),
+                        Some(m) => match macro_args(&cur, e) {
+                            // actual arguments in parentheses
+                            Some((args, after)) if args.len() <= m.params.as_ref().unwrap().len().max(1) => {
+                                let params = m.params.as_ref().unwrap();
+                                let vals: Option<Vec<String>> = params
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(ix, (_, d))| args.get(ix).cloned().filter(|a| !a.is_empty()).or_else(|| d.clone()).or_else(|| (ix < args.len()).then(String::new)))
+                                    .collect();
+                                match vals {
+                                    Some(vals) => {
+                                        out.push_str(&substitute(&m.body, params, &vals));
+                                        q = after;
+                                        continue;
+                                    }
+                                    None => out.push_str(&cur[q..e]),
+                                }
+                            }
+                            _ => out.push_str(&cur[q..e]),
+                        },
                         _ => out.push_str(&cur[q..e]),
                     }
                     q = e;
@@ -585,6 +620,22 @@ impl Lexer {
             cur = out;
         }
         cur
+    }
+
+    /// read an included file: the directory of the including file first,
+    /// then the include directories, then the current directory
+    fn include_file(&mut self, st: &Scan, fname: &str) -> Result<(), LexError> {
+        let mut cands = Vec::new();
+        if let Some(d) = &st.dir {
+            cands.push(d.join(fname));
+        }
+        for d in &self.incdirs {
+            cands.push(d.join(fname));
+        }
+        cands.push(PathBuf::from(fname));
+        let path = cands.into_iter().find(|p| p.exists());
+        let path = path.ok_or_else(|| self.err(st, format!("cannot find include file {}", fname)))?;
+        self.lex_file(&path)
     }
 
     fn directive(&mut self, st: &mut Scan) -> Result<(), LexError> {
@@ -699,6 +750,21 @@ impl Lexer {
             }
             "include" => {
                 let k = st.skip_ws(st.i);
+                if st.src.get(k) == Some(&b'`') {
+                    // the file name given by text macros: expand the rest of the line
+                    let mut e = k;
+                    while e < st.src.len() && st.src[e] != b'\n' {
+                        e += 1;
+                    }
+                    let text = self.expand_simple(&st.text(k, e));
+                    st.i = e;
+                    let t = text.trim();
+                    let fname = match (t.chars().next(), t.chars().last()) {
+                        (Some('"'), Some('"')) | (Some('<'), Some('>')) if t.len() >= 2 => t[1..t.len() - 1].to_string(),
+                        _ => return Err(self.err(st, format!("bad `include {}", t))),
+                    };
+                    return self.include_file(st, &fname);
+                }
                 let (open, close) = match st.src.get(k) {
                     Some(b'"') => (b'"', b'"'),
                     Some(b'<') => (b'<', b'>'),
@@ -709,17 +775,7 @@ impl Lexer {
                 let end = end.ok_or_else(|| self.err(st, "bad `include"))?;
                 let fname = st.text(k + 1, end);
                 st.i = end + 1;
-                let mut cands = Vec::new();
-                if let Some(d) = &st.dir {
-                    cands.push(d.join(&fname));
-                }
-                for d in &self.incdirs {
-                    cands.push(d.join(&fname));
-                }
-                cands.push(PathBuf::from(&fname));
-                let path = cands.into_iter().find(|p| p.exists());
-                let path = path.ok_or_else(|| self.err(st, format!("cannot find include file {}", fname)))?;
-                self.lex_file(&path)?;
+                self.include_file(st, &fname)?;
             }
             "timescale" => {
                 let a = st.i;
@@ -987,6 +1043,44 @@ fn skip_string(src: &[u8], mut p: usize) -> usize {
         p += 1;
     }
     (p + 1).min(src.len())
+}
+
+/// the actual arguments of a macro use in `text` whose name ends at `p`:
+/// (arguments split at top-level commas, the position after the `)`)
+fn macro_args(text: &str, mut p: usize) -> Option<(Vec<String>, usize)> {
+    let b = text.as_bytes();
+    while p < b.len() && (b[p] == b' ' || b[p] == b'\t') {
+        p += 1;
+    }
+    if b.get(p) != Some(&b'(') {
+        return None;
+    }
+    let mut args = Vec::new();
+    let mut depth = 0;
+    let mut a0 = p + 1;
+    while p < b.len() {
+        match b[p] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    args.push(text[a0..p].trim().to_string());
+                    return Some((args, p + 1));
+                }
+            }
+            b',' if depth == 1 => {
+                args.push(text[a0..p].trim().to_string());
+                a0 = p + 1;
+            }
+            b'"' => {
+                p = skip_string(b, p);
+                continue;
+            }
+            _ => {}
+        }
+        p += 1;
+    }
+    None
 }
 
 /// "name = default" of a macro formal argument
