@@ -2,6 +2,7 @@
 
 mod ast;
 mod cont;
+mod dist;
 mod elab;
 mod eval;
 mod fmt;
@@ -10,6 +11,7 @@ mod ir;
 mod jit;
 mod lexer;
 mod parser;
+mod scan;
 mod sim;
 mod sva;
 mod value;
@@ -25,15 +27,22 @@ usage:
   talos version
 
 options:
-  --top NAME          top-level module (default: all uninstantiated modules)
+  --top NAME, -s NAME top-level module (repeatable; default: all
+                      uninstantiated modules)
   --max-time T        stop after simulation time T
-  -D NAME[=VAL]       define a macro
-  -I DIR              include directory
+  -D NAME[=VAL]       define a macro (also +define+NAME[=VAL]...)
+  -I DIR              include directory (also +incdir+DIR...)
+  -f FILE, -c FILE    read options and files from a command file
+  -y DIR              library directory searched for undefined modules
+  -Y EXT              library file extension (default .v and .sv; also
+                      +libext+EXT...)
+  -v FILE, -l FILE    library file
   +ARG                plusarg visible to $test$plusargs / $value$plusargs
   --stats             print kernel statistics and an assertion summary to stderr
   --jit               compile static processes to native code (2-state:
                       x/z initial values become 0, like Verilator)
   --jit-report        with --jit: list what was compiled and why not
+  -g*, -W*, -o FILE   accepted for iverilog compatibility and ignored
 ";
 
 struct Opts {
@@ -43,22 +52,87 @@ struct Opts {
     incdirs: Vec<PathBuf>,
     plusargs: Vec<String>,
     files: Vec<PathBuf>,
+    libdirs: Vec<PathBuf>,
+    libexts: Vec<String>,
+    libfiles: Vec<PathBuf>,
     stats: bool,
     jit: bool,
     jit_report: bool,
 }
 
-fn parse_opts(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts { top: None, max_time: None, defines: vec![], incdirs: vec![], plusargs: vec![], files: vec![], stats: false, jit: false, jit_report: false };
+/// expand $(VAR) / ${VAR} from the environment
+fn expand_env(s: &str) -> String {
+    let mut out = String::new();
+    let b = s.as_bytes();
     let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'$' && i + 1 < b.len() && (b[i + 1] == b'(' || b[i + 1] == b'{') {
+            let close = if b[i + 1] == b'(' { ')' } else { '}' };
+            if let Some(e) = s[i + 2..].find(close) {
+                let name = &s[i + 2..i + 2 + e];
+                out.push_str(&std::env::var(name).unwrap_or_default());
+                i += e + 3;
+                continue;
+            }
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// the arguments of a command file: whitespace separated, // and # comments
+fn read_cmdfile(path: &str) -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path, e))?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = match line.find("//") {
+            Some(p) => &line[..p],
+            None => line,
+        };
+        let line = if line.trim_start().starts_with('#') { "" } else { line };
+        for w in line.split_whitespace() {
+            out.push(expand_env(w));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_opts(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts {
+        top: None,
+        max_time: None,
+        defines: vec![],
+        incdirs: vec![],
+        plusargs: vec![],
+        files: vec![],
+        libdirs: vec![],
+        libexts: vec![],
+        libfiles: vec![],
+        stats: false,
+        jit: false,
+        jit_report: false,
+    };
+    let mut args: Vec<String> = args.to_vec();
+    let mut i = 0;
+    let mut depth = 0;
     while i < args.len() {
-        let a = &args[i];
+        let a = args[i].clone();
         let mut next = || -> Result<String, String> {
             i += 1;
             args.get(i).cloned().ok_or_else(|| format!("{} needs a value", a))
         };
-        if a == "--top" {
-            o.top = Some(next()?);
+        let mut add_top = |o: &mut Opts, t: String| {
+            o.top = Some(match &o.top {
+                Some(p) => format!("{},{}", p, t),
+                None => t,
+            })
+        };
+        if a == "--top" || a == "-s" {
+            let t = next()?;
+            add_top(&mut o, t);
+        } else if let Some(t) = a.strip_prefix("-s").filter(|t| !t.is_empty()) {
+            add_top(&mut o, t.to_string());
         } else if a == "--max-time" {
             o.max_time = Some(next()?.parse().map_err(|_| "bad --max-time")?);
         } else if a == "--jit" {
@@ -68,6 +142,15 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             o.jit_report = true;
         } else if a == "--stats" {
             o.stats = true;
+        } else if a == "-f" || a == "-c" || a == "-F" {
+            let f = next()?;
+            depth += 1;
+            if depth > 64 {
+                return Err("command files nested too deeply".into());
+            }
+            let more = read_cmdfile(&f)?;
+            // splice the command file's arguments in place
+            args.splice(i + 1..i + 1, more);
         } else if let Some(d) = a.strip_prefix("-D") {
             let d = if d.is_empty() { next()? } else { d.to_string() };
             let mut it = d.splitn(2, '=');
@@ -75,9 +158,31 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         } else if let Some(d) = a.strip_prefix("-I") {
             let d = if d.is_empty() { next()? } else { d.to_string() };
             o.incdirs.push(PathBuf::from(d));
+        } else if let Some(d) = a.strip_prefix("-y") {
+            let d = if d.is_empty() { next()? } else { d.to_string() };
+            o.libdirs.push(PathBuf::from(d));
+        } else if let Some(d) = a.strip_prefix("-Y") {
+            let d = if d.is_empty() { next()? } else { d.to_string() };
+            o.libexts.push(d);
+        } else if let Some(d) = a.strip_prefix("-v").or_else(|| a.strip_prefix("-l")) {
+            let d = if d.is_empty() { next()? } else { d.to_string() };
+            o.libfiles.push(PathBuf::from(d));
+        } else if a == "-o" || a == "-T" || a == "-M" || a == "-m" || a == "-p" || a == "-N" {
+            next()?;
+        } else if a.starts_with("-g") || a.starts_with("-W") || a == "-E" || a == "-V" || a == "-i" || a == "-u" {
+            // iverilog code generation / warning options: ignored
+        } else if let Some(r) = a.strip_prefix("+incdir+") {
+            o.incdirs.extend(r.split('+').filter(|x| !x.is_empty()).map(PathBuf::from));
+        } else if let Some(r) = a.strip_prefix("+define+") {
+            for d in r.split('+').filter(|x| !x.is_empty()) {
+                let mut it = d.splitn(2, '=');
+                o.defines.push((it.next().unwrap().to_string(), it.next().unwrap_or("1").to_string()));
+            }
+        } else if let Some(r) = a.strip_prefix("+libext+") {
+            o.libexts.extend(r.split('+').filter(|x| !x.is_empty()).map(|x| x.to_string()));
         } else if let Some(p) = a.strip_prefix('+') {
             o.plusargs.push(p.to_string());
-        } else if a.starts_with('-') {
+        } else if a.starts_with('-') && a.len() > 1 {
             return Err(format!("unknown option {}", a));
         } else {
             o.files.push(PathBuf::from(a));
@@ -87,24 +192,103 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
     if o.files.is_empty() {
         return Err("no input files".into());
     }
+    if o.libexts.is_empty() {
+        o.libexts = vec![".v".into(), ".sv".into()];
+    }
     Ok(o)
 }
 
-fn load(o: &Opts) -> Result<ir::Design, String> {
+/// module names instantiated anywhere in `mods`
+fn instantiated(mods: &[ast::Module]) -> std::collections::HashSet<String> {
+    fn scan(items: &[ast::Item], out: &mut std::collections::HashSet<String>) {
+        for it in items {
+            match it {
+                ast::Item::Inst(i) => {
+                    out.insert(i.mname.clone());
+                }
+                ast::Item::GenFor(g) => scan(&g.items, out),
+                ast::Item::GenIf(_, a, b) => {
+                    scan(&a.items, out);
+                    if let Some(b) = b {
+                        scan(&b.items, out);
+                    }
+                }
+                ast::Item::GenCase(_, l) => {
+                    for (_, b) in l {
+                        scan(&b.items, out)
+                    }
+                }
+                ast::Item::GenBlock(b) => scan(&b.items, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    for m in mods {
+        scan(&m.items, &mut out);
+    }
+    out
+}
+
+fn parse_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<ast::Module>, Vec<String>), String> {
     let mut lx = lexer::Lexer::new();
     lx.incdirs = o.incdirs.clone();
     for (n, v) in &o.defines {
         lx.define(n, v);
     }
-    for f in &o.files {
+    for f in files {
         lx.lex_file(f).map_err(|e| format!("{}:{}: {}", e.file, e.line, e.msg))?;
     }
-    let (toks, files) = lx.finish();
+    let ts_marks = std::mem::take(&mut lx.ts_marks);
+    let (toks, names) = lx.finish();
     let mut p = parser::Parser::new(toks);
-    let mods = p.parse().map_err(|e| format!("{}:{}: syntax error: {}", files.get(e.loc.file as usize).cloned().unwrap_or_default(), e.loc.line, e.msg))?;
+    p.ts_marks = ts_marks;
+    let mods = p.parse().map_err(|e| format!("{}:{}: syntax error: {}", names.get(e.loc.file as usize).cloned().unwrap_or_default(), e.loc.line, e.msg))?;
+    Ok((mods, names))
+}
+
+fn load(o: &Opts) -> Result<ir::Design, String> {
+    // sources, then library files (-v), then modules found in library directories (-y)
+    let mut files = o.files.clone();
+    let mut libs: Vec<PathBuf> = o.libfiles.clone();
+    let (mods, names) = loop {
+        let mut all = files.clone();
+        all.extend(libs.iter().cloned());
+        let (mods, names) = parse_all(o, &all)?;
+        if o.libdirs.is_empty() {
+            break (mods, names);
+        }
+        let defined: std::collections::HashSet<String> = mods.iter().map(|m| m.name.clone()).collect();
+        let mut found = false;
+        for n in instantiated(&mods) {
+            if defined.contains(&n) {
+                continue;
+            }
+            'dirs: for d in &o.libdirs {
+                for e in &o.libexts {
+                    let p = d.join(format!("{}{}", n, e));
+                    if p.exists() && !libs.contains(&p) {
+                        libs.push(p);
+                        found = true;
+                        break 'dirs;
+                    }
+                }
+            }
+        }
+        if !found {
+            break (mods, names);
+        }
+    };
+    files.clear();
+    let lib_names: Vec<String> = libs.iter().map(|p| p.display().to_string()).collect();
     let mut el = elab::Elab::new();
-    el.elaborate(mods, o.top.as_deref(), files.clone())
-        .map_err(|e| format!("{}:{}: {}", files.get(e.loc.file as usize).cloned().unwrap_or_default(), e.loc.line, e.msg))?;
+    for (k, n) in names.iter().enumerate() {
+        if lib_names.contains(n) {
+            el.lib_files.insert(k);
+        }
+    }
+    el.elaborate(mods, o.top.as_deref(), names.clone())
+        .map_err(|e| format!("{}:{}: {}", names.get(e.loc.file as usize).cloned().unwrap_or_default(), e.loc.line, e.msg))?;
     Ok(el.d)
 }
 

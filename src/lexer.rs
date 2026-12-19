@@ -42,7 +42,7 @@ pub const KEYWORDS: &[&str] = &[
     "import", "export", "struct", "union", "packed", "string", "foreach", "inside", "assert",
     "assume", "cover", "const", "interface", "endinterface", "modport", "real", "realtime",
     "shortreal", "disable", "type", "event", "iff", "matches", "tagged", "wand", "wor", "uwire",
-    "triand", "trior", "tri0", "tri1", "ref", "null",
+    "triand", "trior", "tri0", "tri1", "ref", "null", "timeunit", "timeprecision", "trireg", "scalared", "vectored", "defparam", "primitive", "endprimitive", "table", "endtable", "specify", "endspecify", "force", "release", "deassign",
 ];
 
 fn kw(s: &str) -> Option<&'static str> {
@@ -80,11 +80,37 @@ pub struct Lexer {
     defines: HashMap<String, Macro>,
     pub incdirs: Vec<PathBuf>,
     pub toks: Vec<Token>,
+    /// `timescale changes: (index of the next token, (unit, precision) as
+    /// powers of ten of a second); None = `resetall
+    pub ts_marks: Vec<(usize, Option<(i32, i32)>)>,
+}
+
+/// parse a time literal like "1ns" / "100 ps" into a power of ten of a second
+pub fn time_exp(s: &str) -> Option<i32> {
+    let s = s.trim();
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let unit = s[digits.len()..].trim();
+    let mag = match digits.as_str() {
+        "1" => 0,
+        "10" => 1,
+        "100" => 2,
+        _ => return None,
+    };
+    let u = match unit {
+        "s" => 0,
+        "ms" => -3,
+        "us" => -6,
+        "ns" => -9,
+        "ps" => -12,
+        "fs" => -15,
+        _ => return None,
+    };
+    Some(u + mag)
 }
 
 impl Lexer {
     pub fn new() -> Self {
-        Lexer { files: Vec::new(), defines: HashMap::new(), incdirs: Vec::new(), toks: Vec::new() }
+        Lexer { files: Vec::new(), defines: HashMap::new(), incdirs: Vec::new(), toks: Vec::new(), ts_marks: Vec::new() }
     }
 
     pub fn define(&mut self, name: &str, val: &str) {
@@ -427,7 +453,24 @@ impl Lexer {
                 let path = path.ok_or_else(|| self.err(st, format!("cannot find include file {}", fname)))?;
                 self.lex_file(&path)?;
             }
-            "timescale" | "default_nettype" | "resetall" | "celldefine" | "endcelldefine" | "pragma"
+            "timescale" => {
+                let a = st.i;
+                while st.i < st.src.len() && st.src[st.i] != b'\n' && !st.starts("//") {
+                    st.i += 1;
+                }
+                let text = st.text(a, st.i);
+                let mut it = text.splitn(2, '/');
+                let u = it.next().and_then(time_exp);
+                let p = it.next().and_then(time_exp);
+                match (u, p) {
+                    (Some(u), Some(p)) if p <= u => self.ts_marks.push((self.toks.len(), Some((u, p)))),
+                    _ => return Err(self.err(st, format!("bad `timescale {}", text.trim()))),
+                }
+            }
+            "resetall" => {
+                self.ts_marks.push((self.toks.len(), None));
+            }
+            "default_nettype" | "celldefine" | "endcelldefine" | "pragma"
             | "line" | "unconnected_drive" | "nounconnected_drive" | "begin_keywords" | "end_keywords" => {
                 while st.i < st.src.len() && st.src[st.i] != b'\n' {
                     st.i += 1;

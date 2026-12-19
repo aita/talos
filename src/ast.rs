@@ -141,6 +141,14 @@ pub enum DKind {
     Net,
 }
 
+/// drive strength (strength of a 0, strength of a 1: 0 = highz .. 7 = supply)
+/// and delays (rise, fall, turn-off) of a continuous assignment, net or gate
+#[derive(Debug, Clone, Default)]
+pub struct Drive {
+    pub strength: Option<(u8, u8)>,
+    pub delays: Vec<Expr>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Decl {
     pub kind: DKind,
@@ -151,6 +159,8 @@ pub struct Decl {
     pub loc: Loc,
     pub is_const: bool,
     pub automatic: bool,
+    /// nets: drive strength and delay of the declaration assignment
+    pub drive: Drive,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +206,8 @@ pub enum StmtKind {
     Null,
     Fork(&'static str, Option<String>, Vec<Decl>, Vec<Stmt>),
     Disable(String),
+    /// force / release / assign / deassign: kind, target, value
+    Force(&'static str, Expr, Option<Expr>),
     Trigger(Expr),
     /// immediate assertion: expr, pass action, fail action, kind
     Assert(Expr, Option<Box<Stmt>>, Option<Box<Stmt>>, &'static str),
@@ -303,7 +315,11 @@ pub enum Item {
     Decl(Decl),
     Param(Param),
     Port(Port),
-    ContAssign(Expr, Expr, Loc),
+    ContAssign(Expr, Expr, Loc, Drive),
+    /// gate primitive instances: gate type, drive, (instance name, array range, terminals)
+    Gate(String, Drive, Vec<(Option<String>, Option<(Expr, Expr)>, Vec<Expr>)>, Loc),
+    /// defparam path = value
+    Defparam(Expr, Expr, Loc),
     Always(&'static str, Stmt),
     Initial(Stmt),
     Final(Stmt),
@@ -329,6 +345,8 @@ pub enum Item {
     Clocking { name: Option<String>, ev: Option<EventSpec>, default: bool, loc: Loc },
     /// default disable iff (expr);
     DefaultDisable(Expr, Loc),
+    /// timeunit / timeprecision declaration (powers of ten of a second)
+    TimeUnit(Option<i32>, Option<i32>),
 }
 
 // ------------------------------------------------------------------ assertions (IEEE 1800-2017 §16)
@@ -415,6 +433,21 @@ pub enum UnitKind {
     Module,
     Interface,
     Package,
+    Primitive,
+}
+
+/// a user-defined primitive
+#[derive(Debug, Clone)]
+pub struct Udp {
+    pub name: String,
+    /// output first, then inputs
+    pub ports: Vec<String>,
+    pub sequential: bool,
+    pub init: Option<Expr>,
+    /// rows: input symbols, current state symbol (sequential), output symbol;
+    /// an edge is written as "(vw)" or one of r f p n *
+    pub rows: Vec<(Vec<String>, Option<char>, char)>,
+    pub loc: Loc,
 }
 
 #[derive(Debug, Clone)]
@@ -425,6 +458,10 @@ pub struct Module {
     pub ports: Vec<Port>,
     pub items: Vec<Item>,
     pub loc: Loc,
+    /// time unit and precision (powers of ten of a second); None = not specified
+    pub ts: Option<(i32, i32)>,
+    /// user-defined primitive (kind == Primitive)
+    pub udp: Option<Udp>,
 }
 
 pub fn mk(k: ExprKind, loc: Loc) -> Expr {

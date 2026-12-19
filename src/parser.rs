@@ -120,6 +120,8 @@ pub struct Parser {
     interfaces: HashSet<String>,
     /// type parameter names in the current module
     type_params: HashSet<String>,
+    /// `timescale changes from the lexer
+    pub ts_marks: Vec<(usize, Option<(i32, i32)>)>,
 }
 
 fn binprec(o: &str) -> i32 {
@@ -157,9 +159,13 @@ const ASSIGN_OPS: &[(&str, &str)] = &[
 ];
 const TYPE_KWS: &[&str] = &[
     "logic", "reg", "bit", "int", "integer", "byte", "shortint", "longint", "wire", "tri", "supply0",
-    "supply1", "time", "wand", "wor", "uwire", "triand", "trior", "tri0", "tri1",
+    "supply1", "time", "wand", "wor", "uwire", "triand", "trior", "tri0", "tri1", "trireg",
 ];
-const NET_KWS: &[&str] = &["wire", "tri", "supply0", "supply1", "wand", "wor", "uwire", "triand", "trior", "tri0", "tri1"];
+const NET_KWS: &[&str] = &["wire", "tri", "supply0", "supply1", "wand", "wor", "uwire", "triand", "trior", "tri0", "tri1", "trireg"];
+pub const GATES: &[&str] = &[
+    "and", "nand", "or", "nor", "xor", "xnor", "buf", "not", "bufif0", "bufif1", "notif0", "notif1", "pullup", "pulldown",
+    "tran", "tranif0", "tranif1", "rtran", "rtranif0", "rtranif1", "nmos", "pmos", "rnmos", "rpmos", "cmos", "rcmos",
+];
 const VAR_TYPE_KWS: &[&str] = &["logic", "reg", "bit", "int", "integer", "byte", "shortint", "longint", "time"];
 
 fn tok_text(t: &Tok) -> String {
@@ -179,6 +185,7 @@ impl Parser {
             packages: HashSet::new(),
             interfaces: HashSet::new(),
             type_params: HashSet::new(),
+            ts_marks: Vec::new(),
         }
     }
 
@@ -925,20 +932,113 @@ impl Parser {
         }
     }
 
+    /// a drive strength "(strong0, weak1)" or charge strength "(small)"
+    fn strength(&mut self) -> R<Option<(u8, u8)>> {
+        fn level(t: &Tok) -> Option<(u8, u8)> {
+            // (which value: 0 / 1 / 2 = charge, strength)
+            let s = match t {
+                Tok::Id(s) => s.as_str(),
+                Tok::Kw(s) => s,
+                _ => return None,
+            };
+            Some(match s {
+                "supply0" => (0, 7),
+                "supply1" => (1, 7),
+                "strong0" => (0, 6),
+                "strong1" => (1, 6),
+                "pull0" => (0, 5),
+                "pull1" => (1, 5),
+                "weak0" => (0, 3),
+                "weak1" => (1, 3),
+                "highz0" => (0, 0),
+                "highz1" => (1, 0),
+                "large" => (2, 4),
+                "medium" => (2, 2),
+                "small" => (2, 1),
+                _ => return None,
+            })
+        }
+        if !self.at("(") || level(self.peek(1)).is_none() {
+            return Ok(None);
+        }
+        self.adv();
+        let (mut s0, mut s1) = (6u8, 6u8);
+        loop {
+            match level(self.tok()) {
+                Some((0, x)) => s0 = x,
+                Some((1, x)) => s1 = x,
+                Some(_) => {}
+                None => return self.err("bad strength"),
+            }
+            self.adv();
+            if !self.accept(",") {
+                break;
+            }
+        }
+        self.expect(")")?;
+        Ok(Some((s0, s1)))
+    }
+
+    /// delays after '#': a value or a parenthesized list of up to three (min:typ:max -> typ)
+    fn delay3(&mut self) -> R<Vec<Expr>> {
+        if !self.at("(") {
+            return Ok(vec![self.delay_value()?]);
+        }
+        self.adv();
+        let mut out = Vec::new();
+        loop {
+            let e = self.expr()?;
+            if self.accept(":") {
+                let t = self.expr()?;
+                self.expect(":")?;
+                self.expr()?;
+                out.push(t);
+            } else {
+                out.push(e);
+            }
+            if !self.accept(",") {
+                break;
+            }
+        }
+        self.expect(")")?;
+        Ok(out)
+    }
+
     fn decl(&mut self) -> R<Vec<Decl>> {
         let kind = if self.kw_in(NET_KWS) { DKind::Net } else { DKind::Var };
         let is_const = self.accept("const");
         let _ = self.accept("var");
         let automatic = self.accept("automatic");
         let _ = self.accept("static");
-        let dt = match self.opt_dtype(kind == DKind::Net)? {
-            Some(d) => d,
-            None => return self.err(format!("unexpected '{}'", tok_text(self.tok()))),
+        let mut drive = Drive::default();
+        let dt = if kind == DKind::Net && (self.at_k(1, "(") || self.at_k(1, "scalared") || self.at_k(1, "vectored")) {
+            // net type, strength, then the data type
+            let l = self.loc();
+            let nk = match self.tok() {
+                Tok::Kw(k) => *k,
+                _ => unreachable!(),
+            };
+            self.adv();
+            drive.strength = self.strength()?;
+            let _ = self.accept("scalared") || self.accept("vectored");
+            match self.opt_dtype(true)? {
+                Some(mut d) => {
+                    if matches!(d.kind, TypeKind::Implicit) {
+                        d.kind = TypeKind::Base(nk);
+                    }
+                    d
+                }
+                None => DataType { kind: TypeKind::Base(nk), signed: None, packed: vec![], loc: l },
+            }
+        } else {
+            match self.opt_dtype(kind == DKind::Net)? {
+                Some(d) => d,
+                None => return self.err(format!("unexpected '{}'", tok_text(self.tok()))),
+            }
         };
         if kind == DKind::Net && self.at("#") {
-            // net delay: wire #1 w = ...; ignore the delay value
             self.adv();
-            self.delay_value()?;
+            drive.delays = self.delay3()?;
         }
         let mut out = Vec::new();
         loop {
@@ -946,7 +1046,7 @@ impl Parser {
             let name = self.ident()?;
             let ud = self.udims()?;
             let init = if self.accept("=") { Some(self.expr()?) } else { None };
-            out.push(Decl { kind, dt: dt.clone(), name, udims: ud, init, loc: l, is_const, automatic });
+            out.push(Decl { kind, dt: dt.clone(), name, udims: ud, init, loc: l, is_const, automatic, drive: drive.clone() });
             if !self.accept(",") {
                 break;
             }
@@ -1219,6 +1319,7 @@ impl Parser {
                                 loc: l,
                                 is_const: false,
                                 automatic: true,
+                                drive: Drive::default(),
                             });
                             init.push(mks(StmtKind::Assign(mk(ExprKind::Id(n), l), v, false, None)));
                         } else {
@@ -1333,6 +1434,20 @@ impl Parser {
                 self.adv();
                 self.expect(";")?;
                 Ok(mks(StmtKind::Continue))
+            }
+            Tok::Kw(k @ ("force" | "assign")) => {
+                self.adv();
+                let lhs = self.lvalue()?;
+                self.expect("=")?;
+                let rhs = self.expr()?;
+                self.expect(";")?;
+                Ok(mks(StmtKind::Force(k, lhs, Some(rhs))))
+            }
+            Tok::Kw(k @ ("release" | "deassign")) => {
+                self.adv();
+                let lhs = self.lvalue()?;
+                self.expect(";")?;
+                Ok(mks(StmtKind::Force(k, lhs, None)))
             }
             Tok::Kw("disable") => {
                 self.adv();
@@ -1638,18 +1753,26 @@ impl Parser {
                 Ok(out)
             }
             Tok::Kw("typedef") => Ok(vec![self.typedef()?]),
+            Tok::Kw(k @ ("timeunit" | "timeprecision")) => {
+                self.adv();
+                let a = self.time_lit()?;
+                let b = if k == "timeunit" && self.accept("/") { Some(self.time_lit()?) } else { None };
+                self.expect(";")?;
+                Ok(vec![if k == "timeunit" { Item::TimeUnit(Some(a), b) } else { Item::TimeUnit(None, Some(a)) }])
+            }
             Tok::Kw("import") => self.import(),
             Tok::Kw("assign") => {
                 self.adv();
-                if self.at("#") {
-                    self.adv();
-                    self.delay_value()?;
+                let mut drive = Drive::default();
+                drive.strength = self.strength()?;
+                if self.accept("#") {
+                    drive.delays = self.delay3()?;
                 }
                 let mut out = Vec::new();
                 loop {
                     let lhs = self.lvalue()?;
                     self.expect("=")?;
-                    out.push(Item::ContAssign(lhs, self.expr()?, l));
+                    out.push(Item::ContAssign(lhs, self.expr()?, l, drive.clone()));
                     if !self.accept(",") {
                         break;
                     }
@@ -1733,6 +1856,29 @@ impl Parser {
                 self.adv();
                 Ok(vec![])
             }
+            Tok::Kw("defparam") => {
+                self.adv();
+                let mut out = Vec::new();
+                loop {
+                    let lhs = self.lvalue()?;
+                    self.expect("=")?;
+                    out.push(Item::Defparam(lhs, self.expr()?, l));
+                    if !self.accept(",") {
+                        break;
+                    }
+                }
+                self.expect(";")?;
+                Ok(out)
+            }
+            Tok::Kw("specify") => {
+                while !self.at("endspecify") && !matches!(self.tok(), Tok::Eof) {
+                    self.adv();
+                }
+                self.expect("endspecify")?;
+                Ok(vec![Item::Ignored("specify block", l)])
+            }
+            Tok::Kw("or") => self.gate("or".into()),
+            Tok::Id(ref s) if GATES.contains(&s.as_str()) && !self.is_type_name(s) && (self.at_k(1, "(") || self.at_k(1, "#") || self.is_id(1)) => self.gate(s.clone()),
             Tok::Id(ref s)
                 if !self.is_type_name(s)
                     && !self.at_scoped_type(0)
@@ -1743,6 +1889,72 @@ impl Parser {
             }
             _ => Ok(self.decl()?.into_iter().map(Item::Decl).collect()),
         }
+    }
+
+    /// gate primitive instances: gate [strength] [#delay] [name[range]] (terminals), ...;
+    fn gate(&mut self, kind: String) -> R<Vec<Item>> {
+        let l = self.loc();
+        self.adv();
+        let mut drive = Drive::default();
+        drive.strength = self.strength()?;
+        if self.accept("#") {
+            drive.delays = self.delay3()?;
+        }
+        let mut insts = Vec::new();
+        loop {
+            let name = if self.is_id(0) { Some(self.ident()?) } else { None };
+            let range = if self.at("[") {
+                match self.range_()? {
+                    (a, Some(b)) => Some((a, b)),
+                    (a, None) => {
+                        let z = mk(ExprKind::Num(parse_number(l, "0")?), l);
+                        let one = mk(ExprKind::Num(parse_number(l, "1")?), l);
+                        Some((z, mk(ExprKind::Binop("-", Box::new(a), Box::new(one)), l)))
+                    }
+                }
+            } else {
+                None
+            };
+            self.expect("(")?;
+            let mut terms = Vec::new();
+            if !self.at(")") {
+                loop {
+                    terms.push(self.expr()?);
+                    if !self.accept(",") {
+                        break;
+                    }
+                }
+            }
+            self.expect(")")?;
+            insts.push((name, range, terms));
+            if !self.accept(",") {
+                break;
+            }
+        }
+        self.expect(";")?;
+        Ok(vec![Item::Gate(kind, drive, insts, l)])
+    }
+
+    fn time_lit(&mut self) -> R<i32> {
+        match self.tok().clone() {
+            Tok::Time(t) => {
+                self.adv();
+                match crate::lexer::time_exp(&t) {
+                    Some(x) => Ok(x),
+                    None => self.err(format!("bad time unit {}", t)),
+                }
+            }
+            t => self.err(format!("expected a time literal, got '{}'", tok_text(&t))),
+        }
+    }
+
+    fn is_concurrent_assertion(&self) -> bool {
+        // [label:] assert property ...
+        let mut k = 0;
+        if self.is_id(0) && self.at_k(1, ":") {
+            k = 2;
+        }
+        matches!(self.peek(k), Tok::Kw("assert" | "assume" | "cover")) && self.at_k(k + 1, "property")
     }
 
     fn skip_to_semi(&mut self) -> R<()> {
@@ -1790,7 +2002,10 @@ impl Parser {
     fn instance(&mut self) -> R<Item> {
         let l = self.loc();
         let mname = self.ident()?;
-        let params = if self.accept("#") {
+        let params = if self.accept("#") && !self.at("(") {
+            // primitive instance delay: name #3 inst(...)
+            vec![Conn::Positional(self.delay_value()?)]
+        } else if self.i > 0 && matches!(self.toks[self.i - 1].t, Tok::Op("#")) {
             self.expect("(")?;
             let c = if self.at(")") { vec![] } else { self.conn_list(true)? };
             self.expect(")")?;
@@ -2124,8 +2339,140 @@ impl Parser {
         Ok(ports)
     }
 
+    /// primitive name (ports); declarations; [initial q = v;] table rows endtable endprimitive
+    fn primitive(&mut self) -> R<Module> {
+        let l = self.loc();
+        let start = self.i;
+        self.expect("primitive")?;
+        let name = self.ident()?;
+        let mut ports = Vec::new();
+        let mut out_name: Option<String> = None;
+        let mut sequential = false;
+        let mut init = None;
+        self.expect("(")?;
+        loop {
+            // ANSI style: output [reg] q [= v], input a, b
+            if self.accept("output") {
+                if self.accept("reg") {
+                    sequential = true;
+                }
+                let n = self.ident()?;
+                if self.accept("=") {
+                    init = Some(self.expr()?);
+                }
+                out_name = Some(n.clone());
+                ports.push(n);
+            } else {
+                let _ = self.accept("input");
+                ports.push(self.ident()?);
+            }
+            if !self.accept(",") {
+                break;
+            }
+        }
+        self.expect(")")?;
+        self.expect(";")?;
+        while !self.at("table") {
+            match self.tok().clone() {
+                Tok::Kw("output") => {
+                    self.adv();
+                    if self.accept("reg") {
+                        sequential = true;
+                    }
+                    out_name = Some(self.ident()?);
+                    if self.accept("=") {
+                        init = Some(self.expr()?);
+                    }
+                    self.expect(";")?;
+                }
+                Tok::Kw("input") => {
+                    self.adv();
+                    while !self.accept(";") {
+                        self.adv();
+                    }
+                }
+                Tok::Kw("reg") => {
+                    self.adv();
+                    self.ident()?;
+                    self.expect(";")?;
+                    sequential = true;
+                }
+                Tok::Kw("initial") => {
+                    self.adv();
+                    self.ident()?;
+                    self.expect("=")?;
+                    init = Some(self.expr()?);
+                    self.expect(";")?;
+                }
+                t => return self.err(format!("unexpected '{}' in primitive", tok_text(&t))),
+            }
+        }
+        self.expect("table")?;
+        let mut rows = Vec::new();
+        while !self.accept("endtable") {
+            let mut text = String::new();
+            while !self.at(";") {
+                if matches!(self.tok(), Tok::Eof) || self.at("endtable") {
+                    return self.err("unterminated table row");
+                }
+                text.push_str(&tok_text(self.tok()));
+                self.adv();
+            }
+            self.adv();
+            let parts: Vec<&str> = text.split(':').collect();
+            let syms = |t: &str| -> Vec<String> {
+                let mut v = Vec::new();
+                let b: Vec<char> = t.chars().collect();
+                let mut k = 0;
+                while k < b.len() {
+                    if b[k] == '(' {
+                        let e = (k..b.len()).find(|&j| b[j] == ')').unwrap_or(b.len() - 1);
+                        v.push(b[k..=e].iter().collect());
+                        k = e + 1;
+                    } else {
+                        v.push(b[k].to_ascii_lowercase().to_string());
+                        k += 1;
+                    }
+                }
+                v
+            };
+            let row = match parts.len() {
+                2 => (syms(parts[0]), None, parts[1].chars().next().unwrap_or('x').to_ascii_lowercase()),
+                3 => (syms(parts[0]), parts[1].chars().next().map(|c| c.to_ascii_lowercase()), parts[2].chars().next().unwrap_or('x').to_ascii_lowercase()),
+                _ => return self.err(format!("bad table row '{}'", text)),
+            };
+            if row.1.is_some() {
+                sequential = true;
+            }
+            rows.push(row);
+        }
+        self.expect("endprimitive")?;
+        // the output is the first port
+        if let Some(o) = &out_name {
+            if ports.first() != Some(o) {
+                return self.err("the output must be the first port of a primitive");
+            }
+        }
+        let udp = Udp { name: name.clone(), ports: ports.clone(), sequential, init, rows, loc: l };
+        Ok(Module { kind: UnitKind::Primitive, name, params: vec![], ports: vec![], items: vec![], loc: l, ts: self.ts_at(start), udp: Some(udp) })
+    }
+
+    /// the `timescale in effect at token index i
+    fn ts_at(&self, i: usize) -> Option<(i32, i32)> {
+        let mut ts = None;
+        for (k, t) in &self.ts_marks {
+            if *k <= i {
+                ts = *t;
+            } else {
+                break;
+            }
+        }
+        ts
+    }
+
     fn unit(&mut self, kind: UnitKind) -> R<Module> {
         let l = self.loc();
+        let start = self.i;
         self.adv();
         let _ = self.accept("automatic") || self.accept("static");
         let name = self.ident()?;
@@ -2133,6 +2480,7 @@ impl Parser {
             UnitKind::Module => "endmodule",
             UnitKind::Interface => "endinterface",
             UnitKind::Package => "endpackage",
+            UnitKind::Primitive => "endprimitive",
         };
         if kind == UnitKind::Interface {
             self.interfaces.insert(name.clone());
@@ -2189,7 +2537,15 @@ impl Parser {
         }
         self.expect(endkw)?;
         self.end_label();
-        Ok(Module { kind, name, params, ports, items, loc: l })
+        let mut ts = self.ts_at(start);
+        for it in &items {
+            if let Item::TimeUnit(u, p) = it {
+                let (cu, cp) = ts.unwrap_or((0, 0));
+                let nu = u.unwrap_or(cu);
+                ts = Some((nu, p.unwrap_or(if u.is_some() && ts.is_none() { nu } else { cp }).min(nu)));
+            }
+        }
+        Ok(Module { kind, name, params, ports, items, loc: l, ts, udp: None })
     }
 
     /// Parse a whole compilation (all files). Items outside any module form the
@@ -2207,6 +2563,8 @@ impl Parser {
                 let m = self.unit(UnitKind::Package)?;
                 // typedefs declared in a package are type names after pkg:: or import
                 mods.push(m);
+            } else if self.at("primitive") {
+                mods.push(self.primitive()?);
             } else if self.at("program") {
                 return self.err("program blocks are not supported");
             } else if self.at("class") {
@@ -2218,7 +2576,7 @@ impl Parser {
         if !unit_items.is_empty() {
             mods.insert(
                 0,
-                Module { kind: UnitKind::Package, name: "$unit".into(), params: vec![], ports: vec![], items: unit_items, loc: l0 },
+                Module { kind: UnitKind::Package, name: "$unit".into(), params: vec![], ports: vec![], items: unit_items, loc: l0, ts: self.ts_at(0), udp: None },
             );
         }
         Ok(mods)

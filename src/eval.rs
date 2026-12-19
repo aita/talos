@@ -49,6 +49,10 @@ pub trait Env {
     fn random(&mut self) -> u32 {
         0
     }
+    /// state of the implicit seed of $random (k = 0) / $urandom (k = 1)
+    fn seed(&mut self, _k: usize) -> Option<&mut i32> {
+        None
+    }
     /// system task with side effects (display etc.); returns Flow::Finish to stop
     fn systask(&mut self, _name: &str, _args: &[SysArg], _scope: &str, _loc: crate::ast::Loc) -> Result<Flow, String> {
         Err("system tasks are not allowed here".into())
@@ -61,6 +65,11 @@ pub trait Env {
         Err("non-blocking assignment not allowed here".into())
     }
     fn trigger(&mut self, _v: VarId) {}
+    /// %t formatting for a call in `scope`: (scope time unit, $timeformat units,
+    /// precision, suffix, minimum width); None = plain decimal
+    fn time_format(&self, _scope: &str) -> Option<(i32, i32, usize, String, usize)> {
+        None
+    }
     fn call_depth(&mut self) -> &mut u32;
     /// the store of dynamic objects
     fn heap(&mut self) -> &mut crate::heap::Heap;
@@ -503,18 +512,96 @@ impl<'a, E: Env> Ev<'a, E> {
         Ok(match name {
             "$time" | "$stime" => V::from_u64(w, self.env.time()),
             "$realtime" => real_v(self.env.time() as f64),
-            "$random" => V::from_u64(w, self.env.random() as u64),
-            "$urandom" => V::from_u64(w, self.env.random() as u64),
-            "$urandom_range" => {
-                let hi = self.eval(arg(0)?)?;
-                let lo = if args.len() > 1 { self.eval(&args[1])? } else { V::zero(32) };
-                match (hi.to_u64(), lo.to_u64()) {
-                    (Some(h), Some(l)) => {
-                        let (h, l) = (h.max(l), h.min(l));
-                        V::from_u64(w, l + (self.env.random() as u64) % (h - l + 1))
-                    }
-                    _ => V::xall(w),
+            "$__time" | "$__stime" | "$__realtime" => {
+                // time in a unit 10^k ticks: integers are rounded
+                let k = to_i64(&self.eval(arg(0)?)?, 32, true).unwrap_or(0) as i32;
+                let t = self.env.time();
+                if name == "$__realtime" {
+                    real_v(t as f64 / 10f64.powi(k))
+                } else if k <= 0 {
+                    V::from_u64(w, t.saturating_mul(10u64.pow((-k) as u32)))
+                } else {
+                    let d = 10u64.pow(k as u32);
+                    V::from_u64(w, t / d + ((t % d) * 2 >= d) as u64)
                 }
+            }
+            "$__resolve" => {
+                let code = to_i64(&self.eval(arg(0)?)?, 32, true).unwrap_or(0);
+                let prev = self.eval(arg(1)?)?;
+                let mut drv = Vec::with_capacity(args.len() / 2);
+                let mut k = 2;
+                while k + 1 < args.len() {
+                    let st = to_i64(&self.eval(&args[k])?, 32, true).unwrap_or(0x66);
+                    let x = self.eval(&args[k + 1])?;
+                    drv.push(((st & 15) as u8, ((st >> 4) & 15) as u8, x));
+                    k += 2;
+                }
+                resolve(w, code, &prev, &drv)
+            }
+            "$__gdelay" => {
+                // rise / fall / turn-off delay chosen by the new value
+                let x = self.eval(arg(0)?)?;
+                let xw = args[0].w.max(1);
+                let mut ds = Vec::new();
+                for a in &args[1..] {
+                    let v = self.eval(a)?;
+                    ds.push(to_i64(&v, a.w, a.s).unwrap_or(0).max(0) as u64);
+                }
+                let rise = ds[0];
+                let fall = ds.get(1).copied().unwrap_or(rise);
+                let off = ds.get(2).copied().unwrap_or(rise.min(fall));
+                let all_z = (0..xw).all(|i| x.bit(i) == (false, true));
+                let d = if all_z {
+                    off
+                } else if x.has_xz() {
+                    ds.iter().copied().min().unwrap_or(0)
+                } else if (0..xw).all(|i| !x.bit(i).0) {
+                    fall
+                } else {
+                    rise
+                };
+                V::from_u64(64, d)
+            }
+            "$__udp" => {
+                let t = arg(0)?;
+                let tv = self.eval(t)?;
+                let table = val::to_str(t.w, &tv);
+                let seq = self.eval(arg(1)?)?.lo() == 1;
+                let q = level(self.eval(arg(2)?)?.bit(0));
+                let pa = arg(3)?;
+                let pv = self.eval(pa)?;
+                let mut cur = Vec::new();
+                for a in &args[4..] {
+                    cur.push(level(self.eval(a)?.bit(0)));
+                }
+                let prev: Vec<char> = (0..cur.len()).map(|i| level(pv.bit(i as u32))).collect();
+                let o = udp_eval(&table, seq, q, &prev, &cur);
+                match o {
+                    '0' => V::zero(1),
+                    '1' => V::ones(1),
+                    _ => V::xall(1),
+                }
+            }
+            "$__delay" => {
+                // delay in a time unit -> ticks: round to the precision (10^k1 per unit), then scale (10^k2)
+                let d = arg(0)?;
+                let x = self.eval(d)?;
+                let k1 = to_i64(&self.eval(arg(1)?)?, 32, true).unwrap_or(0) as i32;
+                let k2 = to_i64(&self.eval(arg(2)?)?, 32, true).unwrap_or(0) as i32;
+                let p = if d.real {
+                    let f = real_of(&x) * 10f64.powi(k1);
+                    if f <= 0.0 {
+                        0
+                    } else {
+                        f.round() as u64
+                    }
+                } else {
+                    to_i64(&x, d.w, d.s).map(|v| v.max(0) as u64).unwrap_or(0).saturating_mul(10u64.pow(k1.max(0) as u32))
+                };
+                V::from_u64(64, p.saturating_mul(10u64.pow(k2.max(0) as u32)))
+            }
+            "$random" | "$urandom" | "$urandom_range" | "$dist_uniform" | "$dist_normal" | "$dist_exponential" | "$dist_poisson" | "$dist_chi_square" | "$dist_t" | "$dist_erlang" => {
+                return self.random_fn(name, args, w);
             }
             "$__2state" => self.eval(arg(0)?)?.two_state(),
             "$__stream" | "$__unstream" => {
@@ -613,6 +700,60 @@ impl<'a, E: Env> Ev<'a, E> {
         })
     }
 
+    /// $random / $urandom / $dist_*: an explicit seed variable is read and updated
+    fn random_fn(&mut self, name: &str, args: &[Expr], w: u32) -> R<V> {
+        let seeded = !matches!(name, "$urandom_range") && !args.is_empty() && !(name == "$urandom" && args.is_empty());
+        let mut vals = Vec::new();
+        let first = if seeded { 1 } else { 0 };
+        for a in args.iter().skip(first) {
+            let x = self.eval(a)?;
+            vals.push(to_i64(&x, a.w, a.s).unwrap_or(0));
+        }
+        let mut seed: i32 = if seeded {
+            let x = self.eval(&args[0])?;
+            to_i64(&x, args[0].w, args[0].s).unwrap_or(0) as i32
+        } else {
+            let k = if name == "$random" { 0 } else { 1 };
+            match self.env.seed(k) {
+                Some(s) => *s,
+                None => self.env.random() as i32,
+            }
+        };
+        let p = |i: usize| vals.get(i).copied().unwrap_or(0);
+        let r: i64 = match name {
+            "$random" => crate::dist::random(&mut seed) as i64,
+            "$urandom" => crate::dist::urandom(&mut seed) as i64,
+            "$urandom_range" => {
+                let (h, l) = (p(0) as u32 as i64, if vals.len() > 1 { p(1) as u32 as i64 } else { 0 });
+                let (h, l) = (h.max(l), h.min(l));
+                crate::dist::urandom_range(&mut seed, l, h) as i64
+            }
+            "$dist_uniform" => crate::dist::dist_uniform(&mut seed, p(0), p(1)),
+            "$dist_normal" => crate::dist::dist_normal(&mut seed, p(0), p(1)),
+            "$dist_exponential" => crate::dist::dist_exponential(&mut seed, p(0)),
+            "$dist_poisson" => crate::dist::dist_poisson(&mut seed, p(0)),
+            "$dist_chi_square" => crate::dist::dist_chi_square(&mut seed, p(0)),
+            "$dist_t" => crate::dist::dist_t(&mut seed, p(0)),
+            _ => crate::dist::dist_erlang(&mut seed, p(0), p(1)),
+        };
+        if seeded {
+            let lv = match &args[0].k {
+                EK::Var(v) => Some(LV::Var(*v)),
+                EK::Elem(v, i) => Some(LV::Elem(*v, i.clone())),
+                _ => None,
+            };
+            if let Some(lv) = lv {
+                self.assign_val(&lv, V::from_i64(32, seed as i64), 32)?;
+            }
+        } else {
+            let k = if name == "$random" { 0 } else { 1 };
+            if let Some(s) = self.env.seed(k) {
+                *s = seed;
+            }
+        }
+        Ok(V::from_i64(w, r))
+    }
+
     /// $display-style formatting of an argument list
     pub fn format(&mut self, args: &[Expr], default_conv: char, scope: &str) -> R<String> {
         let mut out = String::new();
@@ -670,6 +811,17 @@ impl<'a, E: Env> Ev<'a, E> {
                                             'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
                                                 let f = if x.real { real_of(&v) } else { val::to_f64(x.w, x.s, &v) };
                                                 fmt::format_real(conv, width, prec, f)
+                                            }
+                                            't' | 'T' if self.env.time_format(scope).is_some() => {
+                                                let (u, tu, tp, suffix, tw) = self.env.time_format(scope).unwrap();
+                                                let s = if !x.real && v.has_xz() {
+                                                    fmt::fmt_dec(&v, x.w.max(1), false)
+                                                } else {
+                                                    let f = if x.real { real_of(&v) } else { val::to_f64(x.w, x.s, &v) };
+                                                    format!("{:.*}{}", tp, f * 10f64.powi(u - tu), suffix)
+                                                };
+                                                let n = width.unwrap_or(tw);
+                                                format!("{:>n$}", s, n = n)
                                             }
                                             't' | 'T' if x.real => fmt::format_real('f', width, prec.or(Some(0)), real_of(&v)),
                                             _ => fmt::format(conv, width, &v, x.w, x.s),
@@ -1045,6 +1197,184 @@ fn real_bin(op: BOp, x: f64, y: f64) -> R<V> {
         BOp::Ge => V::bool1(x >= y),
         _ => return Err("invalid operator on real operands".into()),
     })
+}
+
+/// strength resolution of the drivers of a net (IEEE 1800 28.12): per bit,
+/// the strongest 0 and the strongest 1 compete; equal strengths give x
+fn resolve(w: u32, code: i64, prev: &V, drv: &[(u8, u8, V)]) -> V {
+    let mut out = prev.clone();
+    if !matches!(out, V::N(..)) || w > 64 {
+        out = V::xall(w);
+    }
+    let mut res = V::zall(w);
+    for b in 0..w {
+        let (mut m0, mut m1) = (0u8, 0u8);
+        let (mut any0, mut any1, mut anyx, mut anyd) = (false, false, false, false);
+        for (s0, s1, x) in drv {
+            match x.bit(b) {
+                (false, false) if *s0 > 0 => {
+                    m0 = m0.max(*s0);
+                    any0 = true;
+                    anyd = true;
+                }
+                (true, false) if *s1 > 0 => {
+                    m1 = m1.max(*s1);
+                    any1 = true;
+                    anyd = true;
+                }
+                (true, true) => {
+                    // an unknown value is ambiguous at its strongest strength
+                    let s = (*s0).max(*s1);
+                    m0 = m0.max(s);
+                    m1 = m1.max(s);
+                    anyx = true;
+                    anyd = true;
+                }
+                _ => {}
+            }
+        }
+        let v: (bool, bool) = match code {
+            1 if anyd => {
+                // wired and
+                if any0 {
+                    (false, false)
+                } else if anyx {
+                    (true, true)
+                } else {
+                    (true, false)
+                }
+            }
+            2 if anyd => {
+                if any1 {
+                    (true, false)
+                } else if anyx {
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            }
+            _ => {
+                // implicit drivers of tri0 / tri1 (pull) and supply nets
+                match code {
+                    3 => m0 = m0.max(5),
+                    4 => m1 = m1.max(5),
+                    5 => m0 = 7,
+                    6 => m1 = 7,
+                    _ => {}
+                }
+                if m0 == 0 && m1 == 0 {
+                    if code == 7 {
+                        prev.bit(b)
+                    } else {
+                        (false, true)
+                    }
+                } else if m0 > m1 {
+                    (false, false)
+                } else if m1 > m0 {
+                    (true, false)
+                } else {
+                    (true, true)
+                }
+            }
+        };
+        val::set_bits(&mut res, w, b as i64, 1, &V::N(v.0 as u64, v.1 as u64));
+    }
+    let _ = out;
+    res
+}
+
+fn level(b: (bool, bool)) -> char {
+    match b {
+        (false, false) => '0',
+        (true, false) => '1',
+        _ => 'x',
+    }
+}
+
+fn udp_level_match(sym: &str, v: char) -> bool {
+    match sym {
+        "?" => true,
+        "b" => v != 'x',
+        "0" | "1" | "x" => sym.starts_with(v),
+        _ => false,
+    }
+}
+
+fn udp_edge_match(sym: &str, from: char, to: char) -> bool {
+    let lv = |c: char, v: char| match c {
+        '?' => true,
+        'b' => v != 'x',
+        c => c == v,
+    };
+    match sym {
+        "r" => from == '0' && to == '1',
+        "f" => from == '1' && to == '0',
+        "p" => matches!((from, to), ('0', '1') | ('0', 'x') | ('x', '1')),
+        "n" => matches!((from, to), ('1', '0') | ('1', 'x') | ('x', '0')),
+        "*" => from != to,
+        s if s.starts_with('(') && s.len() >= 4 => {
+            let c: Vec<char> = s.chars().collect();
+            lv(c[1], from) && lv(c[2], to) && from != to
+        }
+        _ => false,
+    }
+}
+
+fn is_edge_sym(s: &str) -> bool {
+    matches!(s, "r" | "f" | "p" | "n" | "*") || s.starts_with('(')
+}
+
+/// evaluate a UDP table ("in in:q:o;..."); sequential tables process each
+/// changed input as one edge
+fn udp_eval(table: &str, seq: bool, q: char, prev: &[char], cur: &[char]) -> char {
+    let rows: Vec<(Vec<&str>, char, char)> = table
+        .split(';')
+        .filter(|r| !r.is_empty())
+        .filter_map(|r| {
+            let p: Vec<&str> = r.split(':').collect();
+            if p.len() != 3 {
+                return None;
+            }
+            Some((p[0].split(' ').collect(), p[1].chars().next().unwrap_or('_'), p[2].chars().next().unwrap_or('x')))
+        })
+        .collect();
+    let out_of = |o: char, q: char| if o == '-' { q } else { o };
+    if !seq {
+        for (syms, _, o) in &rows {
+            if syms.iter().zip(cur).all(|(s, v)| udp_level_match(s, *v)) {
+                return out_of(*o, q);
+            }
+        }
+        return 'x';
+    }
+    let mut q = q;
+    let mut state: Vec<char> = prev.to_vec();
+    let changed: Vec<usize> = (0..cur.len()).filter(|&i| prev[i] != cur[i]).collect();
+    for i in changed {
+        let from = state[i];
+        state[i] = cur[i];
+        let st = |s: char, q: char| s == '_' || udp_level_match(&s.to_string(), q);
+        // level-sensitive rows take precedence
+        let lvl = rows.iter().find(|(syms, s, _)| !syms.iter().any(|x| is_edge_sym(x)) && st(*s, q) && syms.iter().zip(&state).all(|(x, v)| udp_level_match(x, *v)));
+        let hit = match lvl {
+            Some(r) => Some(r),
+            None => rows.iter().find(|(syms, s, _)| {
+                st(*s, q)
+                    && syms.iter().enumerate().all(|(k, x)| {
+                        if k == i {
+                            is_edge_sym(x) && udp_edge_match(x, from, state[k])
+                        } else {
+                            !is_edge_sym(x) && udp_level_match(x, state[k])
+                        }
+                    })
+            }),
+        };
+        q = match hit {
+            Some((_, _, o)) => out_of(*o, q),
+            None => 'x',
+        };
+    }
+    q
 }
 
 pub fn delay_ticks(e: &Expr, v: &V) -> u64 {

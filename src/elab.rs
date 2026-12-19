@@ -118,6 +118,8 @@ struct Scope {
     gen_count: u32,
     imports: Vec<ScopeRef>,
     vars: Vec<VarId>,
+    /// time unit and precision (powers of ten of a second)
+    ts: (i32, i32),
 }
 
 fn new_scope(parent: Option<&ScopeRef>, path: &str) -> ScopeRef {
@@ -128,6 +130,7 @@ fn new_scope(parent: Option<&ScopeRef>, path: &str) -> ScopeRef {
         gen_count: 0,
         imports: Vec::new(),
         vars: Vec::new(),
+        ts: parent.map(|p| p.borrow().ts).unwrap_or((0, 0)),
     }))
 }
 
@@ -245,6 +248,19 @@ pub struct Elab {
     auto_locals: Option<Vec<VarId>>,
     /// container bases of the queue indices being elaborated (for `$`)
     dollar: Vec<Expr>,
+    /// global time precision (power of ten of a second): one simulation tick
+    prec: i32,
+    /// net types other than wire (wand, tri1, supply0, trireg ...)
+    net_kind: HashMap<VarId, &'static str>,
+    /// drive strengths of continuous assignments (by process index)
+    drive_str: HashMap<usize, (u8, u8)>,
+    /// defparam overrides by hierarchical parameter name
+    defparams: HashMap<String, OverrideVal>,
+    used_defparams: std::collections::HashSet<String>,
+    /// nets joined by `tran` switches
+    trans: Vec<(VarId, VarId)>,
+    /// source files that are libraries (-v / -y): their modules are never tops
+    pub lib_files: std::collections::HashSet<usize>,
 }
 
 fn bop_of(op: &str) -> Option<BOp> {
@@ -405,6 +421,13 @@ impl Elab {
             sva: elab_sva::SvaCtx::default(),
             auto_locals: None,
             dollar: Vec::new(),
+            prec: 0,
+            net_kind: HashMap::new(),
+            drive_str: HashMap::new(),
+            defparams: HashMap::new(),
+            used_defparams: Default::default(),
+            trans: Vec::new(),
+            lib_files: Default::default(),
         }
     }
 
@@ -772,9 +795,10 @@ impl Elab {
                 x
             }
             AK::Time(v, exp) => {
-                // time unit: 1 ns
-                let ticks = v * 10f64.powi(exp + 9);
-                let mut x = Expr::konst(64, true, V::N(ticks.to_bits(), 0));
+                // a value in the time unit of the scope, rounded to its precision
+                let (u, p) = sc.borrow().ts;
+                let t = (v * 10f64.powi(exp - p)).round() / 10f64.powi(u - p);
+                let mut x = Expr::konst(64, true, V::N(t.to_bits(), 0));
                 x.real = true;
                 x
             }
@@ -1249,13 +1273,15 @@ impl Elab {
                     }
                 })
             }
-            "$time" | "$stime" => Expr::new(EK::Sys(name.into(), vec![]), if name == "$stime" { 32 } else { 64 }, false),
-            "$realtime" => {
-                let mut x = Expr::new(EK::Sys(name.into(), vec![]), 64, true);
-                x.real = true;
+            "$time" | "$stime" | "$realtime" => {
+                // scaled to the time unit of the scope: k = unit - global precision
+                let k = sc.borrow().ts.0 - self.prec;
+                let (n, args) = if k == 0 { (name.to_string(), vec![]) } else { (format!("$__{}", &name[1..]), vec![Expr::int32(k as i64)]) };
+                let mut x = Expr::new(EK::Sys(n, args), if name == "$stime" { 32 } else { 64 }, name == "$realtime");
+                x.real = name == "$realtime";
                 x
             }
-            "$random" => Expr::new(EK::Sys(name.into(), a(self)?), 32, true),
+            "$random" | "$dist_uniform" | "$dist_normal" | "$dist_exponential" | "$dist_poisson" | "$dist_chi_square" | "$dist_t" | "$dist_erlang" => Expr::new(EK::Sys(name.into(), a(self)?), 32, true),
             "$urandom" | "$urandom_range" => Expr::new(EK::Sys(name.into(), a(self)?), 32, false),
             "$clog2" | "$countones" => Expr::new(EK::Sys(name.into(), a(self)?), 32, true),
             "$onehot" | "$onehot0" | "$isunknown" => Expr::new(EK::Sys(name.into(), a(self)?), 1, false),
@@ -1276,8 +1302,29 @@ impl Elab {
                 x
             }
             "$fopen" => Expr::new(EK::Sys(name.into(), a(self)?), 32, false),
-            "$feof" | "$fgetc" | "$test$plusargs" | "$ferror" => Expr::new(EK::Sys(name.into(), a(self)?), 32, true),
             "$rose" | "$fell" | "$stable" | "$changed" | "$past" | "$sampled" | "$__sva_triggered" => return self.sva_sysfunc(sc, l, name, args),
+            "$feof" | "$fgetc" | "$test$plusargs" | "$ferror" | "$system" | "$ftell" | "$fseek" | "$rewind" | "$ungetc" => Expr::new(EK::Sys(name.into(), a(self)?), 32, true),
+            "$fread" => {
+                let mut out = Vec::new();
+                for (k, x) in args_e.iter().enumerate() {
+                    if k == 0 {
+                        // a whole memory or an lvalue
+                        if let AK::Id(n) = &x.k {
+                            if let Some(Sym::Var(v)) = lookup(sc, n) {
+                                if self.d.vars[v as usize].is_array() {
+                                    out.push(Expr::new(EK::Var(v), 0, false));
+                                    continue;
+                                }
+                            }
+                        }
+                        let (lv, _) = self.lval(sc, x)?;
+                        out.push(lv_as_expr(&lv));
+                    } else {
+                        out.push(self_det(self.expr(sc, x)?));
+                    }
+                }
+                Expr::new(EK::Sys(name.into(), out), 32, true)
+            }
             "$value$plusargs" | "$fscanf" | "$sscanf" | "$fgets" => {
                 // first args are inputs, later ones are outputs: represent outputs as lvalue var ids
                 let mut out = Vec::new();
@@ -1365,9 +1412,19 @@ impl Elab {
                         Some(Sym::Scope(s)) => Some(s),
                         _ => None,
                     }
-                } else if let Some(bs) = self.scope_of(sc, b)? {
-                    let _ = bs;
-                    None
+                } else if let AK::Member(bb, n) = &b.k {
+                    // a.g[k]: generate block / instance array element below scope a
+                    match self.scope_of(sc, bb)? {
+                        Some(s) => {
+                            let k = self.const_int(sc, i)?;
+                            let found = s.borrow().tbl.get(&format!("{}[{}]", n, k)).cloned();
+                            match found {
+                                Some(Sym::Scope(c)) => Some(c),
+                                _ => None,
+                            }
+                        }
+                        None => None,
+                    }
                 } else {
                     None
                 }
@@ -1935,7 +1992,19 @@ impl Elab {
 
     fn delay_expr(&mut self, sc: &ScopeRef, d: &ast::Expr) -> R<Expr> {
         let e = self.expr(sc, d)?;
-        Ok(if e.real { e } else { self_det(e) })
+        let e = if e.real { e } else { self_det(e) };
+        Ok(self.scale_delay(sc, e))
+    }
+
+    /// convert a delay in the scope's time unit into simulation ticks
+    /// (rounded to the scope's precision)
+    fn scale_delay(&self, sc: &ScopeRef, e: Expr) -> Expr {
+        let (u, p) = sc.borrow().ts;
+        let (k1, k2) = (u - p, p - self.prec);
+        if k1 == 0 && k2 == 0 {
+            return e;
+        }
+        Expr::new(EK::Sys("$__delay".into(), vec![e, Expr::int32(k1 as i64), Expr::int32(k2 as i64)]), 64, false)
     }
 
     fn ev_terms(&mut self, sc: &ScopeRef, evs: &[(ast::Edge, ast::Expr, Option<ast::Expr>)]) -> R<Vec<EvTerm>> {
@@ -2248,6 +2317,7 @@ impl Elab {
                     Stmt::Block(None, pre)
                 }
             }
+            SK::Force(kind, lhs, rhs) => self.force_stmt(sc, kind, lhs, rhs.as_ref(), l)?,
             SK::Disable(n) => {
                 if n == "fork" {
                     Stmt::DisableFork
@@ -2382,7 +2452,7 @@ impl Elab {
                             _ => {}
                         }
                     }
-                    if name.starts_with("$dump") {
+                    if name.starts_with("$dump") || name == "$printtimescale" {
                         if let Ok(Some(s)) = self.scope_of(sc, x) {
                             a.push(SysArg::Scope(s.borrow().path.clone()));
                             continue;
@@ -2471,6 +2541,7 @@ impl Elab {
 
     fn elab_package(&mut self, m: &Module) -> R<()> {
         let sc = new_scope(None, &if m.name == "$unit" { String::new() } else { m.name.clone() });
+        sc.borrow_mut().ts = m.ts.unwrap_or((0, 0));
         if m.name != "$unit" {
             if let Some(u) = &self.unit {
                 sc.borrow_mut().imports.push(u.clone());
@@ -2494,6 +2565,8 @@ impl Elab {
         if let Some(u) = &self.unit {
             sc.borrow_mut().imports.push(u.clone());
         }
+        sc.borrow_mut().ts = m.ts.unwrap_or((0, 0));
+        self.d.time_units.push((sc.borrow().path.clone(), sc.borrow().ts));
         // header imports
         for it in &m.items {
             if let Item::Import(p, n) = it {
@@ -2526,7 +2599,8 @@ impl Elab {
             }
         }
         for p in &m.params {
-            let s = self.param_value(sc, p, ov.get(&p.name))?;
+            let dp = self.defparam_for(sc, p);
+            let s = self.param_value(sc, p, dp.as_ref().or(ov.get(&p.name)))?;
             self.declare(sc, &p.name, s, p.loc)?;
         }
         // interface ports bound by the parent
@@ -2574,7 +2648,12 @@ impl Elab {
     fn declare_port(&mut self, sc: &ScopeRef, p: &ast::Port) -> R<()> {
         let dt = p.dt.clone().unwrap_or(ast::DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: p.loc });
         let (t, ud) = self.decl_type(sc, &dt, &p.udims, p.loc)?;
-        if p.dir == Some("input") && ud.is_empty() {
+        let aliasable = match p.dir {
+            Some("input") | Some("inout") => true,
+            Some("output") => p.kind == DKind::Net,
+            _ => false,
+        };
+        if aliasable && ud.is_empty() {
             if let Some(&pv) = self.port_alias.get(&p.name) {
                 let pt = &self.var_ty[pv as usize];
                 let var = &self.d.vars[pv as usize];
@@ -2587,6 +2666,7 @@ impl Elab {
         }
         let is_net = p.kind == DKind::Net;
         let v = self.make_var(sc, &p.name, &t, ud, is_net, p.loc);
+        self.note_net_kind(v, &dt);
         self.declare(sc, &p.name, Sym::Var(v), p.loc)
     }
 
@@ -2623,13 +2703,14 @@ impl Elab {
                     // a constant array: an initialized, read-only array variable
                     if !sc.borrow().tbl.contains_key(&p.name) {
                         let dt = p.dt.clone().unwrap_or(ast::DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: p.loc });
-                        let d = ast::Decl { kind: DKind::Var, dt, name: p.name.clone(), udims: p.udims.clone(), init: p.val.clone(), loc: p.loc, is_const: true, automatic: false };
+                        let d = ast::Decl { kind: DKind::Var, dt, name: p.name.clone(), udims: p.udims.clone(), init: p.val.clone(), loc: p.loc, is_const: true, automatic: false, drive: Default::default() };
                         self.elab_items(sc, &[Item::Decl(d)], ports, ov)?;
                     }
                 }
                 Item::Param(p) => {
                     if !sc.borrow().tbl.contains_key(&p.name) {
-                        let s = self.param_value(sc, p, ov.get(&p.name))?;
+                        let dp = self.defparam_for(sc, p);
+                        let s = self.param_value(sc, p, dp.as_ref().or(ov.get(&p.name)))?;
                         self.declare(sc, &p.name, s, p.loc)?;
                     }
                 }
@@ -2673,11 +2754,12 @@ impl Elab {
                         }
                     }
                     let v = self.declare_local(sc, &d)?;
+                    self.note_net_kind(v, &d.dt);
                     if let Some(e) = &d.init {
                         if d.kind == DKind::Net {
                             let t = self.var_ty[v as usize].clone();
                             let r = self.assign_rhs(sc, &LV::Var(v), &t, e)?;
-                            self.cont_assign(sc, LV::Var(v), r, d.loc);
+                            self.cont_assign_drive(sc, LV::Var(v), r, d.loc, &d.drive)?;
                         } else if self.d.vars[v as usize].is_array() {
                             // constant array initializer
                             let s = self.array_assign(sc, v, e, false)?.unwrap();
@@ -2724,6 +2806,26 @@ impl Elab {
                 Item::Clocking { name, ev, default, loc } => self.sva_clocking(sc, name, ev, *default, *loc)?,
                 Item::DefaultDisable(e, _) => self.sva_default_disable(sc, e),
                 _ => {}
+            }
+        }
+        // defparams of this scope apply to the instances elaborated below
+        for it in items {
+            if let Item::Defparam(lhs, rhs, l) = it {
+                let path = match self.defparam_path(sc, lhs) {
+                    Some(p) => p,
+                    None => return err(*l, "bad defparam target"),
+                };
+                let first = path.split(['.', '[']).next().unwrap_or("");
+                let abs = self.tops.contains_key(first) && lookup(sc, first).is_none() && !items.iter().any(|i| matches!(i, Item::Inst(x) if x.iname == first));
+                let key = if abs { path } else { hname(sc, &path) };
+                let v = match &rhs.k {
+                    AK::Type(dt) => OverrideVal::Type(self.resolve_type(sc, dt)?),
+                    _ => {
+                        let x = self.expr(sc, rhs)?;
+                        OverrideVal::Val(if x.real { x } else { self_det(x) })
+                    }
+                };
+                self.defparams.insert(key, v);
             }
         }
         // phase B: hierarchy (instances and generate)
@@ -2785,11 +2887,12 @@ impl Elab {
         // phase C: behaviour
         for it in items {
             match it {
-                Item::ContAssign(lhs, rhs, l) => {
+                Item::ContAssign(lhs, rhs, l, drive) => {
                     let (lv, t) = self.lval_implicit(sc, lhs, *l)?;
                     let r = self.assign_rhs(sc, &lv, &t, rhs)?;
-                    self.cont_assign(sc, lv, r, *l);
+                    self.cont_assign_drive(sc, lv, r, *l, drive)?;
                 }
+                Item::Gate(kind, drive, insts, l) => self.gates(sc, kind, drive, insts, *l)?,
                 Item::Always(kind, body) => self.always(sc, kind, body)?,
                 Item::Initial(body) => {
                     let b = self.stmt(sc, body)?;
@@ -2953,6 +3056,9 @@ impl Elab {
             Some(m) => m.clone(),
             None => return err(i.loc, format!("unknown module {}", i.mname)),
         };
+        if let Some(u) = &m.udp {
+            return self.udp_instance(sc, u, i);
+        }
         let mut overrides = Vec::new();
         for (n, e) in &i.params {
             let v = match &e.k {
@@ -3047,6 +3153,9 @@ impl Elab {
                 let _ = name;
                 self.cont_assign(&csc, LV::Var(pv), r, i.loc);
             } else {
+                if self.whole_var(sc, &e) == Some(pv) {
+                    continue; // aliased (inout, output net)
+                }
                 let (lv, t) = self.lval_implicit(sc, &e, i.loc)?;
                 let (pe, _) = self.var_expr(pv);
                 let r = to_width(pe, t.w);
@@ -3106,6 +3215,10 @@ impl Elab {
                 self.modules.insert(m.name.clone(), Rc::new(m.clone()));
             }
         }
+        // one simulation tick: the finest precision of all modules
+        self.prec = mods.iter().map(|m| m.ts.unwrap_or((0, 0)).1).min().unwrap_or(0);
+        self.d.precision = self.prec;
+        let mods: Vec<Module> = mods;
         // packages first, in source order ($unit is first)
         for m in &mods {
             if m.kind == UnitKind::Package {
@@ -3151,7 +3264,11 @@ impl Elab {
                 }
                 v
             }
-            None => mods.iter().filter(|m| m.kind == UnitKind::Module && !instantiated.contains(&m.name)).map(|m| self.modules[&m.name].clone()).collect(),
+            None => mods
+                .iter()
+                .filter(|m| m.kind == UnitKind::Module && !instantiated.contains(&m.name) && !self.lib_files.contains(&(m.loc.file as usize)))
+                .map(|m| self.modules[&m.name].clone())
+                .collect(),
         };
         if tops.is_empty() {
             return err(Loc::default(), "no top-level module");
@@ -3167,8 +3284,698 @@ impl Elab {
             let ports = self.elab_module(m, sc, &[], HashMap::new(), m.loc)?;
             let _ = ports;
         }
+        for k in self.defparams.keys() {
+            if !self.used_defparams.contains(k) {
+                self.d.notes.push(format!("defparam {} does not name a parameter", k));
+            }
+        }
+        self.resolve_nets();
         self.d.top = tops.iter().map(|m| m.name.clone()).collect::<Vec<_>>().join(",");
         Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ nets, gates, primitives
+
+/// net type codes understood by `$__resolve`
+fn net_code(k: &str) -> i64 {
+    match k {
+        "wand" | "triand" => 1,
+        "wor" | "trior" => 2,
+        "tri0" => 3,
+        "tri1" => 4,
+        "supply0" => 5,
+        "supply1" => 6,
+        "trireg" => 7,
+        _ => 0,
+    }
+}
+
+/// bits of `net` (width w) written through `lv`; None if lv does not write it
+fn lv_mask(lv: &LV, net: VarId, w: u32) -> Option<Vec<bool>> {
+    fn go(lv: &LV, net: VarId, w: u32) -> Option<(i64, u32, bool)> {
+        // (offset, width, exact)
+        match lv {
+            LV::Var(v) if *v == net => Some((0, w, true)),
+            LV::Var(_) => None,
+            LV::Elem(v, _) if *v == net => Some((0, w, false)),
+            LV::Elem(..) => None,
+            LV::Slice { base, idx, c, w: sw, .. } => {
+                let (o, _, ex) = go(base, net, w)?;
+                if idx.is_some() || !ex {
+                    Some((0, w, false))
+                } else {
+                    Some((o + c, *sw, true))
+                }
+            }
+            LV::Concat(_) | LV::CElem(..) => None,
+        }
+    }
+    match lv {
+        LV::Concat(parts) => {
+            let mut m: Option<Vec<bool>> = None;
+            for (p, _) in parts {
+                if let Some(pm) = lv_mask(p, net, w) {
+                    let mm = m.get_or_insert_with(|| vec![false; w as usize]);
+                    for (a, b) in mm.iter_mut().zip(pm) {
+                        *a |= b;
+                    }
+                }
+            }
+            m
+        }
+        _ => go(lv, net, w).map(|(o, n, ex)| {
+            if !ex {
+                vec![true; w as usize]
+            } else {
+                (0..w as i64).map(|b| b >= o && b < o + n as i64).collect()
+            }
+        }),
+    }
+}
+
+fn lv_rewrite(lv: &mut LV, net: VarId, drv: VarId) {
+    match lv {
+        LV::Var(v) if *v == net => *v = drv,
+        LV::Slice { base, .. } => lv_rewrite(base, net, drv),
+        LV::Concat(parts) => {
+            for (p, _) in parts {
+                lv_rewrite(p, net, drv)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn stmt_lvs(s: &Stmt, f: &mut dyn FnMut(&LV)) {
+    match s {
+        Stmt::Assign(lv, _) | Stmt::Nba(lv, _, _) => f(lv),
+        Stmt::Block(_, l) => l.iter().for_each(|x| stmt_lvs(x, f)),
+        Stmt::Line(_, x) => stmt_lvs(x, f),
+        Stmt::If(_, a, b) => {
+            stmt_lvs(a, f);
+            stmt_lvs(b, f)
+        }
+        _ => {}
+    }
+}
+
+fn stmt_rewrite(s: &mut Stmt, net: VarId, drv: VarId) {
+    match s {
+        Stmt::Assign(lv, _) | Stmt::Nba(lv, _, _) => lv_rewrite(lv, net, drv),
+        Stmt::Block(_, l) => l.iter_mut().for_each(|x| stmt_rewrite(x, net, drv)),
+        Stmt::Line(_, x) => stmt_rewrite(x, net, drv),
+        Stmt::If(_, a, b) => {
+            stmt_rewrite(a, net, drv);
+            stmt_rewrite(b, net, drv)
+        }
+        _ => {}
+    }
+}
+
+fn not1(e: Expr) -> Expr {
+    Expr::new(EK::Un(UOp::Not, Box::new(e)), 1, false)
+}
+fn bin1(op: BOp, a: Expr, b: Expr) -> Expr {
+    Expr::new(EK::Bin(op, Box::new(a), Box::new(b)), 1, false)
+}
+fn z1() -> Expr {
+    Expr::konst(1, false, V::zall(1))
+}
+fn cond1(c: Expr, a: Expr, b: Expr) -> Expr {
+    Expr::new(EK::Cond(Box::new(c), Box::new(a), Box::new(b)), 1, false)
+}
+
+impl Elab {
+    /// force / release / assign / deassign
+    fn force_stmt(&mut self, sc: &ScopeRef, kind: &str, lhs: &ast::Expr, rhs: Option<&ast::Expr>, l: Loc) -> R<Stmt> {
+        let (lv, t) = self.lval(sc, lhs)?;
+        let mut root = &lv;
+        while let LV::Slice { base, idx, .. } = root {
+            if idx.is_some() {
+                return err(l, format!("{} of a variable bit select is not supported", kind));
+            }
+            root = base;
+        }
+        let v = match root {
+            LV::Var(v) if !self.d.vars[*v as usize].is_array() => *v,
+            _ => return err(l, format!("{} target must be a variable, a net or a constant part select of one", kind)),
+        };
+        if let Err(p) = self.d.force_vars.binary_search(&v) {
+            self.d.force_vars.insert(p, v);
+        }
+        let k = self.d.forces.len() as i64;
+        let fk = match kind {
+            "force" => ForceKind::Force,
+            "release" => ForceKind::Release,
+            "assign" => ForceKind::Assign,
+            _ => ForceKind::Deassign,
+        };
+        let path: Rc<str> = Rc::from(sc.borrow().path.as_str());
+        let sys = |n: &str| Stmt::Sys(n.into(), vec![SysArg::E(Expr::int32(k))], path.clone(), l);
+        match rhs {
+            None => {
+                self.d.forces.push(ForceStmt { kind: fk, target: lv, val: None });
+                Ok(sys("$__force"))
+            }
+            Some(rhs) => {
+                // the value lives in a hidden variable kept up to date by a process
+                let ft = Rc::new(Ty::bits(t.w, t.s, false));
+                self.tmp_count += 1;
+                let fv = self.make_var(sc, &format!("$force{}", self.tmp_count), &ft, vec![], false, l);
+                let r = self.assign_rhs(sc, &LV::Var(fv), &ft, rhs)?;
+                self.d.forces.push(ForceStmt { kind: fk, target: lv, val: Some(fv) });
+                let mut reads = Vec::new();
+                expr_reads(&r, &mut reads, &self.d);
+                let body = Stmt::Block(None, vec![Stmt::Assign(LV::Var(fv), r.clone()), sys("$__force_apply")]);
+                let name = format!("{}.{}", sc.borrow().path, kind);
+                self.add_proc(Proc { kind: PK::Always, body, name, loc: l, sens: Some(normalize_sens(reads)), run_at_start: false });
+                Ok(Stmt::Block(None, vec![Stmt::Assign(LV::Var(fv), r), sys("$__force")]))
+            }
+        }
+    }
+
+    /// the hierarchical name a defparam assigns ("u1.g[2].u.W")
+    fn defparam_path(&mut self, sc: &ScopeRef, e: &ast::Expr) -> Option<String> {
+        match &e.k {
+            AK::Id(n) => Some(n.clone()),
+            AK::Member(b, n) => Some(format!("{}.{}", self.defparam_path(sc, b)?, n)),
+            AK::Index(b, i) => {
+                let k = self.const_int(sc, i).ok()?;
+                Some(format!("{}[{}]", self.defparam_path(sc, b)?, k))
+            }
+            _ => None,
+        }
+    }
+
+    fn defparam_for(&mut self, sc: &ScopeRef, p: &ast::Param) -> Option<OverrideVal> {
+        if p.local || self.defparams.is_empty() {
+            return None;
+        }
+        let key = hname(sc, &p.name);
+        let v = self.defparams.get(&key).cloned();
+        if v.is_some() {
+            self.used_defparams.insert(key);
+        }
+        v
+    }
+
+    fn note_net_kind(&mut self, v: VarId, dt: &ast::DataType) {
+        if let TypeKind::Base(k) = dt.kind {
+            if net_code(k) != 0 {
+                self.net_kind.insert(v, k);
+                if k == "trireg" {
+                    // a capacitive net starts unknown
+                    let w = self.d.vars[v as usize].w;
+                    self.d.vars[v as usize].init = V::xall(w);
+                }
+            }
+        }
+    }
+
+    /// delay expression (ticks) for a driver with the given delays and new value `val`
+    fn drive_delay(&mut self, sc: &ScopeRef, delays: &[ast::Expr], val: &Expr) -> R<Option<Expr>> {
+        if delays.is_empty() {
+            return Ok(None);
+        }
+        let mut ds = Vec::new();
+        for d in delays.iter().take(3) {
+            ds.push(self.delay_expr(sc, d)?);
+        }
+        if ds.len() == 1 {
+            return Ok(ds.pop());
+        }
+        let mut args = vec![val.clone()];
+        args.extend(ds);
+        Ok(Some(Expr::new(EK::Sys("$__gdelay".into(), args), 64, false)))
+    }
+
+    /// a net with a delayed driver is unknown until the driver's first update
+    fn delayed_init(&mut self, lv: &LV) {
+        let mut root = lv;
+        while let LV::Slice { base, .. } = root {
+            root = base;
+        }
+        if let LV::Var(v) = root {
+            let var = &mut self.d.vars[*v as usize];
+            if var.is_net && var.kind == VKind::Logic {
+                var.init = V::xall(var.w);
+            }
+        }
+    }
+
+    /// a continuous assignment with optional drive strength and delays
+    fn cont_assign_drive(&mut self, sc: &ScopeRef, lv: LV, r: Expr, l: Loc, drive: &ast::Drive) -> R<()> {
+        match self.drive_delay(sc, &drive.delays, &r)? {
+            None => self.cont_assign(sc, lv, r, l),
+            Some(d) => {
+                self.delayed_init(&lv);
+                let body = Stmt::Nba(lv, r, Some(Timing::Delay(d)));
+                let mut lr = Vec::new();
+                stmt_reads(&body, &mut lr, &self.d);
+                let name = format!("{}.assign", sc.borrow().path);
+                self.add_proc(Proc { kind: PK::Assign, body, name, loc: l, sens: Some(normalize_sens(lr)), run_at_start: true });
+            }
+        }
+        if let Some(st) = drive.strength {
+            if st != (6, 6) {
+                self.drive_str.insert(self.d.procs.len() - 1, st);
+            }
+        }
+        Ok(())
+    }
+
+    fn implicit_net(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<()> {
+        if let AK::Id(n) = &e.k {
+            if lookup(sc, n).is_none() && !self.modules.contains_key(n) {
+                let t = Rc::new(Ty::bits(1, false, false));
+                let v = self.make_var(sc, n, &t, vec![], true, e.loc);
+                self.declare(sc, n, Sym::Var(v), e.loc)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// gate primitive instances
+    fn gates(&mut self, sc: &ScopeRef, kind: &str, drive: &ast::Drive, insts: &[(Option<String>, Option<(ast::Expr, ast::Expr)>, Vec<ast::Expr>)], l: Loc) -> R<()> {
+        for (_, range, terms) in insts {
+            let (n, r) = match range {
+                Some((a, b)) => {
+                    let a = self.const_int(sc, a)?;
+                    let b = self.const_int(sc, b)?;
+                    ((a - b).abs() + 1, Some((a, b)))
+                }
+                None => (1, None),
+            };
+            let nout = match kind {
+                "buf" | "not" => terms.len().saturating_sub(1),
+                "pullup" | "pulldown" => terms.len(),
+                _ => 1,
+            };
+            let need = match kind {
+                "pullup" | "pulldown" => 1,
+                "buf" | "not" => 2,
+                "bufif0" | "bufif1" | "notif0" | "notif1" | "nmos" | "pmos" | "rnmos" | "rpmos" => 3,
+                "cmos" | "rcmos" => 4,
+                "tran" if terms.len() == 2 => {
+                    // a bidirectional always-on switch: both nets resolve all drivers of the pair
+                    let mut vs = Vec::new();
+                    for t in terms {
+                        self.implicit_net(sc, t)?;
+                        match self.lval(sc, t)? {
+                            (LV::Var(v), _) if self.d.vars[v as usize].is_net => vs.push(v),
+                            _ => return err(l, "tran terminals must be whole nets"),
+                        }
+                    }
+                    let w0 = self.d.vars[vs[0] as usize].w;
+                    if w0 != self.d.vars[vs[1] as usize].w || (r.is_some() && w0 as i64 != n) {
+                        return err(l, "tran terminals must have the same width");
+                    }
+                    self.trans.push((vs[0], vs[1]));
+                    continue;
+                }
+                "tran" | "rtran" | "tranif0" | "tranif1" | "rtranif0" | "rtranif1" => return err(l, format!("switch primitive {} is not supported (only tran between whole nets)", kind)),
+                _ => 3,
+            };
+            if terms.len() < need || (need >= 3 && !matches!(kind, "and" | "nand" | "or" | "nor" | "xor" | "xnor") && terms.len() != need) {
+                return err(l, format!("wrong number of terminals for {}", kind));
+            }
+            for t in terms {
+                self.implicit_net(sc, t)?;
+            }
+            for k in 0..n {
+                // instance k (0 = rightmost) of an array uses bit k of vector terminals
+                let pos = match r {
+                    Some((a, b)) => {
+                        let i = if a >= b { b + k } else { b - k };
+                        (i - b).abs()
+                    }
+                    None => 0,
+                };
+                let mut outs = Vec::new();
+                for t in &terms[..nout] {
+                    let (lv, ty) = self.lval(sc, t)?;
+                    let lv = if n > 1 && ty.w as i64 == n {
+                        LV::Slice { base: Box::new(lv), idx: None, mul: 0, c: pos, w: 1, bw: ty.w }
+                    } else if ty.w > 1 {
+                        LV::Slice { base: Box::new(lv), idx: None, mul: 0, c: 0, w: 1, bw: ty.w }
+                    } else {
+                        lv
+                    };
+                    outs.push(lv);
+                }
+                let mut ins = Vec::new();
+                for t in &terms[nout..] {
+                    let e = self_det(self.expr(sc, t)?);
+                    let e = if n > 1 && e.w as i64 == n {
+                        mk_slice(e, Expr::int32(0), 0, pos, 1, false)
+                    } else if e.w != 1 {
+                        mk_slice(e, Expr::int32(0), 0, 0, 1, false)
+                    } else {
+                        e
+                    };
+                    ins.push(e);
+                }
+                let fold = |op: BOp, ins: &[Expr]| -> Expr {
+                    let mut acc = ins[0].clone();
+                    for x in &ins[1..] {
+                        acc = bin1(op, acc, x.clone());
+                    }
+                    if ins.len() == 1 {
+                        // a one-input gate still turns z into x
+                        acc = bin1(op, acc.clone(), acc);
+                    }
+                    acc
+                };
+                let mut drive = drive.clone();
+                let mut rhs: Vec<Expr> = Vec::new();
+                match kind {
+                    "and" => rhs.push(fold(BOp::And, &ins)),
+                    "nand" => rhs.push(not1(fold(BOp::And, &ins))),
+                    "or" => rhs.push(fold(BOp::Or, &ins)),
+                    "nor" => rhs.push(not1(fold(BOp::Or, &ins))),
+                    "xor" => rhs.push(fold(BOp::Xor, &ins)),
+                    "xnor" => rhs.push(not1(fold(BOp::Xor, &ins))),
+                    "buf" => rhs.push(not1(not1(ins[0].clone()))),
+                    "not" => rhs.push(not1(ins[0].clone())),
+                    "bufif1" => rhs.push(cond1(ins[1].clone(), not1(not1(ins[0].clone())), z1())),
+                    "bufif0" => rhs.push(cond1(ins[1].clone(), z1(), not1(not1(ins[0].clone())))),
+                    "notif1" => rhs.push(cond1(ins[1].clone(), not1(ins[0].clone()), z1())),
+                    "notif0" => rhs.push(cond1(ins[1].clone(), z1(), not1(ins[0].clone()))),
+                    "nmos" | "rnmos" => rhs.push(cond1(ins[1].clone(), ins[0].clone(), z1())),
+                    "pmos" | "rpmos" => rhs.push(cond1(ins[1].clone(), z1(), ins[0].clone())),
+                    "cmos" | "rcmos" => {
+                        rhs.push(cond1(ins[1].clone(), ins[0].clone(), z1()));
+                        rhs.push(cond1(ins[2].clone(), z1(), ins[0].clone()));
+                    }
+                    "pullup" | "pulldown" => {
+                        let up = kind == "pullup";
+                        let st = drive.strength.unwrap_or((5, 5));
+                        drive.strength = Some(if up { (0, st.1) } else { (st.0, 0) });
+                        drive.delays.clear();
+                        rhs.push(Expr::konst(1, false, if up { V::ones(1) } else { V::zero(1) }));
+                    }
+                    _ => return err(l, format!("unknown gate {}", kind)),
+                }
+                if matches!(kind, "rnmos" | "rpmos" | "rcmos") {
+                    // resistive switches reduce strong to pull
+                    let st = drive.strength.unwrap_or((6, 6));
+                    drive.strength = Some((st.0.min(5), st.1.min(5)));
+                }
+                for lv in &outs {
+                    for r in &rhs {
+                        self.cont_assign_drive(sc, lv.clone(), r.clone(), l, &drive)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// an instance of a user-defined primitive: a process evaluating the table
+    fn udp_instance(&mut self, sc: &ScopeRef, u: &ast::Udp, i: &ast::Inst) -> R<()> {
+        let mut terms = Vec::new();
+        for c in &i.conns {
+            match c {
+                Conn::Positional(e) => terms.push(e.clone()),
+                Conn::Named(n, Some(e)) => {
+                    let _ = n;
+                    terms.push(e.clone())
+                }
+                _ => return err(i.loc, "primitive instances need positional connections"),
+            }
+        }
+        if terms.len() != u.ports.len() {
+            return err(i.loc, format!("primitive {} has {} ports", u.name, u.ports.len()));
+        }
+        for t in &terms {
+            self.implicit_net(sc, t)?;
+        }
+        let (out, ot) = self.lval(sc, &terms[0])?;
+        let out = if ot.w > 1 { LV::Slice { base: Box::new(out), idx: None, mul: 0, c: 0, w: 1, bw: ot.w } } else { out };
+        let mut ins = Vec::new();
+        for t in &terms[1..] {
+            let e = self_det(self.expr(sc, t)?);
+            ins.push(if e.w != 1 { mk_slice(e, Expr::int32(0), 0, 0, 1, false) } else { e });
+        }
+        let n = ins.len();
+        for (syms, st, _) in &u.rows {
+            if syms.len() != n || (u.sequential && st.is_none()) {
+                return err(u.loc, format!("primitive {}: table row has the wrong number of fields", u.name));
+            }
+        }
+        // the table as a string: "s s s:q:o;..."
+        let mut tbl = String::new();
+        for (syms, st, o) in &u.rows {
+            tbl.push_str(&syms.join(" "));
+            tbl.push(':');
+            tbl.push(st.unwrap_or('_'));
+            tbl.push(':');
+            tbl.push(*o);
+            tbl.push(';');
+        }
+        let (tw, tv) = val::from_str(&tbl);
+        let mut tconst = Expr::konst(tw, false, tv);
+        tconst.st = true;
+        let path = hname(sc, &i.iname);
+        let one = Rc::new(Ty::bits(1, false, false));
+        let init = match &u.init {
+            Some(e) => {
+                let x = self_det(self.expr(sc, e)?);
+                val::get_bits(&self.ceval(&x, i.loc)?, x.w, 0, 1)
+            }
+            None => V::xall(1),
+        };
+        let delays: Vec<ast::Expr> = i.params.iter().map(|(_, e)| e.clone()).collect();
+        let body;
+        let mut sens = Vec::new();
+        for e in &ins {
+            expr_reads(e, &mut sens, &self.d);
+        }
+        if u.sequential {
+            let q = self.make_var(sc, &format!("{}$q", i.iname), &one, vec![], false, i.loc);
+            self.d.vars[q as usize].init = init.clone();
+            let pt = Rc::new(Ty::bits(n as u32, false, false));
+            let prev = self.make_var(sc, &format!("{}$prev", i.iname), &pt, vec![], false, i.loc);
+            let qe = Expr::new(EK::Var(q), 1, false);
+            let pe = Expr::new(EK::Var(prev), n as u32, false);
+            let mut args = vec![tconst, Expr::int32(1), qe.clone(), pe];
+            args.extend(ins.iter().cloned());
+            let f = Expr::new(EK::Sys("$__udp".into(), args), 1, false);
+            let cat = if n == 1 { ins[0].clone() } else { Expr::new(EK::Concat(ins.iter().rev().cloned().collect()), n as u32, false) };
+            let drive_out = match self.drive_delay(sc, &delays, &qe)? {
+                Some(d) => {
+                    self.delayed_init(&out);
+                    Stmt::Nba(out, qe.clone(), Some(Timing::Delay(d)))
+                }
+                None => Stmt::Assign(out, qe.clone()),
+            };
+            body = Stmt::Block(None, vec![Stmt::Assign(LV::Var(q), f), Stmt::Assign(LV::Var(prev), cat), drive_out]);
+        } else {
+            let x = Expr::konst(1, false, V::xall(1));
+            let mut args = vec![tconst, Expr::int32(0), x.clone(), Expr::konst(n as u32, false, V::xall(n as u32))];
+            args.extend(ins.iter().cloned());
+            let f = Expr::new(EK::Sys("$__udp".into(), args), 1, false);
+            body = match self.drive_delay(sc, &delays, &f)? {
+                Some(d) => {
+                    self.delayed_init(&out);
+                    Stmt::Nba(out, f, Some(Timing::Delay(d)))
+                }
+                None => Stmt::Assign(out, f),
+            };
+        }
+        let _ = path;
+        let name = format!("{}.{}", sc.borrow().path, i.iname);
+        self.add_proc(Proc { kind: PK::Assign, body, name, loc: i.loc, sens: Some(normalize_sens(sens)), run_at_start: true });
+        Ok(())
+    }
+
+    /// Nets with several drivers (or a resolving net type, or drive strengths):
+    /// each driver writes its own hidden variable and a resolution process
+    /// computes the net value from all of them.
+    fn resolve_nets(&mut self) {
+        self.resolve_nets_inner();
+        self.d.four_state.sort_unstable();
+        self.d.four_state.dedup();
+    }
+
+    fn resolve_nets_inner(&mut self) {
+        let nv = self.d.vars.len();
+        let mut drivers: Vec<Vec<usize>> = vec![Vec::new(); nv];
+        let mut other = vec![false; nv];
+        for (i, p) in self.d.procs.iter().enumerate() {
+            let mut w = Vec::new();
+            stmt_writes(&p.body, &mut w, &self.d);
+            for s in w {
+                let v = s.var as usize;
+                if p.kind == PK::Assign {
+                    if !drivers[v].contains(&i) {
+                        drivers[v].push(i);
+                    }
+                } else {
+                    other[v] = true;
+                }
+            }
+        }
+        let handled = self.resolve_tran_groups(&drivers, &other);
+        for v in 0..nv {
+            let var = &self.d.vars[v];
+            if handled[v] || var.is_array() || var.kind != VKind::Logic || other[v] || var.automatic {
+                continue;
+            }
+            let kind = self.net_kind.get(&(v as VarId)).copied().unwrap_or("wire");
+            let code = net_code(kind);
+            let ds = drivers[v].clone();
+            if !(var.is_net || ds.len() >= 2) {
+                continue;
+            }
+            let w = var.w;
+            // bits written by each driver
+            let mut masks = Vec::new();
+            for &p in &ds {
+                let mut m = vec![false; w as usize];
+                stmt_lvs(&self.d.procs[p].body, &mut |lv| {
+                    if let Some(pm) = lv_mask(lv, v as VarId, w) {
+                        for (a, b) in m.iter_mut().zip(pm) {
+                            *a |= b;
+                        }
+                    }
+                });
+                masks.push(m);
+            }
+            let overlap = (0..w as usize).any(|b| masks.iter().filter(|m| m[b]).count() > 1);
+            let strengths = ds.iter().any(|p| self.drive_str.contains_key(p));
+            if code == 0 && !overlap && !strengths {
+                continue;
+            }
+            let name = self.d.vars[v].name.clone();
+            let loc = self.d.vars[v].loc;
+            let ty = self.var_ty[v].clone();
+            let mut args = vec![Expr::int32(code), Expr::new(EK::Var(v as VarId), w, false)];
+            let mut sens = Vec::new();
+            for (k, &p) in ds.iter().enumerate() {
+                let id = self.d.vars.len() as VarId;
+                self.d.vars.push(Var {
+                    name: format!("{}$drv{}", name, k),
+                    w,
+                    signed: false,
+                    two_state: false,
+                    kind: VKind::Logic,
+                    udims: vec![],
+                    is_net: false,
+                    init: V::zall(w),
+                    arr_init: None,
+                    enm: None,
+                    loc,
+                    automatic: false,
+                    fork_local: false,
+                    ct: None,
+                });
+                self.var_ty.push(ty.clone());
+                stmt_rewrite(&mut self.d.procs[p].body, v as VarId, id);
+                // the driver's sensitivity never includes its own target
+                let (s0, s1) = self.drive_str.get(&p).copied().unwrap_or((6, 6));
+                args.push(Expr::int32((s0 as i64) | ((s1 as i64) << 4)));
+                args.push(Expr::new(EK::Var(id), w, false));
+                sens.push(Sens { var: id, edge: Edge::Any, elem: None });
+            }
+            for s in &sens {
+                self.d.four_state.push(s.var);
+            }
+            self.d.four_state.push(v as VarId);
+            let body = Stmt::Assign(LV::Var(v as VarId), Expr::new(EK::Sys("$__resolve".into(), args), w, false));
+            self.add_proc(Proc { kind: PK::Assign, body, name: format!("{}.resolve", name), loc, sens: Some(sens), run_at_start: true });
+        }
+    }
+}
+
+impl Elab {
+    /// Nets joined by `tran` form groups; every member is driven by the
+    /// resolution of all drivers of the group. Returns the members handled.
+    fn resolve_tran_groups(&mut self, drivers: &[Vec<usize>], other: &[bool]) -> Vec<bool> {
+        let nv = drivers.len();
+        let mut handled = vec![false; nv];
+        if self.trans.is_empty() {
+            return handled;
+        }
+        let mut parent: Vec<usize> = (0..nv).collect();
+        fn find(p: &mut Vec<usize>, x: usize) -> usize {
+            let mut r = x;
+            while p[r] != r {
+                r = p[r];
+            }
+            p[x] = r;
+            r
+        }
+        for &(a, b) in &self.trans.clone() {
+            let (ra, rb) = (find(&mut parent, a as usize), find(&mut parent, b as usize));
+            parent[ra] = rb;
+        }
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut gi: HashMap<usize, usize> = HashMap::new();
+        for &(a, b) in &self.trans.clone() {
+            for v in [a as usize, b as usize] {
+                let r = find(&mut parent, v);
+                let g = *gi.entry(r).or_insert_with(|| {
+                    groups.push(Vec::new());
+                    groups.len() - 1
+                });
+                if !groups[g].contains(&v) {
+                    groups[g].push(v);
+                }
+            }
+        }
+        for members in groups {
+            if members.iter().any(|&m| other[m] || self.d.vars[m].is_array()) {
+                continue;
+            }
+            let w = self.d.vars[members[0]].w;
+            let code = members.iter().map(|&m| net_code(self.net_kind.get(&(m as VarId)).copied().unwrap_or("wire"))).max().unwrap_or(0);
+            let mut args = vec![Expr::int32(code), Expr::new(EK::Var(members[0] as VarId), w, false)];
+            let mut sens = Vec::new();
+            for &m in &members {
+                let name = self.d.vars[m].name.clone();
+                let loc = self.d.vars[m].loc;
+                let ty = self.var_ty[m].clone();
+                for (k, &p) in drivers[m].iter().enumerate() {
+                    let id = self.d.vars.len() as VarId;
+                    self.d.vars.push(Var {
+                        name: format!("{}$drv{}", name, k),
+                        w,
+                        signed: false,
+                        two_state: false,
+                        kind: VKind::Logic,
+                        udims: vec![],
+                        is_net: false,
+                        init: V::zall(w),
+                        arr_init: None,
+                        enm: None,
+                        loc,
+                        automatic: false,
+                        fork_local: false,
+                        ct: None,
+                    });
+                    self.var_ty.push(ty.clone());
+                    stmt_rewrite(&mut self.d.procs[p].body, m as VarId, id);
+                    let (s0, s1) = self.drive_str.get(&p).copied().unwrap_or((6, 6));
+                    args.push(Expr::int32((s0 as i64) | ((s1 as i64) << 4)));
+                    args.push(Expr::new(EK::Var(id), w, false));
+                    sens.push(Sens { var: id, edge: Edge::Any, elem: None });
+                    self.d.four_state.push(id);
+                }
+            }
+            for &m in &members {
+                handled[m] = true;
+                self.d.four_state.push(m as VarId);
+                let mut a = args.clone();
+                a[1] = Expr::new(EK::Var(m as VarId), w, false);
+                let body = Stmt::Assign(LV::Var(m as VarId), Expr::new(EK::Sys("$__resolve".into(), a), w, false));
+                let name = format!("{}.resolve", self.d.vars[m].name);
+                let loc = self.d.vars[m].loc;
+                self.add_proc(Proc { kind: PK::Assign, body, name, loc, sens: Some(sens.clone()), run_at_start: true });
+            }
+        }
+        handled
     }
 }
 

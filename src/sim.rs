@@ -464,6 +464,8 @@ pub enum Nba {
 enum Future {
     Wake(ThreadId),
     Nba(Vec<(Target, V)>),
+    /// delayed update of a continuous assignment (process, generation)
+    Assign(ProcId, u32, Vec<(Target, V)>),
 }
 
 struct VarMeta {
@@ -542,6 +544,21 @@ pub struct Kernel {
     pub jit: Option<Box<dyn JitHook>>,
     /// concurrent assertion runtime (None without assertions)
     pub sva: Option<Box<crate::sva::Sva>>,
+    /// $timeformat: units, precision, suffix, minimum width
+    timeformat: (i32, usize, String, usize),
+    /// the static process being run
+    cur_proc: Option<ProcId>,
+    /// generation of the pending delayed update of each delayed continuous
+    /// assignment: a newer evaluation cancels the older update (inertial delay)
+    ca_gen: HashMap<ProcId, u32>,
+    /// per variable: has forced / procedurally assigned bits
+    forced: Vec<bool>,
+    force_state: HashMap<VarId, ForceState>,
+    /// forced variables written or (re)forced in this time slot: like
+    /// iverilog, $monitor reports them even when the value is unchanged
+    force_poked: Vec<VarId>,
+    /// implicit seeds of $random and $urandom
+    seeds: [i32; 2],
 }
 
 /// Interface for natively compiled static processes.
@@ -591,7 +608,7 @@ impl Kernel {
                 let o = m.base + e * m.stride;
                 for k in 0..m.nw {
                     let (a, b) = (init.a_word(k), init.b_word(k));
-                    if opts.two_state && v.kind == VKind::Logic {
+                    if opts.two_state && v.kind == VKind::Logic && !d.is_four_state(i as VarId) {
                         slab[o + k] = a & !b;
                         slab[o + m.nw + k] = 0;
                     } else {
@@ -650,6 +667,13 @@ impl Kernel {
             errors: 0,
             jit: None,
             sva: None,
+            timeformat: (d.precision, 0, String::new(), 20),
+            cur_proc: None,
+            ca_gen: HashMap::new(),
+            forced: vec![false; nvars],
+            force_state: HashMap::new(),
+            force_poked: Vec::new(),
+            seeds: [0, 0],
             d,
         };
         for (pi, p) in k.d.procs.iter().enumerate() {
@@ -964,6 +988,14 @@ impl Kernel {
                         }
                     }
                     Future::Nba(ws) => self.nba.extend(ws.into_iter().map(|(t, x)| Nba::W(t, x))),
+                    Future::Assign(p, g, ws) => {
+                        if self.ca_gen.get(&p) == Some(&g) {
+                            let mut ev = Ev::new(self);
+                            for (t, x) in ws {
+                                ev.store(&t, x);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1006,7 +1038,8 @@ impl Kernel {
                     self.check_waits();
                 }
                 if self.finished {
-                    return Ok(());
+                    // $finish: the postponed region of this time slot still runs
+                    return self.postponed();
                 }
             }
             if self.comb_pending > 0 {
@@ -1025,7 +1058,8 @@ impl Kernel {
                     self.check_waits();
                 }
                 if self.finished {
-                    return Ok(());
+                    // $finish: the postponed region of this time slot still runs
+                    return self.postponed();
                 }
                 continue;
             }
@@ -1089,10 +1123,17 @@ impl Kernel {
                 for a in &m.args {
                     now.push(ev.eval(a)?);
                 }
-                let changed = match &m.last {
+                let mut changed = match &m.last {
                     None => true,
                     Some(l) => l.iter().zip(now.iter()).zip(m.args.iter()).any(|((a, b), e)| !val::ceq(e.w.max(1), a, b)),
                 };
+                if !changed && !ev.env.force_poked.is_empty() {
+                    let mut r = Vec::new();
+                    for a in &m.args {
+                        expr_reads(a, &mut r, &ev.env.d);
+                    }
+                    changed = r.iter().any(|s| ev.env.force_poked.contains(&s.var));
+                }
                 let mut m = m;
                 if changed {
                     let s = ev.format(&m.fmt_args, m.conv, &m.scope)?;
@@ -1104,6 +1145,7 @@ impl Kernel {
                 }
             }
         }
+        self.force_poked.clear();
         for (a, conv, scope) in std::mem::take(&mut self.strobe_q) {
             let mut ev = Ev::new(self);
             let s = ev.format(&a, conv, &scope)?;
@@ -1129,8 +1171,11 @@ impl Kernel {
         }
         let d = self.d.clone();
         let body = &d.procs[p as usize].body;
+        self.cur_proc = Some(p);
         let mut ev = Ev::new(self);
-        match ev.exec(body) {
+        let r = ev.exec(body);
+        self.cur_proc = None;
+        match r {
             Ok(Flow::Finish) => self.finished = true,
             Ok(_) => {}
             Err(e) => return Err(format!("{}: {}", d.procs[p as usize].name, e)),
@@ -1689,7 +1734,7 @@ impl Kernel {
             }
             "$monitor" | "$monitorb" | "$monitorh" | "$monitoro" => {
                 let a = self.display_args(args);
-                let watched: Vec<Expr> = a.iter().filter(|e| !(e.st && e.is_const()) && !matches!(&e.k, EK::Sys(n, _) if n == "$time" || n == "$stime" || n == "$realtime")).cloned().collect();
+                let watched: Vec<Expr> = a.iter().filter(|e| !(e.st && e.is_const()) && !matches!(&e.k, EK::Sys(n, _) if matches!(n.as_str(), "$time" | "$stime" | "$realtime" | "$__time" | "$__stime" | "$__realtime"))).cloned().collect();
                 self.monitor = Some(Monitor { args: watched, fmt_args: a, scope: Rc::from(scope), conv, last: None });
             }
             "$monitoron" => self.monitor_on = true,
@@ -1755,11 +1800,73 @@ impl Kernel {
                     v.on = false;
                 }
             }
-            "$dumpall" | "$dumpflush" | "$dumplimit" | "$timeformat" | "$printtimescale" => {}
+            "$timeformat" => {
+                let mut ev = Ev::new(self);
+                let mut vals = Vec::new();
+                for a in args {
+                    vals.push(match a {
+                        SysArg::E(e) => Some((ev.eval(e)?, e.clone())),
+                        _ => None,
+                    });
+                }
+                let num = |i: usize, d: i64| -> i64 { vals.get(i).cloned().flatten().and_then(|(x, e)| eval::to_i64(&x, e.w, e.s)).unwrap_or(d) };
+                let p = self.d.precision;
+                self.timeformat = (num(0, p as i64) as i32, num(1, 0).max(0) as usize, match vals.get(2).cloned().flatten() {
+                    Some((x, e)) => val::to_str(e.w, &x),
+                    None => String::new(),
+                }, num(3, 20).max(0) as usize);
+            }
+            "$printtimescale" => {
+                let sc = match args.first() {
+                    Some(SysArg::Scope(s)) => s.clone(),
+                    _ => scope.to_string(),
+                };
+                let (u, p) = self.scope_ts(&sc);
+                let inst = self.d.time_units.iter().filter(|(n, _)| sc == *n || sc.starts_with(&format!("{}.", n))).map(|(n, _)| n.clone()).max_by_key(|n| n.len()).unwrap_or(sc);
+                let _ = writeln!(self.out, "Time scale of ({}) is {} / {}", inst, unit_str(u), unit_str(p));
+            }
+            "$dumpall" | "$dumpflush" | "$dumplimit" => {}
             "$__fill" => {}
+            "$system" | "$fscanf" | "$sscanf" | "$fgets" | "$fread" | "$fseek" | "$rewind" | "$ungetc" => {
+                // a system function called as a task: the result is discarded
+                let es: Vec<Expr> = args
+                    .iter()
+                    .map(|a| match a {
+                        SysArg::E(e) => e.clone(),
+                        SysArg::Arr(v) => Expr::new(EK::Var(*v), 0, false),
+                        _ => Expr::konst(1, false, V::zero(1)),
+                    })
+                    .collect();
+                self.sysfunc(name, &es, 32)?;
+            }
+            "$__force" | "$__force_apply" => {
+                let k = match args.first() {
+                    Some(SysArg::E(e)) => {
+                        let mut ev = Ev::new(self);
+                        ev.eval(e)?.lo() as usize
+                    }
+                    _ => return Err("bad force".into()),
+                };
+                if name == "$__force" {
+                    self.force_exec(k)?;
+                } else {
+                    self.force_apply(k);
+                }
+            }
             _ => return Err(format!("line {}: unsupported system task {}", loc.line, name)),
         }
         Ok(Flow::Normal)
+    }
+
+    /// time unit and precision of the module instance containing `scope`
+    fn scope_ts(&self, scope: &str) -> (i32, i32) {
+        let mut best: Option<(usize, (i32, i32))> = None;
+        for (n, ts) in &self.d.time_units {
+            if (scope == n || (scope.len() > n.len() && scope.starts_with(n.as_str()) && scope.as_bytes()[n.len()] == b'.')) && best.map(|b| n.len() > b.0).unwrap_or(true) {
+                best = Some((n.len(), *ts));
+            }
+        }
+        best.map(|b| b.1).unwrap_or((self.d.precision, self.d.precision))
     }
 
     fn strobes_pending(&mut self, a: Vec<Expr>, conv: char, scope: String) {
@@ -1883,7 +1990,7 @@ impl Kernel {
         }
         let f = std::fs::File::create(&self.vcd_path).map_err(|e| format!("{}: {}", self.vcd_path, e))?;
         let mut out = std::io::BufWriter::new(f);
-        let _ = writeln!(out, "$date\n\ttoday\n$end\n$version\n\tTalos {}\n$end\n$timescale\n\t1ns\n$end", env!("CARGO_PKG_VERSION"));
+        let _ = writeln!(out, "$date\n\ttoday\n$end\n$version\n\tTalos {}\n$end\n$timescale\n\t{}\n$end", env!("CARGO_PKG_VERSION"), unit_str(self.d.precision));
         // build the scope tree from hierarchical names
         let mut ids = HashMap::new();
         let mut items: Vec<(Vec<String>, VarId)> = sel
@@ -1963,6 +2070,22 @@ impl Kernel {
 }
 
 
+/// a power of ten of a second as text: -9 -> "1ns", -8 -> "10ns"
+pub fn unit_str(e: i32) -> String {
+    let base = e.div_euclid(3) * 3;
+    let base = base.clamp(-15, 0);
+    let mag = 10u64.pow((e - base).max(0) as u32);
+    let u = match base {
+        0 => "s",
+        -3 => "ms",
+        -6 => "us",
+        -9 => "ns",
+        -12 => "ps",
+        _ => "fs",
+    };
+    format!("{}{}", mag, u)
+}
+
 fn vcd_id(mut k: usize) -> String {
     let mut s = String::new();
     loop {
@@ -2041,26 +2164,10 @@ fn is_negedge(o: (bool, bool), n: (bool, bool)) -> bool {
     (ov == 1 && nv != 1) || (ov == 2 && nv == 0)
 }
 
-impl Env for Kernel {
-    fn var(&self, v: VarId) -> &Var {
-        &self.d.vars[v as usize]
-    }
-    fn func(&self, f: FuncId) -> &Func {
-        &self.d.funcs[f as usize]
-    }
+
+impl Kernel {
     #[inline]
-    fn get(&mut self, v: VarId, off: usize) -> V {
-        let m = &self.meta[v as usize];
-        let o = m.base + off * m.stride;
-        let w = self.d.vars[v as usize].w;
-        if m.nw == 1 {
-            V::N(self.slab[o], self.slab[o + 1])
-        } else {
-            V::from_words(w, &self.slab[o..o + m.nw], &self.slab[o + m.nw..o + 2 * m.nw])
-        }
-    }
-    #[inline]
-    fn put(&mut self, v: VarId, off: usize, x: V) {
+    fn put_raw(&mut self, v: VarId, off: usize, x: V) {
         let m = &self.meta[v as usize];
         if off >= m.elems {
             return;
@@ -2098,8 +2205,153 @@ impl Env for Kernel {
             }
         }
     }
+
+    /// a write to a variable with forced / procedurally assigned bits: the
+    /// written value is kept as the underlying value, the forced bits win
+    fn put_forced(&mut self, v: VarId, x: V) {
+        if let Some(st) = self.force_state.get_mut(&v) {
+            let w = self.d.vars[v as usize].w;
+            if !val::ceq(w, &st.under, &x) && st.fbits.iter().any(|b| b.is_some()) {
+                self.force_poked.push(v);
+            }
+            st.under = x;
+        }
+        self.force_update(v);
+    }
+
+    /// recompute and store the value of a forced variable
+    fn force_update(&mut self, v: VarId) {
+        let st = match self.force_state.get(&v) {
+            Some(s) => s,
+            None => return,
+        };
+        let w = self.d.vars[v as usize].w;
+        let mut x = st.under.clone();
+        let bits: Vec<(u32, Option<(u32, i64)>, Option<(u32, i64)>)> = (0..w).map(|b| (b, st.fbits[b as usize], st.abits[b as usize])).collect();
+        for (b, f, a) in bits {
+            if let Some((k, lo)) = f.or(a) {
+                if let Some(fv) = self.d.forces[k as usize].val {
+                    let y = self.get(fv, 0);
+                    let fw = self.d.vars[fv as usize].w;
+                    let bit = val::get_bits(&y, fw, b as i64 - lo, 1);
+                    val::set_bits(&mut x, w, b as i64, 1, &bit);
+                }
+            }
+        }
+        self.put_raw(v, 0, x);
+    }
+
+    /// execute force / release / assign / deassign statement k
+    fn force_exec(&mut self, k: usize) -> Result<(), String> {
+        let fs = self.d.forces[k].clone();
+        let mut ts = Vec::new();
+        let mut ev = Ev::new(self);
+        ev.resolve(&fs.target, &mut ts)?;
+        let t = match ts.pop() {
+            Some(t) if t.valid => t,
+            _ => return Ok(()),
+        };
+        let v = t.var;
+        let w = self.d.vars[v as usize].w;
+        if !self.force_state.contains_key(&v) {
+            let under = self.get(v, 0);
+            self.force_state.insert(v, ForceState { fbits: vec![None; w as usize], abits: vec![None; w as usize], under });
+            self.forced[v as usize] = true;
+        }
+        let is_net = self.d.vars[v as usize].is_net;
+        let cur = self.get(v, 0);
+        let st = self.force_state.get_mut(&v).unwrap();
+        let (lo, hi) = (t.lo.max(0) as usize, ((t.lo + t.n as i64) as usize).min(w as usize));
+        for b in lo..hi {
+            match fs.kind {
+                ForceKind::Force => st.fbits[b] = Some((k as u32, t.lo)),
+                ForceKind::Assign => st.abits[b] = Some((k as u32, t.lo)),
+                ForceKind::Release => {
+                    if st.fbits[b].take().is_some() && !is_net && st.abits[b].is_none() {
+                        // a released variable keeps its value until the next assignment
+                        val::set_bits(&mut st.under, w, b as i64, 1, &val::get_bits(&cur, w, b as i64, 1));
+                    }
+                }
+                ForceKind::Deassign => {
+                    if st.abits[b].take().is_some() && st.fbits[b].is_none() {
+                        val::set_bits(&mut st.under, w, b as i64, 1, &val::get_bits(&cur, w, b as i64, 1));
+                    }
+                }
+            }
+        }
+        if matches!(fs.kind, ForceKind::Force | ForceKind::Release) {
+            self.force_poked.push(v);
+        }
+        self.force_update(v);
+        Ok(())
+    }
+
+    /// the value of force k changed: update its target if it is still in effect
+    fn force_apply(&mut self, k: usize) {
+        let target = &self.d.forces[k].target;
+        let mut root = target;
+        while let LV::Slice { base, .. } = root {
+            root = base;
+        }
+        if let LV::Var(v) = root {
+            let v = *v;
+            let active = match self.force_state.get(&v) {
+                Some(st) => st.fbits.iter().chain(st.abits.iter()).any(|x| matches!(x, Some((j, _)) if *j as usize == k)),
+                None => false,
+            };
+            if active {
+                self.force_update(v);
+            }
+        }
+    }
+}
+
+struct ForceState {
+    /// per bit: the force in effect (statement, lsb offset of its target)
+    fbits: Vec<Option<(u32, i64)>>,
+    /// per bit: the procedural continuous assignment in effect
+    abits: Vec<Option<(u32, i64)>>,
+    /// the value written by ordinary assignments / drivers
+    under: V,
+}
+
+impl Env for Kernel {
+    fn var(&self, v: VarId) -> &Var {
+        &self.d.vars[v as usize]
+    }
+    fn func(&self, f: FuncId) -> &Func {
+        &self.d.funcs[f as usize]
+    }
+    #[inline]
+    fn get(&mut self, v: VarId, off: usize) -> V {
+        let m = &self.meta[v as usize];
+        let o = m.base + off * m.stride;
+        let w = self.d.vars[v as usize].w;
+        if m.nw == 1 {
+            V::N(self.slab[o], self.slab[o + 1])
+        } else {
+            V::from_words(w, &self.slab[o..o + m.nw], &self.slab[o + m.nw..o + 2 * m.nw])
+        }
+    }
+    #[inline]
+    fn put(&mut self, v: VarId, off: usize, x: V) {
+        if self.forced[v as usize] {
+            return self.put_forced(v, x);
+        }
+        self.put_raw(v, off, x)
+    }
+    fn put_bits(&mut self, v: VarId, off: usize, lo: i64, n: u32, x: &V) {
+        let w = self.d.vars[v as usize].w;
+        let mut cur = if self.forced[v as usize] { self.force_state[&v].under.clone() } else { self.get(v, off) };
+        val::set_bits(&mut cur, w, lo, n, x);
+        self.put(v, off, cur);
+    }
     fn time(&self) -> u64 {
         self.time
+    }
+
+    fn seed(&mut self, k: usize) -> Option<&mut i32> {
+        Some(&mut self.seeds[k.min(1)])
     }
     fn random(&mut self) -> u32 {
         // xorshift
@@ -2250,7 +2502,187 @@ impl Env for Kernel {
                     _ => V::from_i64(w, -1),
                 })
             }
-            "$fscanf" | "$sscanf" | "$fgets" => Err(format!("{} is not supported yet", name)),
+            "$fscanf" | "$sscanf" => {
+                let mut ev = Ev::new(self);
+                let src = ev.eval(&args[0])?;
+                let fv = ev.eval(&args[1])?;
+                let fmt_s = val::to_str(args[1].w, &fv);
+                let (items, n) = if name == "$sscanf" {
+                    let s = val::to_str(args[0].w, &src);
+                    let mut p = 0;
+                    crate::scan::scan(s.as_bytes(), &mut p, &fmt_s)
+                } else {
+                    let fd = src.lo() as u32;
+                    match self.read_files.get_mut(&fd) {
+                        Some((b, p)) => crate::scan::scan(b, p, &fmt_s),
+                        None => (Vec::new(), -1),
+                    }
+                };
+                for (it, target) in items.into_iter().zip(args[2..].iter()) {
+                    let lv = match expr_as_lv(target) {
+                        Some(l) => l,
+                        None => continue,
+                    };
+                    let var = &self.d.vars[lv_var(&lv) as usize];
+                    let (tw, real) = (var.w, var.kind == VKind::Real);
+                    let x = match it {
+                        crate::scan::Item::Num(v, w) => {
+                            if real {
+                                V::N(val::to_f64(w, true, &v).to_bits(), 0)
+                            } else {
+                                val::ext(&v, w, tw, false)
+                            }
+                        }
+                        crate::scan::Item::Str(s) => {
+                            let (sw, sv) = val::from_str(&s);
+                            val::ext(&sv, sw, tw, false)
+                        }
+                        crate::scan::Item::Real(f) => {
+                            if real {
+                                V::N(f.to_bits(), 0)
+                            } else {
+                                val::from_f64(tw, f)
+                            }
+                        }
+                    };
+                    let mut ev = Ev::new(self);
+                    ev.assign_val(&lv, x, tw)?;
+                }
+                Ok(V::from_i64(w, n as i64))
+            }
+            "$fgets" => {
+                let lv = expr_as_lv(&args[0]).ok_or("bad $fgets target")?;
+                let mut ev = Ev::new(self);
+                let fd = ev.eval(&args[1])?.lo() as u32;
+                let tw = self.d.vars[lv_var(&lv) as usize].w;
+                let line = match self.read_files.get_mut(&fd) {
+                    Some((b, p)) if *p < b.len() => {
+                        let max = (tw / 8).max(1) as usize;
+                        let start = *p;
+                        while *p < b.len() && *p - start < max {
+                            *p += 1;
+                            if b[*p - 1] == b'\n' {
+                                break;
+                            }
+                        }
+                        b[start..*p].to_vec()
+                    }
+                    _ => return Ok(V::zero(w)),
+                };
+                let (sw, sv) = val::from_str(&String::from_utf8_lossy(&line));
+                let mut ev = Ev::new(self);
+                ev.assign_val(&lv, val::ext(&sv, sw, tw, false), tw)?;
+                Ok(V::from_u64(w, line.len() as u64))
+            }
+            "$fread" => {
+                // binary read into a variable (MSB first) or each element of a memory
+                let mut ev = Ev::new(self);
+                let fd = ev.eval(&args[1])?.lo() as u32;
+                let v = match &args[0].k {
+                    EK::Var(v) | EK::Elem(v, _) => *v,
+                    _ => return Err("bad $fread target".into()),
+                };
+                let var = self.d.vars[v as usize].clone();
+                let nbytes = ((var.w + 7) / 8) as usize;
+                let (first, count) = if var.is_array() && matches!(args[0].k, EK::Var(_)) {
+                    let lo = var.udims[0].0.min(var.udims[0].1);
+                    let mut ev = Ev::new(self);
+                    let start = match args.get(2) {
+                        Some(e) => eval::to_i64(&ev.eval(e)?, e.w, e.s).unwrap_or(lo) - lo,
+                        None => 0,
+                    };
+                    let n = match args.get(3) {
+                        Some(e) => eval::to_i64(&ev.eval(e)?, e.w, e.s).unwrap_or(0),
+                        None => var.elems() as i64 - start,
+                    };
+                    (start.max(0) as usize, n.max(0) as usize)
+                } else {
+                    (0, 1)
+                };
+                let mut total = 0usize;
+                for k in 0..count {
+                    let bytes = match self.read_files.get_mut(&fd) {
+                        Some((b, p)) if *p < b.len() => {
+                            let e = (*p + nbytes).min(b.len());
+                            let x = b[*p..e].to_vec();
+                            *p = e;
+                            x
+                        }
+                        _ => break,
+                    };
+                    total += bytes.len();
+                    let mut x = V::zero(var.w);
+                    for (j, byte) in bytes.iter().enumerate() {
+                        let lo = var.w as i64 - 8 * (j as i64 + 1);
+                        val::set_bits(&mut x, var.w, lo, 8, &V::from_u64(8, *byte as u64));
+                    }
+                    if var.is_array() && matches!(args[0].k, EK::Var(_)) {
+                        self.put(v, first + k, x);
+                    } else if let Some(lv) = expr_as_lv(&args[0]) {
+                        let mut ev = Ev::new(self);
+                        ev.assign_val(&lv, x, var.w)?;
+                    }
+                }
+                Ok(V::from_u64(w, total as u64))
+            }
+            "$ftell" => {
+                let mut ev = Ev::new(self);
+                let fd = ev.eval(&args[0])?.lo() as u32;
+                Ok(match self.read_files.get(&fd) {
+                    Some((_, p)) => V::from_u64(w, *p as u64),
+                    None => V::from_i64(w, -1),
+                })
+            }
+            "$fseek" | "$rewind" => {
+                let mut ev = Ev::new(self);
+                let fd = ev.eval(&args[0])?.lo() as u32;
+                let off = match args.get(1) {
+                    Some(e) => eval::to_i64(&ev.eval(e)?, e.w, e.s).unwrap_or(0),
+                    None => 0,
+                };
+                let whence = match args.get(2) {
+                    Some(e) => eval::to_i64(&ev.eval(e)?, e.w, e.s).unwrap_or(0),
+                    None => 0,
+                };
+                Ok(match self.read_files.get_mut(&fd) {
+                    Some((b, p)) => {
+                        let base = match whence {
+                            1 => *p as i64,
+                            2 => b.len() as i64,
+                            _ => 0,
+                        };
+                        *p = (base + off).clamp(0, b.len() as i64) as usize;
+                        V::zero(w)
+                    }
+                    None => V::from_i64(w, -1),
+                })
+            }
+            "$ungetc" => {
+                let mut ev = Ev::new(self);
+                let c = ev.eval(&args[0])?.lo();
+                let fd = ev.eval(&args[1])?.lo() as u32;
+                Ok(match self.read_files.get_mut(&fd) {
+                    Some((b, p)) if *p > 0 => {
+                        *p -= 1;
+                        b[*p] = c as u8;
+                        V::zero(w)
+                    }
+                    _ => V::from_i64(w, -1),
+                })
+            }
+            "$system" => {
+                let cmd = match args.first() {
+                    Some(a) => {
+                        let mut ev = Ev::new(self);
+                        let x = ev.eval(a)?;
+                        val::to_str(a.w, &x)
+                    }
+                    None => String::new(),
+                };
+                let _ = self.out.flush();
+                let st = std::process::Command::new("sh").arg("-c").arg(&cmd).status();
+                Ok(V::from_i64(w, st.ok().and_then(|s| s.code()).map(|c| (c as i64) << 8).unwrap_or(-1)))
+            }
             n if n.starts_with("$__str_") => self.string_method(&n[7..], args, w),
             "$__2state" => {
                 let mut ev = Ev::new(self);
@@ -2261,6 +2693,23 @@ impl Env for Kernel {
         }
     }
     fn nba(&mut self, targets: Vec<(Target, V)>, delay: Option<u64>) -> Result<(), String> {
+        if let (Some(p), Some(d)) = (self.cur_proc, delay) {
+            if self.d.procs.get(p as usize).map(|x| x.kind) == Some(PK::Assign) {
+                // delayed continuous assignment: replaces a pending update
+                let g = self.ca_gen.entry(p).or_insert(0);
+                *g = g.wrapping_add(1);
+                let g = *g;
+                if d == 0 {
+                    let mut ev = Ev::new(self);
+                    for (t, x) in targets {
+                        ev.store(&t, x);
+                    }
+                } else {
+                    self.future.entry(self.time + d).or_default().push(Future::Assign(p, g, targets));
+                }
+                return Ok(());
+            }
+        }
         match delay {
             None | Some(0) => self.nba.extend(targets.into_iter().map(|(t, x)| Nba::W(t, x))),
             Some(d) => self.future.entry(self.time + d).or_default().push(Future::Nba(targets)),
@@ -2281,6 +2730,11 @@ impl Env for Kernel {
     }
     fn touch(&mut self, v: VarId) {
         self.notify(v, 0, (false, false), (false, false));
+    }
+    fn time_format(&self, scope: &str) -> Option<(i32, i32, usize, String, usize)> {
+        let (u, _) = self.scope_ts(scope);
+        let (tu, tp, suf, tw) = self.timeformat.clone();
+        Some((u, tu, tp, suf, tw))
     }
 }
 

@@ -3,3 +3,4 @@ build/
 *.vcd
 examples/mips/progs/*.hex
 .claude/
+tests/e2/file_input.dat

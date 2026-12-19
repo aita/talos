@@ -1,0 +1,6 @@
+module inv(input a, output y);
+  assign y = ~a;
+endmodule
+module never_used;
+  initial $display("library cell must not become a top");
+endmodule

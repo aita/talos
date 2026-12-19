@@ -433,6 +433,44 @@ pub struct Design {
     pub notes: Vec<String>,
     /// concurrent assertions and sampled-value functions
     pub sva: crate::sva::SvaDesign,
+    /// global time precision (power of ten of a second): one simulation tick
+    pub precision: i32,
+    /// time unit and precision of each module instance scope
+    pub time_units: Vec<(String, (i32, i32))>,
+    /// force / release / procedural assign / deassign statements, referenced
+    /// by index from Sys("$__force")
+    pub forces: Vec<ForceStmt>,
+    /// variables that may be forced or procedurally assigned (sorted): their
+    /// writes go through the kernel, which keeps the forced bits
+    pub force_vars: Vec<VarId>,
+    /// variables that stay 4-state in 2-state (JIT) mode (sorted): resolved
+    /// nets and their per-driver variables
+    pub four_state: Vec<VarId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForceKind {
+    Force,
+    Release,
+    Assign,
+    Deassign,
+}
+
+#[derive(Debug, Clone)]
+pub struct ForceStmt {
+    pub kind: ForceKind,
+    pub target: LV,
+    /// variable holding the (continuously re-evaluated) value
+    pub val: Option<VarId>,
+}
+
+impl Design {
+    pub fn is_forceable(&self, v: VarId) -> bool {
+        self.force_vars.binary_search(&v).is_ok()
+    }
+    pub fn is_four_state(&self, v: VarId) -> bool {
+        self.four_state.binary_search(&v).is_ok()
+    }
 }
 
 // ------------------------------------------------------------------ analysis helpers

@@ -158,6 +158,8 @@ impl<'a> Check<'a> {
             return Err(format!("{}-bit or non-integral expression", e.w));
         }
         match &e.k {
+            // z bits (tri-state drivers) need 4-state evaluation
+            EK::Const(c) if (0..e.w).any(|i| c.bit(i) == (false, true)) => Err("high-impedance constant".into()),
             EK::Const(_) => Ok(()),
             EK::Var(v) => {
                 let var = &self.d.vars[*v as usize];
@@ -241,7 +243,7 @@ impl<'a> Check<'a> {
         match l {
             LV::Var(v) => {
                 let var = &self.d.vars[*v as usize];
-                if var.is_array() || !var_ok(var) {
+                if var.is_array() || !var_ok(var) || self.d.is_forceable(*v) || self.d.is_four_state(*v) {
                     return Err(format!("target {}", var.name));
                 }
                 if nba && var.w > 64 && !self.edge {
@@ -251,7 +253,7 @@ impl<'a> Check<'a> {
             }
             LV::Elem(v, idx) => {
                 let var = &self.d.vars[*v as usize];
-                if !var_ok(var) || idx.len() != var.udims.len() {
+                if !var_ok(var) || idx.len() != var.udims.len() || self.d.is_forceable(*v) || self.d.is_four_state(*v) {
                     return Err(format!("target {}", var.name));
                 }
                 if nba && var.w > 64 {

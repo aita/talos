@@ -1,0 +1,18 @@
+#!/bin/bash
+# E2: iverilog-compatibility features (timescale, nets, gates, defparam, force); compares talos stdout with iverilog -g2012 / vvp on every tests/e2/*.sv
+cd "$(dirname "$0")/.."
+TALOS=${TALOS:-./target/release/talos}
+OUT=${OUT:-/tmp/talos-e2}; mkdir -p "$OUT"
+pass=0; fail=0; failed=()
+for f in tests/e2/*.sv; do
+  n=$(basename "$f" .sv)
+  # NAME.args: extra command-line options given to both simulators
+  args=; [ -f "tests/e2/$n.args" ] && args=$(cat "tests/e2/$n.args")
+  rm -f "$OUT/$n.ref"
+  if [ -f "tests/e2/$n.expect" ]; then cp "tests/e2/$n.expect" "$OUT/$n.ref"; else
+  iverilog -g2012 $args -o "$OUT/$n.vvp" "$f" 2>"$OUT/$n.ivl.err" && timeout 20 vvp -n "$OUT/$n.vvp" 2>&1 | grep -v -E '\$finish called|^VCD info' > "$OUT/$n.ref"; fi
+  timeout 20 $TALOS run $FLAGS $args "$f" > "$OUT/$n.out" 2>&1
+  if diff -q "$OUT/$n.ref" "$OUT/$n.out" >/dev/null; then pass=$((pass+1)); else fail=$((fail+1)); failed+=("$n"); fi
+done
+echo "E2: $pass passed, $fail failed"
+for n in "${failed[@]}"; do echo "--- $n"; diff "$OUT/$n.ref" "$OUT/$n.out" | head -${DIFFN:-12}; done
