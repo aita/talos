@@ -20,6 +20,7 @@ mod obj;
 mod rand;
 mod parser;
 mod scan;
+mod sdyn;
 mod sim;
 mod specify;
 mod strs;

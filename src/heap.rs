@@ -106,6 +106,10 @@ pub struct Heap {
     pub since_gc: usize,
     /// garbage collection state (see gc.rs)
     pub gc: crate::gc::GcState,
+    /// containers held by struct members (see sdyn.rs), by handle, with
+    /// their type: shared by the copies of the struct value, never changed
+    /// once stored (a write makes a new one) and freed by the collector
+    pub managed: HashMap<u64, std::rc::Rc<CTy>>,
 }
 
 impl Heap {
@@ -125,6 +129,15 @@ impl Heap {
             }
         };
         self.handle_at(i)
+    }
+
+    /// a new container held by a struct member (see `managed`)
+    pub fn alloc_managed(&mut self, o: Obj, ct: &std::rc::Rc<CTy>) -> u64 {
+        // weighted by size: the copies a write makes are garbage soon
+        self.since_gc += 1 + o.len() / 64;
+        let h = self.alloc(o);
+        self.managed.insert(h, ct.clone());
+        h
     }
 
     /// the handle of the object in slot `i`
@@ -163,6 +176,9 @@ impl Heap {
             self.gens[i] = self.gens[i].wrapping_add(1);
             if !self.randc.is_empty() {
                 self.randc.remove(&h);
+            }
+            if !self.managed.is_empty() {
+                self.managed.remove(&h);
             }
         }
         o

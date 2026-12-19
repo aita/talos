@@ -945,7 +945,11 @@ impl Elab {
                         _ => None,
                     }
                 } else {
-                    None
+                    // a class handle member of a struct (`s.c`)
+                    match self.select(sc, e) {
+                        Ok((x, _)) => x.cls.map(|c| (x, c, false)),
+                        Err(_) => None,
+                    }
                 }
             }
             AK::Index(..) | AK::Call(..) | AK::MethodCall(..) => {
@@ -1893,6 +1897,9 @@ impl Elab {
                         eenm: t.enm.clone(),
                         kcls: None,
                         epf: None,
+                        edeep: false,
+                        kdesc: None,
+                        kdeep: false,
                     });
                     let elem = match (&t.elem, t.dims.as_slice()) {
                         (Some(e), [d]) if t.cont.is_none() && t.strukt.is_none() && e.w * dim_len(*d) as u32 == t.w => Some((e.w, dim_len(*d) as u32, e.s, e.enm.clone())),

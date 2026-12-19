@@ -21,6 +21,9 @@ pub enum Slot {
     Tmp(u64),
     /// property `idx` of the class object `h`
     Prop(u64, u32),
+    /// a container member of a struct (64 bits of a place, see sdyn.rs):
+    /// its container is replaced, never changed in place
+    Bits(crate::eval::Target),
 }
 
 /// a container operand: an object in the heap or a temporary value
@@ -146,11 +149,13 @@ impl<'a, E: Env> Ev<'a, E> {
                 let h = self.eval(b)?.lo();
                 self.prop_get(h, *idx)?.lo()
             }
+            // a container member of a struct value
+            EK::Slice { .. } => self.eval(e)?.lo(),
             EK::CIdx(b, i) => {
                 let bct = ctx(b)?;
                 let h = self.handle_of(b)?;
                 let kv = self.eval(i)?;
-                match key_of(&bct, &kv, i) {
+                match self.ckey(&bct, &kv, i) {
                     Some(k) => self.env.heap().get(h).and_then(|o| elem_at(o, &k)).map(|x| x.lo()).unwrap_or(0),
                     None => 0,
                 }
@@ -183,11 +188,15 @@ impl<'a, E: Env> Ev<'a, E> {
                 };
                 let h = self.slot_ensure(&bs, &bct);
                 let kv = self.eval(i)?;
-                match key_of(&bct, &kv, i) {
+                match self.ckey(&bct, &kv, i) {
                     Some(k) if h != 0 => Some(Slot::El(self.root_of(&bs), h, k)),
                     _ => None,
                 }
             }
+            EK::Slice { .. } => match expr_lv(e) {
+                Some(lv) => self.lv_slot(&lv)?,
+                None => None,
+            },
             _ => None,
         })
     }
@@ -201,6 +210,25 @@ impl<'a, E: Env> Ev<'a, E> {
                 Some(Obj::Class(_, f, _)) => f.get(*i as usize).map(|x| x.lo()).unwrap_or(0),
                 _ => 0,
             },
+            Slot::Bits(t) => {
+                let x = match &t.cel {
+                    Some((h, k, _)) => match self.env.heap().get(*h) {
+                        Some(Obj::Class(_, f, _)) => match k {
+                            Key::Int(i) => f.get(*i as usize).cloned(),
+                            _ => None,
+                        },
+                        Some(o) => elem_at(o, k),
+                        None => None,
+                    },
+                    None => Some(self.env.get(t.var, t.off)),
+                };
+                match x {
+                    // the width of the whole place does not matter: bits above
+                    // it read as zero
+                    Some(x) => val::get_bits(&x, t.lo as u32 + 64, t.lo, 64).lo(),
+                    None => 0,
+                }
+            }
         }
     }
 
@@ -231,6 +259,7 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
             }
             Slot::Tmp(_) => {}
+            Slot::Bits(t) => self.store(t, x),
             Slot::Prop(h, i) => {
                 if let Some(Obj::Class(_, f, _)) = self.env.heap().get_mut(*h) {
                     if let Some(y) = f.get_mut(*i as usize) {
@@ -242,8 +271,15 @@ impl<'a, E: Env> Ev<'a, E> {
     }
 
     /// the handle of the container at a place, created empty if needed (0 if it cannot be)
-    fn slot_ensure(&mut self, s: &Slot, ct: &CTy) -> u64 {
+    fn slot_ensure(&mut self, s: &Slot, ct: &Rc<CTy>) -> u64 {
         let h = self.slot_get(s);
+        if let Slot::Bits(_) = s {
+            // the container of a struct member may be shared by copies of
+            // the struct: the member gets a copy to change
+            let nh = crate::sdyn::cow(self.env.heap(), h, ct);
+            self.slot_set(s, V::N(nh, 0));
+            return if self.slot_get(s) == nh { nh } else { 0 };
+        }
         if h != 0 {
             return h;
         }
@@ -257,7 +293,7 @@ impl<'a, E: Env> Ev<'a, E> {
     }
 
     /// store a container value at a place
-    fn slot_store(&mut self, s: &Slot, mut o: Obj, ct: &CTy) {
+    fn slot_store(&mut self, s: &Slot, mut o: Obj, ct: &Rc<CTy>) {
         if let (CKind::Queue(Some(n)), Obj::Seq(q)) = (&ct.kind, &mut o) {
             let extra: VecDeque<V> = if q.len() > *n as usize + 1 { q.split_off(*n as usize + 1) } else { VecDeque::new() };
             if !extra.is_empty() {
@@ -265,7 +301,10 @@ impl<'a, E: Env> Ev<'a, E> {
             }
         }
         let h = self.slot_get(s);
-        if h == 0 {
+        if let Slot::Bits(_) = s {
+            let nh = self.env.heap().alloc_managed(o, ct);
+            self.slot_set(s, V::N(nh, 0));
+        } else if h == 0 {
             let nh = self.env.heap().alloc(o);
             self.slot_set(s, V::N(nh, 0));
             if self.slot_get(s) != nh {
@@ -295,12 +334,21 @@ impl<'a, E: Env> Ev<'a, E> {
                 self.prop_get(h, *idx)?;
                 Some(Slot::Prop(h, *idx))
             }
+            LV::Slice { .. } => {
+                // a container member of a struct
+                let mut ts = Vec::with_capacity(1);
+                self.resolve(lv, &mut ts)?;
+                match ts.pop() {
+                    Some(t) if t.valid => Some(Slot::Bits(t)),
+                    _ => None,
+                }
+            }
             _ => return Err("invalid container assignment target".into()),
         })
     }
 
     /// assign a container value to an lvalue
-    pub fn store_cont(&mut self, lv: &LV, o: Obj, ct: &CTy) -> R<()> {
+    pub fn store_cont(&mut self, lv: &LV, o: Obj, ct: &Rc<CTy>) -> R<()> {
         // a fixed-size unpacked array (an output argument bound to one, or
         // the target of a dynamic array / queue): element-wise, and only
         // of the same number of elements (IEEE 1800-2017 7.6: a run-time
@@ -345,7 +393,7 @@ impl<'a, E: Env> Ev<'a, E> {
             t.var = self.root_of(&s);
             let h = self.slot_ensure(&s, &bct);
             let kv = self.eval(i)?;
-            if let (Some(k), true) = (key_of(&bct, &kv, i), h != 0) {
+            if let (Some(k), true) = (self.ckey(&bct, &kv, i), h != 0) {
                 let exists = match self.env.heap().get(h) {
                     // writing q[$+1] appends to a queue (within its bound)
                     Some(Obj::Seq(q)) => match (&k, &bct.kind) {
@@ -401,7 +449,7 @@ impl<'a, E: Env> Ev<'a, E> {
 
     pub fn cref(&mut self, e: &Expr) -> R<CRef> {
         match &e.k {
-            EK::Var(_) | EK::Elem(..) | EK::CIdx(..) | EK::Prop(..) => Ok(CRef::H(self.handle_of(e)?)),
+            EK::Var(_) | EK::Elem(..) | EK::CIdx(..) | EK::Prop(..) | EK::Slice { .. } => Ok(CRef::H(self.handle_of(e)?)),
             _ => Ok(CRef::O(self.eval_cont(e)?)),
         }
     }
@@ -429,7 +477,7 @@ impl<'a, E: Env> Ev<'a, E> {
     pub fn eval_cont(&mut self, e: &Expr) -> R<Obj> {
         let ct = ctx(e)?;
         Ok(match &e.k {
-            EK::Var(_) | EK::Elem(..) | EK::CIdx(..) | EK::Prop(..) => {
+            EK::Var(_) | EK::Elem(..) | EK::CIdx(..) | EK::Prop(..) | EK::Slice { .. } => {
                 let h = self.handle_of(e)?;
                 self.env.heap().copy_of(h, &ct)
             }
@@ -588,7 +636,10 @@ impl<'a, E: Env> Ev<'a, E> {
             if cta.is_assoc() && ka != kb {
                 return Ok(false);
             }
-            let same = if cta.est || cta.ereal || cta.econt.is_some() || cta.ecls.is_some() {
+            let same = if cta.econt.is_some() || cta.edeep {
+                // nested containers and structs holding containers: by contents
+                self.elem_eq(va, vb, &cta)
+            } else if cta.est || cta.ereal || cta.ecls.is_some() {
                 va == vb
             } else {
                 val::ceq(w, &val::ext(va, cta.ew, w, cta.es), &val::ext(vb, ctb.ew, w, ctb.es))
@@ -632,7 +683,7 @@ impl<'a, E: Env> Ev<'a, E> {
                 (CItem::Pair(k, x), Obj::Map(m, _)) => {
                     let kv = self.eval(k)?;
                     let v = if x.ct.is_some() { V::N(self.alloc_from(x)?, 0) } else { self.eval(x)? };
-                    if let Some(key) = key_of(ct, &kv, k) {
+                    if let Some(key) = self.ckey(ct, &kv, k) {
                         m.insert(key, v);
                     }
                 }
@@ -657,7 +708,7 @@ impl<'a, E: Env> Ev<'a, E> {
         let bct = ctx(b)?;
         let r = self.cref(b)?;
         let kv = self.eval(i)?;
-        let k = key_of(&bct, &kv, i);
+        let k = self.ckey(&bct, &kv, i);
         let x = match k {
             Some(k) => self.with_obj(&r, |o| o.and_then(|o| elem_at(o, &k))),
             None => None,
@@ -829,7 +880,7 @@ impl<'a, E: Env> Ev<'a, E> {
             CM::Exists => {
                 let r = self.cref(&c.base)?;
                 let kv = self.eval(&c.args[0])?;
-                let k = key_of(&bct, &kv, &c.args[0]);
+                let k = self.ckey(&bct, &kv, &c.args[0]);
                 let found = match k {
                     Some(k) => self.with_obj(&r, |o| match o {
                         Some(Obj::Map(m, _)) => m.contains_key(&k),
@@ -845,7 +896,7 @@ impl<'a, E: Env> Ev<'a, E> {
                 let cur = match c.m {
                     CM::Next | CM::Prev => {
                         let kv = self.eval(&c.args[0])?;
-                        key_of(&bct, &kv, &c.args[0])
+                        self.ckey(&bct, &kv, &c.args[0])
                     }
                     _ => None,
                 };
@@ -863,7 +914,7 @@ impl<'a, E: Env> Ev<'a, E> {
                     Some(k) => {
                         let mut ret = V::from_u64(e.w, 1);
                         if let Some(lv) = &c.out {
-                            let (kv, kw) = key_val(&bct, &k);
+                            let (kv, kw) = self.ckey_val(&bct, &k);
                             match (&k, &bct.kind) {
                                 (Key::Int(_), CKind::Assoc(AKey::Int { s, .. })) => {
                                     // IEEE 1800-2017 7.9.8: a wider index variable gets
@@ -914,7 +965,7 @@ impl<'a, E: Env> Ev<'a, E> {
         };
         // the key of delete(k) / the index of insert(i, x)
         let key = match (c.m, c.args.first(), args.first()) {
-            (CM::Delete | CM::Insert, Some(ie), Some(AV::V(kv))) => key_of(bct, kv, ie),
+            (CM::Delete | CM::Insert, Some(ie), Some(AV::V(kv))) => self.ckey(bct, kv, ie),
             _ => None,
         };
         let h = self.slot_ensure(&s, bct);
@@ -1085,7 +1136,7 @@ impl<'a, E: Env> Ev<'a, E> {
     /// evaluate a `with` expression for one element
     fn with_item(&mut self, iv: VarId, xv: VarId, bct: &CTy, k: &Key, x: V, we: &Expr) -> R<V> {
         self.env.put(iv, 0, x);
-        let (kv, _) = key_val(bct, k);
+        let (kv, _) = self.ckey_val(bct, k);
         let xw = self.env.var(xv).w;
         let kv = val::ext(&kv, kv_width(bct), xw, false);
         self.env.put(xv, 0, kv);
@@ -1125,7 +1176,9 @@ impl<'a, E: Env> Ev<'a, E> {
         }
         let has_with = c.with.is_some();
         let pick = |i: usize| -> bool { wv.get(i).map(|x| x.is_true()).unwrap_or(false) };
-        let key_v = |k: &Key| key_val(bct, k).0;
+        // keys holding containers are decoded beforehand (see sdyn.rs)
+        let dk: Vec<(Key, V)> = if bct.kdeep { items.iter().map(|(k, _)| (k.clone(), self.ckey_val(bct, k).0)).collect() } else { Vec::new() };
+        let key_v = |k: &Key| dk.iter().find(|x| x.0 == *k).map(|x| x.1.clone()).unwrap_or_else(|| key_val(bct, k).0);
         let rct = e.ct.clone();
         let seq = |v: Vec<V>| AV::O(Obj::Seq(v.into_iter().collect()));
         let (ew, es, st, real) = (bct.ew, bct.es, bct.est, bct.ereal);
@@ -1239,10 +1292,7 @@ impl<'a, E: Env> Ev<'a, E> {
                 None => fmt_p(&x, ct.ew, ct.es, ct.est, ct.ereal),
             };
             if is_map {
-                let ks = match &k {
-                    Key::Int(i) => format!("{}", i),
-                    Key::Str(s) => format!("{:?}", s),
-                };
+                let ks = self.fmt_key(ct, &k);
                 parts.push(format!("{}:{}", ks, v));
             } else {
                 parts.push(v);
@@ -1372,6 +1422,11 @@ impl<'a, E: Env> Ev<'a, E> {
                 }
                 cur.unwrap_or_else(|| fmt_p(&val::get_bits(x, w, lo as i64, tw), tw, false, false, false))
             }
+            b'C' => {
+                // a container member (see sdyn.rs)
+                let k = num(p) as usize;
+                self.fmt_member(k, x, w, lo)
+            }
             b'A' => {
                 let n = num(p);
                 eat(p); // ,
@@ -1439,8 +1494,22 @@ fn kv_width(ct: &CTy) -> u32 {
 pub fn slot_root(s: &Slot) -> Option<VarId> {
     match s {
         Slot::Var(v, _) | Slot::El(v, _, _) => Some(*v),
-        Slot::Tmp(_) | Slot::Prop(..) => None,
+        Slot::Bits(t) if t.cel.is_none() => Some(t.var),
+        Slot::Tmp(_) | Slot::Prop(..) | Slot::Bits(_) => None,
     }
+}
+
+/// the target designated by a storage expression (the base of a container
+/// member of a struct)
+pub fn expr_lv(e: &Expr) -> Option<LV> {
+    Some(match &e.k {
+        EK::Var(v) => LV::Var(*v),
+        EK::Elem(v, idx) => LV::Elem(*v, idx.clone()),
+        EK::Slice { base, idx, mul, c } => LV::Slice { base: Box::new(expr_lv(base)?), idx: idx.as_deref().cloned(), mul: *mul, c: *c, w: e.w, bw: base.w },
+        EK::CIdx(b, i) => LV::CElem(b.clone(), i.clone()),
+        EK::Prop(b, i) => LV::Prop(b.clone(), *i),
+        _ => return None,
+    })
 }
 
 fn push_val_bits(v: &V, w: u32, out: &mut Vec<(bool, bool)>) {

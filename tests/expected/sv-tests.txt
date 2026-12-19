@@ -4,8 +4,7 @@
 # Grouped by category; see "Known failures" in tests/ext/README.md.
 # A listed test that passes is reported as xpass (remove its line).
 
-# ==== Not implemented in Talos (1) ====
-chapter-7/arrays/associative/other.sv  # dynamic/associative arrays as struct members (7.2): unpacked structs are stored as packed bit vectors, containers are handles needing deep copy
+# ==== Not implemented in Talos (0) ====
 
 # ==== Known Talos bug (0) ====
 

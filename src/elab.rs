@@ -49,6 +49,8 @@ mod elab_unique;
 #[path = "elab_str.rs"]
 pub(crate) mod elab_str;
 use elab_str::{is_str, to_string};
+#[path = "elab_sdyn.rs"]
+mod elab_sdyn;
 use elab_class::prop_expr;
 
 #[derive(Debug)]
@@ -129,8 +131,20 @@ impl Ty {
         self.kind == VKind::Event
             || self.kind == VKind::Str
             || self.cls.is_some()
+            || self.cont.is_some()
             || self.strukt.as_ref().is_some_and(|s| s.fields.iter().any(|f| f.2.has_handles()))
             || self.elem.as_ref().is_some_and(|e| e.has_handles())
+    }
+}
+
+impl Ty {
+    /// a struct (or an array of structs) with members that are dynamic
+    /// arrays, queues or associative arrays (held as handles, see sdyn.rs)
+    pub fn has_conts(&self) -> bool {
+        self.cont.is_none() && self.cls.is_none() && self.in_conts()
+    }
+    fn in_conts(&self) -> bool {
+        self.cont.is_some() || self.strukt.as_ref().is_some_and(|s| s.fields.iter().any(|f| f.2.in_conts())) || self.elem.as_ref().is_some_and(|e| e.in_conts())
     }
 }
 
@@ -200,8 +214,10 @@ pub(crate) fn is_arr(t: &Ty) -> bool {
 /// array of structs / arrays) rather than one plain value
 pub fn pfmt_str(t: &Ty) -> (String, bool) {
     fn go(t: &Ty, out: &mut String) -> bool {
-        if t.cont.is_some() {
-            return false;
+        if let Some(c) = &t.cont {
+            // a container member of a struct (see sdyn.rs)
+            out.push_str(&format!("C{}", crate::sdyn::reg(&c.ct)));
+            return true;
         }
         if let Some(si) = t.strukt.as_ref().filter(|s| s.tag.is_some()) {
             // a tagged union: the current member (void ones are `V`)
@@ -1163,8 +1179,14 @@ impl Elab {
                     let mut all = self.uds(sc, &f.udims)?;
                     all.extend(tun);
                     let ft = self.fold(b, &all, dt.loc)?;
-                    if ft.cont.is_some() {
-                        return err(dt.loc, format!("struct field {}: dynamic arrays, queues and associative arrays inside structs are not supported", f.name));
+                    if ft.cont.is_some() || ft.has_conts() {
+                        // IEEE 1800-2017 7.2: unpacked structs may hold
+                        // dynamic types; packed ones and unions only integral
+                        // members (7.2.1, 7.3)
+                        if *packed || *union {
+                            return err(dt.loc, format!("member {}: a packed struct or a union cannot hold a dynamic array, queue or associative array", f.name));
+                        }
+                        any_default = true;
                     }
                     // a default member value (7.2.2): a constant expression,
                     // not allowed in packed structs and unions
@@ -1209,8 +1231,7 @@ impl Elab {
                     for ((_, off, ft), fd) in out.iter().zip(&fdefs) {
                         let fv = match fd {
                             Some(c) => c.clone(),
-                            None if ft.two || ft.kind != VKind::Logic => V::zero(ft.w),
-                            None => V::xall(ft.w),
+                            None => elab_sdyn::init_bits(ft),
                         };
                         val::set_bits(&mut v, total, *off, ft.w, &fv);
                     }
@@ -1382,10 +1403,19 @@ impl Elab {
             UD::Fixed(..) => unreachable!(),
         };
         let kcls = key.as_ref().and_then(|k| k.cls);
+        // a struct or array key: its layout, for %p and for comparing keys
+        // holding containers by contents (see sdyn.rs)
+        let kdesc: Option<Rc<str>> = key.as_ref().and_then(|k| {
+            let (d, st) = pfmt_str(k);
+            (st && k.cls.is_none()).then(|| Rc::from(d))
+        });
+        let kdeep = key.as_ref().is_some_and(|k| k.has_conts());
         let ct = match &et.cont {
-            Some(c) => CTy { kind, ew: 64, es: false, ereal: false, est: false, einit: V::zero(64), econt: Some(c.ct.clone()), ecls: None, eev: false, ehh: false, eevo: vec![], eenm: None, kcls, epf: None },
+            Some(c) => CTy { kind, ew: 64, es: false, ereal: false, est: false, einit: V::zero(64), econt: Some(c.ct.clone()), ecls: None, eev: false, ehh: false, eevo: vec![], eenm: None, kcls, epf: None, edeep: false, kdesc, kdeep },
             None => {
-                let einit = if et.kind == VKind::Real {
+                let einit = if let Some(d) = et.strukt.as_ref().and_then(|s| s.defaults.clone()) {
+                    d
+                } else if et.kind == VKind::Real {
                     V::N(0f64.to_bits(), 0)
                 } else if et.two || et.kind == VKind::Str {
                     V::zero(et.w)
@@ -1393,7 +1423,7 @@ impl Elab {
                     V::xall(et.w)
                 };
                 let eev = et.kind == VKind::Event && et.elem.is_none();
-                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eev, ehh: et.hh(), eevo: et.ev_offs(), eenm: et.enm.clone(), kcls, epf: { let (d, st) = pfmt_str(&et); (st || is_arr(&et)).then(|| Rc::from(d)) } }
+                CTy { kind, ew: et.w, es: et.s, ereal: et.kind == VKind::Real, est: et.kind == VKind::Str, einit, econt: None, ecls: et.cls, eev, ehh: et.hh(), eevo: et.ev_offs(), eenm: et.enm.clone(), kcls, epf: { let (d, st) = pfmt_str(&et); (st || is_arr(&et)).then(|| Rc::from(d)) }, edeep: et.has_conts(), kdesc, kdeep }
             }
         };
         let info = CInfo { ct: Rc::new(ct), elem: et, key };
@@ -1572,6 +1602,9 @@ impl Elab {
                         };
                         let w = ta.w.max(tb.w);
                         return Ok(Expr::new(EK::Bin(bop, Box::new(to_width(ta, w)), Box::new(to_width(tb, w))), 1, false));
+                    }
+                    if let Some(x) = self.typed_eq(sc, bop, a, b, l)? {
+                        return Ok(x);
                     }
                     if let Some(x) = self.array_eq(sc, bop, a, b, l)? {
                         return Ok(x);
@@ -3523,6 +3556,9 @@ impl Elab {
                         Some((_, off, ft)) => {
                             let mut x = Expr::new(EK::Slice { base: Box::new(be), idx: None, mul: 0, c: *off }, ft.w, ft.s);
                             x.real = ft.kind == VKind::Real;
+                            // a container member: its handle (see sdyn.rs)
+                            x.ct = ft.cont.as_ref().map(|c| c.ct.clone());
+                            x.cls = ft.cls;
                             Ok((x, ft.clone()))
                         }
                         None => err(l, format!("no field {}", f)),
@@ -4412,6 +4448,13 @@ impl Elab {
                 };
                 parts.push(e);
             }
+            for (p, (_, _, ft)) in parts.iter_mut().zip(si.fields.iter()) {
+                if ft.cont.is_some() {
+                    // a container member gets a new container (see sdyn.rs)
+                    let x = std::mem::replace(p, Expr::int32(0));
+                    *p = elab_sdyn::cbox(x);
+                }
+            }
             return Ok(Expr::new(EK::Concat(parts), t.w, false));
         }
         if !t.dims.is_empty() {
@@ -5138,9 +5181,10 @@ impl Elab {
                 let (lv, t) = self.lval(sc, lhs)?;
                 self.proc_write(&lv, l)?;
                 let r = self.assign_rhs(sc, &lv, &t, rhs)?;
-                if t.cont.is_some() && (*nb || delay.is_some()) {
-                    return err(l, "nonblocking or delayed assignment of a whole dynamic array/queue/associative array is not supported");
-                }
+                // a nonblocking assignment of a whole container: the value is
+                // a new container (taken now), whose handle the update stores
+                // (see sdyn.rs)
+                let r = if t.cont.is_some() && *nb { elab_sdyn::cbox(r) } else { r };
                 if *nb {
                     let d = match delay {
                         Some(tm) => Some(self.timing(sc, tm)?),
@@ -5153,7 +5197,7 @@ impl Elab {
                         Some(tm) => {
                             // a = #d b  ->  tmp = b; #d a = tmp
                             self.tmp_count += 1;
-                            let tt = Rc::new(Ty::bits(r.w, r.s, false));
+                            let tt = if t.cont.is_some() { t.clone() } else { Rc::new(Ty::bits(r.w, r.s, false)) };
                             let tmp = self.make_var(sc, &format!("$tmp{}", self.tmp_count), &tt, vec![], false, l);
                             let tm = self.timing(sc, tm)?;
                             let (te, _) = self.var_expr(tmp);

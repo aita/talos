@@ -1210,6 +1210,10 @@ impl<'a, E: Env> Ev<'a, E> {
                 };
                 let empty_seq = crate::heap::Obj::Seq(Default::default());
                 let (oa, ob) = (objs[0].as_ref().unwrap_or(&empty_seq), objs[1].as_ref().unwrap_or(&empty_seq));
+                if cta.econt.is_some() || cta.edeep {
+                    // elements holding containers: compared by contents (see sdyn.rs)
+                    return Ok(val::opt1(self.cont_eq_deep(oa, ob, &cta, case)));
+                }
                 let mut unknown = false;
                 let mut differ = false;
                 match (oa, ob) {
@@ -1317,6 +1321,9 @@ impl<'a, E: Env> Ev<'a, E> {
                 val::bytes_val(w, &out)
             }
             "$__ceq" => V::bool1(self.cont_equal(arg(0)?, arg(1)?)?),
+            // structs holding containers (see sdyn.rs)
+            "$__cbox" => self.cbox(arg(0)?)?,
+            "$__deq" => self.deq(args)?,
             "$__cpack_val" => {
                 let bits = self.stream_bits(arg(0)?)?;
                 crate::cont::bits_value(&bits, w)
@@ -1702,6 +1709,10 @@ impl<'a, E: Env> Ev<'a, E> {
     pub fn store(&mut self, t: &Target, x: V) {
         if !t.valid {
             return;
+        }
+        if t.full && !self.env.heap().managed.is_empty() {
+            // the update of a nonblocking assignment of a whole container
+            self.adopt_cont(t, &x);
         }
         if let Some((h, k, ct)) = &t.cel {
             // a partial write may create the element: one of a struct type

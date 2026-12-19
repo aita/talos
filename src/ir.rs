@@ -68,6 +68,15 @@ pub struct CTy {
     pub kcls: Option<u32>,
     /// `%p` layout of an element that is a struct (see `cont::fmt_desc`)
     pub epf: Option<Rc<str>>,
+    /// elements are structs (or arrays of them) holding containers: they
+    /// are compared and printed through their layout `epf` (see sdyn.rs)
+    pub edeep: bool,
+    /// `%p` layout of the key type of an associative array indexed by a
+    /// struct or array (see `cont::fmt_desc`)
+    pub kdesc: Option<Rc<str>>,
+    /// the key type holds containers: keys are compared by contents
+    /// (see sdyn.rs)
+    pub kdeep: bool,
 }
 
 impl CTy {

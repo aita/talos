@@ -27,7 +27,8 @@
 //! only keep garbage alive, never hide live objects.
 //!
 //! Sweeping frees the unmarked class-like objects and the containers their
-//! properties own.  Other containers are left to their owners.
+//! properties own, and the unmarked containers held by struct members
+//! (`Heap::managed`, see sdyn.rs).  Other containers are left to their owners.
 //!
 //! Strings (see strs.rs) are collected by the same marking: every handle
 //! word the marker is given, and the string-typed places it traces (class
@@ -216,6 +217,9 @@ impl<'a> Marker<'a> {
             Some(Obj::Sem(_)) | Some(Obj::Process(..)) | Some(Obj::Event(..)) => self.live[i] = true,
             Some(o @ (Obj::Seq(_) | Obj::Map(..))) => {
                 self.live[i] = true;
+                // a container held by a struct member is found among the
+                // struct's bits without a type: it is known by the heap
+                let ct = ct.or_else(|| heap.managed.get(&h).cloned());
                 let ct = match ct {
                     Some(ct) if !plain(&ct) => ct,
                     _ => return,
@@ -292,11 +296,24 @@ impl Heap {
         let mut freed = 0;
         for (i, &l) in live.iter().enumerate() {
             let h = self.handle_at(i);
-            if l || !matches!(self.get(h), Some(Obj::Class(..) | Obj::Mailbox(..) | Obj::Sem(_) | Obj::Process(..) | Obj::Event(..))) {
+            if l {
+                continue;
+            }
+            let mct = if self.managed.is_empty() { None } else { self.managed.get(&h).cloned() };
+            if mct.is_none() && !matches!(self.get(h), Some(Obj::Class(..) | Obj::Mailbox(..) | Obj::Sem(_) | Obj::Process(..) | Obj::Event(..))) {
                 continue;
             }
             let o = self.take(h);
             freed += 1;
+            if let (Some(ct), Some(o)) = (&mct, &o) {
+                // a container of a struct member: the containers it owns
+                if let Some(et) = &ct.econt {
+                    for x in crate::heap::handles(o) {
+                        freed += self.free_unmarked(x, et, live);
+                    }
+                }
+                continue;
+            }
             if let Some(Obj::Class(c, f, _)) = o {
                 if let Some(cl) = classes.get(c as usize) {
                     for (fd, x) in cl.fields.iter().zip(f.iter()) {

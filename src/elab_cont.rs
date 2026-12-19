@@ -14,7 +14,7 @@ fn int_expr(k: EK) -> Expr {
 
 /// the runtime type of a stream of bits (a queue of single bits)
 pub(super) fn bit_queue_ct() -> Rc<CTy> {
-    Rc::new(CTy { kind: CKind::Queue(None), ew: 1, es: false, ereal: false, est: false, einit: V::zero(1), econt: None, ecls: None, eev: false, ehh: false, eevo: Vec::new(), eenm: None, kcls: None, epf: None })
+    Rc::new(CTy { kind: CKind::Queue(None), ew: 1, es: false, ereal: false, est: false, einit: V::zero(1), econt: None, ecls: None, eev: false, ehh: false, eevo: Vec::new(), eenm: None, kcls: None, epf: None, edeep: false, kdesc: None, kdeep: false })
 }
 
 /// is `e` a stream of containers
@@ -216,9 +216,11 @@ impl Elab {
             if ra.shape() != rb.shape() {
                 return err(l, "comparison of unpacked arrays of different shapes");
             }
-            if !fixed_ok(self, va) || !fixed_ok(self, vb) {
-                return err(l, "comparison of unpacked arrays of containers is not supported");
+            let conts = !fixed_ok(self, va) || !fixed_ok(self, vb);
+            if conts && (fixed_ok(self, va) || fixed_ok(self, vb) || !elab_sdyn::same_cty(self.d.vars[va as usize].ct.as_ref().unwrap(), self.d.vars[vb as usize].ct.as_ref().unwrap())) {
+                return err(l, "comparison of unpacked arrays of containers of different types");
             }
+            let (ta, tb) = (self.var_ty[va as usize].clone(), self.var_ty[vb as usize].clone());
             if ra.elems.len() > 4096 {
                 return err(l, "unpacked array too large for a whole-array comparison");
             }
@@ -229,7 +231,19 @@ impl Elab {
                 ea.k = EK::Elem(va, xa.clone());
                 let (mut eb, _) = self.var_expr(vb);
                 eb.k = EK::Elem(vb, xb.clone());
-                let c = if ea.real || eb.real {
+                let c = if conts {
+                    // elements that are containers (IEEE 1800-2017 7.6)
+                    let case = matches!(bop, BOp::Ceq | BOp::Cne);
+                    let r = Expr::new(EK::Sys("$__cont_eq".into(), vec![ea, eb, Expr::int32(case as i64)]), 1, false);
+                    if matches!(bop, BOp::Ne | BOp::Cne) {
+                        Expr::new(EK::Un(UOp::LNot, Box::new(r)), 1, false)
+                    } else {
+                        r
+                    }
+                } else if ta.has_conts() && pfmt_str(&ta).0 == pfmt_str(&tb).0 {
+                    // structs holding containers
+                    elab_sdyn::deq_expr(bop, ea, eb, &ta)
+                } else if ea.real || eb.real {
                     Expr::new(EK::Bin(bop, Box::new(to_real(ea)), Box::new(to_real(eb))), 1, false)
                 } else {
                     let w = ea.w.max(eb.w);
@@ -293,8 +307,8 @@ impl Elab {
         if cta.is_assoc() != ctb.is_assoc() {
             return err(l, "comparison of an associative array with a non-associative array");
         }
-        if cta.econt.is_some() || ctb.econt.is_some() {
-            return err(l, "comparison of arrays of containers is not supported");
+        if (cta.econt.is_some() || ctb.econt.is_some() || cta.edeep || ctb.edeep) && !elab_sdyn::same_cty(&cta, &ctb) {
+            return err(l, "comparison of arrays of containers of different types");
         }
         let case = matches!(bop, BOp::Ceq | BOp::Cne);
         let r = Expr::new(EK::Sys("$__cont_eq".into(), vec![ca, cb, Expr::int32(case as i64)]), 1, false);
