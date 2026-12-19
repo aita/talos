@@ -40,9 +40,15 @@ with a `note:`).
   values of the nettype's whole data type and does not define a driver of
   part of the net; Talos passes such a driver's value with its other bits
   at the data type's default initial value.
-- **Coverage control** (20.14): `$coverage_control` ignores its scope
-  arguments and applies to covergroups; there is no toggle, statement or
-  FSM state coverage (`SV_COV_NOCOV`).
+- **Code coverage models** (40.3): the LRM leaves the statement, toggle and
+  FSM state coverage models to the tool; Talos's are described in
+  `src/codecov.rs` (statements of the procedures and module subroutines;
+  toggles of the bits of integral variables and nets, not of unpacked
+  arrays; state variables recognised from `case` statements). Every
+  instance is instrumented, so `SV_COV_PARTIAL` is never returned. For
+  covergroups (functional coverage) `$coverage_control` still applies to
+  every covergroup instance whatever its scope arguments. Code coverage is
+  in the `--coverage` report but not in coverage databases.
 - **Sub-array arguments are copied.** A whole unpacked array passed by
   `ref` is an alias of the actual, but a sub-array or slice of an unpacked
   array (or an element of a container of fixed-size arrays) passed to an

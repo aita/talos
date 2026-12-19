@@ -2007,6 +2007,7 @@ pub fn sysfunc(k: &mut Kernel, name: &str, args: &[Expr], _w: u32) -> Result<V, 
             Ok(real(f))
         }
         "$__cg_db" => db::sysfunc(k, args),
+        n if n.starts_with("$__cg_cc_") => crate::codecov::sysfunc(k, n, args),
         "$__cg_tcov" => {
             let ty = ev_i64(k, &args[0])? as usize;
             let d = k.d.clone();
@@ -2053,17 +2054,18 @@ pub fn sysfunc(k: &mut Kernel, name: &str, args: &[Expr], _w: u32) -> Result<V, 
             Ok(V::zero(1))
         }
         "$__cg_control" => {
-            // $coverage_control(control, type, ...): SV_COV_START 0, STOP 1,
-            // RESET 2, CHECK 3; it applies to the functional coverage of
-            // covergroups (as $coverage_get, see cover_db.rs); there is no FSM
-            // state (21), statement (22) or toggle (23) coverage: SV_COV_NOCOV
+            // $coverage_control(control, type, scope arguments): SV_COV_START 0,
+            // STOP 1, RESET 2, CHECK 3; FSM state (21), statement (22) and
+            // toggle (23) coverage: see codecov.rs; any other type: the
+            // functional coverage of covergroups (as $coverage_get, see
+            // cover_db.rs), in the whole design
             let ctl = ev_i64(k, &args[0])?;
             let ty = ev_i64(k, &args[1])?;
             if !(0..=3).contains(&ctl) {
                 return Ok(V::from_i64(32, -1));
             }
-            if matches!(ty, 21..=23) {
-                return Ok(V::from_i64(32, 0));
+            if crate::codecov::is_code_type(ty) {
+                return Ok(V::from_i64(32, crate::codecov::control(k, ctl, ty, &args[2..])?));
             }
             let r = match &mut k.cover {
                 None => 0,

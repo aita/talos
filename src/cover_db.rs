@@ -387,14 +387,15 @@ fn all_counts(k: &Kernel) -> (usize, usize) {
 }
 
 /// `$__cg_db(op, ...)`: 0 set name, 1 load, 2 save(type, name), 3 merge(type, name),
-/// 4 get_max(type, ...), 5 get(type, ...)
+/// 4 get_max(type, scope arguments), 5 get(type, scope arguments); the
+/// scope arguments select instances for code coverage (see codecov.rs)
 pub fn sysfunc(k: &mut Kernel, args: &[Expr]) -> Result<V, String> {
     const OK: i64 = 1;
     const ERROR: i64 = -1;
     const NOCOV: i64 = 0;
     let op = ev_i64(k, &args[0])?;
     let s = |k: &mut Kernel, e: &Expr| -> Result<String, String> { Ok(val::to_str(e.w, &ev(k, e)?)) };
-    // coverage types with no functional coverage data: FSM state, statement, toggle
+    // code coverage types (FSM state, statement, toggle): no functional coverage data
     let no_data = |t: i64| matches!(t, 21 | 22 | 23);
     let r = match op {
         0 => {
@@ -438,7 +439,9 @@ pub fn sysfunc(k: &mut Kernel, args: &[Expr]) -> Result<V, String> {
         }
         _ => {
             let t = ev_i64(k, &args[1])?;
-            if no_data(t) || k.cover.is_none() {
+            if no_data(t) {
+                crate::codecov::get(k, t, op == 4, &args[2..])?
+            } else if k.cover.is_none() {
                 NOCOV
             } else {
                 let (c, tot) = all_counts(k);

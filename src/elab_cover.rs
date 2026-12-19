@@ -1066,8 +1066,9 @@ impl Elab {
             "$get_coverage" => real_e(EK::Sys("$__cg_total".into(), vec![])),
             "$coverage_control" => {
                 // (control_constant, coverage_type, scope_def, modules_or_instance):
-                // the scope arguments are not used (the control applies to
-                // every covergroup instance)
+                // the scope arguments select instances for code coverage (the
+                // control of functional coverage applies to every covergroup
+                // instance)
                 let c = match args.first() {
                     Some(Some(x)) => self_det(self.expr(sc, x)?),
                     _ => return err(l, "$coverage_control needs a control argument"),
@@ -1076,7 +1077,9 @@ impl Elab {
                     Some(Some(x)) => self_det(self.expr(sc, x)?),
                     _ => return err(l, "$coverage_control needs a coverage type argument"),
                 };
-                Expr::new(EK::Sys("$__cg_control".into(), vec![c, t]), 32, true)
+                let mut a = vec![c, t];
+                self.cover_scope_args(sc, &args[2.min(args.len())..], l, &mut a)?;
+                Expr::new(EK::Sys("$__cg_control".into(), a), 32, true)
             }
             // coverage databases (see cover_db.rs)
             "$coverage_get_max" | "$coverage_get" | "$coverage_merge" | "$coverage_save" | "$set_coverage_db_name" | "$load_coverage_db" => {
@@ -1089,8 +1092,7 @@ impl Elab {
                     _ => 5,
                 };
                 let mut a = vec![int(op)];
-                // $coverage_get(_max) take (type, scope_def, modules_or_instance):
-                // only the coverage type is used
+                // $coverage_get(_max) take (type, scope_def, modules_or_instance)
                 let need = if op == 2 || op == 3 { 2 } else { 1 };
                 for x in args.iter().take(need) {
                     match x {
@@ -1101,6 +1103,9 @@ impl Elab {
                 if a.len() != need + 1 {
                     return err(l, format!("{}: missing argument", name));
                 }
+                if op >= 4 {
+                    self.cover_scope_args(sc, &args[1..], l, &mut a)?;
+                }
                 Expr::new(EK::Sys("$__cg_db".into(), a), 32, true)
             }
             _ => return Ok(None),
@@ -1109,6 +1114,58 @@ impl Elab {
 }
 
 impl Elab {
+    /// the scope arguments `scope_def, modules_or_instance` of the coverage
+    /// system functions, appended to `a` (whose second element is the
+    /// coverage type) as `scope_def, kind, name, calling scope`: kind 0 the
+    /// whole design (`$root` or no argument), 1 the hierarchical instance
+    /// name `name`, 2 the string `name` (module names or an instance name);
+    /// a code coverage type (or one known at run time only) enables code
+    /// coverage (see codecov.rs)
+    fn cover_scope_args(&mut self, sc: &ScopeRef, rest: &[Option<ast::Expr>], l: Loc, a: &mut Vec<Expr>) -> R<()> {
+        let code = match &a[1].k {
+            EK::Const(v) => crate::eval::to_i64(v, a[1].w, a[1].s).map_or(true, crate::codecov::is_code_type),
+            _ => true,
+        };
+        if code {
+            self.d.code_cov.wanted = true;
+        }
+        let s = |el: &mut Elab, t: &str| el.expr(sc, &ast::mk(AK::Str(t.to_string()), l));
+        let def = match rest.first() {
+            Some(Some(x)) => self_det(self.expr(sc, x)?),
+            _ => int(11),
+        };
+        let (kind, name) = match rest.get(1) {
+            Some(Some(x)) => match self.cover_scope_name(sc, x)? {
+                Some(n) if n == "$root" => (0, s(self, "")?),
+                Some(n) => (1, s(self, &n)?),
+                None => (2, self.expr(sc, x)?),
+            },
+            _ => (0, s(self, "")?),
+        };
+        let caller = sc.borrow().path.clone();
+        a.extend([def, int(kind), name, s(self, &caller)?]);
+        Ok(())
+    }
+
+    /// a hierarchical instance name argument (`$root`, `u1`, `top.u1.g[0]`);
+    /// None: an expression (a string)
+    fn cover_scope_name(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<Option<String>> {
+        Ok(match &x.k {
+            AK::Id(n) if n == "$root" => Some(n.clone()),
+            AK::SysCall(n, v) if n == "$root" && v.is_empty() => Some(n.clone()),
+            AK::Id(n) => match lookup(sc, n) {
+                Some(Sym::Var(_) | Sym::Const(..) | Sym::Prop(..)) => None,
+                _ => Some(n.clone()),
+            },
+            AK::Member(b, m) => self.cover_scope_name(sc, b)?.map(|p| format!("{}.{}", p, m)),
+            AK::Index(b, i) => match self.cover_scope_name(sc, b)? {
+                Some(p) => Some(format!("{}[{}]", p, self.const_int(sc, i)?)),
+                None => None,
+            },
+            _ => None,
+        })
+    }
+
     /// coverage system tasks; None: not one
     pub(super) fn cover_systask(&mut self, sc: &ScopeRef, name: &str, args: &[Option<ast::Expr>], l: Loc) -> R<Option<Stmt>> {
         Ok(match name {

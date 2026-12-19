@@ -7,7 +7,7 @@ module top;
     $display("%0d %0d", `SV_COV_MODULE, `SV_COV_HIER);
     $display("%0d %0d %0d %0d", `SV_COV_ASSERTION, `SV_COV_FSM_STATE, `SV_COV_STATEMENT, `SV_COV_TOGGLE);
     $display("%0d %0d %0d %0d %0d", `SV_COV_OVERFLOW, `SV_COV_ERROR, `SV_COV_NOCOV, `SV_COV_OK, `SV_COV_PARTIAL);
-    // no toggle / statement / FSM coverage: not covered
+    // asking for toggle / statement coverage enables it (see code_coverage.sv)
     r = $coverage_control(`SV_COV_CHECK, `SV_COV_TOGGLE, `SV_COV_HIER, $root);
     $display("toggle check %0d", r);
     r = $coverage_control(`SV_COV_START, `SV_COV_STATEMENT, `SV_COV_MODULE, "top");

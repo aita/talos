@@ -52,6 +52,13 @@ All notable changes to Talos are documented here. The format follows
 - The JIT compiles processes with tagged union member accesses (the tag
   check reports the interpreter's run-time error) and conditional
   expressions with pattern matching (`v matches tagged Valid .x ? x : 0`).
+- Code coverage (IEEE 1800-2017 40.3): statement, toggle and FSM state
+  coverage with `--code-coverage` (in the `--coverage` report), or when the
+  design asks for them; `$coverage_control`, `$coverage_get_max` and
+  `$coverage_get` return real values for `SV_COV_STATEMENT`,
+  `SV_COV_TOGGLE` and `SV_COV_FSM_STATE` and use their scope arguments
+  (`$root`, an instance, module names; `SV_COV_MODULE` / `SV_COV_HIER`).
+  Nothing is instrumented otherwise.
 - Language versions (22.14): source read under a 1364 keyword set
   (`` `begin_keywords "1364-2005" ``, `--std 1364-2005`, `-g2005`) reports
   SystemVerilog-only syntax as an error (operators such as `++`, `+=`,

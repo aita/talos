@@ -4,6 +4,7 @@ mod ast;
 mod check;
 mod check_names;
 mod cli;
+mod codecov;
 mod cont;
 mod dist;
 mod cover;
@@ -432,7 +433,10 @@ fn run(o: &Opts) -> Result<i32, String> {
             vpi::load_module(&path, entry.as_deref()).map_err(|e| format!("error: {}", e))?;
         }
     }
-    let d = load(o)?;
+    let mut d = load(o)?;
+    if o.code_coverage || d.code_cov.wanted {
+        codecov::instrument(&mut d);
+    }
     if let Some(f) = &o.dpi_header {
         std::fs::write(f, dpi::header(&d)).map_err(|e| format!("error: {}: {}", f, e))?;
     }
@@ -484,7 +488,8 @@ fn run(o: &Opts) -> Result<i32, String> {
     use std::io::Write;
     let _ = k.out.flush();
     if o.coverage || o.coverage_file.is_some() {
-        let rep = cover::report(&k);
+        let mut rep = cover::report(&k);
+        rep += &codecov::report(&mut k);
         if o.coverage {
             print!("{}", rep);
         }

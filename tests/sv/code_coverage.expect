@@ -1,0 +1,17 @@
+fsm max 7
+fsm u1 max 4
+fsm cnt max 3
+fsm u1 3/4
+fsm cnt 3/3
+toggle top 3/68
+toggle u2.c 6/8
+toggle top stopped 3/68
+toggle reset 0
+stmt cnt 4/4
+check 1
+check fsm 1
+stmt cnt reset 0
+stmt cnt stopped 0
+stmt cnt started 2
+bad scope -1
+bad def -1

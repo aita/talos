@@ -5,7 +5,8 @@
 // - get_coverage(covered, total) on the covergroup: sums over the items:
 //   5 of 14; on a coverpoint: that item's bins
 // - $coverage_get / $coverage_get_max: covered / total bins of all
-//   covergroups (5, 14); statement coverage (22) has no data: 0
+//   covergroups (5, 14); statement coverage (22) with scope_def 0 (neither
+//   SV_COV_MODULE nor SV_COV_HIER): bad arguments, SV_COV_ERROR (-1)
 // - $coverage_save writes the database (format in cover_db.rs);
 //   $coverage_control(2) resets the bins; $coverage_merge adds the saved
 //   hits back (coverage restored, hits counted once); merging again doubles

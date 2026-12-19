@@ -64,6 +64,7 @@ pub struct Opts {
     pub jit: Option<bool>,
     pub jit_report: bool,
     pub coverage: bool,
+    pub code_coverage: bool,
     pub coverage_file: Option<String>,
     pub two_state: bool,
     pub vpi_dirs: Vec<PathBuf>,
@@ -108,6 +109,7 @@ impl Opts {
             jit: None,
             jit_report: false,
             coverage: false,
+            code_coverage: false,
             coverage_file: None,
             two_state: false,
             vpi_dirs: vec![],
@@ -168,6 +170,7 @@ enum Act {
     RelaxedOrder,
     DelaySelect,
     Coverage,
+    CodeCoverage,
     CoverageDb,
     CoverageReport,
     Vpi,
@@ -301,6 +304,8 @@ static SPECS: &[Spec] = &[
     // ---------------------------------------------------------- Coverage
     s(&["--coverage"], false, Act::Coverage, Grp::Cov, RUN, "--coverage",
       "print a functional coverage report at the end"),
+    s(&["--code-coverage"], false, Act::CodeCoverage, Grp::Cov, RUN, "--code-coverage",
+      "collect statement, toggle and FSM state coverage (also enabled\nwhen the design asks $coverage_get for them); --coverage and\n--coverage-report then include a code coverage report"),
     s(&["--coverage-db"], true, Act::CoverageDb, Grp::Cov, RUN, "--coverage-db FILE",
       "save the functional coverage database to FILE at the end (as\n$set_coverage_db_name does); see 'talos cov'"),
     s(&["--coverage-report"], true, Act::CoverageReport, Grp::Cov, RUN, "--coverage-report FILE",
@@ -555,6 +560,7 @@ fn apply(o: &mut Opts, act: Act, opt: &str, v: String) -> Result<(), CliErr> {
             }
         }
         Act::Coverage => o.coverage = true,
+        Act::CodeCoverage => o.code_coverage = true,
         Act::CoverageDb => o.coverage_db = Some(v),
         Act::CoverageReport => o.coverage_file = Some(v),
         Act::Vpi => {

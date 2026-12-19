@@ -240,6 +240,12 @@ $TALOS run --coverage cg.sv > cov.txt 2>&1
 if diff -q rep.txt cov.txt > /dev/null; then ok; else bad "--coverage-report = --coverage"; fi
 expect "--coverage-report: unwritable" 1 'cannot write nodir/rep.txt' $TALOS run --coverage-report nodir/rep.txt cg.sv
 expect "--coverage-db: unwritable" 1 'error: coverage database: ' $TALOS run --coverage-db nodir/cov.db cg.sv
+printf 'module cc; logic [1:0] s = 0; logic t = 0;\n  initial begin if (t) s = 1; #1 s = 2; #1 s = 0; end\nendmodule\n' > cc.sv
+expect "--code-coverage: statements" 0 'statements: 75.00% \(3/4\)' $TALOS run --code-coverage --coverage cc.sv
+if grep -q 'not executed: cc.sv:2' out.txt && grep -q 'not toggled: cc.s (0->1 1/2, 1->0 1/2)' out.txt && grep -q 'not toggled: cc.t (0->1 0/1' out.txt; then ok; else bad "--code-coverage: report"; fi
+expect "--code-coverage: --jit" 0 'total: statements 75.00% \(3/4\), toggle 33.33% \(2/6\)' $TALOS run --jit --code-coverage --coverage cc.sv
+expect "no --code-coverage: no code coverage report" 0 '' $TALOS run --coverage cc.sv
+if grep -q 'code coverage' out.txt; then bad "--coverage without --code-coverage"; else ok; fi
 expect "help: suggestion" 2 "no help on 'rnu' \(did you mean 'run'\?\)" $TALOS help rnu
 expect "help: unknown" 2 "no help on 'frob' \(commands: " $TALOS help frob
 printf 'module p; wire \\a+b = 1; initial $display("t\\t\\\\ \\001 %%0d", \\a+b ); endmodule\n' > esc.sv

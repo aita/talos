@@ -68,6 +68,12 @@ talos cov report all.db                         # report of a (merged) database
 `$set_coverage_db_name`, `$load_coverage_db`, `$coverage_save` and
 `$coverage_merge` are supported inside the design.
 
+`talos run --code-coverage --coverage design.sv` adds statement, toggle and
+FSM state coverage to the report; `$coverage_control`, `$coverage_get_max`
+and `$coverage_get` with `SV_COV_STATEMENT`, `SV_COV_TOGGLE` or
+`SV_COV_FSM_STATE` (and scope arguments) work in the design, and enable
+code coverage by themselves.
+
 ### Specify blocks and SDF
 
 `--specify` (or `-gspecify`) enables module path delays, timing checks

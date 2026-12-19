@@ -914,6 +914,8 @@ pub struct Kernel {
     seed_random: i32,
     /// functional coverage runtime (None without covergroups)
     pub cover: Option<Box<crate::cover::Cover>>,
+    /// code coverage runtime (see codecov.rs; created on first use)
+    pub ccov: Option<Box<crate::codecov::State>>,
     /// a runtime error raised while the JIT ran interpreted code: ends the run
     /// with this error, as the interpreter would
     jit_err: Option<String>,
@@ -1126,6 +1128,7 @@ impl Kernel {
             force_poked: Vec::new(),
             seed_random: 0,
             cover: None,
+            ccov: None,
             jit_err: None,
             two_state: opts.two_state,
             vpi_on: false,

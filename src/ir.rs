@@ -689,6 +689,8 @@ pub struct Design {
     pub four_state: Vec<VarId>,
     /// covergroups
     pub cover: crate::cover::CoverDesign,
+    /// statement, toggle and FSM state coverage (see codecov.rs)
+    pub code_cov: crate::codecov::CodeCov,
     /// classes (index = class id)
     pub classes: Vec<ClassRt>,
     /// a pseudo variable touched whenever an object in the heap changes

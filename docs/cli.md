@@ -114,6 +114,10 @@ Timing:
 
 Coverage:
   --coverage                  print a functional coverage report at the end
+  --code-coverage             collect statement, toggle and FSM state coverage
+                              (also enabled when the design asks $coverage_get
+                              for them); --coverage and --coverage-report then
+                              include a code coverage report
   --coverage-db FILE          save the functional coverage database to FILE at
                               the end (as $set_coverage_db_name does); see
                               'talos cov'

@@ -2,7 +2,7 @@ cov 41.67
 covered 5 of 14
 cp: 2 of 4
 x: 2 of 8
-coverage_get 5 max 14 stmt 0
+coverage_get 5 max 14 stmt -1
 save 1
 after reset 0.00
 merge 1: 41.67
