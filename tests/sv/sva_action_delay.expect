@@ -1,0 +1,10 @@
+16 c3 hit
+25 a1 fail
+27 a2 run 1 done
+28 a1 after #3
+36 expect pass
+36 after expect
+37 a2 run 2 done
+40 a1 after e
+47 expect fail
+47 after expect

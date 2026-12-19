@@ -70,8 +70,7 @@ with a `note:`).
   containers cannot be streamed (a struct holding containers can, member
   by member).
 - **Concurrent assertions**: these SVA features are skipped with a note
-  (`concurrent assertion ignored: ...`) rather than checked: timing
-  controls in the action blocks of concurrent assertions, the local
+  (`concurrent assertion ignored: ...`) rather than checked: the local
   variable arguments of `.triggered` / `.matched` described below, and
   sampled value functions of local variables (`$past(v)` of a local
   variable `v`) in a multiply-clocked sequence or property.

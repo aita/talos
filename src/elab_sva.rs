@@ -25,6 +25,8 @@ pub struct SvaCtx {
     /// elaborating an action block: it runs after the sampled values of
     /// the current tick entered the history
     in_action: bool,
+    /// elaborating an `expect` statement
+    in_expect: bool,
     /// event control of the always block being elaborated
     pub proc_ev: Option<EventSpec>,
     clock_keys: Vec<String>,
@@ -1193,23 +1195,35 @@ impl Elab {
     /// completes.
     pub(super) fn sva_expect(&mut self, sc: &ScopeRef, a: &ConcAssert) -> R<Stmt> {
         self.tmp_count += 1;
-        let tt = Rc::new(Ty::bits(1, false, false));
+        let tt = Rc::new(Ty::bits(2, false, false));
         let done = self.make_var(sc, &format!("$expect{}", self.tmp_count), &tt, vec![], false, a.loc);
         let mut a2 = a.clone();
         a2.kind = "assert";
-        let id = self.sva_assert_def(sc, &a2, true)?;
+        self.sva.in_expect = true;
+        let id = self.sva_assert_def(sc, &a2, true);
+        self.sva.in_expect = false;
+        let id = id?;
         self.d.sva.asserts[id].done = Some(done);
         let path = sc.borrow().path.clone();
         let (de, _) = self.var_expr(done);
-        let cond = Expr::new(EK::Bin(BOp::Eq, Box::new(de), Box::new(Expr::konst(1, false, V::N(1, 0)))), 1, false);
-        Ok(Stmt::Block(
-            None,
-            vec![
-                Stmt::Assign(LV::Var(done), Expr::konst(1, false, V::zero(1))),
-                Stmt::Sys("$__sva_queue".into(), vec![SysArg::E(Expr::int32(id as i64))], Rc::from(path.as_str()), a.loc),
-                Stmt::Wait(cond, Box::new(Stmt::Null)),
-            ],
-        ))
+        let is = |n: u64| Expr::new(EK::Bin(BOp::Eq, Box::new(de.clone()), Box::new(Expr::konst(2, false, V::from_u64(2, n)))), 1, false);
+        let mut body = vec![
+            Stmt::Assign(LV::Var(done), Expr::konst(2, false, V::zero(2))),
+            Stmt::Sys("$__sva_queue".into(), vec![SysArg::E(Expr::int32(id as i64))], Rc::from(path.as_str()), a.loc),
+            Stmt::Wait(Expr::new(EK::Un(UOp::LNot, Box::new(is(0))), 1, false), Box::new(Stmt::Null)),
+        ];
+        // an action block with timing controls: run by the process once
+        // the attempt completed (done: 1 pass, 2 fail, 3 neither)
+        let def = &self.d.sva.asserts[id];
+        let timed = def.pass.iter().chain(def.fail.iter()).any(|s| has_timing_f(s, &self.d.funcs));
+        let def = &mut self.d.sva.asserts[id];
+        if timed {
+            def.proc_actions = true;
+            let pass = def.pass.clone().unwrap_or(Stmt::Null);
+            let fail = def.fail.clone().unwrap_or(Stmt::Null);
+            body.push(Stmt::If(is(1), Box::new(pass), Box::new(Stmt::If(is(2), Box::new(fail), Box::new(Stmt::Null)))));
+        }
+        Ok(Stmt::Block(None, body))
     }
 
     fn sva_assert_def(&mut self, sc: &ScopeRef, a: &ConcAssert, procedural: bool) -> R<usize> {
@@ -1283,6 +1297,7 @@ impl Elab {
             fail,
             procedural,
             done: None,
+            proc_actions: false,
             end: None,
             pcond: None,
             locals: cx.locals,
@@ -1318,10 +1333,16 @@ impl Elab {
         Ok(())
     }
 
+    /// An action block (16.14.1): a statement, which may wait. One with
+    /// timing controls runs as a process of its own, started where the
+    /// action block runs (`fork ... join_none`); that of an `expect`
+    /// statement runs in the process that waits for it (see `sva_expect`).
     fn sva_action(&mut self, sc: &ScopeRef, s: &ast::Stmt) -> R<Stmt> {
         let st = self.stmt(sc, s)?;
-        if has_timing_f(&st, &self.d.funcs) {
-            return err(s.loc, "timing controls in assertion action blocks are not supported");
+        if !self.sva.in_expect && has_timing_f(&st, &self.d.funcs) {
+            let mut f = Stmt::Fork(ForkKind::None, vec![st]);
+            super::spawn_forks(&mut f, &mut self.d.fn_forks);
+            return Ok(f);
         }
         Ok(st)
     }
@@ -1463,6 +1484,7 @@ impl Elab {
             fail: None,
             procedural: false,
             done: None,
+            proc_actions: false,
             end: None,
             pcond,
             locals: cx.locals,

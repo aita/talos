@@ -207,6 +207,9 @@ pub struct AssertDef {
     /// `expect`: set to 1 when the attempt completes (the waiting process
     /// resumes); a tracked sequence: incremented at each match (`@seq`)
     pub done: Option<VarId>,
+    /// `expect` whose action block has timing controls: the waiting process
+    /// runs it (`done` is set to 1 on success, 2 on failure, 3 otherwise)
+    pub proc_actions: bool,
     /// a tracked sequence whose `.triggered` is read in procedural code:
     /// incremented at the start of the time step after a match (the
     /// triggered state ended)
@@ -2927,11 +2930,24 @@ fn run_actions(k: &mut Kernel, actions: &[Action]) -> Result<(), String> {
         if let Some(v) = def.done {
             let w = d.vars[v as usize].w;
             let ve = Expr::new(EK::Var(v), w, false);
-            let one = Expr::konst(w, false, V::from_u64(w, 1));
+            let code = match (&a.out, def.proc_actions) {
+                (Outcome::Pass(_), _) | (_, false) => 1,
+                (Outcome::Fail | Outcome::EndFail, true) => 2,
+                (Outcome::Quiet, true) => 3,
+            };
+            let one = Expr::konst(w, false, V::from_u64(w, code));
             let nv = if def.kind == AKind::Track { Expr::new(EK::Bin(BOp::Add, Box::new(ve), Box::new(one)), w, false) } else { one };
             Ev::new(k).exec(&Stmt::Assign(LV::Var(v), nv))?;
         }
         if def.kind == AKind::Track {
+            continue;
+        }
+        if def.proc_actions {
+            // the waiting process runs the action block; the default
+            // error message of a failure without one is reported here
+            if def.fail.is_none() && matches!(a.out, Outcome::Fail | Outcome::EndFail) {
+                report_fail(k, def, a.start, matches!(a.out, Outcome::EndFail));
+            }
             continue;
         }
         let st = match (&a.out, def.kind) {

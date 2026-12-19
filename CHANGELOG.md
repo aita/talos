@@ -51,6 +51,10 @@ All notable changes to Talos are documented here. The format follows
   of a sequence of another clock. Such assertions were skipped with a
   note; other sequence operators joining differently clocked operands
   (`intersect`, `##2`, ...) are now rejected as the LRM requires.
+- Timing controls in the action blocks of concurrent assertions (16.14.1):
+  such an action block runs as a process of its own (each failure or
+  success starts one); that of an `expect` statement runs in the waiting
+  process.
 - DPI: exported tasks take open array arguments (`int a[]`); C passes the
   svOpenArrayHandle of a running import (IEEE 1800-2017 35.5.6.1). An
   open array with a descending range reaches the formal left to right, as
