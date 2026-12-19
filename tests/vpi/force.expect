@@ -1,0 +1,152 @@
+0 change rq=64
+0 change n=f0
+0 change v=0f
+0 change c=01
+0 change rn=54
+7 change b=01
+10 q=00 c=01 v=0f n=f0 b=01 p=00 rq=64 rc=65 rv=10 rn=54 qq=00
+10 change n=f1
+10 change v=0e
+10 change c=02
+10 change rn=55
+15 change q=01
+15 change p=01
+15 change rq=65
+17 change b=02
+17 change qq=01
+20 q=01 c=02 v=0e n=f1 b=02 p=01 rq=65 rc=66 rv=0f rn=55 qq=01
+20 change n=f2
+20 change v=0d
+20 change c=03
+20 change rn=56
+25 change q=02
+25 change p=02
+25 change rq=66
+27 change b=03
+27 change qq=02
+30 q=02 c=03 v=0d n=f2 b=03 p=02 rq=66 rc=67 rv=0e rn=56 qq=02
+30 change n=f3
+30 change v=0c
+30 change c=04
+30 change rn=57
+32 before force: q=02 c=04 v=0c n=f3 b=03 p=02 rq=66 rc=68 rv=0d rn=57 qq=02
+32 change q=aa
+32 change c=bb
+32 change v=cc
+32 change n=dd
+32 change rq=0e
+32 change rn=41
+33 probe: q=aa c=bb v=cc n=dd b=03 p=02 rq=0e rc=1f rv=cd rn=41 qq=02
+35 change p=03
+36 probe: q=aa c=bb v=cc n=dd b=03 p=03 rq=0e rc=1f rv=cd rn=41 qq=02
+37 change b=04
+37 change qq=aa
+40 q=aa c=bb v=cc n=dd b=04 p=03 rq=0e rc=1f rv=cd rn=41 qq=aa
+45 change p=04
+46 probe: q=aa c=bb v=cc n=dd b=04 p=04 rq=0e rc=1f rv=cd rn=41 qq=aa
+47 change b=05
+50 q=aa c=bb v=cc n=dd b=05 p=04 rq=0e rc=1f rv=cd rn=41 qq=aa
+55 change p=05
+57 deposit p: q=aa c=bb v=cc n=dd b=05 p=77 rq=0e rc=1f rv=cd rn=41 qq=aa
+57 change p=77
+57 change b=06
+60 q=aa c=bb v=cc n=dd b=06 p=77 rq=0e rc=1f rv=cd rn=41 qq=aa
+63 probe: q=aa c=bb v=cc n=dd b=06 p=77 rq=0e rc=1f rv=cd rn=41 qq=aa
+63 change p=66
+64 probe: q=aa c=bb v=cc n=dd b=06 p=66 rq=0e rc=1f rv=cd rn=41 qq=aa
+64 change p=55
+65 change p=06
+67 change b=07
+70 q=aa c=bb v=cc n=dd b=07 p=06 rq=0e rc=1f rv=cd rn=41 qq=aa
+75 change p=07
+76 probe: q=aa c=bb v=cc n=dd b=07 p=07 rq=0e rc=1f rv=cd rn=41 qq=aa
+77 change b=ee
+77 change qq=11
+78 probe: q=aa c=bb v=cc n=dd b=ee p=07 rq=0e rc=1f rv=cd rn=41 qq=11
+80 q=aa c=bb v=cc n=dd b=ee p=07 rq=0e rc=1f rv=cd rn=41 qq=11
+82 change v=07
+82 change n=f8
+82 change rn=5c
+83 probe: q=aa c=bb v=07 n=f8 b=ee p=07 rq=0e rc=1f rv=08 rn=5c qq=11
+85 change q=08
+85 change p=08
+85 change rq=6c
+87 probe: q=08 c=bb v=07 n=f8 b=ee p=08 rq=6c rc=1f rv=08 rn=5c qq=11
+87 change b=09
+87 change qq=08
+90 q=08 c=bb v=07 n=f8 b=09 p=08 rq=6c rc=1f rv=08 rn=5c qq=08
+90 change n=f9
+90 change v=06
+90 change c=0a
+90 change rn=5d
+92 probe: q=08 c=0a v=06 n=f9 b=09 p=08 rq=6c rc=6e rv=07 rn=5d qq=08
+95 change q=09
+95 change p=09
+95 change rq=6d
+97 change b=0a
+97 change qq=09
+100 q=09 c=0a v=06 n=f9 b=0a p=09 rq=6d rc=6e rv=07 rn=5d qq=09
+100 change n=fa
+100 change v=05
+100 change c=0b
+100 change rn=5e
+105 change q=0a
+105 change p=0a
+105 change rq=6e
+107 change b=0b
+107 change qq=0a
+110 q=0a c=0b v=05 n=fa b=0b p=0a rq=6e rc=6f rv=06 rn=5e qq=0a
+110 change n=fb
+110 change v=04
+110 change c=0c
+110 change rn=5f
+115 change q=0b
+115 change p=0b
+115 change rq=6f
+117 change b=0c
+117 change qq=0b
+120 q=0b c=0c v=04 n=fb b=0c p=0b rq=6f rc=70 rv=05 rn=5f qq=0b
+120 change n=fc
+120 change v=03
+120 change c=0d
+120 change rn=60
+125 change q=0c
+125 change p=0c
+125 change rq=70
+127 change b=0d
+127 change qq=0c
+130 q=0c c=0d v=03 n=fc b=0d p=0c rq=70 rc=71 rv=04 rn=60 qq=0c
+130 change n=fd
+130 change v=02
+130 change c=0e
+130 change rn=61
+135 change q=0d
+135 change p=0d
+135 change rq=71
+137 change b=0e
+137 change qq=0d
+140 q=0d c=0e v=02 n=fd b=0e p=0d rq=71 rc=72 rv=03 rn=61 qq=0d
+140 change n=fe
+140 change v=01
+140 change c=0f
+140 change rn=62
+145 change q=0e
+145 change p=0e
+145 change rq=72
+147 change b=0f
+147 change qq=0e
+150 q=0e c=0f v=01 n=fe b=0f p=0e rq=72 rc=73 rv=02 rn=62 qq=0e
+150 change n=ff
+150 change v=00
+150 change c=10
+150 change rn=63
+155 change q=0f
+155 change p=0f
+155 change rq=73
+157 change b=10
+157 change qq=0f
+160 q=0f c=10 v=00 n=ff b=10 p=0f rq=73 rc=74 rv=01 rn=63 qq=0f
+160 change n=e0
+160 change v=1f
+160 change c=11
+160 change rn=44
