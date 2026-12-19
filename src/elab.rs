@@ -4078,8 +4078,14 @@ impl Elab {
         if t.cont.is_some() || var.ct.is_some() || t.kind != VKind::Logic || t.cls.is_some() {
             return err(rhs.loc, "unsupported whole-array assignment");
         }
-        let r = self.expr(sc, rhs)?;
-        if r.ct.is_some() || r.w != n * var.w || r.real || r.st {
+        // only a value of an array type: not a scalar of the same width
+        let arr_val = match &rhs.k {
+            AK::Id(_) | AK::Member(..) | AK::Scoped(..) | AK::Index(..) => matches!(self.select(sc, rhs), Ok((_, rt)) if is_arr(&rt)),
+            AK::Call(..) | AK::MethodCall(..) => true,
+            _ => false,
+        };
+        let r = if arr_val { self.expr(sc, rhs)? } else { return err(rhs.loc, "unsupported whole-array assignment") };
+        if r.ct.is_some() || r.w != n * var.w || r.real || r.st || (n == 1 && matches!(rhs.k, AK::Call(..)) && !is_arr(&self.expr_ty(&r))) {
             return err(rhs.loc, "unsupported whole-array assignment");
         }
         self.tmp_count += 1;

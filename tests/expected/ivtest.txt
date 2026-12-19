@@ -18,8 +18,6 @@ countdrivers_bit_select_range  # $countdrivers / $fputc not implemented
 deassign_concat_invalid_array  # force/release/deassign of variable bit selects and concatenations containing arrays or out-of-range selects
 force_concat_invalid_array  # force/release/deassign of variable bit selects and concatenations containing arrays or out-of-range selects
 force_unknown_select  # force/release/deassign of variable bit selects and concatenations containing arrays or out-of-range selects
-func_return_uarray  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
-func_return_uarray_2d  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
 function_escaped_name  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 module_no_port_mixed_instances  # syntax not parsed: interface ports without a type name/forwarding, concatenated named ports, mixed port lists, default port values, typed assignment pattern, soft packed union, etc.
 module_port_array1  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
@@ -165,6 +163,7 @@ decl_before_use4  # name-hiding / declaration-before-use rules (IEEE 1800 3.12, 
 decl_before_use5  # name-hiding / declaration-before-use rules (IEEE 1800 3.12, 23.9, 6.18): a later declaration or instance hides an outer name, use before declaration is an error; Talos resolves names without these order rules
 final_nested_block_task_fail  # error required by IEEE 1800-2017 (see test comment); Talos check does not diagnose it yet
 func_nested_block_nb_fail  # error required by IEEE 1800-2017 (see test comment); Talos check does not diagnose it yet
+func_return_uarray_rt_fail  # iverilog-specific rejection: returning a whole unpacked array from a function at run time is valid IEEE 1800-2017 (13.4.1) and Talos runs it
 gate_instance_array_shadow_fail  # name-hiding / declaration-before-use rules (IEEE 1800 3.12, 23.9, 6.18): a later declaration or instance hides an outer name, use before declaration is an error; Talos resolves names without these order rules
 gate_instance_function_shadow_fail  # name-hiding / declaration-before-use rules (IEEE 1800 3.12, 23.9, 6.18): a later declaration or instance hides an outer name, use before declaration is an error; Talos resolves names without these order rules
 gate_instance_hierarchy_shadow_fail  # name-hiding / declaration-before-use rules (IEEE 1800 3.12, 23.9, 6.18): a later declaration or instance hides an outer name, use before declaration is an error; Talos resolves names without these order rules
