@@ -778,6 +778,38 @@ impl Kernel {
         }
     }
 
+    /// run static process `p`, which is compiled but has no function yet, with
+    /// the interpreter; non-blocking assignments go to `inbox` if given
+    pub fn jit_interp(&mut self, p: ProcId, inbox: Option<&mut Vec<Nba>>) {
+        let d = self.d.clone();
+        let saved = self.cur_proc.replace(p);
+        let n0 = self.nba.len();
+        let mut ev = Ev::new(self);
+        let r = ev.exec(&d.procs[p as usize].body);
+        self.cur_proc = saved;
+        if let Some(ib) = inbox {
+            ib.extend(self.nba.drain(n0..));
+        }
+        match r {
+            Ok(Flow::Finish) => self.finished = true,
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("error at time {}: {}: {}", self.time, d.procs[p as usize].name, e);
+                self.finished = true;
+            }
+        }
+    }
+
+    /// commit non-blocking assignments made by jit_interp
+    pub fn jit_store_nba(&mut self, l: &mut Vec<Nba>) {
+        for it in l.drain(..) {
+            if let Nba::W(t, x) = it {
+                let mut ev = Ev::new(self);
+                ev.store(&t, x);
+            }
+        }
+    }
+
     /// make room for `n` extra (pseudo-)processes run by the JIT; returns the first id
     pub fn jit_add_procs(&mut self, n: usize) -> ProcId {
         let first = self.proc_scheduled.len() as ProcId;

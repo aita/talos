@@ -22,6 +22,10 @@
 //!   once in level order. Changes are reported to the kernel only for
 //!   variables observed by something outside the settle pass, so a synchronous
 //!   design runs a clock cycle with no kernel scheduling at all.
+//! * In 4-state code only the fast versions of the settle pass and clock
+//!   domains (all b planes zero) are compiled up front; general versions and
+//!   the functions of combinational processes the kernel runs are compiled
+//!   when first needed, after the interpreter ran them a few times (see Lazy).
 //! * Everything else (testbench threads, processes with unsupported
 //!   constructs) stays with the interpreter. System tasks inside compiled
 //!   processes call back into the interpreter.
@@ -49,6 +53,8 @@ pub struct Ctx {
     shadow: *mut u64,      // 32: the running clock domain's shadow, SHADOW_STRIDE bytes per slot
     log: *mut Vec<LogEnt>, // 40: the running clock domain's log
     time: u64,             // 48
+    inbox: *mut Vec<Nba>,  // 56: the running clock domain's interpreted non-blocking assignments
+    lazy: *mut Lazy,       // 64
 }
 const OFF_SLAB: i32 = 0;
 const OFF_FLAGS: i32 = 16;
@@ -123,6 +129,27 @@ extern "C" fn rt_pow(a: i64, b: i64, w: i64, flags: i64) -> i64 {
         e >>= 1;
     }
     (r & m) as i64
+}
+
+/// a lazy entry's function is not compiled yet: interpret the process, or
+/// compile and run its function (see Lazy)
+extern "C" fn rt_lazy(ctx: *mut Ctx, li: i64) {
+    unsafe {
+        let lz = &mut *(*ctx).lazy;
+        let li = li as usize;
+        let e = &mut lz.ents[li];
+        e.count += 1;
+        if e.interp && e.count <= lz.interp_limit {
+            let k = &mut *(*ctx).kernel;
+            for &p in &e.procs {
+                let inbox = if e.dom.is_some() { Some(&mut *(*ctx).inbox) } else { None };
+                k.jit_interp(p as ProcId, inbox);
+            }
+            return;
+        }
+        let f = lz.compile(li);
+        f(ctx);
+    }
 }
 
 // ------------------------------------------------------------------ what can be compiled
@@ -434,7 +461,7 @@ struct Cg<'a, 'b> {
 
 /// shadow entry layout (bytes): a plane, b plane, mask of the written bits
 /// (2 words each), valid flag, padding
-/// entries a unit skips its whole-unit fast version after the check failed
+/// entries a unit skips its whole-unit fast version after a failed check, at most
 const UNIT_RETRY: i64 = 64;
 const SHADOW_STRIDE: i64 = 64;
 const SH_B: i32 = 16;
@@ -1989,8 +2016,11 @@ impl<'a, 'b> Cg<'a, 'b> {
         for (v, k) in l {
             if self.wfirst.contains(&(v, k)) {
                 let w = self.d.vars[v as usize].w;
+                // (never read before it is assigned: any value will do, and a
+                // known one keeps the fast version valid)
                 let z = self.cw(w, 0);
-                self.def_promo((v, k), P { a: z, b: Some(z) });
+                let b = if self.known.contains(&(v, k)) { None } else { Some(z) };
+                self.def_promo((v, k), P { a: z, b });
                 continue;
             }
             let off = if self.d.vars[v as usize].is_array() { Some(self.c(k as i64)) } else { None };
@@ -2214,6 +2244,105 @@ impl<'a, 'b> Cg<'a, 'b> {
 
 // ------------------------------------------------------------------ the JIT
 
+/// Code generation state, kept for compiling lazy entries while simulating.
+struct Gen {
+    d: std::rc::Rc<Design>,
+    base: Vec<usize>,
+    promotable: Vec<bool>,
+    four: bool,
+    /// rt_changed, rt_nba, rt_log, rt_exec, rt_pow, rt_lazy
+    hf: [FuncId; 6],
+    fctx: FunctionBuilderContext,
+    /// state of the whole-unit fast versions (see Gen::unit)
+    cells: Vec<Box<[u64; 2]>>,
+    /// Lazy::table
+    table: *mut u64,
+    /// TALOS_JIT_PERFMAP: functions defined but not yet listed in /tmp/perf-PID.map
+    perfmap: Option<Vec<(FuncId, String, usize)>>,
+}
+
+impl Gen {
+    /// list the functions defined since the last call in /tmp/perf-PID.map (for perf)
+    fn write_perfmap(&mut self, module: &JITModule) {
+        use std::io::Write;
+        if let Some(pm) = self.perfmap.as_mut() {
+            let path = format!("/tmp/perf-{}.map", std::process::id());
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                for (id, name, size) in pm.drain(..) {
+                    let _ = writeln!(f, "{:x} {:x} {}", module.get_finalized_function(id) as usize, size, name);
+                }
+            }
+        }
+    }
+}
+
+/// A function compiled when first needed: of a process (with both versions,
+/// `full`), or the general version of a unit.
+struct LazyEnt {
+    procs: Vec<usize>,
+    /// clock domain of members (the function uses the domain's shadow slots)
+    dom: Option<usize>,
+    full: bool,
+    /// may run with the interpreter until compiled
+    interp: bool,
+    /// entries without a compiled function
+    count: u32,
+}
+
+/// Functions compiled when first needed. In 4-state code they are the
+/// general versions of the settle pass and clock domain units (Gen::unit):
+/// with all b planes zero, as usual after the first clock cycles, a
+/// whole-unit fast version runs and they are never needed; and the functions
+/// of the processes the kernel runs (combinational processes whose inputs
+/// changed outside compiled code). The interpreter runs an entry's processes
+/// the first LAZY_INTERP times (x/z lasting only while the design starts),
+/// then its function is compiled. A member's non-blocking assignments then
+/// wait in the domain's inbox until it commits, which is why a member that
+/// assigns a variable another member also assigns with <= is never
+/// interpreted.
+struct Lazy {
+    module: JITModule,
+    gen: Gen,
+    /// entry point of each entry, 0 until compiled (read by generated code)
+    table: Box<[u64]>,
+    ents: Vec<LazyEnt>,
+    /// shadow slots of each clock domain
+    slots: Vec<HashMap<VarId, i64>>,
+    /// LAZY_INTERP, or TALOS_JIT_LAZY (testing)
+    interp_limit: u32,
+    time: f64,
+    compiled: usize,
+    timing: bool,
+}
+
+/// entries of a lazy entry the interpreter runs before its function is compiled
+const LAZY_INTERP: u32 = 16;
+
+impl Lazy {
+    fn compile(&mut self, li: usize) -> Fun {
+        let t = std::time::Instant::now();
+        let e = &self.ents[li];
+        let none = HashMap::new();
+        let slots = e.dom.map_or(&none, |d| &self.slots[d]);
+        let id = self.gen.unit(&mut self.module, &format!("l{}", li), &e.procs, &[], slots, e.dom.is_some(), &[], None, e.full).unwrap_or_else(|e| panic!("jit: {}", e));
+        self.module.finalize_definitions().unwrap_or_else(|e| panic!("jit: {}", e));
+        self.gen.write_perfmap(&self.module);
+        let f = self.module.get_finalized_function(id);
+        self.table[li] = f as u64;
+        self.time += t.elapsed().as_secs_f64();
+        self.compiled += 1;
+        unsafe { std::mem::transmute::<*const u8, Fun>(f) }
+    }
+}
+
+impl Drop for Lazy {
+    fn drop(&mut self) {
+        if self.timing {
+            eprintln!("jit: {} functions compiled when needed, {:.3}s", self.compiled, self.time);
+        }
+    }
+}
+
 struct Domain {
     /// runs all member processes
     run: Fun,
@@ -2224,15 +2353,16 @@ struct Domain {
     shadow: Box<[u64]>,
     /// non-blocking writes of array elements, in order
     log: Box<Vec<LogEnt>>,
+    /// non-blocking assignments of members run by the interpreter (see Lazy)
+    inbox: Box<Vec<Nba>>,
 }
 
 pub struct Jit {
-    _module: JITModule,
-    /// state of the whole-unit fast versions (see agg in install)
-    _cells: Vec<Box<u64>>,
+    lazy: Box<Lazy>,
     nprocs: usize,
     first_domain: ProcId,
-    procs: Vec<Option<Fun>>,
+    /// lazy entry of each compiled process outside clock domains
+    procs: Vec<Option<usize>>,
     domains: Vec<Domain>,
     /// runs the compiled acyclic combinational processes in level order
     settle: Fun,
@@ -2253,6 +2383,7 @@ impl Jit {
         let dom = &mut self.domains[d];
         self.ctx.shadow = dom.shadow.as_mut_ptr();
         self.ctx.log = &mut *dom.log as *mut Vec<LogEnt>;
+        self.ctx.inbox = &mut *dom.inbox as *mut Vec<Nba>;
     }
 }
 
@@ -2260,14 +2391,22 @@ impl crate::sim::JitHook for Jit {
     fn run(&mut self, k: &mut Kernel, p: ProcId) -> bool {
         let pi = p as usize;
         if pi < self.nprocs {
-            match self.procs[pi] {
-                Some(f) => {
-                    self.enter(k, 3);
-                    f(&mut *self.ctx);
-                    true
+            let Some(li) = self.procs[pi] else { return false };
+            let f = match self.lazy.table[li] {
+                0 => {
+                    let e = &mut self.lazy.ents[li];
+                    e.count += 1;
+                    if e.count <= self.lazy.interp_limit {
+                        // the kernel interprets it
+                        return false;
+                    }
+                    self.lazy.compile(li)
                 }
-                None => false,
-            }
+                f => unsafe { std::mem::transmute::<u64, Fun>(f) },
+            };
+            self.enter(k, 3);
+            f(&mut *self.ctx);
+            true
         } else {
             let d = (p - self.first_domain) as usize;
             self.enter_domain(k, d);
@@ -2294,6 +2433,10 @@ impl crate::sim::JitHook for Jit {
                 k.jit_write(e.var, e.off as usize, e.mask, e.a, e.b);
             }
             log.clear();
+        }
+        let inbox = &mut self.domains[d].inbox;
+        if !inbox.is_empty() {
+            k.jit_store_nba(inbox);
         }
         k.skip_internal = false;
     }
@@ -2377,6 +2520,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     jb.symbol("rt_log", rt_log as *const u8);
     jb.symbol("rt_exec", rt_exec as *const u8);
     jb.symbol("rt_pow", rt_pow as *const u8);
+    jb.symbol("rt_lazy", rt_lazy as *const u8);
     let mut module = JITModule::new(jb);
     let mut decl = |module: &mut JITModule, name: &str, nargs: usize, ret: bool| -> FuncId {
         let mut sig = module.make_signature();
@@ -2393,6 +2537,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     let h_log = decl(&mut module, "rt_log", 6, false);
     let h_exec = decl(&mut module, "rt_exec", 2, false);
     let h_pow = decl(&mut module, "rt_pow", 4, true);
+    let h_lazy = decl(&mut module, "rt_lazy", 2, false);
     let base: Vec<usize> = (0..d.vars.len()).map(|v| k.var_base(v as VarId).0).collect();
     // register promotion: no other code runs while a compiled process runs
     // (calls into the interpreter flush and reload), so every scalar it uses
@@ -2400,28 +2545,234 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     let promotable: Vec<bool> = d.vars.iter().map(|v| !v.is_array() && var_ok(v)).collect();
     // 4-state code unless the kernel runs in 2-state mode (--two-state)
     let four = !k.two_state;
-    let has_b = |v: VarId| four && !d.vars[v as usize].two_state;
-    let mut fctx = FunctionBuilderContext::new();
     let t_start = std::time::Instant::now();
     let timing = std::env::var("TALOS_JIT_TIME").is_ok();
-    // Compile a unit: the bodies of `calls` inlined in order, after committing
-    // the shadow slots of `commit` and calling `subs`.
-    // Fast paths: promoted elements are usually known (b plane zero). Code
-    // that treats a b plane as zero folds most of the 4-state work away at
-    // code generation time, so the unit holds three kinds of code:
-    // - a whole-unit fast version, taken on entry if the b planes of all
-    //   promoted elements are zero; it neither loads nor stores b planes. When
-    //   that check fails, the next UNIT_RETRY entries skip it (some elements
-    //   stay x for a long time, e.g. registers not yet written);
-    // - otherwise the general version, in which each body again has a fast
-    //   version, taken if the elements it refers to are known at that point,
-    //   and a general one.
-    // An element a fast version may assign an unknown value is excluded from
-    // that kind of fast version and the unit generated again.
     let no_slots = HashMap::new();
-    // per unit: entries left before the whole-unit fast version is tried again
-    let mut cells: Vec<Box<u64>> = Vec::new();
-    let mut agg = |module: &mut JITModule, name: &str, calls: &[usize], commit: &[VarId], slots: &HashMap<VarId, i64>, in_ff: bool, subs: &[FuncId]| -> Result<FuncId, String> {
+    // shadow slots of each clock domain: the scalars its members assign with <=
+    let mut dom_nba: Vec<Vec<VarId>> = Vec::new();
+    let mut dom_slots: Vec<HashMap<VarId, i64>> = Vec::new();
+    for members in &dom_members {
+        let mut nba_vars = Vec::new();
+        for &i in members {
+            let mut w = Vec::new();
+            nba_targets(&d.procs[i].body, &mut w);
+            for v in w {
+                if !d.vars[v as usize].is_array() && !nba_vars.contains(&v) {
+                    nba_vars.push(v);
+                }
+            }
+        }
+        dom_slots.push(nba_vars.iter().enumerate().map(|(k, v)| (*v, k as i64)).collect());
+        dom_nba.push(nba_vars);
+    }
+    // lazy entries (see Lazy): every compiled process outside clock domains,
+    // and in 4-state code the general version of every unit (added below)
+    let mut ents: Vec<LazyEnt> = Vec::new();
+    let mut proc_lazy: HashMap<usize, usize> = HashMap::new();
+    for i in 0..nprocs {
+        if ok[i] && !in_domain[i] {
+            proc_lazy.insert(i, ents.len());
+            ents.push(LazyEnt { procs: vec![i], dom: None, full: true, interp: true, count: 0 });
+        }
+    }
+    // members of a clock domain the interpreter may run
+    let mut interp_ok = vec![true; nprocs];
+    if four {
+        for members in dom_members.iter() {
+            let targets: Vec<Vec<VarId>> = members
+                .iter()
+                .map(|&i| {
+                    let mut w = Vec::new();
+                    nba_targets(&d.procs[i].body, &mut w);
+                    w
+                })
+                .collect();
+            for (mi, &i) in members.iter().enumerate() {
+                // the interpreter queues its non-blocking assignments for the
+                // domain's commit, after the compiled members': only for
+                // variables no other member assigns with <=
+                interp_ok[i] = targets.iter().enumerate().all(|(mj, t)| mj == mi || !t.iter().any(|v| targets[mi].contains(v)));
+            }
+        }
+    }
+    // (each unit holds at least one process)
+    let mut table = vec![0u64; ents.len() + nprocs].into_boxed_slice();
+    let mut gen = Gen {
+        d: d.clone(),
+        base,
+        promotable,
+        four,
+        hf: [h_changed, h_nba, h_log, h_exec, h_pow, h_lazy],
+        fctx: FunctionBuilderContext::new(),
+        cells: Vec::new(),
+        table: table.as_mut_ptr(),
+        perfmap: std::env::var("TALOS_JIT_PERFMAP").ok().map(|_| Vec::new()),
+    };
+    // 4-state code compiles the processes' own functions when first needed
+    // (see Lazy); 2-state code has no fast versions and compiles them now
+    let mut ids: HashMap<usize, FuncId> = HashMap::new();
+    for i in 0..nprocs {
+        if !ok[i] {
+            continue;
+        }
+        if in_domain[i] {
+            // domain members exist only inlined into their domain's run function
+            report.push(format!("compiled: p{} {} line {} (clock domain)", i, d.procs[i].name, d.procs[i].loc.line));
+            continue;
+        }
+        if !four {
+            let id = gen.unit(&mut module, &format!("p{}", i), &[i], &[], &no_slots, false, &[], None, true)?;
+            ids.insert(i, id);
+        }
+        report.push(format!("compiled: p{} {} line {}", i, d.procs[i].name, d.procs[i].loc.line));
+    }
+    // settle order
+    let mut order: Vec<usize> = (0..nprocs).filter(|&i| settled[i]).collect();
+    order.sort_by_key(|&i| levels[i].unwrap());
+
+    if timing {
+        eprintln!("jit: processes {:.3}s", t_start.elapsed().as_secs_f64());
+    }
+    // large units are split into chunks: Cranelift compile time grows faster
+    // than linearly with function size
+    // In 4-state code the general version of a unit is a lazy entry.
+    let jit_chunk = std::env::var("TALOS_JIT_CHUNK").ok().and_then(|x| x.parse().ok()).unwrap_or(JIT_CHUNK);
+    let mut chunked = |gen: &mut Gen, module: &mut JITModule, name: &str, calls: &[usize], commit: &[VarId], dom: Option<usize>| -> Result<FuncId, String> {
+        let slots = dom.map_or(&no_slots, |d| &dom_slots[d]);
+        let in_ff = dom.is_some() && !calls.is_empty();
+        let mut unit = |gen: &mut Gen, module: &mut JITModule, name: &str, c: &[usize], commit: &[VarId], subs: &[FuncId]| {
+            let general = if four && !c.is_empty() {
+                ents.push(LazyEnt { procs: c.to_vec(), dom, full: false, interp: c.iter().all(|&i| interp_ok[i]), count: 0 });
+                Some(ents.len() - 1)
+            } else {
+                None
+            };
+            gen.unit(module, name, c, commit, slots, in_ff, subs, general, true)
+        };
+        if calls.len() <= jit_chunk {
+            return unit(gen, module, name, calls, commit, &[]);
+        }
+        let mut subs = Vec::new();
+        for (k, c) in calls.chunks(jit_chunk).enumerate() {
+            subs.push(unit(gen, module, &format!("{}_{}", name, k), c, &[], &[])?);
+        }
+        unit(gen, module, name, &[], commit, &subs)
+    };
+    let settle_id = chunked(&mut gen, &mut module, "settle", &order, &[], None)?;
+    if timing {
+        eprintln!("jit: settle {:.3}s", t_start.elapsed().as_secs_f64());
+    }
+    let mut dom_ids = Vec::new();
+    for di in 0..dom_key.len() {
+        let run = chunked(&mut gen, &mut module, &format!("d{}_run", di), &dom_members[di], &[], Some(di))?;
+        let commit = chunked(&mut gen, &mut module, &format!("d{}_commit", di), &[], &dom_nba[di], Some(di))?;
+        dom_ids.push((run, commit, dom_nba[di].len()));
+    }
+    module.finalize_definitions().map_err(|e| e.to_string())?;
+    gen.write_perfmap(&module);
+    if timing {
+        eprintln!("jit: total {:.3}s", t_start.elapsed().as_secs_f64());
+    }
+    let get = |module: &JITModule, id: FuncId| -> Fun { unsafe { std::mem::transmute::<*const u8, Fun>(module.get_finalized_function(id)) } };
+    for (&i, &id) in &ids {
+        table[proc_lazy[&i]] = module.get_finalized_function(id) as u64;
+    }
+    let procs: Vec<Option<usize>> = (0..nprocs).map(|i| proc_lazy.get(&i).copied()).collect();
+    let settle = get(&module, settle_id);
+    let nsettled = order.len();
+
+    // kernel wiring
+    let first_domain = k.jit_add_procs(dom_key.len());
+    let mut domains = Vec::new();
+    for (di, key) in dom_key.iter().enumerate() {
+        let shadow = vec![0u64; dom_ids[di].2 * (SHADOW_STRIDE as usize / 8)].into_boxed_slice();
+        domains.push(Domain { run: get(&module, dom_ids[di].0), commit: get(&module, dom_ids[di].1), pending: false, shadow, log: Box::new(Vec::with_capacity(64)), inbox: Box::new(Vec::new()) });
+        // in place of its first member, so that its non-blocking assignments
+        // are queued where the interpreter would queue that member's
+        let ws = &mut k.static_waiters[key.0 as usize];
+        let at = ws.iter().position(|w| w.edge == key.1 && dom_members[di].contains(&(w.proc as usize))).unwrap_or(ws.len());
+        ws.insert(at, crate::sim::StaticWaiter { proc: first_domain + di as ProcId, edge: key.1, elem: None, internal: false });
+    }
+    for ws in k.static_waiters.iter_mut() {
+        ws.retain(|w| (w.proc as usize) >= nprocs || !in_domain[w.proc as usize]);
+        for w in ws.iter_mut() {
+            if (w.proc as usize) < nprocs && settled[w.proc as usize] {
+                w.internal = true;
+            }
+        }
+    }
+    // 2-state code keeps only the a plane of what it writes: the kernel must
+    // never store x/z into those variables
+    for i in 0..nprocs {
+        if ok[i] && !four {
+            let mut wr = Vec::new();
+            stmt_writes(&d.procs[i].body, &mut wr, &d);
+            for w in wr {
+                k.jit_flags[w.var as usize] |= 4;
+            }
+        }
+    }
+    for (v, ws) in k.static_waiters.iter().enumerate() {
+        for w in ws {
+            k.jit_flags[v] |= if w.internal { 2 } else { 1 };
+        }
+    }
+    let ncomp = ok.iter().filter(|x| **x).count();
+    report.insert(
+        0,
+        format!(
+            "jit: {} of {} static processes compiled ({}); {} clock domain(s), {} combinational processes settled",
+            ncomp,
+            d.procs.iter().filter(|p| p.sens.is_some()).count(),
+            if four { "4-state" } else { "2-state" },
+            domains.len(),
+            nsettled
+        ),
+    );
+    assert!(ents.len() <= table.len());
+    let mut lazy = Box::new(Lazy { module, gen, table, ents, slots: dom_slots, interp_limit: std::env::var("TALOS_JIT_LAZY").ok().and_then(|x| x.parse().ok()).unwrap_or(LAZY_INTERP), time: 0.0, compiled: 0, timing });
+    let ctx = Box::new(Ctx {
+        slab: std::ptr::null_mut(),
+        kernel: std::ptr::null_mut(),
+        flags: std::ptr::null(),
+        fmask: 3,
+        shadow: std::ptr::null_mut(),
+        log: std::ptr::null_mut(),
+        time: 0,
+        inbox: std::ptr::null_mut(),
+        lazy: &mut *lazy as *mut Lazy,
+    });
+    k.jit = Some(Box::new(Jit { lazy, nprocs, first_domain, procs, domains, settle, ctx, report: Vec::new() }));
+    Ok(report)
+}
+
+impl Gen {
+    /// Compile a unit: the bodies of `calls` inlined in order, after committing
+    /// the shadow slots of `commit` and calling `subs`.
+    /// Fast paths: promoted elements are usually known (b plane zero). Code
+    /// that treats a b plane as zero folds most of the 4-state work away at
+    /// code generation time, so the unit holds two kinds of code:
+    /// - a whole-unit fast version, taken on entry if the b planes of all
+    ///   promoted elements are zero; it neither loads nor stores b planes. When
+    ///   the check of a unit of several bodies fails, the next entries skip it
+    ///   (some elements stay x for a long time, e.g. registers not yet
+    ///   written), as many as there were failed checks in a row (up to
+    ///   UNIT_RETRY);
+    /// - otherwise the general version, in which each body again has a fast
+    ///   version, taken if the elements it refers to are known at that point,
+    ///   and a general one (a single body has only the general one). With
+    ///   `general` (a lazy entry, see Lazy) it is a function of its own,
+    ///   compiled when first needed.
+    /// `fast: false` compiles only the general version.
+    /// An element a fast version may assign an unknown value is excluded from
+    /// that kind of fast version and the unit generated again.
+    #[allow(clippy::too_many_arguments)]
+    fn unit(&mut self, module: &mut JITModule, name: &str, calls: &[usize], commit: &[VarId], slots: &HashMap<VarId, i64>, in_ff: bool, subs: &[FuncId], general: Option<usize>, fast: bool) -> Result<FuncId, String> {
+        let dr = self.d.clone();
+        let d: &Design = &dr;
+        let Gen { base, promotable, four, hf, fctx, cells, table, perfmap, .. } = self;
+        let four = *four;
+        let has_b = |v: VarId| four && !d.vars[v as usize].two_state;
         let bodies: Vec<&Stmt> = calls.iter().map(|&i| &d.procs[i].body).collect();
         let (keys, written) = promo_keys(&d, &bodies, &promotable);
         // (a system task call flushes all assigned elements: they must hold their values)
@@ -2445,15 +2796,21 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             let mut cx = module.make_context();
             cx.func.signature.params.push(AbiParam::new(I64));
             let h = Helpers {
-                changed: module.declare_func_in_func(h_changed, &mut cx.func),
-                nba: module.declare_func_in_func(h_nba, &mut cx.func),
-                log: module.declare_func_in_func(h_log, &mut cx.func),
-                exec: module.declare_func_in_func(h_exec, &mut cx.func),
-                pow: module.declare_func_in_func(h_pow, &mut cx.func),
+                changed: module.declare_func_in_func(hf[0], &mut cx.func),
+                nba: module.declare_func_in_func(hf[1], &mut cx.func),
+                log: module.declare_func_in_func(hf[2], &mut cx.func),
+                exec: module.declare_func_in_func(hf[3], &mut cx.func),
+                pow: module.declare_func_in_func(hf[4], &mut cx.func),
+            };
+            let lazy_ref = module.declare_func_in_func(hf[5], &mut cx.func);
+            let sig_ref = {
+                let mut sig = module.make_signature();
+                sig.params.push(AbiParam::new(I64));
+                cx.func.import_signature(sig)
             };
             let sub_refs: Vec<FuncRef> = subs.iter().map(|f| module.declare_func_in_func(*f, &mut cx.func)).collect();
             let unknown = {
-                let mut b = FunctionBuilder::new(&mut cx.func, &mut fctx);
+                let mut b = FunctionBuilder::new(&mut cx.func, fctx);
                 let entry = b.create_block();
                 b.append_block_params_for_function_params(entry);
                 b.switch_to_block(entry);
@@ -2507,24 +2864,31 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
                 }
                 if !bodies.is_empty() {
                     // whole-unit fast version: every promoted element with a b plane known
-                    let uk: Vec<(VarId, u32)> = if four && bodies.iter().all(|b| harmless_sys(b)) {
+                    let uk: Vec<(VarId, u32)> = if fast && four && bodies.iter().all(|b| harmless_sys(b)) {
                         keys.iter().filter(|k| has_b(k.0) && !ex_unit.contains(k)).copied().collect()
                     } else {
                         Vec::new()
                     };
+                    // a single body is checked on every entry: its general
+                    // version then has no fast version of its own
+                    let single = bodies.len() == 1;
                     if !uk.is_empty() {
-                        // a unit whose check failed skips it for the next entries
-                        // (elements stay unknown for a while, e.g. registers not yet written)
-                        cells.push(Box::new(0));
-                        let cell = cg.c(&**cells.last().unwrap() as *const u64 as i64);
-                        let left = cg.b.ins().load(I64, Cg::fl(), cell, 0);
-                        let (skip, check, general) = (cg.block(), cg.block(), cg.block());
-                        cg.b.ins().brif(left, skip, &[], check, &[]);
-                        cg.b.switch_to_block(skip);
-                        let l1 = cg.b.ins().iadd_imm(left, -1);
-                        cg.b.ins().store(Cg::fl(), l1, cell, 0);
-                        cg.b.ins().jump(general, &[]);
-                        cg.b.switch_to_block(check);
+                        let general = cg.block();
+                        if !single {
+                            // a unit whose check failed skips it for the next entries
+                            // (elements stay unknown for a while, e.g. registers not yet written)
+                            // cell: entries left to skip, failed checks in a row
+                            cells.push(Box::new([0, 0]));
+                            let cell = cg.c(cells.last().unwrap().as_ptr() as i64);
+                            let left = cg.b.ins().load(I64, Cg::fl(), cell, 0);
+                            let (skip, check) = (cg.block(), cg.block());
+                            cg.b.ins().brif(left, skip, &[], check, &[]);
+                            cg.b.switch_to_block(skip);
+                            let l1 = cg.b.ins().iadd_imm(left, -1);
+                            cg.b.ins().store(Cg::fl(), l1, cell, 0);
+                            cg.b.ins().jump(general, &[]);
+                            cg.b.switch_to_block(check);
+                        }
                         let mut acc: Option<Value> = None;
                         for &(v, kk) in uk.iter().filter(|k| !wfirst.contains(k)) {
                             let w = d.vars[v as usize].w;
@@ -2552,10 +2916,22 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
                         let (fast, failed) = (cg.block(), cg.block());
                         cg.b.ins().brif(acc, failed, &[], fast, &[]);
                         cg.b.switch_to_block(failed);
-                        let n = cg.c(UNIT_RETRY);
-                        cg.b.ins().store(Cg::fl(), n, cell, 0);
+                        if !single {
+                            let cell = cg.c(cells.last().unwrap().as_ptr() as i64);
+                            let n = cg.b.ins().load(I64, Cg::fl(), cell, 8);
+                            let n = cg.b.ins().iadd_imm(n, 1);
+                            let lim = cg.c(UNIT_RETRY);
+                            let n = cg.b.ins().umin(n, lim);
+                            cg.b.ins().store(Cg::fl(), n, cell, 0);
+                            cg.b.ins().store(Cg::fl(), n, cell, 8);
+                        }
                         cg.b.ins().jump(general, &[]);
                         cg.b.switch_to_block(fast);
+                        if !single {
+                            let cell = cg.c(cells.last().unwrap().as_ptr() as i64);
+                            let z = cg.c(0);
+                            cg.b.ins().store(Cg::fl(), z, cell, 8);
+                        }
                         cg.known = uk.iter().copied().collect();
                         cg.unit_fast = true;
                         cg.load_promoted();
@@ -2568,48 +2944,65 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
                         cg.b.ins().return_(&[]);
                         cg.b.switch_to_block(general);
                     }
-                    // general version, with a fast version per body
-                    cg.load_promoted();
-                    for (bi, body) in bodies.iter().enumerate() {
-                        let kb: Vec<(VarId, u32)> = cands[bi].iter().filter(|k| !excluded.contains(k)).copied().collect();
-                        if kb.is_empty() {
-                            cg.s(body);
-                            continue;
-                        }
-                        // any x/z in the elements the fast version assumes known
-                        // (an element the body assigns before reading it needs no check)
-                        let mut acc: Option<Value> = None;
-                        for k in kb.iter().filter(|k| !body_wfirst[bi].contains(k)) {
-                            let bv = cg.b.use_var(cg.promoted[k].1.unwrap());
-                            let parts = if d.vars[k.0 as usize].w > 64 {
-                                let (lo, hi) = cg.b.ins().isplit(bv);
-                                vec![lo, hi]
-                            } else {
-                                vec![bv]
-                            };
-                            for x in parts {
-                                acc = Some(match acc {
-                                    None => x,
-                                    Some(a) => cg.b.ins().bor(a, x),
-                                });
+                    if let (false, Some(li)) = (uk.is_empty(), general) {
+                        // general version: a function of its own, compiled when first needed
+                        let slot = cg.c(unsafe { table.add(li) } as i64);
+                        let f = cg.b.ins().load(I64, Cg::fl(), slot, 0);
+                        let (call, lazy, next) = (cg.block(), cg.block(), cg.block());
+                        cg.b.ins().brif(f, call, &[], lazy, &[]);
+                        cg.b.switch_to_block(call);
+                        cg.b.ins().call_indirect(sig_ref, f, &[cp]);
+                        cg.b.ins().jump(next, &[]);
+                        cg.b.switch_to_block(lazy);
+                        let li = cg.c(li as i64);
+                        cg.b.ins().call(lazy_ref, &[cp, li]);
+                        cg.b.ins().jump(next, &[]);
+                        cg.b.switch_to_block(next);
+                    } else {
+                        // general version, with a fast version per body
+                        cg.load_promoted();
+                        for (bi, body) in bodies.iter().enumerate() {
+                            // (a single body whose whole-unit check failed has no use for one)
+                            let kb: Vec<(VarId, u32)> = if single && (!uk.is_empty() || !fast) { Vec::new() } else { cands[bi].iter().filter(|k| !excluded.contains(k)).copied().collect() };
+                            if kb.is_empty() {
+                                cg.s(body);
+                                continue;
                             }
-                        }
-                        let end = cg.block();
-                        if let Some(acc) = acc {
-                            let (fast, slow) = (cg.block(), cg.block());
-                            cg.b.ins().brif(acc, slow, &[], fast, &[]);
-                            cg.b.switch_to_block(slow);
+                            // any x/z in the elements the fast version assumes known
+                            // (an element the body assigns before reading it needs no check)
+                            let mut acc: Option<Value> = None;
+                            for k in kb.iter().filter(|k| !body_wfirst[bi].contains(k)) {
+                                let bv = cg.b.use_var(cg.promoted[k].1.unwrap());
+                                let parts = if d.vars[k.0 as usize].w > 64 {
+                                    let (lo, hi) = cg.b.ins().isplit(bv);
+                                    vec![lo, hi]
+                                } else {
+                                    vec![bv]
+                                };
+                                for x in parts {
+                                    acc = Some(match acc {
+                                        None => x,
+                                        Some(a) => cg.b.ins().bor(a, x),
+                                    });
+                                }
+                            }
+                            let end = cg.block();
+                            if let Some(acc) = acc {
+                                let (fast, slow) = (cg.block(), cg.block());
+                                cg.b.ins().brif(acc, slow, &[], fast, &[]);
+                                cg.b.switch_to_block(slow);
+                                cg.s(body);
+                                cg.b.ins().jump(end, &[]);
+                                cg.b.switch_to_block(fast);
+                            }
+                            cg.known = kb.iter().copied().collect();
                             cg.s(body);
+                            cg.known.clear();
                             cg.b.ins().jump(end, &[]);
-                            cg.b.switch_to_block(fast);
+                            cg.b.switch_to_block(end);
                         }
-                        cg.known = kb.iter().copied().collect();
-                        cg.s(body);
-                        cg.known.clear();
-                        cg.b.ins().jump(end, &[]);
-                        cg.b.switch_to_block(end);
+                        cg.flush_promoted();
                     }
-                    cg.flush_promoted();
                 }
                 cg.b.ins().return_(&[]);
                 cg.b.seal_all_blocks();
@@ -2635,6 +3028,9 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             }
             let id = module.declare_function(name, Linkage::Local, &cx.func.signature).map_err(|e| e.to_string())?;
             module.define_function(id, &mut cx).map_err(|e| format!("cranelift ({}): {:?}", name, e))?;
+            if let Some(pm) = perfmap.as_mut() {
+                pm.push((id, name.to_string(), cx.compiled_code().map_or(0, |c| c.code_buffer().len())));
+            }
             if dump {
                 if let Some(v) = cx.compiled_code().and_then(|c| c.vcode.clone()) {
                     eprintln!("{}", v);
@@ -2643,130 +3039,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
             module.clear_context(&mut cx);
             return Ok(id);
         }
-    };
-    let mut ids: HashMap<usize, FuncId> = HashMap::new();
-    for i in 0..nprocs {
-        if !ok[i] {
-            continue;
-        }
-        if in_domain[i] {
-            // domain members exist only inlined into their domain's run function
-            report.push(format!("compiled: p{} {} line {} (clock domain)", i, d.procs[i].name, d.procs[i].loc.line));
-            continue;
-        }
-        let id = agg(&mut module, &format!("p{}", i), &[i], &[], &no_slots, false, &[])?;
-        ids.insert(i, id);
-        report.push(format!("compiled: p{} {} line {}", i, d.procs[i].name, d.procs[i].loc.line));
     }
-    // settle order
-    let mut order: Vec<usize> = (0..nprocs).filter(|&i| settled[i]).collect();
-    order.sort_by_key(|&i| levels[i].unwrap());
-
-    if timing {
-        eprintln!("jit: processes {:.3}s", t_start.elapsed().as_secs_f64());
-    }
-    // large units are split into chunks: Cranelift compile time grows faster
-    // than linearly with function size
-    let mut chunked = |module: &mut JITModule, name: &str, calls: &[usize], commit: &[VarId], slots: &HashMap<VarId, i64>, in_ff: bool| -> Result<FuncId, String> {
-        let jit_chunk = std::env::var("TALOS_JIT_CHUNK").ok().and_then(|x| x.parse().ok()).unwrap_or(JIT_CHUNK);
-        if calls.len() <= jit_chunk {
-            return agg(module, name, calls, commit, slots, in_ff, &[]);
-        }
-        let mut subs = Vec::new();
-        for (k, c) in calls.chunks(jit_chunk).enumerate() {
-            subs.push(agg(module, &format!("{}_{}", name, k), c, &[], slots, in_ff, &[])?);
-        }
-        agg(module, name, &[], commit, slots, in_ff, &subs)
-    };
-    let settle_id = chunked(&mut module, "settle", &order, &[], &no_slots, false)?;
-    if timing {
-        eprintln!("jit: settle {:.3}s", t_start.elapsed().as_secs_f64());
-    }
-    let mut dom_ids = Vec::new();
-    for di in 0..dom_key.len() {
-        let mut nba_vars = Vec::new();
-        for &i in &dom_members[di] {
-            let mut w = Vec::new();
-            nba_targets(&d.procs[i].body, &mut w);
-            for v in w {
-                if !d.vars[v as usize].is_array() && !nba_vars.contains(&v) {
-                    nba_vars.push(v);
-                }
-            }
-        }
-        let slots: HashMap<VarId, i64> = nba_vars.iter().enumerate().map(|(k, v)| (*v, k as i64)).collect();
-        let run = chunked(&mut module, &format!("d{}_run", di), &dom_members[di], &[], &slots, true)?;
-        let commit = chunked(&mut module, &format!("d{}_commit", di), &[], &nba_vars, &slots, false)?;
-        dom_ids.push((run, commit, nba_vars.len()));
-    }
-    module.finalize_definitions().map_err(|e| e.to_string())?;
-    if timing {
-        eprintln!("jit: total {:.3}s", t_start.elapsed().as_secs_f64());
-    }
-    let get = |module: &JITModule, id: FuncId| -> Fun { unsafe { std::mem::transmute::<*const u8, Fun>(module.get_finalized_function(id)) } };
-    let procs: Vec<Option<Fun>> = (0..nprocs).map(|i| if ok[i] && !in_domain[i] { Some(get(&module, ids[&i])) } else { None }).collect();
-    let settle = get(&module, settle_id);
-    let nsettled = order.len();
-
-    // kernel wiring
-    let first_domain = k.jit_add_procs(dom_key.len());
-    let mut domains = Vec::new();
-    for (di, key) in dom_key.iter().enumerate() {
-        let shadow = vec![0u64; dom_ids[di].2 * (SHADOW_STRIDE as usize / 8)].into_boxed_slice();
-        domains.push(Domain { run: get(&module, dom_ids[di].0), commit: get(&module, dom_ids[di].1), pending: false, shadow, log: Box::new(Vec::with_capacity(64)) });
-        // in place of its first member, so that its non-blocking assignments
-        // are queued where the interpreter would queue that member's
-        let ws = &mut k.static_waiters[key.0 as usize];
-        let at = ws.iter().position(|w| w.edge == key.1 && dom_members[di].contains(&(w.proc as usize))).unwrap_or(ws.len());
-        ws.insert(at, crate::sim::StaticWaiter { proc: first_domain + di as ProcId, edge: key.1, elem: None, internal: false });
-    }
-    for ws in k.static_waiters.iter_mut() {
-        ws.retain(|w| (w.proc as usize) >= nprocs || !in_domain[w.proc as usize]);
-        for w in ws.iter_mut() {
-            if (w.proc as usize) < nprocs && settled[w.proc as usize] {
-                w.internal = true;
-            }
-        }
-    }
-    // 2-state code keeps only the a plane of what it writes: the kernel must
-    // never store x/z into those variables
-    for i in 0..nprocs {
-        if ok[i] && !four {
-            let mut wr = Vec::new();
-            stmt_writes(&d.procs[i].body, &mut wr, &d);
-            for w in wr {
-                k.jit_flags[w.var as usize] |= 4;
-            }
-        }
-    }
-    for (v, ws) in k.static_waiters.iter().enumerate() {
-        for w in ws {
-            k.jit_flags[v] |= if w.internal { 2 } else { 1 };
-        }
-    }
-    let ncomp = ok.iter().filter(|x| **x).count();
-    report.insert(
-        0,
-        format!(
-            "jit: {} of {} static processes compiled ({}); {} clock domain(s), {} combinational processes settled",
-            ncomp,
-            d.procs.iter().filter(|p| p.sens.is_some()).count(),
-            if four { "4-state" } else { "2-state" },
-            domains.len(),
-            nsettled
-        ),
-    );
-    let ctx = Box::new(Ctx {
-        slab: std::ptr::null_mut(),
-        kernel: std::ptr::null_mut(),
-        flags: std::ptr::null(),
-        fmask: 3,
-        shadow: std::ptr::null_mut(),
-        log: std::ptr::null_mut(),
-        time: 0,
-    });
-    k.jit = Some(Box::new(Jit { _cells: cells, _module: module, nprocs, first_domain, procs, domains, settle, ctx, report: Vec::new() }));
-    Ok(report)
 }
 
 /// SSA variables for the promoted elements of a compiled unit
