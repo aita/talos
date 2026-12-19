@@ -184,18 +184,42 @@ fn c_type(t: DTy, signed: bool) -> String {
     }
 }
 
-/// C declaration of a formal
-fn c_param(a: &DArg) -> String {
+/// C and C++ keywords (and names svdpi.h defines) that are not SystemVerilog
+/// keywords, so may name a formal
+const C_RESERVED: &[&str] = &[
+    "asm", "auto", "bool", "catch", "char", "char16_t", "char32_t", "char8_t", "constexpr", "delete", "double",
+    "explicit", "false", "float", "friend", "goto", "inline", "long", "mutable", "namespace", "noexcept", "nullptr",
+    "operator", "private", "protected", "public", "register", "restrict", "short", "signed", "sizeof", "switch",
+    "template", "throw", "true", "try", "typeid", "typename", "unsigned", "using", "volatile", "wchar_t",
+    "_Bool", "_Complex", "_Imaginary", "_Alignas", "_Alignof", "_Atomic", "_Generic", "_Noreturn",
+    "_Static_assert", "_Thread_local", "alignas", "alignof", "decltype", "thread_local", "concept", "requires",
+    "co_await", "co_return", "co_yield", "consteval", "constinit", "and", "and_eq", "bitand", "bitor", "compl",
+    "not", "not_eq", "or", "or_eq", "xor", "xor_eq", "NULL", "svBit", "svLogic", "svBitVecVal", "svLogicVecVal",
+    "svScope", "svOpenArrayHandle", "svBitVec32", "svLogicVec32", "sv_0", "sv_1", "sv_z", "sv_x",
+];
+
+/// the C name of formal i in a header: its SystemVerilog name unless that
+/// is reserved in C or C++
+fn c_formal_name(a: &DArg, i: usize) -> String {
+    if C_RESERVED.contains(&a.name.as_str()) {
+        format!("{}_{}", a.name, i)
+    } else {
+        a.name.clone()
+    }
+}
+
+/// C declaration of a formal named `n`
+fn c_param(a: &DArg, n: &str) -> String {
     let t = c_type(a.ty, a.signed);
     match (a.arr, a.dir) {
-        (DArr::Open, "input") => format!("const svOpenArrayHandle {}", a.name),
-        (DArr::Open, _) => format!("const svOpenArrayHandle {}", a.name),
-        (DArr::Fixed(..), "input") => format!("const {}* {}", t, a.name),
-        (DArr::Fixed(..), _) => format!("{}* {}", t, a.name),
-        (DArr::None, "input") if by_value(a.ty) => format!("{} {}", t, a.name),
-        (DArr::None, "input") => format!("const {}* {}", t, a.name),
-        (DArr::None, _) if a.ty == DTy::Str => format!("const char** {}", a.name),
-        (DArr::None, _) => format!("{}* {}", t, a.name),
+        (DArr::Open, "input") => format!("const svOpenArrayHandle {}", n),
+        (DArr::Open, _) => format!("const svOpenArrayHandle {}", n),
+        (DArr::Fixed(..), "input") => format!("const {}* {}", t, n),
+        (DArr::Fixed(..), _) => format!("{}* {}", t, n),
+        (DArr::None, "input") if by_value(a.ty) => format!("{} {}", t, n),
+        (DArr::None, "input") => format!("const {}* {}", t, n),
+        (DArr::None, _) if a.ty == DTy::Str => format!("const char** {}", n),
+        (DArr::None, _) => format!("{}* {}", t, n),
     }
 }
 
@@ -208,8 +232,9 @@ fn c_ret(ret: &Option<(DTy, bool, VarId)>, is_task: bool) -> String {
     }
 }
 
-fn prototype(c_name: &str, args: &[DArg], ret: &Option<(DTy, bool, VarId)>, is_task: bool) -> String {
-    let ps: Vec<String> = args.iter().map(c_param).collect();
+/// the C prototype; `name` gives the C name of formal i
+fn prototype(c_name: &str, args: &[DArg], ret: &Option<(DTy, bool, VarId)>, is_task: bool, name: impl Fn(&DArg, usize) -> String) -> String {
+    let ps: Vec<String> = args.iter().enumerate().map(|(i, a)| c_param(a, &name(a, i))).collect();
     format!("{} {}({})", c_ret(ret, is_task), c_name, if ps.is_empty() { "void".to_string() } else { ps.join(", ") })
 }
 
@@ -225,7 +250,7 @@ pub fn header(d: &Design) -> String {
                 s.push_str("/* imported functions and tasks (implemented in C) */\n");
                 any = true;
             }
-            s.push_str(&format!("extern {};\n", prototype(&i.c_name, &i.args, &i.ret, i.is_task)));
+            s.push_str(&format!("extern {};\n", prototype(&i.c_name, &i.args, &i.ret, i.is_task, c_formal_name)));
         }
     }
     let mut any = false;
@@ -235,7 +260,7 @@ pub fn header(d: &Design) -> String {
                 s.push_str("\n/* exported functions and tasks (implemented in SystemVerilog) */\n");
                 any = true;
             }
-            s.push_str(&format!("extern {};\n", prototype(&e.c_name, &e.args, &e.ret, e.is_task)));
+            s.push_str(&format!("extern {};\n", prototype(&e.c_name, &e.args, &e.ret, e.is_task, c_formal_name)));
         }
     }
     s.push_str("\n#ifdef __cplusplus\n}\n#endif\n#endif\n");
@@ -603,6 +628,7 @@ extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlerror() -> *mut c_char;
     fn fflush(f: *mut c_void) -> c_int;
+    fn mkdtemp(template: *mut c_char) -> *mut c_char;
 }
 #[cfg(not(talos_no_vpi_c))]
 extern "C" {
@@ -698,30 +724,35 @@ fn load_export_stubs(d: &Design) -> Result<(), String> {
         let e = d.dpi.exports.iter().find(|e| &e.c_name == n).unwrap();
         let rt = c_ret(&e.ret, e.is_task);
         let mut body = String::new();
-        body.push_str(&format!("    void *p[{}];\n", e.args.len() + 1));
+        // generated names: the SystemVerilog formals may be C keywords or
+        // clash with the locals
+        body.push_str(&format!("    void *talos_p_[{}];\n", e.args.len() + 1));
         if e.is_task || e.ret.is_none() {
-            body.push_str("    p[0] = 0;\n");
+            body.push_str("    talos_p_[0] = 0;\n");
         } else {
-            body.push_str(&format!("    {} r = 0;\n    p[0] = (void *)&r;\n", rt));
+            body.push_str(&format!("    {} talos_r_ = 0;\n    talos_p_[0] = (void *)&talos_r_;\n", rt));
         }
         for (i, a) in e.args.iter().enumerate() {
             if a.dir == "input" && by_value(a.ty) {
-                body.push_str(&format!("    p[{}] = (void *)&{};\n", i + 1, a.name));
+                body.push_str(&format!("    talos_p_[{}] = (void *)&a{};\n", i + 1, i));
             } else {
-                body.push_str(&format!("    p[{}] = (void *){};\n", i + 1, a.name));
+                body.push_str(&format!("    talos_p_[{}] = (void *)a{};\n", i + 1, i));
             }
         }
         if e.is_task {
-            body.push_str(&format!("    return talos_dpi_export({}, p);\n", idx));
+            body.push_str(&format!("    return talos_dpi_export({}, talos_p_);\n", idx));
         } else if e.ret.is_none() {
-            body.push_str(&format!("    talos_dpi_export({}, p);\n", idx));
+            body.push_str(&format!("    talos_dpi_export({}, talos_p_);\n", idx));
         } else {
-            body.push_str(&format!("    talos_dpi_export({}, p);\n    return r;\n", idx));
+            body.push_str(&format!("    talos_dpi_export({}, talos_p_);\n    return talos_r_;\n", idx));
         }
-        src.push_str(&format!("{} {{\n{}}}\n\n", prototype(n, &e.args, &e.ret, e.is_task), body));
+        src.push_str(&format!("{} {{\n{}}}\n\n", prototype(n, &e.args, &e.ret, e.is_task, |_, i| format!("a{}", i)), body));
     }
-    let dir = std::env::temp_dir().join(format!("talos-dpi-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+    // a fresh directory only this user can write (mkdtemp: mode 0700,
+    // never an existing one), so nobody can plant or swap the library
+    // that is loaded; removed on every path out of here
+    let tmp = PrivateDir::new()?;
+    let dir = &tmp.0;
     let c = dir.join("exports.c");
     let so = dir.join("exports.so");
     std::fs::write(&c, &src).map_err(|e| format!("{}: {}", c.display(), e))?;
@@ -737,11 +768,35 @@ fn load_export_stubs(d: &Design) -> Result<(), String> {
     }
     let cp = CString::new(so.to_string_lossy().as_bytes()).map_err(|_| "bad path")?;
     let h = unsafe { dlopen(cp.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(tmp);
     if h.is_null() {
         return Err(format!("cannot load the DPI export stubs: {}", dl_error()));
     }
     Ok(())
+}
+
+/// a private temporary directory (in $TMPDIR or /tmp), removed when dropped
+struct PrivateDir(std::path::PathBuf);
+
+impl PrivateDir {
+    fn new() -> Result<Self, String> {
+        use std::os::unix::ffi::OsStrExt;
+        let tmpl = std::env::temp_dir().join("talos-dpi-XXXXXX");
+        let mut buf = tmpl.as_os_str().as_bytes().to_vec();
+        buf.push(0);
+        let p = unsafe { mkdtemp(buf.as_mut_ptr() as *mut c_char) };
+        if p.is_null() {
+            return Err(format!("cannot create a temporary directory {}: {}", tmpl.display(), std::io::Error::last_os_error()));
+        }
+        buf.pop();
+        Ok(PrivateDir(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf))))
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// make the DPI state ready for a kernel (after elaboration)

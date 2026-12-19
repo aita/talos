@@ -260,6 +260,9 @@ pub struct Elab {
     pub d: Design,
     /// variables declared with a built-in integer type (integer, int, ...), for VPI
     base_types: HashMap<VarId, &'static str>,
+    /// declarations of the typedefs (by the type they name; the Rc keeps the
+    /// address unique), for the DPI mapping by declared base type
+    pub(super) typedef_decls: HashMap<*const Ty, (Rc<Ty>, ast::DataType, ScopeRef)>,
     /// parameter overrides from the command line (-P NAME=VALUE, -P top.NAME=VALUE)
     pub cli_params: Vec<(String, String)>,
     modules: HashMap<String, Rc<Module>>,
@@ -468,6 +471,7 @@ impl Elab {
         Elab {
             d: Design::default(),
             base_types: HashMap::new(),
+            typedef_decls: HashMap::new(),
             cli_params: Vec::new(),
             modules: HashMap::new(),
             packages: HashMap::new(),
@@ -3160,6 +3164,9 @@ impl Elab {
                         }
                         None => t,
                     };
+                    if ud.is_empty() {
+                        self.typedef_decls.insert(Rc::as_ptr(&t), (t.clone(), dt.clone(), sc.clone()));
+                    }
                     self.declare(sc, n, Sym::Type(t), dt.loc)?;
                 }
                 Item::Port(p) => {

@@ -834,8 +834,16 @@ pub fn expr_reads(e: &Expr, out: &mut Vec<Sens>, des: &Design) {
             heap_reads(out, des);
         }
         EK::VCall(f, _, args) | EK::Call(f, args) => {
-            for x in args {
-                expr_reads(x, out, des);
+            // output / inout arguments follow the inputs as
+            // `AssignE(target, Var(formal))` (see Ev::call_av): the formal
+            // is written by the call, not read by the caller; only the
+            // target's index expressions are read
+            let n_in = des.funcs.get(*f as usize).map_or(args.len(), |func| func.args.iter().filter(|a| a.0 != "output").count());
+            for (k, x) in args.iter().enumerate() {
+                match &x.k {
+                    EK::AssignE(lv, fv, None) if k >= n_in && matches!(fv.k, EK::Var(_)) => lv_reads(lv, out, des),
+                    _ => expr_reads(x, out, des),
+                }
             }
             // a function reads globals referenced in its body
             if !first_visit(0, *f) {

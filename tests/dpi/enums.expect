@@ -1,0 +1,10 @@
+el: L1
+eb: B0 B1
+ew: W1
+ey: Y0 Y1
+es: S1 em: M1
+u32: 21524110 00000011
+sb: -15
+u64: 0000ffff0000ffff
+C: locals 12 4 enum f0
+calls: 4

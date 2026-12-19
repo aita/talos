@@ -48,7 +48,7 @@ impl Elab {
     }
 
     /// the DPI type of a formal or result of declared type `dt` (resolved: `t`)
-    fn dpi_ty(&self, dt: &ast::DataType, t: &Ty, what: &str, l: Loc) -> R<(DTy, bool)> {
+    fn dpi_ty(&mut self, sc: &ScopeRef, dt: &ast::DataType, t: &Ty, what: &str, l: Loc) -> R<(DTy, bool)> {
         if let TypeKind::Named(None, n) = &dt.kind {
             match n.as_str() {
                 "chandle" => return Ok((DTy::Chandle, false)),
@@ -65,6 +65,10 @@ impl Elab {
         if t.cont.is_some() || t.cls.is_some() {
             return err(l, format!("{}: type not supported in DPI", what));
         }
+        // Annex H maps by the declared base type (through enums and
+        // typedefs): the C integer types and svBit / svLogic for the
+        // integer atoms and scalars, svBitVecVal / svLogicVecVal arrays for
+        // every packed vector, `bit [7:0]` included
         let int_of = |w: u32| match w {
             8 => Some(DTy::Byte),
             16 => Some(DTy::ShortInt),
@@ -72,31 +76,60 @@ impl Elab {
             64 => Some(DTy::LongInt),
             _ => None,
         };
-        let ty = match &dt.kind {
-            TypeKind::Base(b) if dt.packed.is_empty() => match *b {
-                "byte" => DTy::Byte,
-                "shortint" => DTy::ShortInt,
-                "int" => DTy::Int,
-                "longint" => DTy::LongInt,
-                "bit" => DTy::Bit,
-                "logic" | "reg" => DTy::Logic,
-                _ if t.two => DTy::BitVec(t.w),
-                _ => DTy::LogicVec(t.w),
-            },
-            TypeKind::Implicit if dt.packed.is_empty() => DTy::Logic,
-            // enums and typedefs of the integer types
-            TypeKind::Enum(..) | TypeKind::Named(..) if t.two && t.strukt.is_none() && (t.s || t.enm.is_some()) && int_of(t.w).is_some() => int_of(t.w).unwrap(),
-            TypeKind::Named(..) if t.w == 1 && t.strukt.is_none() => {
-                if t.two {
-                    DTy::Bit
-                } else {
-                    DTy::Logic
-                }
-            }
-            _ if t.two => DTy::BitVec(t.w),
-            _ => DTy::LogicVec(t.w),
+        let ty = match self.dpi_scalar(sc, dt, 0) {
+            Some(Some(ty)) => Some(ty),
+            Some(None) => None,
+            // a type parameter: no declaration to go by
+            None if t.two && t.strukt.is_none() && t.enm.is_none() && t.s && int_of(t.w).is_some() => int_of(t.w),
+            None if t.w == 1 && t.strukt.is_none() => Some(if t.two { DTy::Bit } else { DTy::Logic }),
+            None => None,
+        };
+        let ty = match ty {
+            Some(ty) => ty,
+            None if t.two => DTy::BitVec(t.w),
+            None => DTy::LogicVec(t.w),
         };
         Ok((ty, t.s))
+    }
+
+    /// the DPI type of a declared type that is an integer atom (byte,
+    /// shortint, int, longint) or a scalar bit / logic, through enum base
+    /// types and typedefs: Some(None) for packed vectors, structs and the
+    /// rest; None when a named type has no typedef declaration (a type
+    /// parameter)
+    fn dpi_scalar(&mut self, sc: &ScopeRef, dt: &ast::DataType, depth: u32) -> Option<Option<DTy>> {
+        if !dt.packed.is_empty() || depth > 32 {
+            return Some(None);
+        }
+        Some(match &dt.kind {
+            TypeKind::Base(b) => match *b {
+                "byte" => Some(DTy::Byte),
+                "shortint" => Some(DTy::ShortInt),
+                "int" => Some(DTy::Int),
+                "longint" => Some(DTy::LongInt),
+                "bit" => Some(DTy::Bit),
+                "logic" | "reg" => Some(DTy::Logic),
+                _ => None,
+            },
+            TypeKind::Implicit => Some(DTy::Logic),
+            TypeKind::Enum(None, _) => Some(DTy::Int),
+            TypeKind::Enum(Some(b), _) => return self.dpi_scalar(sc, b, depth + 1),
+            TypeKind::Named(pkg, n) => {
+                let sym = match pkg {
+                    Some(p) => self.scoped_lookup(sc, p, n, dt.loc).ok().flatten(),
+                    None => lookup(sc, n),
+                };
+                let (tdt, tsc) = match sym {
+                    Some(Sym::Type(t)) => {
+                        let (_, tdt, tsc) = self.typedef_decls.get(&Rc::as_ptr(&t))?;
+                        (tdt.clone(), tsc.clone())
+                    }
+                    _ => return Some(None),
+                };
+                return self.dpi_scalar(&tsc, &tdt, depth + 1);
+            }
+            _ => None,
+        })
     }
 
     /// the IR function of an import: formals, result and the `$__dpi` body
@@ -108,7 +141,7 @@ impl Elab {
             let ret = match &def.rtype {
                 Some(t) => {
                     let rt = self.resolve_type(fscope, t)?;
-                    let (ty, s) = self.dpi_ty(t, &rt, &format!("result of {}", def.name), l)?;
+                    let (ty, s) = self.dpi_ty(fscope, t, &rt, &format!("result of {}", def.name), l)?;
                     let ok = match ty {
                         DTy::BitVec(w) => w <= 32,
                         DTy::LogicVec(_) => false,
@@ -133,7 +166,7 @@ impl Elab {
                     _ => return err(l, format!("DPI import {}: argument {}: only one unpacked dimension is supported", def.name, a.name)),
                 };
                 let et = self.resolve_type(fscope, &a.dt)?;
-                let (ty, s) = self.dpi_ty(&a.dt, &et, &format!("argument {} of {}", a.name, def.name), l)?;
+                let (ty, s) = self.dpi_ty(fscope, &a.dt, &et, &format!("argument {} of {}", a.name, def.name), l)?;
                 // array formals are dynamic arrays; C writes into a copy of the actual
                 let ud: Vec<UDim> = if arr == DArr::None { vec![] } else { vec![UDim::Dyn] };
                 let (t, uds) = self.decl_type(fscope, &a.dt, &ud, l)?;
@@ -215,12 +248,13 @@ impl Elab {
             return err(l, format!("DPI export: {} is an imported {}", name, if is_task { "task" } else { "function" }));
         }
         let def = fe.borrow().def.clone();
+        let fscope = fe.borrow().scope.clone();
         let fid = self.func_ir(&fe)?;
         let func = self.d.funcs[fid as usize].clone();
         let ret = match (&def.rtype, func.ret) {
             (Some(t), Some(rv)) => {
                 let rt = self.var_ty[rv as usize].clone();
-                let (ty, s) = self.dpi_ty(t, &rt, &format!("result of {}", name), l)?;
+                let (ty, s) = self.dpi_ty(&fscope, t, &rt, &format!("result of {}", name), l)?;
                 if matches!(ty, DTy::BitVec(w) if w > 32) || matches!(ty, DTy::LogicVec(_)) {
                     return err(l, format!("DPI export {}: result type must be a small integer, real, chandle, string, bit or logic", name));
                 }
@@ -234,7 +268,7 @@ impl Elab {
                 return err(l, format!("DPI export {}: array argument {} is not supported", name, a.name));
             }
             let t = self.var_ty[*v as usize].clone();
-            let (ty, s) = self.dpi_ty(&a.dt, &t, &format!("argument {} of {}", a.name, name), l)?;
+            let (ty, s) = self.dpi_ty(&fscope, &a.dt, &t, &format!("argument {} of {}", a.name, name), l)?;
             args.push(DArg { name: a.name.clone(), dir, ty, signed: s, arr: DArr::None, var: *v, range: None });
         }
         // staging variables of an exported task called from a coroutine
