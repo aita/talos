@@ -1,0 +1,1 @@
+tests/sv/err_func_missing_arg.sv:6: missing argument 2 of f

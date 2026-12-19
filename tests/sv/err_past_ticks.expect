@@ -1,0 +1,1 @@
+tests/sv/err_past_ticks.sv:5: $past: the number of ticks must be at least 1

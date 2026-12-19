@@ -1,0 +1,1 @@
+tests/sv/err_repl_negative.sv:6: replication count must be non-negative

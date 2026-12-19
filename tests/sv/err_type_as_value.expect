@@ -1,0 +1,1 @@
+tests/sv/err_type_as_value.sv:5: type nib_t used as a value

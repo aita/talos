@@ -1,0 +1,1 @@
+tests/sv/err_seq_unknown.sv:4: unknown function or task no_such_seq

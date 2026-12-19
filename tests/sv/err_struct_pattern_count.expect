@@ -1,0 +1,1 @@
+tests/sv/err_struct_pattern_count.sv:6: assignment pattern has the wrong number of elements

@@ -1,0 +1,21 @@
+and=00 or=ff xor=ff sum=375
+last index of 3c: '{3}
+last below 40: '{60}
+none: size=0
+shuffle keeps the elements: 1
+q==r 0 q!=r 1 q==q 1
+d==d2 1
+d==d2 0 d!=d2 1
+d==d2 0 (sizes differ)
+?: picks q: '{15, 60, 240, 60}
+?: picks e: '{15, 60, 60, 240}
+streamed: '{222, 173, 190, 239}
+reversed: '{239, 190, 173, 222}
+wildcard: num=3 exists(3)=1
+  wa[3]=30
+  wa[5]=50
+  wa[1099511627776]=7
+first..last of a 4-bit key:
+  ia[2]=2
+  ia[7]=3
+  ia[15]=1

@@ -1,0 +1,1 @@
+tests/sv/err_struct_no_member.sv:5: no field c

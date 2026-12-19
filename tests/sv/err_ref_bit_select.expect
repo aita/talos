@@ -1,0 +1,1 @@
+tests/sv/err_ref_bit_select.sv:8: a bit or part select (v[]) cannot be passed by reference

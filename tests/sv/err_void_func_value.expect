@@ -1,0 +1,1 @@
+tests/sv/err_void_func_value.sv:7: void function f used in an expression

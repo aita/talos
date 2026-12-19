@@ -1,0 +1,1 @@
+tests/sv/err_struct_pattern_missing.sv:6: no value for field b

@@ -1,0 +1,1 @@
+tests/sv/err_assert_no_clock.sv:5: concurrent assertion without a clock (no clocking event and no default clocking)

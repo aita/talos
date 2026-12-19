@@ -1,0 +1,1 @@
+tests/sv/err_enum_dup_value.sv:3: enum constants A and C have the same value

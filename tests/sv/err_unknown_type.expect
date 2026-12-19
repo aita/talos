@@ -1,0 +1,1 @@
+tests/sv/err_unknown_type.sv:3: syntax error: unexpected 'my_type_t'

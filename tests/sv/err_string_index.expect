@@ -1,0 +1,1 @@
+tests/sv/err_string_index.sv:5: a string cannot be used as an index
