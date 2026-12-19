@@ -5,6 +5,7 @@ mod elab;
 mod eval;
 mod fmt;
 mod ir;
+mod jit;
 mod lexer;
 mod parser;
 mod sim;
@@ -27,6 +28,9 @@ options:
   -I DIR              include directory
   +ARG                plusarg visible to $test$plusargs / $value$plusargs
   --stats             print kernel statistics to stderr
+  --jit               compile static processes to native code (2-state:
+                      x/z initial values become 0, like Verilator)
+  --jit-report        with --jit: list what was compiled and why not
 ";
 
 struct Opts {
@@ -37,10 +41,12 @@ struct Opts {
     plusargs: Vec<String>,
     files: Vec<PathBuf>,
     stats: bool,
+    jit: bool,
+    jit_report: bool,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts { top: None, max_time: None, defines: vec![], incdirs: vec![], plusargs: vec![], files: vec![], stats: false };
+    let mut o = Opts { top: None, max_time: None, defines: vec![], incdirs: vec![], plusargs: vec![], files: vec![], stats: false, jit: false, jit_report: false };
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -52,6 +58,11 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             o.top = Some(next()?);
         } else if a == "--max-time" {
             o.max_time = Some(next()?.parse().map_err(|_| "bad --max-time")?);
+        } else if a == "--jit" {
+            o.jit = true;
+        } else if a == "--jit-report" {
+            o.jit = true;
+            o.jit_report = true;
         } else if a == "--stats" {
             o.stats = true;
         } else if let Some(d) = a.strip_prefix("-D") {
@@ -109,7 +120,19 @@ fn main() {
                         0
                     } else {
                         let d = Rc::new(d);
-                        let mut k = sim::Kernel::new(d, sim::SimOptions { max_time: o.max_time, plusargs: o.plusargs.clone() });
+                        let mut k = sim::Kernel::new(d, sim::SimOptions { two_state: o.jit, max_time: o.max_time, plusargs: o.plusargs.clone() });
+                        if o.jit {
+                            match jit::install(&mut k) {
+                                Ok(rep) => {
+                                    if o.jit_report {
+                                        for l in rep {
+                                            eprintln!("{}", l);
+                                        }
+                                    }
+                                }
+                                Err(e) => eprintln!("warning: JIT unavailable ({}); interpreting", e),
+                            }
+                        }
                         let t0 = std::time::Instant::now();
                         let r = k.simulate();
                         use std::io::Write;

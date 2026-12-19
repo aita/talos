@@ -413,10 +413,20 @@ struct DynWaiter {
 }
 
 #[derive(Clone)]
-struct StaticWaiter {
-    proc: ProcId,
-    edge: Edge,
-    elem: Option<u32>,
+pub struct StaticWaiter {
+    pub proc: ProcId,
+    pub edge: Edge,
+    pub elem: Option<u32>,
+    /// a combinational process re-evaluated by the JIT settle pass; skipped
+    /// while the JIT reports changes made inside a clock domain
+    pub internal: bool,
+}
+
+/// an entry of the NBA region
+pub enum Nba {
+    W(Target, V),
+    /// commit the shadow state of JIT clock domain d
+    Jit(u32),
 }
 
 enum Future {
@@ -454,16 +464,28 @@ pub struct Kernel {
     entries: Vec<Option<usize>>,
     threads: Vec<Thread>,
     free_threads: Vec<ThreadId>,
-    static_waiters: Vec<Vec<StaticWaiter>>,
+    pub static_waiters: Vec<Vec<StaticWaiter>>,
     dyn_waiters: Vec<Vec<DynWaiter>>,
-    proc_scheduled: Vec<bool>,
+    pub proc_scheduled: Vec<bool>,
+    /// level of each combinational process (see ir::comb_levels)
+    pub comb_level: Vec<Option<u32>>,
+    /// pending combinational processes, bucketed by level
+    pub comb_q: Vec<Vec<ProcId>>,
+    comb_min: usize,
+    comb_pending: usize,
     active: VecDeque<Item>,
     inactive: VecDeque<Item>,
-    nba: Vec<(Target, V)>,
+    pub nba: Vec<Nba>,
+    /// per-variable flags read by compiled code: bit0 = observed by something
+    /// outside the JIT settle pass (wake-up required), bit1 = read by a settled
+    /// combinational process
+    pub jit_flags: Vec<u8>,
+    /// set while the JIT reports changes from a clock domain or settle pass
+    pub skip_internal: bool,
     future: BTreeMap<u64, Vec<Future>>,
     to_check: Vec<ThreadId>,
     pub time: u64,
-    finished: bool,
+    pub finished: bool,
     pub out: std::io::BufWriter<std::io::Stdout>,
     strobe_q: Vec<(Vec<Expr>, char, Rc<str>)>,
     monitor: Option<Monitor>,
@@ -489,6 +511,10 @@ pub struct Kernel {
 pub trait JitHook {
     /// run process p if it was compiled; returns false if the interpreter should run it
     fn run(&mut self, k: &mut Kernel, p: ProcId) -> bool;
+    /// NBA region: commit clock domain `dom` (see Nba::Jit)
+    fn commit(&mut self, k: &mut Kernel, dom: u32);
+    /// end of an NBA batch that contained commits: re-evaluate combinational logic
+    fn settle(&mut self, k: &mut Kernel);
 }
 
 #[derive(Default, Debug)]
@@ -501,6 +527,8 @@ pub struct Stats {
 }
 
 pub struct SimOptions {
+    /// 2-state initialization: x/z initial values become 0 (used with the JIT)
+    pub two_state: bool,
     pub max_time: Option<u64>,
     pub plusargs: Vec<String>,
 }
@@ -525,12 +553,19 @@ impl Kernel {
                 };
                 let o = m.base + e * m.stride;
                 for k in 0..m.nw {
-                    slab[o + k] = init.a_word(k);
-                    slab[o + m.nw + k] = init.b_word(k);
+                    let (a, b) = (init.a_word(k), init.b_word(k));
+                    if opts.two_state && v.kind == VKind::Logic {
+                        slab[o + k] = a & !b;
+                        slab[o + m.nw + k] = 0;
+                    } else {
+                        slab[o + k] = a;
+                        slab[o + m.nw + k] = b;
+                    }
                 }
             }
         }
         let (code, entries) = lower_program(&d);
+        let comb_level = crate::ir::comb_levels(&d);
         let nvars = d.vars.len();
         let nprocs = d.procs.len();
         let mut k = Kernel {
@@ -543,9 +578,15 @@ impl Kernel {
             static_waiters: vec![Vec::new(); nvars],
             dyn_waiters: vec![Vec::new(); nvars],
             proc_scheduled: vec![false; nprocs],
+            comb_q: vec![Vec::new(); comb_level.iter().flatten().map(|l| *l as usize + 1).max().unwrap_or(0)],
+            comb_level,
+            comb_min: usize::MAX,
+            comb_pending: 0,
             active: VecDeque::new(),
             inactive: VecDeque::new(),
             nba: Vec::new(),
+            jit_flags: vec![0; nvars],
+            skip_internal: false,
             future: BTreeMap::new(),
             to_check: Vec::new(),
             time: 0,
@@ -574,11 +615,71 @@ impl Kernel {
         for (pi, p) in k.d.procs.iter().enumerate() {
             if let Some(sens) = &p.sens {
                 for s in sens {
-                    k.static_waiters[s.var as usize].push(StaticWaiter { proc: pi as ProcId, edge: s.edge, elem: s.elem });
+                    k.static_waiters[s.var as usize].push(StaticWaiter { proc: pi as ProcId, edge: s.edge, elem: s.elem, internal: false });
                 }
             }
         }
         k
+    }
+
+    // ------------------------------------------------------------ JIT support
+
+    /// a compiled process changed element `off` of `v`; old/new are the LSB
+    /// planes packed as a | b << 1
+    pub fn jit_changed(&mut self, v: VarId, off: usize, old2: u64, new2: u64) {
+        self.notify(v, off, (old2 & 1 != 0, old2 & 2 != 0), (new2 & 1 != 0, new2 & 2 != 0));
+    }
+
+    /// a compiled process outside a clock domain made a non-blocking
+    /// assignment of the bits in `mask` (contiguous) of element `off` of `v`
+    pub fn jit_nba(&mut self, v: VarId, off: usize, mask: u64, x: u64) {
+        if mask == 0 {
+            return;
+        }
+        let lo = mask.trailing_zeros();
+        let n = 64 - mask.leading_zeros() - lo;
+        let w = self.d.vars[v as usize].w;
+        let t = Target { var: v, off, lo: lo as i64, n, full: lo == 0 && n == w, valid: true };
+        self.nba.push(Nba::W(t, V::from_u64(n, (x >> lo) & val::mask(n))));
+    }
+
+    /// masked write of a 1-word element (clock-domain commit); notifies on change
+    pub fn jit_write(&mut self, v: VarId, off: usize, mask: u64, x: u64) {
+        let m = &self.meta[v as usize];
+        let o = m.base + off * m.stride;
+        let (oa, ob) = (self.slab[o], self.slab[o + 1]);
+        let na = (oa & !mask) | (x & mask);
+        let nb = ob & !mask;
+        if na != oa || nb != ob {
+            self.slab[o] = na;
+            self.slab[o + 1] = nb;
+            if self.jit_flags[v as usize] & 1 != 0 {
+                self.notify(v, off, (oa & 1 != 0, ob & 1 != 0), (na & 1 != 0, nb & 1 != 0));
+            }
+        }
+    }
+
+    /// run a statement of a compiled process with the interpreter
+    pub fn jit_exec(&mut self, st: &Stmt) {
+        let mut ev = Ev::new(self);
+        match ev.exec(st) {
+            Ok(Flow::Finish) => self.finished = true,
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("error at time {}: {}", self.time, e);
+                self.finished = true;
+            }
+        }
+    }
+
+    /// make room for `n` extra (pseudo-)processes run by the JIT; returns the first id
+    pub fn jit_add_procs(&mut self, n: usize) -> ProcId {
+        let first = self.proc_scheduled.len() as ProcId;
+        for _ in 0..n {
+            self.proc_scheduled.push(false);
+            self.comb_level.push(None);
+        }
+        first
     }
 
     pub fn design(&self) -> &Design {
@@ -623,6 +724,15 @@ impl Kernel {
     fn schedule_proc(&mut self, p: ProcId) {
         if !self.proc_scheduled[p as usize] {
             self.proc_scheduled[p as usize] = true;
+            if let Some(l) = self.comb_level[p as usize] {
+                let l = l as usize;
+                self.comb_q[l].push(p);
+                self.comb_pending += 1;
+                if l < self.comb_min {
+                    self.comb_min = l;
+                }
+                return;
+            }
             self.active.push_back(Item::Proc(p));
         }
     }
@@ -640,6 +750,9 @@ impl Kernel {
             let n = self.static_waiters[vi].len();
             for i in 0..n {
                 let w = &self.static_waiters[vi][i];
+                if w.internal && self.skip_internal {
+                    continue;
+                }
                 if let Some(e) = w.elem {
                     if e as usize != off {
                         continue;
@@ -808,7 +921,7 @@ impl Kernel {
                             self.active.push_back(Item::Thread(t));
                         }
                     }
-                    Future::Nba(ws) => self.nba.extend(ws),
+                    Future::Nba(ws) => self.nba.extend(ws.into_iter().map(|(t, x)| Nba::W(t, x))),
                 }
             }
         }
@@ -853,6 +966,26 @@ impl Kernel {
                     return Ok(());
                 }
             }
+            if self.comb_pending > 0 {
+                // run the lowest-level pending combinational process
+                while self.comb_q[self.comb_min].is_empty() {
+                    self.comb_min += 1;
+                }
+                let p = self.comb_q[self.comb_min].pop().unwrap();
+                self.comb_pending -= 1;
+                if self.comb_pending == 0 {
+                    self.comb_min = usize::MAX;
+                }
+                self.proc_scheduled[p as usize] = false;
+                self.run_proc(p)?;
+                if !self.to_check.is_empty() {
+                    self.check_waits();
+                }
+                if self.finished {
+                    return Ok(());
+                }
+                continue;
+            }
             if !self.inactive.is_empty() {
                 std::mem::swap(&mut self.active, &mut self.inactive);
                 continue;
@@ -860,9 +993,27 @@ impl Kernel {
             if !self.nba.is_empty() {
                 let ws = std::mem::take(&mut self.nba);
                 self.stats.nba += ws.len() as u64;
-                for (t, x) in ws {
-                    let mut ev = Ev::new(self);
-                    ev.store(&t, x);
+                let mut committed = false;
+                for it in ws {
+                    match it {
+                        Nba::W(t, x) => {
+                            let mut ev = Ev::new(self);
+                            ev.store(&t, x);
+                        }
+                        Nba::Jit(dom) => {
+                            if let Some(mut j) = self.jit.take() {
+                                j.commit(self, dom);
+                                self.jit = Some(j);
+                            }
+                            committed = true;
+                        }
+                    }
+                }
+                if committed {
+                    if let Some(mut j) = self.jit.take() {
+                        j.settle(self);
+                        self.jit = Some(j);
+                    }
                 }
                 if !self.to_check.is_empty() {
                     self.check_waits();
@@ -1041,6 +1192,7 @@ impl Kernel {
                     }
                     for v in vars {
                         self.dyn_waiters[v as usize].push(DynWaiter { tid, gen });
+                        self.jit_flags[v as usize] |= 1;
                     }
                     let t = &mut self.threads[tid as usize];
                     t.ev_terms = Some(terms.clone());
@@ -1060,6 +1212,7 @@ impl Kernel {
                     expr_reads(c, &mut r, &self.d.funcs);
                     for s in r {
                         self.dyn_waiters[s.var as usize].push(DynWaiter { tid, gen });
+                        self.jit_flags[s.var as usize] |= 1;
                     }
                     let t = &mut self.threads[tid as usize];
                     t.wait_cond = Some(c.clone());
@@ -1520,6 +1673,9 @@ impl Kernel {
         }
         let _ = writeln!(vcd.out, "$end");
         self.vcd = Some(vcd);
+        for f in self.jit_flags.iter_mut() {
+            *f |= 1;
+        }
         Ok(())
     }
 
@@ -1845,7 +2001,7 @@ impl Env for Kernel {
     }
     fn nba(&mut self, targets: Vec<(Target, V)>, delay: Option<u64>) -> Result<(), String> {
         match delay {
-            None | Some(0) => self.nba.extend(targets),
+            None | Some(0) => self.nba.extend(targets.into_iter().map(|(t, x)| Nba::W(t, x))),
             Some(d) => self.future.entry(self.time + d).or_default().push(Future::Nba(targets)),
         }
         Ok(())

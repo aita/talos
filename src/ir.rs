@@ -577,3 +577,120 @@ pub fn normalize_sens(mut l: Vec<Sens>) -> Vec<Sens> {
     }
     out
 }
+
+/// Is `p` a combinational process: statically sensitive to value changes only
+/// (no edges), with a body that runs to completion.
+pub fn is_comb(p: &Proc) -> bool {
+    match &p.sens {
+        Some(s) => !s.is_empty() && s.iter().all(|x| x.edge == Edge::Any) && !matches!(p.kind, PK::Initial | PK::Final),
+        None => false,
+    }
+}
+
+/// Topological levels of the combinational processes (None for others).
+/// A process writing a variable read by another gets a smaller level; processes
+/// in a dependency cycle share a level. Running pending processes lowest level
+/// first evaluates an acyclic network with each process run once per delta.
+pub fn comb_levels(d: &Design) -> Vec<Option<u32>> {
+    comb_analysis(d).0
+}
+
+/// Levels (as `comb_levels`) and, per process, whether it is part of a
+/// combinational dependency cycle.
+pub fn comb_analysis(d: &Design) -> (Vec<Option<u32>>, Vec<bool>) {
+    let n = d.procs.len();
+    let comb: Vec<bool> = d.procs.iter().map(is_comb).collect();
+    // readers[var] = comb processes sensitive to var
+    let mut readers: Vec<Vec<usize>> = vec![Vec::new(); d.vars.len()];
+    for (i, p) in d.procs.iter().enumerate() {
+        if comb[i] {
+            for s in p.sens.as_ref().unwrap() {
+                readers[s.var as usize].push(i);
+            }
+        }
+    }
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, p) in d.procs.iter().enumerate() {
+        if !comb[i] {
+            continue;
+        }
+        let mut w = Vec::new();
+        stmt_writes(&p.body, &mut w, &d.funcs);
+        let mut out: Vec<usize> = w.iter().flat_map(|s| readers[s.var as usize].iter().copied()).filter(|&j| j != i).collect();
+        out.sort_unstable();
+        out.dedup();
+        succ[i] = out;
+    }
+    // Tarjan's SCC (iterative)
+    let mut index = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack = Vec::new();
+    let mut comp = vec![usize::MAX; n];
+    let mut ncomp = 0;
+    let mut next = 0;
+    for root in 0..n {
+        if !comb[root] || index[root] != usize::MAX {
+            continue;
+        }
+        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+        index[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        while let Some(&mut (v, ref mut k)) = work.last_mut() {
+            if *k < succ[v].len() {
+                let w = succ[v][*k];
+                *k += 1;
+                if index[w] == usize::MAX {
+                    index[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    stack.push(w);
+                    on_stack[w] = true;
+                    work.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            } else {
+                work.pop();
+                if let Some(&(u, _)) = work.last() {
+                    low[u] = low[u].min(low[v]);
+                }
+                if low[v] == index[v] {
+                    loop {
+                        let w = stack.pop().unwrap();
+                        on_stack[w] = false;
+                        comp[w] = ncomp;
+                        if w == v {
+                            break;
+                        }
+                    }
+                    ncomp += 1;
+                }
+            }
+        }
+    }
+    // Tarjan emits components in reverse topological order
+    let mut clevel = vec![0u32; ncomp];
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); ncomp];
+    for i in 0..n {
+        if comb[i] {
+            members[comp[i]].push(i);
+        }
+    }
+    for c in (0..ncomp).rev() {
+        for &i in &members[c] {
+            for &j in &succ[i] {
+                let cj = comp[j];
+                if cj != c {
+                    clevel[cj] = clevel[cj].max(clevel[c] + 1);
+                }
+            }
+        }
+    }
+    let levels = (0..n).map(|i| if comb[i] { Some(clevel[comp[i]]) } else { None }).collect();
+    let cyclic = (0..n).map(|i| comb[i] && members[comp[i]].len() > 1).collect();
+    (levels, cyclic)
+}
