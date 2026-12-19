@@ -25,8 +25,20 @@ with a `note:`).
 
 - **Strings have a fixed capacity of 2048 characters.** Longer values are
   truncated.
-- **Virtual interfaces and clocking blocks.** Clocking blocks accessed through
-  a virtual interface handle are not fully supported.
+- **Clocking blocks** (14): edge-qualified skews (`input posedge #1`) and
+  declarations other than clockvars (`property`/`sequence` items) inside a
+  clocking block are rejected. A synchronous drive (`cb.out <= v`) issued in
+  a time step where the clocking event has already occurred is applied in
+  that cycle after the output skew, as 14.16 describes; Verilator applies it
+  one cycle later.
+- **User-defined nettypes** (6.6.7): the resolution function receives one
+  value per continuous driver, in elaboration order; a driver of part of the
+  net contributes the whole net value with its other bits at their initial
+  value. `interconnect` nets (6.6.8) are elaborated as wires of their
+  declared width.
+- **Coverage control** (20.14): `$coverage_control` ignores its scope
+  arguments and applies to covergroups; there is no toggle, statement or
+  FSM state coverage (`SV_COV_NOCOV`).
 - **Sub-array arguments and `ref` arrays are copied.** Passing a slice of an
   unpacked array, or an unpacked array by `ref`, copies it in and out
   instead of aliasing it, so writes through an alias are not seen until the
@@ -74,8 +86,7 @@ with a `note:`).
   with more than one loop variable are not supported. The solver is not
   guaranteed to produce the same sequences as other simulators; randomization
   is deterministic for a given `--seed`.
-- **Not implemented**: clocking blocks and procedural `##n` cycle delays;
-  `type(expr)'(x)` casts; the `%+d` format flag; streaming into
+- **Not implemented**: `type(expr)'(x)` casts; the `%+d` format flag; streaming into
   multi-dimensional unpacked arrays and `{>>{f}} = g` with a whole fixed array
   on the right-hand side.
 - **`unique` / `priority`** are parsed but violations are not reported

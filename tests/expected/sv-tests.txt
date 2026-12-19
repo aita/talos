@@ -4,22 +4,17 @@
 # Grouped by category; see "Known failures" in tests/ext/README.md.
 # A listed test that passes is reported as xpass (remove its line).
 
-# ==== Not implemented in Talos (19) ====
+# ==== Not implemented in Talos (14) ====
 chapter-11/11.12--let_construct.sv  # let construct (IEEE 1800 11.12) not implemented
 chapter-11/11.4.14.4--dynamic_array_stream-sim.sv  # streaming into several targets including a dynamic array/queue (11.4.14)
 chapter-11/11.4.14.4--dynamic_array_stream.sv  # streaming into several targets including a dynamic array/queue (11.4.14)
 chapter-11/11.4.14.4--dynamic_array_stream_with.sv  # streaming concatenation `with` array range (11.4.14.4)
 chapter-18/18.14--random-stability_1.sv  # array shuffle() method on a (fixed/dynamic) array not supported (7.12.2)
-chapter-20/20.14--coverage.sv  # SV_COV_* constants and $coverage_control/get/merge/save routines (20.14) not implemented
-chapter-21/21.7--dumpports.sv  # $dumpports (21.7) not implemented
 chapter-5/5.9-string-word-assignment.sv  # whole-array assignment of a string literal to an unpacked byte array (5.9)
 chapter-6/6.19.2--enum_sequence.sv  # enum member ranges (name[N], name[N:M]) (6.19.2)
 chapter-6/6.19.2--enum_sequence_range.sv  # enum member ranges (name[N], name[N:M]) (6.19.2)
 chapter-6/6.23--type_op.sv  # type(expr) type reference operator (6.23) not implemented
 chapter-6/6.23--type_op_compare.sv  # type(expr) type reference operator (6.23) not implemented
-chapter-6/6.6.7--nettype.sv  # user-defined nettypes (6.6.7) not implemented
-chapter-6/6.6.7--nettype_resolution_fn.sv  # user-defined nettypes (6.6.7) not implemented
-chapter-6/6.6.8--interconnect.sv  # interconnect nets (6.6.8) not implemented
 chapter-7/arrays/associative/other.sv  # associative arrays inside structs (7.2)
 chapter-7/structures/unpacked/default-value.sv  # default member values in unpacked struct declarations (7.2.2)
 chapter-8/8.8--typed_constructor.sv  # typed constructor call (`new` with class type, class_type::new) (8.8)

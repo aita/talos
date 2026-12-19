@@ -3,7 +3,7 @@
 # Grouped by category; see "Known failures" in tests/ext/README.md.
 # A listed test that passes is reported as xpass (remove its line).
 
-# ==== Not implemented in Talos (115) ====
+# ==== Not implemented in Talos (106) ====
 always_comb_part_read  # always_comb sensitivity to selected bits (LRM 9.2.2.2.1 allows whole-longest-static-prefix; iverilog is finer)
 always_comb_part_write  # always_comb sensitivity to selected bits (LRM 9.2.2.2.1 allows whole-longest-static-prefix; iverilog is finer)
 array_of_packed_struct  # unpacked-array ports, whole-array assignment from strings/patterns, functions returning unpacked arrays, static array class properties, array queries on typedef dimensions
@@ -103,15 +103,6 @@ sv_type_identifier_task_function_argument_name  # scope/name-lookup rules: typed
 sv_type_identifier_typed_expression  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_type_identifier_variable_name  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_unit_separate_scopes  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
-sv_vif_always_ff  # virtual interface features: arrays of virtual interfaces, events/always_ff through vifs, super in virtual overrides
-sv_vif_blocking  # virtual interface features: arrays of virtual interfaces, events/always_ff through vifs, super in virtual overrides
-sv_vif_class_array  # virtual interface features: arrays of virtual interfaces, events/always_ff through vifs, super in virtual overrides
-sv_vif_event  # virtual interface features: arrays of virtual interfaces, events/always_ff through vifs, super in virtual overrides
-sv_vif_misc  # virtual interface features: arrays of virtual interfaces, events/always_ff through vifs, super in virtual overrides
-sv_vif_port  # virtual interface features: arrays of virtual interfaces, events/always_ff through vifs, super in virtual overrides
-sv_virtual_func_super  # virtual interface features: arrays of virtual interfaces, events/always_ff through vifs, super in virtual overrides
-sv_virtual_interface_array  # virtual interface features: arrays of virtual interfaces, events/always_ff through vifs, super in virtual overrides
-sv_virtual_interface_event  # virtual interface features: arrays of virtual interfaces, events/always_ff through vifs, super in virtual overrides
 sv_wildcard_port_order  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_wildcard_port_order_relaxed  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
 sv_wildcard_port_position  # scope/name-lookup rules: typedef names reused as identifiers in other namespaces, assertion/statement labels as scopes, compilation-unit vs local lookup order, relaxed declaration-order flags, escaped names in functions, unnamed-block hierarchy references
@@ -148,7 +139,7 @@ sv_net_decl_assign  # elaboration/semantics bug (see test comment): initialised 
 timeformat_neg_width  # system-task edge cases: %u/%s with very wide values, partial top byte, $value$plusargs %d of only underscores, negative $timeformat width
 vlog95_port_alias_instance_nested  # elaboration/semantics bug (see test comment): initialised unpacked array read by a later instance, net declaration lists mixing initialised/uninitialised names, dynamic array/queue by-value arguments, too many parameter overrides, input port expression sizing, tied-port alias force/release, defparam of a missing name
 
-# ==== Invalid code accepted: compile-time check missing in Talos (126) ====
+# ==== Invalid code accepted: compile-time check missing in Talos (125) ====
 br_gh1983b  # error required by IEEE 1800-2017 (see test comment); Talos check does not diagnose it yet
 br_gh440  # error required by IEEE 1800-2017 (see test comment); Talos check does not diagnose it yet
 br_gh939  # error required by IEEE 1800-2017 (see test comment); Talos check does not diagnose it yet
@@ -255,7 +246,6 @@ sv_udp_instance_enum_range_shadow_fail  # name-hiding / declaration-before-use r
 sv_vif_case_eq_fail  # error required by IEEE 1800-2017 (see test comment); Talos check does not diagnose it yet
 sv_vif_iface_item_fail  # error required by IEEE 1800-2017 (see test comment); Talos check does not diagnose it yet
 sv_vif_union_fail  # error required by IEEE 1800-2017 (see test comment); Talos check does not diagnose it yet
-sv_virtual_interface_cassign_fail  # error required by IEEE 1800-2017 (see test comment); Talos check does not diagnose it yet
 switch_instance_shadow_fail  # name-hiding / declaration-before-use rules (IEEE 1800 3.12, 23.9, 6.18): a later declaration or instance hides an outer name, use before declaration is an error; Talos resolves names without these order rules
 timing_delayed_bit_index_fail  # unusual timing-check arguments (vector/selected/hierarchical terminals, negative limit, bad notifier/condition, delayed-bit terminals) must be a compile error in iverilog; Talos check accepts (some restrictions are iverilog policy beyond IEEE 1800 clause 31)
 timing_delayed_bit_nospecify_index_fail  # unusual timing-check arguments (vector/selected/hierarchical terminals, negative limit, bad notifier/condition, delayed-bit terminals) must be a compile error in iverilog; Talos check accepts (some restrictions are iverilog policy beyond IEEE 1800 clause 31)
