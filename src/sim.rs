@@ -1142,7 +1142,7 @@ impl Kernel {
     // ------------------------------------------------------------ JIT support
 
     /// a compiled process changed element `off` of `v`; old/new are the LSB
-    /// planes packed as a | b << 1
+    /// planes packed as a | b << 1 (new2 bits 2, 3: see below)
     pub fn jit_changed(&mut self, v: VarId, off: usize, old2: u64, new2: u64) {
         // (compiled code writes no variable with forced bits but one forced
         // through VPI while it ran, or in a clock domain commit already
@@ -1150,7 +1150,26 @@ impl Kernel {
         if self.forced[v as usize] {
             return;
         }
-        self.notify(v, off, (old2 & 1 != 0, old2 & 2 != 0), (new2 & 1 != 0, new2 & 2 != 0));
+        let (o, n) = ((old2 & 1 != 0, old2 & 2 != 0), (new2 & 1 != 0, new2 & 2 != 0));
+        // bits 2 and 3 of new2: bit 0 had a posedge / negedge in between, in
+        // a change that did not last (x = 0; x = 1 with x = 1 before); the
+        // interpreter, assigning one by one, woke waiters on both edges.
+        // Neither edge alone can be missing from old -> new: a posedge with
+        // no negedge in between ends higher (0 < x, z < 1) than it started
+        let (pos, neg) = (new2 & 4 != 0, new2 & 8 != 0);
+        if pos && neg {
+            // through 1 and 0 (or 0 and 1): a posedge and a negedge
+            let (one, zero) = ((true, false), (false, false));
+            let first = if o == one { zero } else { one };
+            let second = if first == one { zero } else { one };
+            self.notify(v, off, o, first);
+            self.notify(v, off, first, second);
+            if second != n {
+                self.notify(v, off, second, n);
+            }
+            return;
+        }
+        self.notify(v, off, o, n);
     }
 
     /// a compiled process outside a clock domain made a non-blocking

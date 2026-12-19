@@ -1262,6 +1262,49 @@ impl<'a, 'b> Cg<'a, 'b> {
             self.b.ins().store(Self::fl(), v, a, off);
         }
     }
+    /// the edge of bit 0 from (oa, ob) to (na, nb) (I64): 2 for a posedge,
+    /// 4 for a negedge, 0 for none. Changes that do not last report the
+    /// edges of the values in between (Kernel::jit_changed), which the
+    /// interpreter, assigning one by one, wakes edge-sensitive waiters on
+    fn edge_bits(&mut self, oa: Value, ob: Option<Value>, na: Value, nb: Option<Value>, w: u32) -> Value {
+        // (code of a bit: a | b << 1; index old * 4 + new)
+        let (mut pos, mut neg) = (0i64, 0i64);
+        for o in 0..4u32 {
+            for n in 0..4u32 {
+                let bit = |c: u32| (c & 1 != 0, c & 2 != 0);
+                if crate::sim::is_posedge(bit(o), bit(n)) {
+                    pos |= 1 << (o * 4 + n);
+                }
+                if crate::sim::is_negedge(bit(o), bit(n)) {
+                    neg |= 1 << (o * 4 + n);
+                }
+            }
+        }
+        let code = |cg: &mut Self, a: Value, b: Option<Value>| {
+            let c = cg.lsb(a, w);
+            match b {
+                Some(b) => {
+                    let x = cg.lsb(b, w);
+                    let x = cg.b.ins().ishl_imm_u(x, 1);
+                    cg.b.ins().bor(c, x)
+                }
+                None => c,
+            }
+        };
+        let o = code(self, oa, ob);
+        let n = code(self, na, nb);
+        let o4 = self.b.ins().ishl_imm_u(o, 2);
+        let i = self.b.ins().bor(o4, n);
+        let pt = self.c(pos);
+        let p = self.b.ins().ushr(pt, i);
+        let p = self.b.ins().band_imm_u(p, 1);
+        let nt = self.c(neg);
+        let q = self.b.ins().ushr(nt, i);
+        let q = self.b.ins().band_imm_u(q, 1);
+        let p = self.b.ins().ishl_imm_u(p, 1);
+        let q = self.b.ins().ishl_imm_u(q, 2);
+        self.b.ins().bor(p, q)
+    }
     fn lsb(&mut self, v: Value, w: u32) -> Value {
         let v = if w > 64 { self.b.ins().ireduce(I64, v) } else { v };
         self.b.ins().band_imm_u(v, 1)
@@ -1518,9 +1561,14 @@ impl<'a, 'b> Cg<'a, 'b> {
                 ch = self.b.ins().bor(ch, c2);
             }
             let mut ch = self.b.ins().uextend(I64, ch);
+            let ob = if self.promoted[&key].1.is_some() { cur.b } else { None };
+            let nb = if self.promoted[&key].1.is_some() { p.b } else { None };
+            let e = self.edge_bits(cur.a, ob, p.a, nb, w);
+            ch = self.b.ins().bor(ch, e);
             if let Some(&fv) = self.fresh.get(&key) {
                 let f = self.b.use_var(fv);
-                ch = self.b.ins().band(ch, f);
+                let z = self.c(0);
+                ch = self.b.ins().select(f, ch, z);
                 let one = self.c(1);
                 self.b.def_var(fv, one);
             }
@@ -2554,7 +2602,7 @@ impl<'a, 'b> Cg<'a, 'b> {
         let pa = self.merge(oa, shm, sa, vw);
         let na = self.merge(pa, m, va, vw);
         let mut ch = self.b.ins().icmp(IntCC::NotEqual, pa, na);
-        if let Some(vb) = vb {
+        let bb = if let Some(vb) = vb {
             let ob = self.load_w(vw, ad, Self::boff(vw));
             let sb = self.load_w(vw, sh, SH_B);
             let sb = self.b.ins().band(sb, shm);
@@ -2562,8 +2610,13 @@ impl<'a, 'b> Cg<'a, 'b> {
             let nb = self.merge(pb, m, vb, vw);
             let c2 = self.b.ins().icmp(IntCC::NotEqual, pb, nb);
             ch = self.b.ins().bor(ch, c2);
-        }
+            Some((pb, nb))
+        } else {
+            None
+        };
         let ch = self.b.ins().uextend(I64, ch);
+        let e = self.edge_bits(pa, bb.map(|x| x.0), na, bb.map(|x| x.1), vw);
+        let ch = self.b.ins().bor(ch, e);
         let old = self.b.ins().load(I64, Self::fl(), sh, SH_DIRTY);
         let n = self.b.ins().bor(old, ch);
         self.b.ins().store(Self::fl(), n, sh, SH_DIRTY);
@@ -2627,6 +2680,12 @@ impl<'a, 'b> Cg<'a, 'b> {
             let n = self.lsb(nb, vw);
             let n = self.b.ins().ishl_imm_u(n, 1);
             new2 = self.b.ins().bor(new2, n);
+        }
+        if let Some(dv) = dirty {
+            // (edges of the bit 0 values in between: see edge_bits)
+            let e = self.b.ins().band_imm_u(dv, 6);
+            let e = self.b.ins().ishl_imm_u(e, 1);
+            new2 = self.b.ins().bor(new2, e);
         }
         self.b.ins().call(self.h.changed, &[self.ctx, xv, offv, old2, new2]);
         self.b.ins().jump(cont, &[]);
@@ -3996,8 +4055,6 @@ impl Gen {
         // (see Cg::dirty; their values on entry are needed)
         let dirty_keys: Vec<(VarId, u32)> = written.iter().filter(|k| keys.contains(k) && ginputs.get(&k.0).map_or(false, |l| l.iter().any(|e| e.map_or(true, |e| e == k.1)))).copied().collect();
         let no_guards = HashMap::new();
-        let (mut wfirst, wfirst_fast) = if bodies.iter().all(|b| no_sys(b)) { (write_first(&d, &bodies, &keys, guards), write_first(&d, &bodies, &keys, &no_guards)) } else { Default::default() };
-        wfirst.retain(|k| !dirty_keys.contains(k));
         // elements that may change only for a moment (see Cg::dirty): in
         // clock domains and functions the kernel runs (which run when the
         // interpreter would run the processes; the settle pass runs processes
@@ -4011,6 +4068,11 @@ impl Gen {
         } else {
             Vec::new()
         };
+        // (the edges of a change that does not last need the value on entry:
+        // x = 0; x = 1 with x = 1 on entry is a negedge and a posedge)
+        let (mut wfirst, mut wfirst_fast) = if bodies.iter().all(|b| no_sys(b)) { (write_first(&d, &bodies, &keys, guards), write_first(&d, &bodies, &keys, &no_guards)) } else { Default::default() };
+        wfirst.retain(|k| !dirty_keys.contains(k) && !multi.contains(k));
+        wfirst_fast.retain(|k| !multi.contains(k));
         // flags of the guarded bodies of the unit (see Cg::dirty)
         let unit_guards: Vec<i64> = bodies.iter().filter_map(|b| guards.get(&(*b as *const Stmt)).map(|g| g.0)).collect();
         // fast version of each body: the promoted elements with a b plane it refers to
@@ -4028,7 +4090,7 @@ impl Gen {
             .iter()
             .map(|b| {
                 let mut w = write_first(&d, &[b], &keys, guards);
-                w.retain(|k| !dirty_keys.contains(k));
+                w.retain(|k| !dirty_keys.contains(k) && !multi.contains(k));
                 w
             })
             .collect();
