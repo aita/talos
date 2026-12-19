@@ -1,0 +1,5 @@
+1 '{0, 1, 2} '{1, 3, 5} 38
+Warning: C.randomize(): the constraints cannot be satisfied; variables unchanged
+0 '{0, 1, 2} '{1, 3, 5} 38
+Warning: C.randomize(): the constraints cannot be satisfied; variables unchanged
+0 0 0
