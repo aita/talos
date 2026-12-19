@@ -1156,6 +1156,11 @@ impl Kernel {
         self.code.clone()
     }
 
+    /// schedule static process `p` (the JIT runs it like a woken process)
+    pub fn jit_schedule(&mut self, p: ProcId) {
+        self.schedule_proc(p)
+    }
+
     /// make room for `n` extra (pseudo-)processes run by the JIT; returns the first id
     pub fn jit_add_procs(&mut self, n: usize) -> ProcId {
         let first = self.proc_scheduled.len() as ProcId;

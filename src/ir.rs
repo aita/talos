@@ -935,7 +935,7 @@ pub fn expr_reads(e: &Expr, out: &mut Vec<Sens>, des: &Design) {
     }
 }
 
-fn lv_reads(lv: &LV, out: &mut Vec<Sens>, des: &Design) {
+pub fn lv_reads(lv: &LV, out: &mut Vec<Sens>, des: &Design) {
     match lv {
         LV::Var(_) => {}
         LV::Elem(_, idx) => {

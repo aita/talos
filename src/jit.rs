@@ -21,7 +21,9 @@
 //!   their non-blocking assignments go to a shadow copy (scalars) or a log
 //!   (array elements). In the NBA region the domain commits the shadow state
 //!   and then *settles*: every compiled, acyclic combinational process runs
-//!   once in level order. Changes are reported to the kernel only for
+//!   once in level order (only those that running again with unchanged
+//!   inputs leaves unaffected, see settle_idempotent; the kernel runs the
+//!   others when woken, as it would). Changes are reported to the kernel only for
 //!   variables observed by something outside the settle pass, so a synchronous
 //!   design runs a clock cycle with no kernel scheduling at all. An `always @*`
 //!   runs there only once an input has changed (Kernel::jit_started): the
@@ -457,6 +459,190 @@ impl<'a> Check<'a> {
             _ => Err("statement kind".into()),
         }
     }
+}
+
+/// Whether settled process `p` may run again while none of the variables it
+/// is sensitive to changed without anything observable happening. The settle
+/// pass runs a settled process after every clock edge (once started), where
+/// the interpreter runs it only when woken: that is the same only for a
+/// process with no side effects (system tasks, $time, functions writing
+/// globals) whose result depends on nothing but what it is sensitive to: it
+/// does not read a variable it is not sensitive to, nor one it writes itself
+/// (`n = n + 1`), before assigning it.
+fn settle_idempotent(d: &Design, p: &Proc) -> bool {
+    use std::collections::HashSet;
+    struct A<'a> {
+        d: &'a Design,
+        seen: HashSet<u32>,
+        /// elements assigned by the process (None: any; functions assign
+        /// their own variables only)
+        writes: Vec<(VarId, Option<u32>)>,
+    }
+    impl A<'_> {
+        fn lv(&mut self, l: &LV, own: Option<&[VarId]>) -> bool {
+            match l {
+                LV::Var(v) | LV::Elem(v, _) => {
+                    let mut el = None;
+                    if let LV::Elem(_, idx) = l {
+                        if !idx.iter().all(|x| self.e(x, own)) {
+                            return false;
+                        }
+                        el = const_elem(self.d, *v, idx);
+                    }
+                    match own {
+                        Some(o) => o.contains(v),
+                        None => {
+                            self.writes.push((*v, el));
+                            true
+                        }
+                    }
+                }
+                LV::Slice { base, idx, .. } => self.lv(base, own) && idx.as_ref().map_or(true, |i| self.e(i, own)),
+                LV::Concat(l) => l.iter().all(|(x, _)| self.lv(x, own)),
+                _ => false,
+            }
+        }
+        fn e(&mut self, e: &Expr, own: Option<&[VarId]>) -> bool {
+            match &e.k {
+                EK::Const(_) | EK::Var(_) => true,
+                EK::Elem(_, l) | EK::Concat(l) => l.iter().all(|x| self.e(x, own)),
+                EK::Sys(n, l) => matches!(n.as_str(), "$__2state" | "$countones" | "$onehot" | "$onehot0" | "$isunknown" | "$clog2") && l.iter().all(|x| self.e(x, own)),
+                EK::Slice { base, idx, .. } => self.e(base, own) && idx.as_ref().map_or(true, |i| self.e(i, own)),
+                EK::Un(_, a) | EK::Ext(a) | EK::Repl(_, a) | EK::ToReal(a) | EK::FromReal(a) => self.e(a, own),
+                EK::Bin(_, a, b) => self.e(a, own) && self.e(b, own),
+                EK::Cond(a, b, c) => self.e(a, own) && self.e(b, own) && self.e(c, own),
+                EK::Inside(a, items) => {
+                    self.e(a, own)
+                        && items.iter().all(|it| match it {
+                            InsideItem::Val(x) => self.e(x, own),
+                            InsideItem::Range(x, y) => self.e(x, own) && self.e(y, own),
+                        })
+                }
+                EK::AssignE(l, v, old) => self.lv(l, own) && self.e(v, own) && old.as_ref().map_or(true, |o| self.e(o, own)),
+                EK::Call(f, args) => {
+                    if !args.iter().all(|x| self.e(x, own)) {
+                        return false;
+                    }
+                    if !self.seen.insert(*f) {
+                        return true;
+                    }
+                    let d = self.d;
+                    let Some(func) = d.funcs.get(*f as usize) else { return false };
+                    // (static function variables keep values between calls: a
+                    // local read before it is assigned is state)
+                    let o: Vec<VarId> = func.args.iter().map(|a| a.1).chain(func.ret).chain(func.locals.iter().copied()).collect();
+                    let mut early = Vec::new();
+                    rbw(&func.body, &mut HashSet::new(), &mut early, d);
+                    let args: Vec<VarId> = func.args.iter().map(|a| a.1).collect();
+                    if early.iter().any(|r| o.contains(&r.var) && !args.contains(&r.var)) {
+                        return false;
+                    }
+                    self.s(&func.body, Some(&o))
+                }
+                _ => false,
+            }
+        }
+        fn s(&mut self, s: &Stmt, own: Option<&[VarId]>) -> bool {
+            match s {
+                Stmt::Block(_, l) => l.iter().all(|x| self.s(x, own)),
+                Stmt::Line(_, x) => self.s(x, own),
+                Stmt::Null | Stmt::Break | Stmt::Continue | Stmt::Return(None) => true,
+                Stmt::Return(Some(e)) => self.e(e, own),
+                Stmt::Assign(l, e) | Stmt::Nba(l, e, None) => self.lv(l, own) && self.e(e, own),
+                Stmt::If(c, a, b) => self.e(c, own) && self.s(a, own) && self.s(b, own),
+                Stmt::Case(_, sel, items, def) => {
+                    self.e(sel, own)
+                        && items.iter().all(|(labels, b)| {
+                            labels.iter().all(|it| match it {
+                                InsideItem::Val(x) => self.e(x, own),
+                                InsideItem::Range(x, y) => self.e(x, own) && self.e(y, own),
+                            }) && self.s(b, own)
+                        })
+                        && self.s(def, own)
+                }
+                Stmt::For(a, c, b, body) => self.s(a, own) && c.as_ref().map_or(true, |c| self.e(c, own)) && self.s(b, own) && self.s(body, own),
+                Stmt::While(c, b) | Stmt::DoWhile(b, c) | Stmt::Repeat(c, b) => self.e(c, own) && self.s(b, own),
+                _ => false,
+            }
+        }
+    }
+    /// reads that may see a value from before `s` ran (as
+    /// ir::stmt_reads_before_write, also through case statements)
+    fn rbw(s: &Stmt, def: &mut HashSet<VarId>, out: &mut Vec<Sens>, d: &Design) {
+        let keep = |rs: Vec<Sens>, def: &HashSet<VarId>, out: &mut Vec<Sens>| out.extend(rs.into_iter().filter(|r| !def.contains(&r.var)));
+        match s {
+            Stmt::Block(_, l) => l.iter().for_each(|x| rbw(x, def, out, d)),
+            Stmt::Line(_, b) => rbw(b, def, out, d),
+            Stmt::Assign(lv, e) => {
+                let mut rs = Vec::new();
+                expr_reads(e, &mut rs, d);
+                lv_reads(lv, &mut rs, d);
+                keep(rs, def, out);
+                if let LV::Var(v) = lv {
+                    def.insert(*v);
+                }
+            }
+            Stmt::If(c, a, b) => {
+                let mut rs = Vec::new();
+                expr_reads(c, &mut rs, d);
+                keep(rs, def, out);
+                let mut da = def.clone();
+                rbw(a, &mut da, out, d);
+                let mut db = def.clone();
+                rbw(b, &mut db, out, d);
+                *def = da.intersection(&db).copied().collect();
+            }
+            Stmt::Case(_, sel, items, dflt) => {
+                let mut rs = Vec::new();
+                expr_reads(sel, &mut rs, d);
+                for (labels, _) in items {
+                    for it in labels {
+                        match it {
+                            InsideItem::Val(x) => expr_reads(x, &mut rs, d),
+                            InsideItem::Range(x, y) => {
+                                expr_reads(x, &mut rs, d);
+                                expr_reads(y, &mut rs, d)
+                            }
+                        }
+                    }
+                }
+                keep(rs, def, out);
+                let mut all = def.clone();
+                rbw(dflt, &mut all, out, d);
+                for (_, b) in items {
+                    let mut db = def.clone();
+                    rbw(b, &mut db, out, d);
+                    all = all.intersection(&db).copied().collect();
+                }
+                *def = all;
+            }
+            Stmt::For(a, c, b, body) => {
+                rbw(a, def, out, d);
+                let mut rs = Vec::new();
+                if let Some(c) = c {
+                    expr_reads(c, &mut rs, d);
+                }
+                keep(rs, def, out);
+                let mut d2 = def.clone();
+                rbw(body, &mut d2, out, d);
+                rbw(b, &mut d2, out, d);
+            }
+            _ => {
+                let mut rs = Vec::new();
+                stmt_reads(s, &mut rs, d);
+                keep(rs, def, out);
+            }
+        }
+    }
+    let Some(sens) = &p.sens else { return false };
+    let mut a = A { d, seen: HashSet::new(), writes: Vec::new() };
+    if !a.s(&p.body, None) {
+        return false;
+    }
+    let mut early = Vec::new();
+    rbw(&p.body, &mut HashSet::new(), &mut early, d);
+    let overlap = |x: Option<u32>, y: Option<u32>| x.is_none() || y.is_none() || x == y;
+    early.iter().all(|r| !a.writes.iter().any(|w| w.0 == r.var && overlap(w.1, r.elem)) && sens.iter().any(|s| s.var == r.var && (s.elem.is_none() || s.elem == r.elem)))
 }
 
 fn edge_only(d: &Design, p: &Proc) -> bool {
@@ -3018,6 +3204,8 @@ pub struct Jit {
     domains: Vec<Domain>,
     /// runs the compiled acyclic combinational processes in level order
     settle: Fun,
+    /// processes the kernel runs once after the first settle pass (see install)
+    first_run: Vec<ProcId>,
     ctx: Box<Ctx>,
     pub report: Vec<String>,
     /// thread code statements (Kernel::jit_ops), by pc: entries run by the
@@ -3104,6 +3292,9 @@ impl crate::sim::JitHook for Jit {
         self.enter(k, 1);
         (self.settle)(&mut *self.ctx);
         k.skip_internal = false;
+        for p in std::mem::take(&mut self.first_run) {
+            k.jit_schedule(p);
+        }
     }
 
     fn exec(&mut self, k: &mut Kernel, pc: usize) -> bool {
@@ -3250,7 +3441,15 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         stmt_writes(&p.body, &mut w, &d);
         p.sens.as_ref().map_or(false, |sens| sens.iter().any(|s| !w.iter().any(|x| x.var == s.var)))
     };
-    let settled: Vec<bool> = (0..nprocs).map(|i| ok[i] && levels[i].is_some() && !cyclic[i] && has_input(&d.procs[i])).collect();
+    // (and one with side effects, or whose result depends on more than its
+    // inputs, runs only when woken, like the interpreter: see settle_idempotent)
+    let settleable: Vec<bool> = (0..nprocs).map(|i| ok[i] && levels[i].is_some() && !cyclic[i] && has_input(&d.procs[i])).collect();
+    let settled: Vec<bool> = (0..nprocs).map(|i| settleable[i] && settle_idempotent(&d, &d.procs[i])).collect();
+    // (2-state code under --two-state runs settled processes from the first
+    // clock edge on, see below; one left out of the settle pass runs once
+    // after the first one, as a 4-state input going from x to a value would
+    // wake it)
+    let first_run: Vec<ProcId> = (0..nprocs).filter(|&i| settleable[i] && !settled[i] && !(four || xproc[i])).map(|i| i as ProcId).collect();
     // a settled always @* (which does not run at start) runs in the settle
     // pass only once it has been woken: until one of its inputs changes the
     // interpreter never runs it (see Kernel::jit_started). (Not 2-state code
@@ -3574,7 +3773,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         inbox: std::ptr::null_mut(),
         lazy: &mut *lazy as *mut Lazy,
     });
-    k.jit = Some(Box::new(Jit { lazy, nprocs, first_domain, procs, domains, settle, ctx, report: Vec::new(), ops }));
+    k.jit = Some(Box::new(Jit { lazy, nprocs, first_domain, procs, domains, settle, first_run, ctx, report: Vec::new(), ops }));
     Ok(report)
 }
 

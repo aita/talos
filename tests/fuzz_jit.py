@@ -4,7 +4,8 @@ constants, constant-count loops, case/if, NBA clock domains, blocking
 assignments in clocked blocks that change a variable only for a moment,
 statements of threads) run in the interpreter and with --jit; outputs must
 be equal. A process the interpreter runs counts how often clocked variables
-wake it up.
+wake it up; compiled processes sensitive to the same signals count how often
+they run.
 
 usage: tests/fuzz_jit.py [N_SEEDS] [FIRST_SEED]   (env TALOS, FLAGS, KEEP)
 
@@ -116,6 +117,36 @@ def gen(rng):
     if watch:
         out.append("  real wk = 0;")
         out.append("  always @* wk = wk + 1.0" + "".join(f" + ({n} !== {W[n]}'bx)" for n in watch) + ";")
+    # several processes sensitive to the same signals, counting how often
+    # they run: only when a signal they wait on changes (the settle pass
+    # after a clock edge must not run them again, nor must another reader
+    # of the signal running wake them)
+    # (combinational signals assigned once: one assigned twice changes for a
+    # moment whenever it runs, which compiled code does not report; none
+    # that depend on blocking targets: see below)
+    rd_all, rd = rd, list(ff)
+    pool = ff + [n for n, _ in bvs]
+    for i in range(rng.randint(0, 2)):
+        g = f"g{i}"
+        W[g] = rng.choice([1, 4, 8, 65])
+        out.append(f"  wire [{W[g] - 1}:0] {g} = {expr()};" if rng.random() < 0.5 else f"  reg [{W[g] - 1}:0] {g}; always @* {g} = {expr()};")
+        pool.append(g)
+    rd = rd_all
+    sigs = rng.sample(pool, rng.randint(0, min(2, len(pool))))
+    cnt = []
+    for i in range(rng.randint(2, 5) if sigs else 0):
+        c = f"c{i}"
+        cnt.append(c)
+        out.append(f"  integer {c} = 0;")
+        sg = rng.sample(sigs, rng.randint(1, len(sigs)))
+        k = rng.randint(0, 2)
+        if k == 0:
+            out.append(f"  always @({' or '.join(sg)}) {c} = {c} + 1;")
+        elif k == 1:
+            out.append(f"  reg [3:0] e{i};")
+            out.append(f"  always @* begin {c} = {c} + 1; e{i} = " + " ^ ".join(f"{n}[0]" for n in sg) + "; end")
+        else:
+            out.append(f"  always @({' or '.join(sg)}) {c} = {c} + ({sg[0]} === {W[sg[0]]}'bx) + 1;")
     if bvs:
         # (combinational values that depend on blocking targets change in
         # the same time step as the clock edge: reading them would race)
@@ -131,6 +162,8 @@ def gen(rng):
     out.append('      $display("' + " ".join(rng.choice(["%b", "%h", "%d"]) for _ in range(nv + nb + 1)) + '", ' + ", ".join(n for n, _ in vs + bvs) + ", mem[v0[2:0]]);")
     if watch:
         out.append('      $display("wk %0.0f", wk);')
+    if cnt:
+        out.append('      $display("cnt' + " %0d" * len(cnt) + '", ' + ", ".join(cnt) + ");")
     out.append("    end")
     out.append("    $finish;")
     out.append("  end")
