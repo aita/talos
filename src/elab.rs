@@ -9639,8 +9639,9 @@ fn range_geom(t: &Rc<Ty>, m: i64, ls: i64, l: Loc, dead: bool) -> R<(i64, u32, R
     select_ok(t, l)?;
     let (ew, dims) = elem_w(t);
     let (dl, dr) = dims[0];
-    // the first index addresses the more significant end (IEEE 1364-2005 5.2.1)
-    if m != ls && (dl > dr) != (m > ls) && !dead {
+    // the first index addresses the more significant end (IEEE 1364-2005
+    // 5.2.1); a range of one element, [0:0], has no direction
+    if m != ls && dl != dr && (dl > dr) != (m > ls) && !dead {
         return err(l, format!("part-select [{}:{}] is reversed with respect to the declared range [{}:{}]", m, ls, dl, dr));
     }
     let n = (m - ls).abs() + 1;

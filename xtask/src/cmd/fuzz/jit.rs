@@ -104,7 +104,8 @@ pub fn main(args: &[String]) -> i32 {
 pub fn gen_seed(seed: u64) -> String {
     let mut r = Rng::new(seed ^ 0x6a17_7e57);
     if r.random() < 0.65 {
-        super::jit_gen::Gen::new(Rng::new(seed)).gen()
+        // (`-` before a negative literal is not a decrement)
+        super::jit_gen::Gen::new(Rng::new(seed)).gen().replace("(--", "(- -")
     } else {
         Gen::new(seed).gen()
     }
