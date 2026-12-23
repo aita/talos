@@ -6,6 +6,8 @@ All notable changes to Talos are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- A part-select of more than one bit of a variable declared `[0:0]` was an
+  error ("reversed"); the bits beyond the variable read as x.
 - `` `ifdef `` / `` `ifndef `` / `` `elsif `` with an expression in
   parentheses took it for an undefined macro and silently skipped the text.
   The conditional compilation expressions of IEEE 1800-2023 22.6
