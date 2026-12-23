@@ -5,7 +5,15 @@ All notable changes to Talos are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- `` `ifdef `` / `` `ifndef `` / `` `elsif `` with an expression in
+  parentheses took it for an undefined macro and silently skipped the text.
+  The conditional compilation expressions of IEEE 1800-2023 22.6
+  (`` `ifdef (A && !B) ``; `!`, `&&`, `||`, `->`, `<->`) are now evaluated;
+  a missing macro name is an error.
+
 ### Added
+- `--error-exit`: exit status 1 if `$error` was called or an assertion failed.
 - Ctrl-C (SIGINT) and SIGTERM end the simulation as `$finish` does: `final`
   blocks run, waveforms and coverage databases are completed, the time and
   the loop that was running are printed; exit status 130 / 143. A second

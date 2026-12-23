@@ -686,17 +686,45 @@ impl Lexer {
         self.lex_file(&path)
     }
 
+    /// the condition of `ifdef / `ifndef / `elsif: a macro name, or an
+    /// expression in parentheses (see pp_cond.rs)
+    fn condition(&self, st: &mut Scan, directive: &str) -> Result<bool, LexError> {
+        let k = st.skip_ws(st.i);
+        if st.src.get(k) == Some(&b'(') {
+            let lines = |a: usize, b: usize| st.src[a..b].iter().filter(|&&c| c == b'\n').count() as u32;
+            let r = crate::pp_cond::eval(&st.src, k, &|n| self.defines.contains_key(n));
+            let (Ok((_, e)) | Err((e, _))) = &r;
+            let n = lines(k, *e);
+            st.line += n;
+            return match r {
+                Ok((v, e)) => {
+                    st.i = e;
+                    Ok(v)
+                }
+                Err((_, m)) => Err(self.err(st, m)),
+            };
+        }
+        let e = st.ident_end(k);
+        if e == k {
+            return Err(self.err(st, format!("`{} needs a macro name or an expression in parentheses", directive)));
+        }
+        st.i = e;
+        Ok(self.defines.contains_key(&st.text(k, e)))
+    }
+
     fn directive(&mut self, st: &mut Scan) -> Result<(), LexError> {
         let j = st.ident_end(st.i + 1);
         let name = st.text(st.i + 1, j);
         st.i = j;
         match name.as_str() {
             "ifdef" | "ifndef" | "elsif" => {
-                let k = st.skip_ws(st.i);
-                let e = st.ident_end(k);
-                let m = st.text(k, e);
-                st.i = e;
-                let def = self.defines.contains_key(&m);
+                // the condition matters only where the text around the
+                // conditional is used and no earlier branch was taken
+                let used = match name.as_str() {
+                    "elsif" => st.cond.last().map_or(false, |c| c.parent_on && !c.taken),
+                    _ => st.active(),
+                };
+                let def = used && self.condition(st, &name)?;
                 match name.as_str() {
                     "ifdef" => st.cond.push(Cond::new(st.active(), def)),
                     "ifndef" => st.cond.push(Cond::new(st.active(), !def)),
