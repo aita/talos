@@ -3,6 +3,10 @@
 cd "$(dirname "$0")/.."
 TALOS=${TALOS:-./target/release/talos}
 OUT=${OUT:-/tmp/talos-e2}; mkdir -p "$OUT"
+# the tests write files under tests/e2: run in a private copy of it, so that
+# suites running at the same time (e2, e2-interp ...) do not share them
+TALOS=$(realpath "$TALOS"); OUT=$(realpath "$OUT"); [ -n "$RESULTS" ] && RESULTS=$(realpath "$RESULTS")
+W=$OUT/cwd; rm -rf "$W"; mkdir -p "$W/tests"; cp -r tests/e2 "$W/tests/"; cd "$W" || exit 1
 pass=0; fail=0; failed=()
 # TEST_TIMEOUT=S: timeout of each simulator run in seconds (default 20)
 # RESULTS=FILE: also append one "PASS name" / "FAIL name" line per test to FILE
