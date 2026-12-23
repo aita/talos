@@ -1,0 +1,1 @@
+tests/sv/err_y23_spec_static.sv:4: method A::f has an override specifier but is not virtual

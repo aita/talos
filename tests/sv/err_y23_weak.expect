@@ -1,0 +1,1 @@
+tests/sv/err_y23_weak.sv:3: the parameter of weak_reference must be a class

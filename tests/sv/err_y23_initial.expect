@@ -1,0 +1,1 @@
+tests/sv/err_y23_initial.sv:5: method B::f is declared :initial but overrides A::f

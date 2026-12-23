@@ -160,6 +160,11 @@ pub type RefState = ([usize; 4], Option<(VarId, usize)>);
 
 pub type R<T> = Result<T, String>;
 
+/// a `ref static` formal that cannot be an alias of its actual
+pub fn static_ref_error(func: &str) -> String {
+    format!("a ref static argument of {} cannot refer to its actual (a variable with forced bits)", func)
+}
+
 /// flat element offset of an index list, None if x/z or out of bounds
 /// the storage offset of the `k`-th element of an unpacked array in
 /// declaration order (left bound to right bound of each dimension, the
@@ -788,6 +793,7 @@ impl<'a, E: Env> Ev<'a, E> {
             }
             let mut ts = Vec::new();
             self.resolve(lv, &mut ts)?;
+            let n = out.len();
             if ts.len() == 1 {
                 if let Some(prev) = self.env.ref_set(*fv, Some((&ts[0], matches!(lv, LV::Var(_))))) {
                     if let Some(new) = self.env.ref_state(*fv) {
@@ -799,6 +805,9 @@ impl<'a, E: Env> Ev<'a, E> {
                     }
                     self.env.ref_restore(*fv, prev);
                 }
+            }
+            if out.len() == n && func.static_refs.contains(fv) {
+                return Err(static_ref_error(&func.name));
             }
         }
         Ok(out)
@@ -896,6 +905,11 @@ impl<'a, E: Env> Ev<'a, E> {
                 _ => V::zall(w),
             },
             "$time" | "$stime" => V::from_u64(w, self.env.time()),
+            "$__weak_id" => self.eval(&args[0])?,
+            "$__weak_get" => {
+                let h = self.eval(&args[0])?.lo();
+                V::from_u64(64, if self.env.heap().get(h).is_some() { h } else { 0 })
+            }
             "$realtime" => real_v(self.env.time() as f64),
             "$__tagget" | "$__tagchk" => {
                 // member read / write of a tagged union (IEEE 1800-2017 11.9):

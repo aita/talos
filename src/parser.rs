@@ -150,6 +150,9 @@ pub struct Parser {
     pub mtm: u8,
     /// the first SystemVerilog-only construct read under a 1364 keyword set
     std_error: Option<(usize, ParseError)>,
+    /// the class being read, and its members with override specifiers
+    cur_class: Option<String>,
+    overs: Vec<(String, bool, u8, Loc)>,
     /// the forward type after the last `type` keyword of a type parameter
     type_restrict: Option<&'static str>,
     /// lexical scopes being parsed, innermost last: the names declared so
@@ -240,6 +243,8 @@ impl Parser {
             uniq: 0,
             mtm: 1,
             std_error: None,
+            cur_class: None,
+            overs: Vec::new(),
             type_restrict: None,
             scopes: Vec::new(),
             class_scopes: Default::default(),
@@ -697,6 +702,9 @@ impl Parser {
     fn binary(&mut self, minp: i32) -> R<Expr> {
         let mut lhs = self.unary()?;
         loop {
+            if self.at_tolerance() {
+                break;
+            }
             let o = match self.tok() {
                 Tok::Op(o) if binprec(o) >= minp && binprec(o) >= 0 => *o,
                 Tok::Kw("inside") if minp <= 7 => {
@@ -730,11 +738,36 @@ impl Parser {
         Ok(out)
     }
 
+    /// the operator `+/-` or `+%-` of a tolerance range
+    fn at_tolerance(&self) -> bool {
+        self.at("+") && (self.at_k(1, "/") || self.at_k(1, "%")) && self.at_k(2, "-")
+    }
+
     fn range_or_expr(&mut self) -> R<Expr> {
         if self.at("[") {
             let l = self.loc();
             self.adv();
             let a = self.expr()?;
+            if self.at_tolerance() {
+                // [a +/- b], [a +%- b]: a tolerance, absolute or in percent
+                // of a (IEEE 1800-2023 11.4.13)
+                let percent = self.at_k(1, "%");
+                self.i += 3;
+                let mut b = self.expr()?;
+                self.expect("]")?;
+                let bin = |o, x: &Expr, y: Expr| mk(ExprKind::Binop(o, Box::new(x.clone()), Box::new(y)), l);
+                if percent {
+                    b = bin("/", &bin("*", &a, b), mk(ExprKind::Num(parse_number(l, "100")?), l));
+                }
+                let (mut lo, mut hi) = (bin("-", &a, b.clone()), bin("+", &a, b));
+                if percent {
+                    // (a percentage of a negative value has the bounds swapped)
+                    let neg = bin("<", &a, mk(ExprKind::Num(parse_number(l, "0")?), l));
+                    let pick = |x: &Expr, y: &Expr| mk(ExprKind::Cond(Box::new(neg.clone()), Box::new(x.clone()), Box::new(y.clone())), l);
+                    (lo, hi) = (pick(&hi, &lo), pick(&lo, &hi));
+                }
+                return Ok(mk(ExprKind::ValRange(Box::new(lo), Box::new(hi)), l));
+            }
             self.expect(":")?;
             let b = self.expr()?;
             self.expect("]")?;
@@ -765,6 +798,10 @@ impl Parser {
     }
 
     fn call_args(&mut self) -> R<Vec<Option<Expr>>> {
+        // `super.new(default)`
+        if self.at("default") && self.i >= 4 && matches!(&self.toks[self.i - 2].t, Tok::Kw("new")) || matches!(&self.toks[self.i.saturating_sub(2)].t, Tok::Id(n) if n == "new") && self.at("default") {
+            return self.ctor_args();
+        }
         let mut args = Vec::new();
         if !self.at(")") {
             loop {
@@ -1449,6 +1486,11 @@ impl Parser {
                 // type reference (6.23): type(data_type) or type(expression)
                 self.i += 2;
                 let il = self.loc();
+                if let (true, true, Some(c)) = (self.word_k(0, "this"), self.at_k(1, ")"), self.cur_class.clone()) {
+                    // the enclosing class (IEEE 1800-2023 6.23)
+                    self.i += 2;
+                    return Ok(Some(mkdt(TypeKind::Named(None, c), None, vec![])));
+                }
                 let inner = if self.at_type_start() && !self.is_value_id() {
                     let dt = self.data_type()?;
                     mk(ExprKind::Type(Box::new(dt)), il)
@@ -3376,6 +3418,7 @@ impl Parser {
         let l = self.loc();
         let is_task = self.at("task");
         self.adv();
+        let over = self.override_specs()?;
         let automatic = self.accept("automatic");
         let _ = self.accept("static");
         // `C::m(` / `Outer::Inner::m(`: an out-of-class method without a return type
@@ -3415,9 +3458,36 @@ impl Parser {
         if cls.is_none() {
             self.declare_sub(&name);
         }
+        if over != 0 {
+            if self.cur_class.is_none() || cls.is_some() || name == "new" {
+                return Err(ParseError { loc: l, msg: format!("override specifiers are not allowed on {}", name) });
+            }
+            self.overs.push((name.clone(), false, over, l));
+        }
+        let outer_class = self.cur_class.clone();
+        if cls.is_some() {
+            self.cur_class = cls.clone();
+        }
         let r = self.scoped(|p| p.func_rest(l, is_task, automatic, rtype, name, cls, proto));
         self.type_params = outer_tparams;
+        self.cur_class = outer_class;
         r
+    }
+
+    /// `:initial`, `:extends`, `:final` after `function`, `task`,
+    /// `constraint` or `class` (IEEE 1800-2023 8.20)
+    fn override_specs(&mut self) -> R<u8> {
+        let mut o = 0;
+        while self.at(":") {
+            let bit = [("initial", OVER_INITIAL), ("extends", OVER_EXTENDS), ("final", OVER_FINAL)].iter().find(|(n, _)| self.word_k(1, n)).map(|x| x.1);
+            let Some(bit) = bit else { break };
+            if o & bit != 0 || (o | bit) & 3 == 3 || o & OVER_FINAL != 0 {
+                return self.err("wrong combination of override specifiers");
+            }
+            o |= bit;
+            self.i += 2;
+        }
+        Ok(o)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3431,11 +3501,26 @@ impl Parser {
             let mut refk = 0u8;
             let mut dt = default_dt.clone();
             while !self.at(")") {
+                if name == "new" && self.at("default") {
+                    let l = self.loc();
+                    self.adv();
+                    if args.iter().any(|a: &FuncArg| a.name == DEFAULT_ARGS) {
+                        return Err(ParseError { loc: l, msg: "a constructor has one default argument".into() });
+                    }
+                    args.push(FuncArg { dir: "input", refk: 0, dt: default_dt.clone(), name: DEFAULT_ARGS.into(), udims: vec![], default: None });
+                    if !self.accept(",") {
+                        break;
+                    }
+                    continue;
+                }
                 match self.tok().clone() {
                     Tok::Kw(k @ ("input" | "output" | "inout" | "ref")) => {
                         self.adv();
                         d = if k == "ref" { "inout" } else { k };
                         refk = (k == "ref") as u8;
+                        if refk > 0 && self.accept("static") {
+                            refk |= REF_STATIC;
+                        }
                         let _ = self.accept("var");
                         dt = self.opt_decl_dtype(true)?.unwrap();
                     }
@@ -3443,6 +3528,9 @@ impl Parser {
                         self.i += 2;
                         d = "input";
                         refk = 2;
+                        if self.accept("static") {
+                            refk |= REF_STATIC;
+                        }
                         dt = self.opt_decl_dtype(true)?.unwrap();
                     }
                     _ => {
@@ -4308,12 +4396,25 @@ impl Parser {
             self.adv();
         }
         self.adv(); // class
+        let over = self.override_specs()?;
+        if over & !OVER_FINAL != 0 || over != 0 && is_iface {
+            return self.err("a class may only be declared :final");
+        }
         let name = self.ident()?;
         self.defined_types.insert(name.clone());
         self.typedefs.insert(name.clone());
         self.declare(&name, true);
         let outer_tparams = self.type_params.clone();
+        let outer_class = self.cur_class.replace(name.clone());
+        let outer_overs = std::mem::take(&mut self.overs);
         let r = self.scoped(|p| p.class_decl_rest(l, name.clone(), is_virtual, is_iface));
+        self.cur_class = outer_class;
+        let overs = std::mem::replace(&mut self.overs, outer_overs);
+        let r = r.map(|mut c| {
+            c.is_final = over != 0;
+            c.overs = overs;
+            c
+        });
         let mine: HashSet<String> = self.type_params.difference(&outer_tparams).cloned().collect();
         self.class_tparams.insert(name, mine);
         self.type_params = outer_tparams;
@@ -4363,7 +4464,7 @@ impl Parser {
             } else {
                 let dt = self.data_type()?;
                 if self.accept("(") {
-                    ext_args = Some(self.call_args()?);
+                    ext_args = Some(self.ctor_args()?);
                 }
                 // type parameters of the base class are visible here
                 if let TypeKind::Named(_, b) | TypeKind::ClassSpec(_, b, _) = &dt.kind {
@@ -4419,7 +4520,18 @@ impl Parser {
             };
             self.class_scopes.insert(name.clone(), (base, sc.clone()));
         }
-        Ok(ClassDecl { name, params, extends, ext_args, ifaces, is_iface, is_virtual, items, loc: l })
+        Ok(ClassDecl { name, params, extends, ext_args, ifaces, is_iface, is_virtual, is_final: false, overs: vec![], items, loc: l })
+    }
+
+    /// the arguments of a base class constructor: like those of a call, or
+    /// `default`
+    fn ctor_args(&mut self) -> R<Vec<Option<Expr>>> {
+        if self.at("default") && self.at_k(1, ")") {
+            let l = self.loc();
+            self.i += 2;
+            return Ok(vec![Some(mk(ExprKind::Id(DEFAULT_ARGS.into()), l))]);
+        }
+        self.call_args()
     }
 
     fn class_item(&mut self) -> R<Vec<ClassItem>> {
@@ -4490,7 +4602,11 @@ impl Parser {
         if self.word_k(0, "constraint") {
             self.adv();
             let l = self.loc();
+            let over = self.override_specs()?;
             let name = self.ident()?;
+            if over != 0 {
+                self.overs.push((name.clone(), true, over, l));
+            }
             if self.accept(";") {
                 let kind = if is_pure {
                     CONS_PURE
@@ -4681,6 +4797,19 @@ impl Parser {
         self.expect("{")?;
         let mut out = Vec::new();
         loop {
+            if self.at("default") {
+                // `default :/ w`: every value without an item of its own
+                // (IEEE 1800-2023 18.5.3)
+                let v = mk(ExprKind::Dollar, self.loc());
+                self.adv();
+                self.expect(":")?;
+                self.expect("/")?;
+                out.push((v, Some(self.expr()?), true));
+                if !self.accept(",") {
+                    break;
+                }
+                continue;
+            }
             let v = self.range_or_expr()?;
             let (w, per_range) = if self.at(":") && self.at_k(1, "=") {
                 self.i += 2;

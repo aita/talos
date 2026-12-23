@@ -1,0 +1,1 @@
+tests/sv/err_y23_cons_extends.sv:5: constraint B::c is declared :extends but overrides no constraint of a base class

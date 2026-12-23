@@ -1,0 +1,1 @@
+tests/sv/err_y23_extends.sv:5: method B::f is declared :extends but overrides no virtual method of a base class

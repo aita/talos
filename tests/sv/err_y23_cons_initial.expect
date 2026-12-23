@@ -1,0 +1,1 @@
+tests/sv/err_y23_cons_initial.sv:5: constraint B::c is declared :initial but overrides A::c

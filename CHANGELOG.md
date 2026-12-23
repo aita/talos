@@ -13,8 +13,19 @@ All notable changes to Talos are documented here. The format follows
   The conditional compilation expressions of IEEE 1800-2023 22.6
   (`` `ifdef (A && !B) ``; `!`, `&&`, `||`, `->`, `<->`) are now evaluated;
   a missing macro name is an error.
+- Values written to a `ref` argument by the processes of a `fork ... join` in
+  the task were lost. Using a `ref` argument in a `fork ... join_any` or
+  `join_none` is now the error it is in IEEE 1800-2017 9.3.2.
 
 ### Added
+- Features of IEEE 1800-2023: triple-quoted strings; the array method `map`
+  and the name of the index method as second iterator argument; tolerance
+  ranges `[a +/- b]` and `[a +%- b]`; `default :/ w` in `dist`; `ref static`
+  arguments; `type(this)`; override specifiers `:initial`, `:extends` and
+  `:final` for methods, constraints and classes; `default` as constructor
+  argument (`extends B(default)`, `super.new(default)`); `covergroup extends`;
+  bin arrays of real coverpoints with `type_option.real_interval`;
+  `weak_reference`; `$timeunit`, `$timeprecision` and `$stacktrace`.
 - `talos check --lint`: warnings about legal code that is likely wrong
   (undeclared names, unconnected ports, lost bits, latches, incomplete event
   lists, races between clocked processes, undriven and unused signals); see

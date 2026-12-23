@@ -1,0 +1,1 @@
+tests/sv/err_y23_default_dup.sv:5: the constructor of class B has an argument a, as the constructor of its base class

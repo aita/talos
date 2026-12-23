@@ -315,7 +315,7 @@ static SPECS: &[Spec] = &[
     s(&["--timescale"], true, Act::Timescale, Grp::Input, ALL, "--timescale UNIT/PREC",
       "time unit / precision of modules without `timescale (e.g. 1ns/1ps)"),
     s(&["--std"], true, Act::Std, Grp::Input, ALL, "--std VERSION",
-      "language version: 1364-1995, 1364-2001, 1364-2005, 1800-2005,\n1800-2009, 1800-2012, 1800-2017 (short forms such as 2005, sv2017)"),
+      "language version: 1364-1995, 1364-2001, 1364-2005, 1800-2005,\n1800-2009, 1800-2012, 1800-2017, 1800-2023 (short forms such as 2005, sv2017)"),
     s(&["--std-v"], true, Act::StdV, Grp::Input, ALL, "--std-v VERSION",
       "language version of .v / .vh / .vlib files"),
     s(&["--max-errors"], true, Act::MaxErrors, Grp::Input, DESIGN, "--max-errors N",

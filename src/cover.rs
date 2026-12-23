@@ -63,6 +63,8 @@ pub enum Opt {
     PerInstance,
     Name,
     MergeInstances,
+    /// width of the bins of a bin array of a real coverpoint (IEEE 1800-2023 19.5)
+    RealInterval,
     /// accepted, no effect (detect_overlap, strobe, ...)
     Other,
 }
@@ -78,14 +80,15 @@ impl Opt {
             "per_instance" => Opt::PerInstance,
             "name" => Opt::Name,
             "merge_instances" => Opt::MergeInstances,
-            "detect_overlap" | "cross_num_print_missing" | "get_inst_coverage" | "strobe" | "distribute_first" | "real_interval" | "cross_retain_auto_bins" => Opt::Other,
+            "real_interval" => Opt::RealInterval,
+            "detect_overlap" | "cross_num_print_missing" | "get_inst_coverage" | "strobe" | "distribute_first" | "cross_retain_auto_bins" => Opt::Other,
             _ => return None,
         })
     }
     pub fn is_str(self) -> bool {
         matches!(self, Opt::Comment | Opt::Name)
     }
-    const ALL: [Opt; 9] = [Opt::Weight, Opt::Goal, Opt::Comment, Opt::AtLeast, Opt::AutoBinMax, Opt::PerInstance, Opt::Name, Opt::MergeInstances, Opt::Other];
+    const ALL: [Opt; 10] = [Opt::Weight, Opt::Goal, Opt::Comment, Opt::AtLeast, Opt::AutoBinMax, Opt::PerInstance, Opt::Name, Opt::MergeInstances, Opt::Other, Opt::RealInterval];
     pub fn code(self) -> i64 {
         Opt::ALL.iter().position(|o| *o == self).unwrap() as i64
     }
@@ -103,6 +106,9 @@ pub struct CoverDesign {
     pub groups: Vec<String>,
     pub types: Vec<CgType>,
     pub sites: Vec<NewSite>,
+    /// covergroups extended in a derived class: class, type in the base
+    /// class, type in the derived class
+    pub derived: Vec<(u32, usize, usize)>,
 }
 
 #[derive(Debug, Default)]
@@ -794,13 +800,68 @@ fn rep_text(rep: RepKind, lo: u32, hi: u32) -> String {
     }
 }
 
-fn build_point(k: &mut Kernel, cp: &CpDef, gopts: &Opts, tyname: &str) -> R<PInst> {
+/// the bins of a bin array of a real coverpoint: (first key, last key, text).
+/// `[a:b]` is cut into intervals of the given width (Err: into `n` equal
+/// ones) that do not hold their upper bound, except for the last one.
+fn real_bins(k: &mut Kernel, rs: &[Rng], cp: &CpDef, by: Result<f64, usize>) -> R<Vec<(i128, i128, String)>> {
+    let num = |k: &mut Kernel, e: &Option<Expr>| -> R<f64> {
+        let e = e.as_ref().ok_or("an array of real bins needs bounded ranges")?;
+        let v = ev(k, e)?;
+        Ok(if e.real { f64::from_bits(v.lo()) } else { val::to_f64(e.w, e.s, &v) })
+    };
+    // (12 digits: without the rounding errors of the sums)
+    let text = |x: f64| format!("{:.12}", x).parse::<f64>().unwrap_or(x).to_string();
+    let mut out = Vec::new();
+    if by.is_err() && !matches!(rs, [Rng::Range(..)]) {
+        return Err("a real bin array of a fixed size takes one range".into());
+    }
+    for r in rs {
+        match r {
+            Rng::Range(a, b) => {
+                let (a, b) = (num(k, a)?, num(k, b)?);
+                if a.is_nan() || b.is_nan() || a > b {
+                    continue;
+                }
+                let (n, step) = match by {
+                    Ok(w) if w > 0.0 => ((((b - a) / w - 1e-9).ceil()).max(1.0), w),
+                    Ok(_) => return Err("type_option.real_interval must be positive".into()),
+                    Err(n) => (n as f64, (b - a) / n as f64),
+                };
+                if n > MAX_ENUM as f64 {
+                    return Err("too many bins".into());
+                }
+                let n = n as usize;
+                for i in 0..n {
+                    let lo = a + step * i as f64;
+                    let hi = if i + 1 == n { b } else { a + step * (i + 1) as f64 };
+                    let last = rkey(hi) - (i + 1 < n) as i128;
+                    if rkey(lo) <= last {
+                        out.push((rkey(lo), last, format!("{}:{}", text(lo), text(hi))));
+                    }
+                }
+            }
+            _ => {
+                for (a, _) in eval_set(k, std::slice::from_ref(r), cp, false)?.r {
+                    let b = a as u64;
+                    let f = f64::from_bits(if b >> 63 == 1 { b & !(1 << 63) } else { !b });
+                    out.push((a, a, f.to_string()));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn build_point(k: &mut Kernel, cp: &CpDef, gopts: &Opts, tyname: &str, interval: f64) -> R<PInst> {
+    let mut interval = interval;
     let mut opts = Opts { at_least: gopts.at_least, auto_bin_max: gopts.auto_bin_max, ..Opts::default() };
     let mut topts = Opts::default();
     let mut nm = None;
     for (o, is_type, e) in &cp.opts {
         let v = ev(k, e)?;
-        if *is_type {
+        if *o == Opt::RealInterval {
+            interval = f64::from_bits(v.lo());
+        } else if *is_type {
             topts.set(*o, &v, e.w, &mut nm);
         } else {
             opts.set(*o, &v, e.w, &mut nm);
@@ -843,6 +904,24 @@ fn build_point(k: &mut Kernel, cp: &CpDef, gopts: &Opts, tyname: &str) -> R<PIns
         }
         let mut out: Vec<RBin> = Vec::new();
         match &b.spec {
+            BSpec::Values(rs) if cp.real && !matches!(b.arr, BArr::One) => {
+                let by = match &b.arr {
+                    BArr::Count(n) => match ev_i64(k, n)? {
+                        n if n > 0 => Err(n as usize),
+                        _ => return Err(format!("{}: line {}: bin array size must be positive", tyname, b.loc.line)),
+                    },
+                    _ => Ok(interval),
+                };
+                for (lo, hi, text) in real_bins(k, rs, cp, by)? {
+                    let mut s = VSet { r: vec![(lo, hi)], wild: vec![] };
+                    if b.kind == BKind::Bins {
+                        s.subtract(&excl);
+                    }
+                    if !s.is_empty() {
+                        out.push(mk(format!("{}[{}]", b.name, text), M::Set(s)));
+                    }
+                }
+            }
             BSpec::Values(_) | BSpec::Domain => {
                 let set = match &b.spec {
                     BSpec::Values(rs) => eval_set(k, rs, cp, b.wildcard)?,
@@ -1271,17 +1350,44 @@ fn build_cross(k: &mut Kernel, x: &CrossDef, ty: &CgType, points: &[PInst], gopt
     Ok(xi)
 }
 
-fn create(k: &mut Kernel, c: &mut Cover, site: usize, args: Vec<V>, idx: Vec<i64>) -> R<u64> {
+/// the covergroup type `new` call `site` creates for the object `this`: the
+/// one of the most derived class that extends the covergroup
+fn site_type(k: &mut Kernel, d: &Design, site: usize, this: u64) -> usize {
+    let mut ty = d.cover.sites[site].ty;
+    if d.cover.derived.is_empty() || !d.cover.types[ty].owner {
+        return ty;
+    }
+    let mut chain = Vec::new();
+    let mut c = match k.heap.get(this) {
+        Some(crate::heap::Obj::Class(c, ..)) => Some(*c),
+        _ => None,
+    };
+    while let Some(x) = c {
+        chain.push(x);
+        c = d.classes[x as usize].parent;
+    }
+    for x in chain.into_iter().rev() {
+        if let Some(t) = d.cover.derived.iter().find(|t| t.0 == x && t.1 == ty) {
+            ty = t.2;
+        }
+    }
+    ty
+}
+
+fn create(k: &mut Kernel, c: &mut Cover, site: usize, tid: usize, args: Vec<V>, idx: Vec<i64>) -> R<u64> {
     let d = k.d.clone();
     let st = &d.cover.sites[site];
-    let ty = &d.cover.types[st.ty];
-    bind_args(k, &d, st.ty, &args, Some(&st.refs))?;
+    let ty = &d.cover.types[tid];
+    let mut interval = 1.0;
+    bind_args(k, &d, tid, &args, Some(&st.refs))?;
     let mut opts = Opts::default();
     let mut topts = Opts::default();
     let mut name = None;
     for (o, is_type, e) in &ty.opts {
         let v = ev(k, e)?;
-        if *is_type {
+        if *o == Opt::RealInterval {
+            interval = f64::from_bits(v.lo());
+        } else if *is_type {
             topts.set(*o, &v, e.w, &mut None);
             if *o == Opt::MergeInstances {
                 opts.set(*o, &v, e.w, &mut None);
@@ -1292,7 +1398,7 @@ fn create(k: &mut Kernel, c: &mut Cover, site: usize, args: Vec<V>, idx: Vec<i64
     }
     let mut points = Vec::new();
     for cp in &ty.points {
-        points.push(build_point(k, cp, &opts, &ty.name).map_err(|m| format!("covergroup {}: coverpoint {}: {}", ty.name, cp.name, m))?);
+        points.push(build_point(k, cp, &opts, &ty.name, interval).map_err(|m| format!("covergroup {}: coverpoint {}: {}", ty.name, cp.name, m))?);
     }
     let mut crosses = Vec::new();
     for x in &ty.crosses {
@@ -1320,7 +1426,7 @@ fn create(k: &mut Kernel, c: &mut Cover, site: usize, args: Vec<V>, idx: Vec<i64
             x.topts = y.topts.clone();
         }
     }
-    c.insts.push(Inst { ty: st.ty, site, name, args, on: true, opts, topts, points, crosses, ev_prev: Vec::new(), ev_hit: false });
+    c.insts.push(Inst { ty: tid, site, name, args, on: true, opts, topts, points, crosses, ev_prev: Vec::new(), ev_hit: false });
     db::on_create(&d, c);
     Ok(c.insts.len() as u64)
 }
@@ -1910,11 +2016,12 @@ pub fn sysfunc(k: &mut Kernel, name: &str, args: &[Expr], _w: u32) -> Result<V, 
                 idx.push(ev_i64(k, a)?);
             }
             // inputs are stored per formal (refs get a placeholder)
-            let ty = &d.cover.types[d.cover.sites[site].ty];
+            let tid = site_type(k, &d, site, vals.first().map_or(0, |v| v.lo()));
+            let ty = &d.cover.types[tid];
             let mut it = vals.into_iter();
             let full: Vec<V> = ty.formals.iter().map(|(r, v)| if *r { V::zero(d.vars[*v as usize].w) } else { it.next().unwrap_or(V::zero(1)) }).collect();
             let h = with_cover(k, |k, c| {
-                let h = create(k, c, site, full, idx)?;
+                let h = create(k, c, site, tid, full, idx)?;
                 // an object-dependent sampling event: its values at creation
                 let ii = c.insts.len() - 1;
                 if !ty.obj_ev.is_empty() {

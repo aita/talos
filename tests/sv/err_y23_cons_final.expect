@@ -1,0 +1,1 @@
+tests/sv/err_y23_cons_final.sv:4: B::c overrides constraint A::c, which is declared :final

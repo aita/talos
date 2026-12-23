@@ -218,6 +218,39 @@ impl Elab {
         self.cover_declare_in(sc, cg, Some(c))
     }
 
+    /// `covergroup extends NAME` in class `cname` (IEEE 1800-2023 19.4.1):
+    /// the covergroup NAME inherited from the base class with the options,
+    /// coverpoints and crosses of `cg` (which replace those of the same
+    /// name), the property holding it, and its type in the base class
+    pub(super) fn cover_extend(&mut self, sc: &ScopeRef, cg: &Covergroup, cname: &str) -> R<(Rc<Covergroup>, u32, usize)> {
+        let base = match sc.borrow().tbl.get(&cg.name) {
+            Some(Sym::Prop(i, t)) => self.cg_marker(t).map(|m| (*i, m)),
+            _ => None,
+        };
+        let Some((idx, ty)) = base else {
+            return err(cg.loc, format!("class {} inherits no covergroup {} to extend", cname, cg.name));
+        };
+        let mut all = (*self.cover.types[ty].1).clone();
+        all.loc = cg.loc;
+        all.opts.extend(cg.opts.iter().cloned());
+        for (k, p) in cg.points.iter().enumerate() {
+            // (an unnamed coverpoint of an expression never replaces one)
+            let n = point_name(p, k);
+            let named = p.name.is_some() || matches!(p.e.k, AK::Id(_));
+            match (0..all.points.len()).find(|&i| named && point_name(&all.points[i], i) == n) {
+                Some(i) => all.points[i] = p.clone(),
+                None => all.points.push(p.clone()),
+            }
+        }
+        for x in &cg.crosses {
+            match all.crosses.iter().position(|y| cross_name(y) == cross_name(x)) {
+                Some(i) => all.crosses[i] = x.clone(),
+                None => all.crosses.push(x.clone()),
+            }
+        }
+        Ok((Rc::new(all), idx, ty))
+    }
+
     fn cover_declare_in(&mut self, sc: &ScopeRef, cg: &Rc<Covergroup>, owner: Option<u32>) -> R<Rc<Ty>> {
         let ptr = Rc::as_ptr(cg);
         let group = match self.cover.decls.iter().find(|d| d.0 == ptr) {
@@ -301,7 +334,7 @@ impl Elab {
                 None => return err(o.loc, format!("unknown coverage option {}", o.name)),
             };
             let e = self.expr(sc, &o.val)?;
-            let e = if e.real { Expr::new(EK::FromReal(Box::new(e)), 32, true) } else { self_det(e) };
+            let e = if k == Opt::RealInterval { to_real(e) } else if e.real { Expr::new(EK::FromReal(Box::new(e)), 32, true) } else { self_det(e) };
             out.push((k, o.type_opt, e));
         }
         Ok(out)
@@ -457,8 +490,8 @@ impl Elab {
             }
             if real {
                 for b in &cp.bins {
-                    if b.arr.is_some() || b.with.is_some() || b.wildcard || matches!(b.spec, BinsSpec::Trans(_)) {
-                        return err(b.loc, format!("coverpoint {}: bin {}: arrays of bins, with, wildcard and transition bins are not supported on a real coverpoint", name, b.name));
+                    if b.arr.is_some() && !matches!(b.spec, BinsSpec::Values(_)) || b.with.is_some() || b.wildcard || matches!(b.spec, BinsSpec::Trans(_)) {
+                        return err(b.loc, format!("coverpoint {}: bin {}: with, wildcard, transition and array default bins are not supported on a real coverpoint", name, b.name));
                     }
                 }
             }

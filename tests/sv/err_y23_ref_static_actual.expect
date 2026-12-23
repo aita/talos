@@ -1,0 +1,1 @@
+tests/sv/err_y23_ref_static_actual.sv:4: x is not a static variable: it cannot be passed to a ref static argument

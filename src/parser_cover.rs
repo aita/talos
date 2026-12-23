@@ -103,6 +103,14 @@ impl Parser {
     pub(super) fn covergroup(&mut self) -> R<Item> {
         let l = self.loc();
         self.adv();
+        // `covergroup extends NAME ;` in a derived class
+        let extends = self.word_k(0, "extends");
+        if extends {
+            self.adv();
+            if self.cur_class.is_none() || !self.at_k(1, ";") {
+                return self.err("covergroup extends NAME; is only allowed in a class");
+            }
+        }
         let name = self.ident()?;
         self.typedefs.insert(name.clone());
         let args = if self.at("(") { self.cv_formals()? } else { vec![] };
@@ -131,7 +139,7 @@ impl Parser {
             CgEvent::None
         };
         self.expect(";")?;
-        let mut cg = Covergroup { name, args, event, opts: vec![], points: vec![], crosses: vec![], loc: l };
+        let mut cg = Covergroup { name, args, event, opts: vec![], points: vec![], crosses: vec![], extends, loc: l };
         loop {
             if matches!(self.tok(), Tok::Eof) {
                 return self.err("missing endgroup");
