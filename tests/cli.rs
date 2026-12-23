@@ -325,7 +325,21 @@ fn interrupted(name: &str, src: &str, flags: &[&str], sig: &str) -> (Option<i32>
     use std::process::Stdio;
     let f = write_sv(name, src);
     let dir = f.parent().unwrap();
-    let mut c = talos().arg("run").args(flags).arg(&f).current_dir(dir).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut cmd = talos();
+    cmd.arg("run").args(flags).arg(&f).current_dir(dir).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // (background jobs of a shell inherit an ignored SIGINT, which talos
+    // leaves ignored)
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        cmd.pre_exec(|| {
+            signal(2, 0);
+            Ok(())
+        });
+    }
+    let mut c = cmd.spawn().unwrap();
     let mut out = BufReader::new(c.stdout.take().unwrap());
     let mut line = String::new();
     out.read_line(&mut line).unwrap();

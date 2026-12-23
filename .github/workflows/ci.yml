@@ -1,0 +1,31 @@
+# Quick regression tests: every push, and pull requests from forks (those of
+# this repository are tested by their push).
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+jobs:
+  quick:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    # (iverilog 12, the reference simulator of the tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+        with:
+          packages: iverilog
+      - name: Regression tests (quick)
+        run: tests/regress.sh quick -j 4 --json regress.json
+      - name: Nothing was skipped
+        run: .github/check-skips.sh regress.json
