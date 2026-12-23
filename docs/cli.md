@@ -42,6 +42,7 @@ talos cov merge a.db b.db -o all.db && talos cov report all.db
 | 0 | success |
 | 1 | syntax or elaboration error, run-time error, `$fatal`, a VPI module or DPI library that cannot be loaded, an output file that cannot be written (`$error` and failed assertions are reported but do not change the exit status) |
 | 2 | usage error: unknown command or option, missing or invalid option value, no input files |
+| 130, 143 | the simulation was stopped by SIGINT (Ctrl-C) or SIGTERM |
 
 Usage errors name the problem and suggest the closest option or command:
 
@@ -84,6 +85,9 @@ Input:
 Simulation:
   --max-time T                stop after simulation time T (in steps of the
                               global time precision)
+  --max-deltas N              stop with an error after N delta cycles without
+                              time advance (a zero-delay loop; default
+                              10000000, 0: no limit)
   --seed N                    random seed (same as +ntb_random_seed=N)
   +NAME[=VALUE]               plusarg for $test$plusargs / $value$plusargs
   --stats                     print kernel statistics and an assertion summary
@@ -188,6 +192,31 @@ Compatibility aliases (iverilog / vvp / Questa / Xcelium spellings):
                               hyphens)
 
 ```
+
+### Stopping a simulation, endless loops
+
+Ctrl-C (SIGINT) or SIGTERM ends a running simulation as `$finish` would:
+the current process is left (also in the middle of a loop), the `final`
+blocks run, and waveforms, coverage databases and reports are completed.
+Talos prints the simulation time and, if a loop was interrupted, its process
+and source line, and exits with status 130 (SIGINT) or 143 (SIGTERM). A
+second signal (more than 0.3 s later) ends the process at once. A signal is noticed between
+processes and at loop iterations, not inside a DPI or VPI routine or the
+constraint solver.
+
+Three kinds of loops without time advance are run-time errors (exit status 1):
+
+- a loop within a process whose condition holds and that nothing in it can
+  change or leave, such as `while (!done);` or `forever` without a delay
+  (reported after its first iteration);
+- processes that keep waking each other in one time step, after
+  `--max-deltas` delta cycles; the message names the processes. A delta cycle
+  is here one round of running the processes that are ready;
+- a loop containing timing controls that are never reached, after 50 million
+  steps of the process.
+
+Other endless loops (`while (x != 3) x = x + 2;`) are not detected: stop them
+with Ctrl-C to see where they are.
 
 ## talos check
 

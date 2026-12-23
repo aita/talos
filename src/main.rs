@@ -10,10 +10,12 @@ mod dist;
 mod cover;
 mod dpi;
 mod elab;
+mod endless;
 mod eval;
 mod fmt;
 mod gc;
 mod heap;
+mod interrupt;
 mod ir;
 mod jit;
 mod jit_shared;
@@ -442,12 +444,16 @@ fn run(o: &Opts) -> Result<i32, String> {
     argv.extend(o.argv.iter().cloned());
     vpi::set_args(&argv);
     if is_run {
+        interrupt::install();
         for (m, entry) in &o.vpi_mods {
             let path = vpi::find_module(m, &o.vpi_dirs).ok_or_else(|| format!("error: cannot find VPI module {}", m))?;
             vpi::load_module(&path, entry.as_deref()).map_err(|e| format!("error: {}", e))?;
         }
     }
     let mut d = load(o)?;
+    if is_run {
+        endless::mark(&mut d);
+    }
     if o.code_coverage || d.code_cov.wanted {
         codecov::instrument(&mut d);
     }
@@ -485,7 +491,7 @@ fn run(o: &Opts) -> Result<i32, String> {
     let d = Rc::new(d);
     dpi::attach(&d);
     let d_files = d.files.clone();
-    let mut k = sim::Kernel::new(d, sim::SimOptions { two_state: o.two_state, max_time: o.max_time, plusargs: o.plusargs.clone() });
+    let mut k = sim::Kernel::new(d, sim::SimOptions { two_state: o.two_state, max_time: o.max_time, max_deltas: o.max_deltas, plusargs: o.plusargs.clone() });
     if o.use_jit() {
         match jit::install(&mut k) {
             Ok(rep) => {
@@ -501,6 +507,7 @@ fn run(o: &Opts) -> Result<i32, String> {
     vpi::attach(&mut k);
     k.dump_fst = o.fst;
     let t0 = std::time::Instant::now();
+    interrupt::arm();
     let r = k.simulate();
     k.finish_dump();
     // an output file that cannot be written makes the exit status 1
@@ -530,7 +537,13 @@ fn run(o: &Opts) -> Result<i32, String> {
             eprintln!("{}", l);
         }
     }
+    if let Some((sig, at)) = &k.interrupted {
+        let what = if *sig == interrupt::SIGTERM { "terminated" } else { "interrupted" };
+        eprintln!("{} at time {}{}", what, k.time, at);
+    }
     match r {
+        // (as a shell reports a process that the signal ended)
+        Ok(()) if k.interrupted.is_some() => Ok(128 + k.interrupted.as_ref().map_or(0, |x| x.0)),
         Ok(()) => Ok(if k.fatal || write_failed { 1 } else { 0 }),
         Err(e) => {
             // name the file of a run-time error location

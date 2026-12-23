@@ -52,6 +52,8 @@ pub struct Opts {
     pub cmd: Cmd,
     pub top: Option<String>,
     pub max_time: Option<u64>,
+    /// 0: no limit
+    pub max_deltas: u64,
     pub defines: Vec<(String, String)>,
     pub incdirs: Vec<PathBuf>,
     pub plusargs: Vec<String>,
@@ -104,6 +106,7 @@ impl Opts {
             cmd,
             top: None,
             max_time: None,
+            max_deltas: 10_000_000,
             defines: vec![],
             incdirs: vec![],
             plusargs: vec![],
@@ -168,6 +171,7 @@ enum Act {
     Std,
     StdV,
     MaxTime,
+    MaxDeltas,
     Seed,
     Stats,
     Jit,
@@ -289,6 +293,8 @@ static SPECS: &[Spec] = &[
     // -------------------------------------------------------- Simulation
     s(&["--max-time"], true, Act::MaxTime, Grp::Sim, RUN, "--max-time T",
       "stop after simulation time T (in steps of the global time precision)"),
+    s(&["--max-deltas"], true, Act::MaxDeltas, Grp::Sim, RUN, "--max-deltas N",
+      "stop with an error after N delta cycles without time advance\n(a zero-delay loop; default 10000000, 0: no limit)"),
     s(&["--seed"], true, Act::Seed, Grp::Sim, RUN, "--seed N",
       "random seed (same as +ntb_random_seed=N)"),
     s(&[], false, Act::Doc, Grp::Sim, RUN, "+NAME[=VALUE]",
@@ -554,6 +560,7 @@ fn apply(o: &mut Opts, act: Act, opt: &str, v: String) -> Result<(), CliErr> {
             if matches!(act, Act::Std) { o.std = Some(v) } else { o.std_v = Some(v) }
         }
         Act::MaxTime => o.max_time = Some(number(opt, &v)?),
+        Act::MaxDeltas => o.max_deltas = number(opt, &v)?,
         Act::Seed => {
             let n = number(opt, &v)?;
             o.plusargs.push(format!("ntb_random_seed={}", n));
@@ -758,6 +765,7 @@ pub const EXIT_CODES: &str = "Exit status:
      the exit status)
   2  usage error: unknown command or option, missing or invalid option
      value, no input files
+  130, 143  stopped by SIGINT (Ctrl-C) or SIGTERM
 ";
 
 pub fn main_help() -> String {

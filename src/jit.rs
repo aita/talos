@@ -48,7 +48,7 @@ use crate::ir::*;
 use crate::sim::{Kernel, Nba, Op, ProcId};
 use crate::value as val;
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{types::I128, types::I64, AbiParam, Type, Block, FuncRef, InstBuilder, MemFlagsData as MemFlags, StackSlotData, StackSlotKind, Value};
+use cranelift_codegen::ir::{types::I128, types::I32, types::I64, AbiParam, Type, Block, FuncRef, InstBuilder, MemFlagsData as MemFlags, StackSlotData, StackSlotKind, Value};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -113,6 +113,11 @@ extern "C" fn rt_log(ctx: *mut Ctx, var: i64, off: i64, mask: i64, a: i64, b: i6
 
 extern "C" fn rt_tagerr(ctx: *mut Ctx, e: i64, tag: i64, unknown: i64, body: i64) {
     unsafe { (*(*ctx).kernel).jit_tag_error(&*(e as *const Expr), tag as u64, unknown != 0, body as *const Stmt) }
+}
+
+/// a loop at line `loc` (file << 32 | line) was left: see Cg::poll
+extern "C" fn rt_leave(ctx: *mut Ctx, loc: i64) {
+    unsafe { (*(*ctx).kernel).jit_left_loop(crate::ast::Loc { line: loc as u32, file: (loc >> 32) as u16 }) }
 }
 
 /// run a statement with the interpreter; with the low bit set, `st` is an
@@ -849,6 +854,7 @@ struct Helpers {
     pow: FuncRef,
     start: FuncRef,
     tagerr: FuncRef,
+    leave: FuncRef,
 }
 
 /// A 4-state value in generated code: its a and b planes (see value.rs) as
@@ -934,6 +940,8 @@ struct Cg<'a, 'b> {
     nba_multi: &'a [bool],
     /// the process body being compiled (for run-time error messages)
     body: i64,
+    /// source location of the statement being compiled
+    line: crate::ast::Loc,
 }
 
 /// shadow entry layout (bytes): a plane, b plane, mask of the written bits
@@ -3005,6 +3013,24 @@ impl<'a, 'b> Cg<'a, 'b> {
         self.s_body(s)
     }
 
+    /// At the start of a loop iteration: leave the compiled function if the
+    /// simulation is to end (see interrupt.rs). Promoted variables are not
+    /// written back: they keep the values they had when the function was
+    /// entered or last called the interpreter.
+    fn poll(&mut self) {
+        let at = self.c(crate::interrupt::flag_addr() as i64);
+        // (atomic: Cranelift must not reuse the value of an earlier load)
+        let f = self.b.ins().atomic_load(I32, Self::fl(), at);
+        let (leave, cont) = (self.block(), self.block());
+        self.b.set_cold_block(leave);
+        self.b.ins().brif(f, leave, &[], cont, &[]);
+        self.b.switch_to_block(leave);
+        let loc = self.c((self.line.file as i64) << 32 | self.line.line as i64);
+        self.b.ins().call(self.h.leave, &[self.ctx, loc]);
+        self.b.ins().return_(&[]);
+        self.b.switch_to_block(cont);
+    }
+
     fn s_body(&mut self, s: &Stmt) {
         match s {
             Stmt::Block(_, l) => {
@@ -3012,7 +3038,10 @@ impl<'a, 'b> Cg<'a, 'b> {
                     self.s(x)
                 }
             }
-            Stmt::Line(_, x) => self.s(x),
+            Stmt::Line(l, x) => {
+                self.line = *l;
+                self.s(x)
+            }
             Stmt::Null => {}
             Stmt::Assign(l, e) => {
                 let v = self.e(e);
@@ -3133,6 +3162,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                     }
                 }
                 self.b.switch_to_block(bb);
+                self.poll();
                 self.loops.push((cont, exit));
                 self.s(body);
                 self.loops.pop();
@@ -3149,6 +3179,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                 let cv = self.truth(c);
                 self.b.ins().brif(cv, bb, &[], exit, &[]);
                 self.b.switch_to_block(bb);
+                self.poll();
                 self.loops.push((head, exit));
                 self.s(body);
                 self.loops.pop();
@@ -3159,6 +3190,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                 let (bb, cont, exit) = (self.block(), self.block(), self.block());
                 self.b.ins().jump(bb, &[]);
                 self.b.switch_to_block(bb);
+                self.poll();
                 self.loops.push((cont, exit));
                 self.s(body);
                 self.loops.pop();
@@ -3187,6 +3219,7 @@ impl<'a, 'b> Cg<'a, 'b> {
                 let more = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, k, 0);
                 self.b.ins().brif(more, bb, &[], exit, &[]);
                 self.b.switch_to_block(bb);
+                self.poll();
                 self.loops.push((cont, exit));
                 self.s(body);
                 self.loops.pop();
@@ -3233,8 +3266,8 @@ struct Gen {
     promotable: Vec<bool>,
     four: bool,
     /// rt_changed, rt_nba, rt_log, rt_exec, rt_pow, rt_lazy, rt_respec,
-    /// rt_start, rt_tagerr
-    hf: [FuncId; 9],
+    /// rt_start, rt_tagerr, rt_leave
+    hf: [FuncId; 10],
     fctx: FunctionBuilderContext,
     /// state of the whole-unit fast versions (see Gen::unit)
     cells: Vec<Box<[u64; 2]>>,
@@ -3493,6 +3526,7 @@ impl Jit {
     /// Kernel::jit_force_hit)
     #[inline]
     fn after(&mut self, k: &mut Kernel) {
+        crate::interrupt::compiled_left();
         if !k.jit_deopt.is_empty() || !k.jit_fix.is_empty() || !k.jit_fix_el.is_empty() {
             self.after_force(k);
         }
@@ -3959,6 +3993,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     jb.symbol("rt_respec", rt_respec as *const u8);
     jb.symbol("rt_start", rt_start as *const u8);
     jb.symbol("rt_tagerr", rt_tagerr as *const u8);
+    jb.symbol("rt_leave", rt_leave as *const u8);
     let mut module = JITModule::new(jb);
     let decl = |module: &mut JITModule, name: &str, nargs: usize, ret: bool| -> FuncId {
         let mut sig = module.make_signature();
@@ -3979,6 +4014,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
     let h_respec = decl(&mut module, "rt_respec", 2, false);
     let h_start = decl(&mut module, "rt_start", 2, false);
     let h_tagerr = decl(&mut module, "rt_tagerr", 5, false);
+    let h_leave = decl(&mut module, "rt_leave", 2, false);
     let base: Vec<usize> = (0..d.vars.len()).map(|v| k.var_base(v as VarId).0).collect();
     // register promotion: no other code runs while a compiled process runs
     // (calls into the interpreter flush and reload), so every scalar it uses
@@ -4063,7 +4099,7 @@ pub fn install(k: &mut Kernel) -> Result<Vec<String>, String> {
         base,
         promotable,
         four,
-        hf: [h_changed, h_nba, h_log, h_exec, h_pow, h_lazy, h_respec, h_start, h_tagerr],
+        hf: [h_changed, h_nba, h_log, h_exec, h_pow, h_lazy, h_respec, h_start, h_tagerr, h_leave],
         fctx: FunctionBuilderContext::new(),
         cells: Vec::new(),
         table: table.as_mut_ptr(),
@@ -4359,6 +4395,7 @@ impl Gen {
                 pow: module.declare_func_in_func(hf[4], &mut cx.func),
                 start: module.declare_func_in_func(hf[7], &mut cx.func),
                 tagerr: module.declare_func_in_func(hf[8], &mut cx.func),
+                leave: module.declare_func_in_func(hf[9], &mut cx.func),
             };
             let lazy_ref = module.declare_func_in_func(hf[5], &mut cx.func);
             let respec_ref = module.declare_func_in_func(hf[6], &mut cx.func);
@@ -4417,6 +4454,7 @@ impl Gen {
                     fresh,
                     nba_multi: &nba_multi[..],
                     body: 0,
+                    line: Default::default(),
                 };
                 for (slot, &v) in commit.iter().enumerate() {
                     let vw = d.vars[v as usize].w;

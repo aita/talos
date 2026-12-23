@@ -6,6 +6,16 @@ All notable changes to Talos are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Ctrl-C (SIGINT) and SIGTERM end the simulation as `$finish` does: `final`
+  blocks run, waveforms and coverage databases are completed, the time and
+  the loop that was running are printed; exit status 130 / 143. A second
+  signal kills the process.
+- Endless loops are run-time errors instead of a hang: a loop whose condition
+  nothing in it can change (`while (!done);`, `forever` without a delay), and
+  processes waking each other without time advance, after `--max-deltas`
+  (default 10000000) delta cycles, naming the processes.
+- `$finish` or a run-time error in a loop of a compiled process leaves the
+  loop at once.
 - Streaming (11.4.14) and bit-stream casts (6.24.3) of unpacked structs
   holding dynamic arrays, queues or associative arrays (associative arrays
   are packed only): member by member, a
