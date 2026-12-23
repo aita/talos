@@ -479,6 +479,16 @@ same "--max-errors 1" $TALOS check --max-errors 1 syntax.sv -- sh -c "head -1 '$
 expect "--max-errors 3" 1 '^too many errors: only the first 3 are shown' $TALOS check --max-errors 3 syntax.sv
 same "run reports them too" $TALOS run elab.sv -- $TALOS check elab.sv
 
+# --lint: every rule (tests/lint/rules.sv has the cases that are fine too)
+cp "$ROOT/tests/lint/rules.sv" .
+same "--lint" $TALOS check --lint rules.sv -- cat "$ROOT/tests/lint/rules.expect"
+expect "--no-lint" 0 '^12 warnings$' $TALOS check --no-lint latch rules.sv
+expect "--no-lint: an unknown rule" 1 'unknown rule latsh \(did you mean latch' $TALOS check --no-lint latsh rules.sv
+expect "--lint-error" 1 '^14 warnings$' $TALOS check --lint-error rules.sv
+same "run ignores --lint" $TALOS run --lint-error std.v -- $TALOS run std.v
+expect "--lint-error without warnings" 0 '^ok' $TALOS check --lint-error std.v
+same "no --lint, no warnings" sh -c "$TALOS check rules.sv 2>&1 | grep -c warning" -- sh -c 'echo 0; exit 1'
+
 # --uvm-dpi: UVM's dpi/uvm_dpi.cc must be found; the C++ compiler must run
 printf 'module m;\n  initial $display("ok");\nendmodule\n' > uvmd.sv
 expect "--uvm-dpi without UVM" 1 '^error: --uvm-dpi: cannot find UVM' env -u UVM_HOME $TALOS run --uvm-dpi uvmd.sv

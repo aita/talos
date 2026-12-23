@@ -15,6 +15,11 @@ All notable changes to Talos are documented here. The format follows
   a missing macro name is an error.
 
 ### Added
+- `talos check --lint`: warnings about legal code that is likely wrong
+  (undeclared names, unconnected ports, lost bits, latches, incomplete event
+  lists, races between clocked processes, undriven and unused signals); see
+  docs/lint.md. `--no-lint RULE`, `--lint-error`, and `// talos lint_off RULE`
+  in the source.
 - All errors of the source are reported in one run instead of the first one
   only: up to `--max-errors` (default 20) syntax errors, or errors of the
   semantic checks, or of elaboration. Errors that likely follow from another

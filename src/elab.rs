@@ -61,6 +61,8 @@ use elab_str::{is_str, to_string};
 mod elab_sdyn;
 #[path = "elab_recover.rs"]
 mod elab_recover;
+#[path = "elab_lint.rs"]
+mod elab_lint;
 #[path = "elab_ref.rs"]
 mod elab_ref;
 use elab_class::prop_expr;
@@ -5183,6 +5185,7 @@ impl Elab {
                 Stmt::Block(bid, out)
             }
             SK::Assign(lhs, rhs, nb, delay) => {
+                self.lint_width(sc, lhs, rhs, l);
                 if let Some(s) = self.clocking_drive(sc, lhs, rhs, *nb, delay, l)? {
                     return Ok(s);
                 }
@@ -7013,6 +7016,7 @@ impl Elab {
                             }
                         }
                         let (lv, t) = self.lval_implicit(sc, lhs, *l)?;
+                        self.lint_width(sc, lhs, rhs, *l);
                         let r = self.assign_rhs(sc, &lv, &t, rhs)?;
                         self.cont_assign_drive(sc, lv, r, *l, drive)?;
                     }
@@ -7116,6 +7120,7 @@ impl Elab {
     fn lval_implicit(&mut self, sc: &ScopeRef, lhs: &ast::Expr, l: Loc) -> R<(LV, Rc<Ty>)> {
         if let AK::Id(n) = &lhs.k {
             if lookup(sc, n).is_none() {
+                crate::lint::warn(l, "implicit-net", format!("{} is not declared: it becomes a 1-bit net", n));
                 let t = Rc::new(Ty::bits(1, false, false));
                 let v = self.make_var(sc, n, &t, vec![], true, l);
                 self.declare(sc, n, Sym::Var(v), l)?;
@@ -7569,6 +7574,7 @@ impl Elab {
             if split.is_none() {
                 self.interconnect_type(sc, &e, pv);
             }
+            self.lint_port(sc, i, &pname, d, pv, &e, split.is_some());
             if self.d.vars[pv as usize].is_array() {
                 self.array_port(sc, &csc, d, pv, &pname, &e, split.is_some(), i.loc)?;
                 continue;
@@ -7609,6 +7615,13 @@ impl Elab {
                 self.cont_assign(sc, lv.clone(), r, i.loc);
                 if d == "output" && h.is_none() {
                     self.note_port_conn(pv, &lv, false);
+                }
+            }
+        }
+        if crate::lint::on() {
+            for p in m.ports.iter().filter(|p| !named.contains(&p.name) && p.default.is_none()) {
+                if ports.iter().any(|q| q.0 == p.name && q.1 == "input") {
+                    crate::lint::warn(i.loc, "port-unconnected", format!("input port {} of {} ({}) is not connected", p.name, i.iname, i.mname));
                 }
             }
         }
@@ -8682,6 +8695,7 @@ impl Elab {
     fn implicit_net(&mut self, sc: &ScopeRef, e: &ast::Expr) -> R<()> {
         if let AK::Id(n) = &e.k {
             if lookup(sc, n).is_none() && !self.modules.contains_key(n) {
+                crate::lint::warn(e.loc, "implicit-net", format!("{} is not declared: it becomes a 1-bit net", n));
                 let t = Rc::new(Ty::bits(1, false, false));
                 let v = self.make_var(sc, n, &t, vec![], true, e.loc);
                 self.declare(sc, n, Sym::Var(v), e.loc)?;

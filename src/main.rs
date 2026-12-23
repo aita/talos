@@ -21,6 +21,7 @@ mod ir;
 mod jit;
 mod jit_shared;
 mod lexer;
+mod lint;
 mod obj;
 mod rand;
 mod parser;
@@ -230,6 +231,10 @@ fn load(o: &Opts) -> Result<ir::Design, String> {
         return Err(all_errors(o, &names, (e.loc, e.msg), || {
             let _ = elab().elaborate(&mods, o.top.as_deref(), names.clone());
         }));
+    }
+    if o.lint {
+        lint::source(&mods);
+        lint::design(&el.d, &mods);
     }
     drop(mods);
     el.d.specify.mtm = o.mtm as usize;
@@ -507,7 +512,16 @@ fn run(o: &Opts) -> Result<i32, String> {
             vpi::load_module(&path, entry.as_deref()).map_err(|e| format!("error: {}", e))?;
         }
     }
+    if o.lint {
+        if let Some(r) = o.no_lint.iter().find(|r| !lint::RULES.iter().any(|(n, _)| n == r)) {
+            let names = lint::RULES.iter().map(|(n, _)| *n);
+            let hint = cli::suggest(r, names.clone()).map_or_else(|| format!("rules: {}", names.collect::<Vec<_>>().join(", ")), |n| format!("did you mean {}?", n));
+            return Err(format!("error: --no-lint: unknown rule {} ({})", r, hint));
+        }
+        lint::start();
+    }
     let mut d = load(o)?;
+    let warnings = if o.lint { lint::finish(&d.files, &o.no_lint) } else { Vec::new() };
     if is_run {
         endless::mark(&mut d);
     }
@@ -542,8 +556,14 @@ fn run(o: &Opts) -> Result<i32, String> {
         eprintln!("note: {}", n);
     }
     if !is_run {
+        for w in &warnings {
+            eprintln!("{}", w);
+        }
         eprintln!("ok: {} variables, {} processes, {} functions", d.vars.len(), d.procs.len(), d.funcs.len());
-        return Ok(0);
+        if !warnings.is_empty() {
+            eprintln!("{} warning{}", warnings.len(), if warnings.len() == 1 { "" } else { "s" });
+        }
+        return Ok((o.lint_error && !warnings.is_empty()) as i32);
     }
     let d = Rc::new(d);
     dpi::attach(&d);
