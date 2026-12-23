@@ -88,6 +88,20 @@ with a `note:`).
   the same Observed region; a clock that ticks after it (driven from a
   program block or an action block) ticks in a later step of the time
   step, so `##1` can reach it.
+- **Checkers** (17): free variables (`rand`) get random values, the
+  non-constant ones new values at every clock of the checker; they are not
+  chosen so that the assumptions of the checker hold, and an `assume` about
+  a free variable is an error. Arrays of checker instances, automatic
+  variables as actual arguments, and sequences or properties with local
+  variables as actual arguments are errors. An immediate assertion of a
+  checker in procedural code is checked like one of a module, whether or
+  not the procedure reaches the instance.
+- **Configurations** (33): a configuration is used only when `--top` names
+  it. A library map assigns files to libraries but does not add them to the
+  design: they are given on the command line (or found with `-y` / `-v`).
+  Without a configuration an instance gets the module of the first library
+  of the map that has one; `work`, unless declared, comes last. Packages are
+  not in a library.
 - **Local variables in sequences and properties** (16.10): a local variable
   passed to a sequence whose `.triggered` / `.matched` is used makes a match
   of the sequence count for a thread when the sequence holds with the value

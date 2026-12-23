@@ -68,11 +68,15 @@ Input:
                               instantiated are used
   --lib-ext EXT               file extension of --lib-dir modules (repeatable;
                               default .v and .sv)
+  --libmap FILE               library map file (IEEE 1800-2017 33.3): the
+                              libraries of the source files, for
+                              configurations (see --top)
   --relaxed-declaration-order allow a net, variable or parameter to be used
                               before its declaration (an error by default;
                               iverilog -gno-strict-declaration)
-  -s, --top NAME              top-level module (repeatable; default: every
-                              module that is not instantiated)
+  -s, --top NAME              top-level module, or configuration that selects
+                              it (repeatable; default: every module that is
+                              not instantiated)
   -P, --param [TOP.]NAME=VALUE
                               override a parameter of the top-level module(s)
   --timescale UNIT/PREC       time unit / precision of modules without

@@ -2263,6 +2263,23 @@ impl Elab {
         let x = self.expr(sc, arg0)?;
         let x = if x.real { x } else { self_det(x) };
         if name == "$sampled" {
+            // automatic variables have no sampled values: they are read as
+            // they are (16.5.1), and so are the variables a checker declares
+            // in its procedures, the further arguments here
+            let mut reads = Vec::new();
+            expr_reads(&x, &mut reads, &self.d);
+            for a in args[1..].iter().flatten() {
+                if let AK::Id(n) = &a.k {
+                    if let Some(Sym::Var(v)) = lookup(sc, n) {
+                        self.d.sva.current.push(v);
+                    }
+                }
+            }
+            for v in reads.iter().map(|s| s.var) {
+                if self.d.vars[v as usize].automatic && !self.d.sva.current.contains(&v) {
+                    self.d.sva.current.push(v);
+                }
+            }
             self.d.sva.extra_sampled.push(x.clone());
             let (w, s, real) = (x.w, x.s, x.real);
             let mut r = Expr::new(EK::Sys("$__sva_sampled".into(), vec![x]), w, s);

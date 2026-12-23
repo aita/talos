@@ -299,6 +299,9 @@ pub struct SvaDesign {
     pub samplers: Vec<SamplerDef>,
     /// expressions evaluated with sampled values outside assertions ($sampled)
     pub extra_sampled: Vec<Expr>,
+    /// variables of procedures that `$sampled` reads with their current
+    /// values (16.5.1)
+    pub current: Vec<VarId>,
 }
 
 impl SvaDesign {
@@ -1494,9 +1497,6 @@ impl Sva {
                 expr_reads(g, &mut reads, &d);
             }
         }
-        for e in &sd.extra_sampled {
-            expr_reads(e, &mut reads, &d);
-        }
         for h in sd.asserts.iter().flat_map(|a| &a.hist) {
             expr_reads(&h.e, &mut reads, &d);
             if let Some(g) = &h.gate {
@@ -1507,6 +1507,11 @@ impl Sva {
                 stmt_reads(init, &mut reads, &d);
             }
         }
+        let of_asserts: std::collections::HashSet<VarId> = reads.iter().map(|s| s.var).collect();
+        for e in &sd.extra_sampled {
+            expr_reads(e, &mut reads, &d);
+        }
+        reads.retain(|s| of_asserts.contains(&s.var) || !sd.current.contains(&s.var));
         // local variables hold valuations, not sampled values
         let mut lv = vec![false; d.vars.len()];
         for a in &sd.asserts {

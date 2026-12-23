@@ -18,6 +18,8 @@ type R<T> = Result<T, ParseError>;
 mod sva;
 #[path = "parser_checker.rs"]
 mod checker;
+#[path = "parser_config.rs"]
+mod config;
 #[path = "parser_cover.rs"]
 mod cover;
 #[path = "parser_specify.rs"]
@@ -4127,6 +4129,7 @@ impl Parser {
             UnitKind::Primitive => "endprimitive",
             UnitKind::Program => "endprogram",
             UnitKind::Checker => "endchecker",
+            UnitKind::Config => "endconfig",
         };
         if kind == UnitKind::Interface {
             self.interfaces.insert(name.clone());
@@ -4257,6 +4260,8 @@ impl Parser {
                     mods.push(m);
                 } else if self.at("primitive") {
                     mods.push(self.primitive()?);
+                } else if self.at_config() {
+                    mods.push(self.config_decl()?);
                 } else if self.at("program") {
                     mods.push(Module { unit_pos: Some(unit_seen), ..self.unit(UnitKind::Program)? });
                 } else {

@@ -21,6 +21,7 @@ mod ir;
 mod jit;
 mod jit_shared;
 mod lexer;
+mod libmap;
 mod lint;
 mod obj;
 mod rand;
@@ -67,6 +68,14 @@ fn instantiated(mods: &[ast::Module]) -> std::collections::HashSet<String> {
                     }
                 }
                 ast::Item::GenBlock(b) => scan(&b.items, out),
+                ast::Item::Config(c) => {
+                    out.extend(c.design.iter().map(|d| d.1.clone()));
+                    for r in &c.rules {
+                        if let ast::ConfigAct::Use { cell: Some((_, n)), config: false, .. } = &r.act {
+                            out.insert(n.clone());
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -82,16 +91,37 @@ fn instantiated(mods: &[ast::Module]) -> std::collections::HashSet<String> {
 type TsMarks = Vec<(usize, Option<(i32, i32)>)>;
 type UdMarks = Vec<(usize, Option<bool>)>;
 
+/// the library map, and the library of every source file read
+#[derive(Default)]
+struct SrcLibs {
+    map: libmap::LibMap,
+    files: Vec<String>,
+}
+
 /// preprocess and tokenize `files`
-fn lex_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<lexer::Token>, Vec<String>, TsMarks, UdMarks), String> {
+fn lex_all(o: &Opts, files: &[PathBuf], map: &mut SrcLibs) -> Result<(Vec<lexer::Token>, Vec<String>, TsMarks, UdMarks), String> {
     let mut lx = lexer::Lexer::new();
+    map.files.clear();
     lx.incdirs = o.incdirs.clone();
     lx.set_std(o.std.as_deref(), o.std_v.as_deref())?;
     for (n, v) in &o.defines {
         lx.define(n, v);
     }
     for f in files {
+        let first = lx.files.len();
+        if !map.map.is_empty() {
+            lx.incdirs = map.map.incdirs(f)?;
+            lx.incdirs.extend(o.incdirs.iter().cloned());
+        }
         lx.lex_top_file(f).map_err(|e| format!("{}:{}: {}", e.file, e.line, e.msg))?;
+        if !map.map.is_empty() {
+            // (what a file includes is in its library)
+            map.files.resize(first, libmap::WORK.into());
+            map.files.resize(lx.files.len(), map.map.library(f)?);
+        }
+    }
+    for (n, text) in &map.map.configs {
+        lx.lex_source(n, text, None).map_err(|e| format!("{}:{}: {}", e.file, e.line, e.msg))?;
     }
     lx.add_weak_reference();
     let ts_marks = std::mem::take(&mut lx.ts_marks);
@@ -134,8 +164,8 @@ fn all_errors(o: &Opts, names: &[String], first: (ast::Loc, String), rerun: impl
     out
 }
 
-fn parse_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<ast::Module>, Vec<String>), String> {
-    let (toks, names, ts_marks, ud_marks) = lex_all(o, files)?;
+fn parse_all(o: &Opts, files: &[PathBuf], map: &mut SrcLibs) -> Result<(Vec<ast::Module>, Vec<String>), String> {
+    let (toks, names, ts_marks, ud_marks) = lex_all(o, files, map)?;
     if std::env::var_os("TALOS_PP").is_some() {
         // debugging aid: the preprocessed token stream, one source line per line
         let mut last = (u16::MAX, 0);
@@ -178,10 +208,11 @@ fn load(o: &Opts) -> Result<ir::Design, String> {
     // sources, then library files (-v), then modules found in library directories (-y)
     let mut files = o.files.clone();
     let mut libs: Vec<PathBuf> = o.libfiles.clone();
-    let (mods, names) = loop {
+    let mut map = SrcLibs { map: libmap::LibMap::read(&o.libmaps)?, files: vec![] };
+    let (mut mods, names) = loop {
         let mut all = files.clone();
         all.extend(libs.iter().cloned());
-        let (mods, names) = parse_all(o, &all)?;
+        let (mods, names) = parse_all(o, &all, &mut map)?;
         if o.libdirs.is_empty() {
             break (mods, names);
         }
@@ -207,6 +238,15 @@ fn load(o: &Opts) -> Result<ir::Design, String> {
         }
     };
     files.clear();
+    // configurations are not design elements of the checks and elaboration
+    let mut configs = Vec::new();
+    mods.retain(|m| match m.items.first() {
+        Some(ast::Item::Config(c)) if m.kind == ast::UnitKind::Config => {
+            configs.push(c.clone());
+            false
+        }
+        _ => true,
+    });
     let lib_names: Vec<String> = libs.iter().map(|p| p.display().to_string()).collect();
     check::check(&mods, o.relaxed_order).map_err(|e| {
         all_errors(o, &names, (e.loc, e.msg), || {
@@ -218,6 +258,9 @@ fn load(o: &Opts) -> Result<ir::Design, String> {
         el.cli_params = o.params.clone();
         el.specify = o.specify;
         el.relaxed_order = o.relaxed_order;
+        el.libs.files = map.files.clone();
+        el.libs.order = if map.map.is_empty() { vec![] } else { map.map.order() };
+        el.libs.configs = configs.clone();
         el.allow_no_top = o.cmd != cli::Cmd::Run;
         for (k, n) in names.iter().enumerate() {
             if lib_names.contains(n) {
@@ -246,7 +289,7 @@ fn load(o: &Opts) -> Result<ir::Design, String> {
 /// `talos preprocess`: the preprocessed source, re-readable by talos and
 /// other tools (`line directives keep the source locations)
 fn preprocess(o: &Opts) -> Result<String, String> {
-    let (toks, names, ts_marks, ud_marks) = lex_all(o, &o.files)?;
+    let (toks, names, ts_marks, ud_marks) = lex_all(o, &o.files, &mut SrcLibs::default())?;
     let mut out = String::new();
     // current output position: file, line (None: emit a `line directive)
     let mut cur: Option<(u16, u32)> = None;

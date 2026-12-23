@@ -1037,6 +1037,7 @@ pub struct SimOptions {
 
 impl Kernel {
     pub fn new(d: Rc<Design>, opts: SimOptions) -> Kernel {
+        crate::eval::set_bindings(&d.insts);
         let mut meta = Vec::with_capacity(d.vars.len());
         let mut base = 0usize;
         for v in &d.vars {

@@ -1,0 +1,5 @@
+t.u work.a a W=1 T=int
+t.v work.b b W=5 T=int
+t.w work.b b W=8 T=byte
+t.g[0].x work.a a W=1 T=int
+t.g[1].x work.a a W=9 T=int

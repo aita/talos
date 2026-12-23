@@ -52,6 +52,29 @@ for `.v`/`.vh`/`.vlib` files; versions are 1364-1995, 1364-2001,
 for a region of source, across included files. Under an older set, newer
 keywords such as `logic` or `bit` are ordinary identifiers.
 
+### Libraries and configurations
+
+A library map file (IEEE 1800-2017 33.3) assigns the source files to
+libraries; modules of the same name can then be in different ones. A
+`config` selects which of them an instance gets, and is used when `--top`
+names it:
+
+```
+$ cat lib.map
+library rtlLib rtl/*.v;
+library gateLib gates/;
+$ cat cfg.v
+config gates_in_dut;
+  design work.tb;
+  default liblist rtlLib work;
+  instance tb.dut liblist gateLib;
+endconfig
+$ talos run --libmap lib.map --top gates_in_dut cfg.v tb.v rtl/*.v gates/*.v
+```
+
+Files that no declaration of the map matches are in library `work`. `%l`
+prints the library and cell of an instance.
+
 ### Waveforms
 
 `$dumpfile`/`$dumpvars` write a VCD file (default name `dump.vcd`). With
