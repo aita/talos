@@ -66,6 +66,14 @@ down), `--json FILE`,
 `--keep` (keep the work directory), `-v` (print each suite's output),
 `--talos BIN`, `--uvm-home D`, `--sv-tests D`, `--ivtest D`.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs `quick` on every push and on pull requests
+from forks; `nightly.yml` runs `full` once a day on the default branch (or by
+hand: Actions, Nightly, "Run workflow"), with UVM, cocotb and Verilator. Both
+fail also if a suite, or a part of one, was skipped
+(`.github/check-skips.sh`). The external suites (`ext`) are not run there.
+
 ## Results
 
 Each suite runs in its own temporary directory (its `OUT`, `TMPDIR`, log),

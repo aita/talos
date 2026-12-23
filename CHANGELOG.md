@@ -13,6 +13,8 @@ All notable changes to Talos are documented here. The format follows
   a missing macro name is an error.
 
 ### Added
+- Continuous integration (GitHub Actions): the quick regression tests on every
+  push, the full ones nightly.
 - `--error-exit`: exit status 1 if `$error` was called or an assertion failed.
 - Ctrl-C (SIGINT) and SIGTERM end the simulation as `$finish` does: `final`
   blocks run, waveforms and coverage databases are completed, the time and

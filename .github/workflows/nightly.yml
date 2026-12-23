@@ -1,0 +1,54 @@
+# The full regression tests, once a day on the default branch.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "23 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+
+env:
+  # uvm-core 2020.3.1
+  UVM_COMMIT: 78c06547a2a0a29b3dc9dcafae62b75b2ff61544
+
+jobs:
+  full:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+        with:
+          # iverilog 12 and Verilator 5.020: reference simulators; gtkwave:
+          # fst2vcd; clang, lld, llvm: the C programs of examples/mips
+          packages: iverilog verilator gtkwave clang lld llvm
+      - uses: actions/checkout@v5
+        with:
+          repository: accellera-official/uvm-core
+          ref: ${{ env.UVM_COMMIT }}
+          path: target/uvm-core
+      - name: Install cocotb
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install cocotb==2.1.0
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Regression tests (full)
+        run: tests/regress.sh full -j 4 --keep --uvm-home "$PWD/target/uvm-core" --json regress.json
+        env:
+          TMPDIR: ${{ runner.temp }}
+      - name: Nothing was skipped
+        run: .github/check-skips.sh regress.json
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: regress
+          path: |
+            regress.json
+            ${{ runner.temp }}/talos-regress-*/**/*.log
+          if-no-files-found: ignore
