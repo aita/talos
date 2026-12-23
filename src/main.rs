@@ -93,6 +93,7 @@ fn lex_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<lexer::Token>, Vec<String
     for f in files {
         lx.lex_top_file(f).map_err(|e| format!("{}:{}: {}", e.file, e.line, e.msg))?;
     }
+    lx.add_weak_reference();
     let ts_marks = std::mem::take(&mut lx.ts_marks);
     let ud_marks = std::mem::take(&mut lx.ud_marks);
     let (toks, names) = lx.finish();

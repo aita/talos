@@ -1,0 +1,1 @@
+tests/sv/err_y23_final_method.sv:6: C::f overrides method A::f, which is declared :final

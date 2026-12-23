@@ -662,6 +662,7 @@ impl Elab {
             "and" => CM::And,
             "or" => CM::Or,
             "xor" => CM::Xor,
+            "map" => CM::Map,
             _ => return err(l, format!("unsupported method {} for this array type", m)),
         };
         let fixed = matches!(&base.k, EK::CLit(_));
@@ -683,11 +684,11 @@ impl Elab {
             return err(l, format!("method {} on an array of containers is not supported", m));
         }
         let locator = matches!(cm, CM::Find | CM::FindIndex | CM::FindFirst | CM::FindFirstIndex | CM::FindLast | CM::FindLastIndex);
-        let with_ok = locator || matches!(cm, CM::Min | CM::Max | CM::Unique | CM::UniqueIndex | CM::Sort | CM::Rsort | CM::Sum | CM::Product | CM::And | CM::Or | CM::Xor);
+        let with_ok = locator || cm == CM::Map || matches!(cm, CM::Min | CM::Max | CM::Unique | CM::UniqueIndex | CM::Sort | CM::Rsort | CM::Sum | CM::Product | CM::And | CM::Or | CM::Xor);
         if with.is_some() && !with_ok {
             return err(l, format!("method {} does not take a with clause", m));
         }
-        if locator && with.is_none() {
+        if (locator || cm == CM::Map) && with.is_none() {
             return err(l, format!("{} needs a with clause", m));
         }
         let key_ty: Rc<Ty> = match (&ct.kind, &info.key) {
@@ -705,6 +706,7 @@ impl Elab {
             Ok(())
         };
         let mut iter_name = "item".to_string();
+        let mut index_name = "index".to_string();
         match cm {
             CM::Delete => {
                 if args.len() > 1 {
@@ -744,6 +746,12 @@ impl Elab {
                         AK::Id(n) => iter_name = n.clone(),
                         _ => return err(l, "iterator argument must be a name"),
                     },
+                    // (the name of the index method, IEEE 1800-2023 7.12.4)
+                    [ast::Expr { k: AK::Id(n), .. }, ast::Expr { k: AK::Id(i), .. }] => {
+                        iter_name = n.clone();
+                        index_name = i.clone();
+                    }
+                    [_, _] => return err(l, "iterator arguments must be names"),
                     _ => return err(l, format!("too many arguments to {}", m)),
                 }
             }
@@ -755,7 +763,7 @@ impl Elab {
                 self.tmp_count += 1;
                 wsc.borrow_mut().tbl.insert(iter_name.clone(), Sym::Var(iv));
                 let xv = self.make_var(&wsc, &format!("{}$ix{}", iter_name, self.tmp_count), &key_ty, vec![], false, l);
-                wsc.borrow_mut().tbl.insert(format!("{}.index", iter_name), Sym::Var(xv));
+                wsc.borrow_mut().tbl.insert(format!("{}.{}", iter_name, index_name), Sym::Var(xv));
                 let we = self.expr(&wsc, w)?;
                 if we.ct.is_some() {
                     return err(w.loc, "with expression cannot be a container");
@@ -781,6 +789,16 @@ impl Elab {
             }
             CM::FindIndex | CM::FindFirstIndex | CM::FindLastIndex | CM::UniqueIndex => {
                 let t = self.cont_ty(&UD::Queue(None), key_ty.clone(), l)?;
+                let mut e = Expr::new(k_mk(call), 64, false);
+                e.ct = t.cont.as_ref().map(|c| c.ct.clone());
+                e
+            }
+            CM::Map => {
+                // an array of the values of the with expression, with the
+                // indices of the operand
+                let vt = self.expr_ty(&call.with.as_ref().unwrap().2);
+                let ud = if is_assoc { UD::Assoc(info.key.clone()) } else { UD::Queue(None) };
+                let t = self.cont_ty(&ud, vt, l)?;
                 let mut e = Expr::new(k_mk(call), 64, false);
                 e.ct = t.cont.as_ref().map(|c| c.ct.clone());
                 e

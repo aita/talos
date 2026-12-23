@@ -41,10 +41,12 @@ and [docs/cli.md](docs/cli.md) for the full reference. Exit codes: 0 ok,
 
 ### Language versions
 
-The default keyword set is IEEE 1800-2017 (1800-2023 has the same keywords).
+The default keyword set is IEEE 1800-2017 (1800-2023 has the same keywords;
+its new language features are always available).
 `--std VERSION` selects another one for all files and `--std-v VERSION` one
 for `.v`/`.vh`/`.vlib` files; versions are 1364-1995, 1364-2001,
-1364-2001-noconfig, 1364-2005, 1800-2005, 1800-2009, 1800-2012, 1800-2017
+1364-2001-noconfig, 1364-2005, 1800-2005, 1800-2009, 1800-2012, 1800-2017,
+1800-2023
 (short forms 1995, 2001, 2005, sv2005 ... sv2017; iverilog's `-g2005` etc.).
 `` `begin_keywords "VERSION" `` / `` `end_keywords `` select a keyword set
 for a region of source, across included files. Under an older set, newer

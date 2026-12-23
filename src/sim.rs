@@ -307,16 +307,7 @@ impl<'a> Lower<'a> {
 
     /// automatic variables referenced by fork branches
     fn fork_autos(&self, branches: &[Stmt]) -> Vec<VarId> {
-        let mut r = Vec::new();
-        for b in branches {
-            stmt_reads(b, &mut r, self.d);
-            stmt_writes(b, &mut r, self.d);
-            timing_reads(b, &mut r, self.d);
-        }
-        let mut out: Vec<VarId> = r.into_iter().map(|s| s.var).filter(|v| self.d.vars[*v as usize].automatic).collect();
-        out.sort_unstable();
-        out.dedup();
-        out
+        fork_vars(branches, self.d)
     }
 
     fn patch(&mut self, at: usize, target: usize) {
@@ -338,6 +329,20 @@ impl<'a> Lower<'a> {
         let here = self.here();
         LABELS.with(|l| l.borrow_mut()[lbl - LABEL_BASE] = here);
     }
+}
+
+/// the automatic variables fork branches refer to
+pub fn fork_vars(branches: &[Stmt], d: &Design) -> Vec<VarId> {
+    let mut r = Vec::new();
+    for b in branches {
+        stmt_reads(b, &mut r, d);
+        stmt_writes(b, &mut r, d);
+        timing_reads(b, &mut r, d);
+    }
+    let mut out: Vec<VarId> = r.into_iter().map(|s| s.var).filter(|v| d.vars[*v as usize].automatic).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// variables read by the delays and event controls inside a statement
@@ -593,6 +598,8 @@ struct Thread {
     /// above this call level and continue at this pc (see disable_block)
     unwind: Option<(usize, usize)>,
     calls: Vec<Call>,
+    /// bindings of the reference formals of the parent the thread refers to
+    refs: Vec<(VarId, eval::RefState)>,
     /// automatic variables owned by this thread: their values live in the
     /// slab while the thread runs and in the cells while it is suspended
     autos: Vec<(VarId, Cell)>,
@@ -1574,6 +1581,7 @@ impl Kernel {
             start: pc,
             unwind: None,
             calls: Vec::new(),
+            refs: Vec::new(),
             autos: Vec::new(),
             counters: Vec::new(),
             parent,
@@ -2753,6 +2761,15 @@ impl Kernel {
         self.threads[tid as usize].autos = autos;
     }
 
+    /// the bindings of the reference formals among `vs`, which a forked
+    /// thread keeps
+    fn fork_refs(&self, vs: &[VarId]) -> Vec<(VarId, eval::RefState)> {
+        if self.ref_tgt.is_empty() {
+            return Vec::new();
+        }
+        vs.iter().filter(|v| self.ref_tgt.contains_key(v)).map(|&v| (v, (self.meta_of(v), self.ref_tgt.get(&v).copied()))).collect()
+    }
+
     /// start the branches of a `fork ... join_none` executed by a function
     /// (the function cannot suspend: the branches get copies of its automatic
     /// variables and run as children of the calling thread, if any)
@@ -2763,6 +2780,7 @@ impl Kernel {
             Some(p) => self.threads[p as usize].name.clone(),
             None => Rc::from("fork"),
         };
+        let refs = self.fork_refs(&autos);
         let mut cells: Vec<(VarId, Cell)> = Vec::with_capacity(autos.len());
         for &v in autos.iter() {
             cells.push((v, self.new_cell(v)));
@@ -2774,6 +2792,7 @@ impl Kernel {
         for e in entries {
             let c = self.spawn(e, parent, name.clone());
             self.threads[c as usize].autos = cells.clone();
+            self.threads[c as usize].refs = refs.clone();
             self.ready(c);
             if let Some(p) = parent {
                 self.threads[p as usize].children.push(c);
@@ -2917,7 +2936,7 @@ impl Kernel {
         if has_autos {
             self.swap_in(tid);
         }
-        if self.threads[tid as usize].calls.iter().any(|c| !c.refs.is_empty()) {
+        if !self.threads[tid as usize].refs.is_empty() || self.threads[tid as usize].calls.iter().any(|c| !c.refs.is_empty()) {
             self.ref_apply(tid);
         }
         self.running = true;
@@ -3220,6 +3239,14 @@ impl Kernel {
                 }
                 Op::Fork(kind, entries, autos) => {
                     let name = self.threads[tid as usize].name.clone();
+                    let refs = self.fork_refs(autos);
+                    let mut autos = autos.to_vec();
+                    for (_, s) in &refs {
+                        // the actual is an automatic variable of the caller
+                        if let Some((a, _)) = s.1.filter(|(a, _)| !autos.contains(a) && self.owned_cell(tid, *a).is_some()) {
+                            autos.push(a);
+                        }
+                    }
                     // cells of the automatic variables the branches refer to
                     let mut cells: Vec<(VarId, Cell)> = Vec::with_capacity(autos.len());
                     for &v in autos.iter() {
@@ -3251,6 +3278,7 @@ impl Kernel {
                     for e in entries {
                         let c = self.spawn(*e, Some(tid), name.clone());
                         self.threads[c as usize].autos = cells.clone();
+                        self.threads[c as usize].refs = refs.clone();
                         kids.push(c);
                     }
                     // children run in the active region after the parent suspends (or immediately for join_none,
@@ -3391,6 +3419,9 @@ impl Kernel {
                                         self.ref_restore(*fv, prev);
                                     }
                                 }
+                            }
+                            if st.is_none() && self.d.funcs[*f as usize].static_refs.contains(fv) {
+                                return Err(eval::static_ref_error(&self.d.funcs[*f as usize].name));
                             }
                             refs.push((*fv, st));
                         }
@@ -4604,7 +4635,7 @@ impl Kernel {
     /// (applied while it runs)
     fn ref_apply(&mut self, tid: ThreadId) {
         let calls = &self.threads[tid as usize].calls;
-        let mut todo = Vec::new();
+        let mut todo: Vec<_> = self.threads[tid as usize].refs.iter().map(|(f, b)| (*f, Some(*b))).collect();
         for c in calls {
             for (f, b) in &c.refs {
                 todo.push((*f, *b));

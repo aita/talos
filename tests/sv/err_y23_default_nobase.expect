@@ -1,0 +1,1 @@
+tests/sv/err_y23_default_nobase.sv:3: class A: a default argument needs a base class with a constructor

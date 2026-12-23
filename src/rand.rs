@@ -67,6 +67,27 @@ fn sx(v: Val, w: u32) -> i128 {
     }
 }
 
+/// the low bound of the `default` item of a distribution
+pub const DIST_DEFAULT: &str = "$__dist_default";
+
+/// the values of a `w`-bit type outside the ranges `r`
+fn gaps(r: &[(i128, i128, f64)], w: u32, signed: bool) -> Vec<(i128, i128)> {
+    let (mut at, max) = if signed { (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1) } else { (0, (1i128 << w) - 1) };
+    let mut r: Vec<_> = r.iter().map(|x| (x.0, x.1)).collect();
+    r.sort_unstable();
+    let mut out = Vec::new();
+    for (a, b) in r {
+        if a > at {
+            out.push((at, (a - 1).min(max)));
+        }
+        at = at.max(b + 1);
+    }
+    if at <= max {
+        out.push((at, max));
+    }
+    out
+}
+
 /// natural value of a pattern
 fn nat(v: Val, w: u32, s: bool) -> i128 {
     if s {
@@ -1143,7 +1164,13 @@ impl<'a, E: Env> Ev<'a, E> {
                 let xe = conv!(x);
                 let mut set = Vec::new();
                 let mut ws = Vec::new();
+                let mut rest = None;
                 for (lo, hi, w, per_range) in items {
+                    if matches!(&lo.k, EK::Sys(n, _) if n == DIST_DEFAULT) {
+                        let wv = self.eval(w)?;
+                        rest = Some(crate::eval::to_i64(&wv, w.w, w.s).unwrap_or(1).max(0) as f64);
+                        continue;
+                    }
                     let l = conv!(lo);
                     let h = match hi {
                         Some(h) => Some(conv!(h)),
@@ -1159,8 +1186,20 @@ impl<'a, E: Env> Ev<'a, E> {
                     }
                     set.push((l, h));
                 }
-                let ins = SE { k: SK::Inside(Box::new(xe.clone()), set), w: 1, s: false };
-                self.add_con(p, guard, ins, soft_ctx);
+                // `default :/ w`: w is spread over the values of the type of x
+                // that no item names; no value is excluded
+                if let Some(wt) = rest {
+                    if xe.w > 126 {
+                        return Err("the default item of a distribution of more than 126 bits is not supported".into());
+                    }
+                    let gaps = gaps(&ws, xe.w, xe.s);
+                    let n: f64 = gaps.iter().map(|(a, b)| (b - a + 1) as f64).sum();
+                    ws.extend(gaps.into_iter().map(|(a, b)| (a, b, wt / n)));
+                }
+                if rest.is_none_or(|w| w == 0.0) {
+                    let ins = SE { k: SK::Inside(Box::new(xe.clone()), set), w: 1, s: false };
+                    self.add_con(p, guard, ins, soft_ctx);
+                }
                 if let Some(v) = plain_var(&xe, p) {
                     p.dists.insert(v, ws.into_iter().filter(|w| w.2 > 0.0).collect());
                 }

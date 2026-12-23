@@ -1,0 +1,1 @@
+tests/sv/err_y23_default_call.sv:4: `default` is only allowed as an argument of super.new in a constructor with a default argument

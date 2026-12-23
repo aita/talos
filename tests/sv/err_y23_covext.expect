@@ -1,0 +1,1 @@
+tests/sv/err_y23_covext.sv:5: class B inherits no covergroup cg to extend

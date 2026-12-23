@@ -1,0 +1,1 @@
+tests/sv/err_y23_default_ctor.sv:5: the constructor of class B needs a default argument, as its base class is extended with (default)

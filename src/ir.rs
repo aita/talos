@@ -131,6 +131,8 @@ pub enum CM {
     And,
     Or,
     Xor,
+    /// (IEEE 1800-2023 7.12.5)
+    Map,
 }
 
 #[derive(Debug, Clone)]
@@ -613,6 +615,8 @@ pub struct Func {
     /// formals passed by reference (`ref`, `const ref`): aliases of their
     /// actuals while the call runs (IEEE 1800-2017 13.5.2)
     pub refs: Vec<VarId>,
+    /// the ones declared `ref static`: always aliases
+    pub static_refs: Vec<VarId>,
     /// static variables declared in the subroutine (not in `locals`: they
     /// keep their values between calls)
     pub statics: Vec<VarId>,

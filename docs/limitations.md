@@ -122,13 +122,23 @@ with a `note:`).
   variables follow IEEE 1800-2023 (1800-2017 allows only integral types);
   a `rand real` variable is drawn uniformly from the interval its
   constraints give, and `dist` on real values, real elements of arrays and
-  `randc real` are not supported. The solver is not guaranteed to produce
+  `randc real` are not supported. The `default` item of a `dist` (1800-2023)
+  needs an expression of at most 126 bits. The solver is not guaranteed to produce
   the same sequences as other simulators; randomization is deterministic
   for a given `--seed`.
 - **Streaming unpack with `with [range]`** (11.4.14.4): a dynamic array or
   queue target is resized to end with the range (`q with [2:3]` leaves
   `q` with 4 elements, the first two kept); the standard only says that it
   is resized to accommodate the range.
+- **IEEE 1800-2023**: `$stacktrace` gives the scope and source line of the
+  call only, not the callers. `[a +%- b]` with a negative `a` has its bounds
+  swapped, so that the range is not empty. An object that only
+  `weak_reference`s refer to stays available until the next garbage
+  collection, whose time is not specified; `weak_reference` is known to a
+  compilation that does not declare a class of that name. A `ref static`
+  actual cannot be a variable that is forced at the time of the call. The bins
+  of a real bin array are half-open intervals (the last one holds its upper
+  bound), named `b[lo:hi]`.
 - **`unique` / `priority` violations** (12.4.2, 12.5.3) are reported as
   warnings (`'unique if' statement violated ...`) when the process
   resumes or at the end of the time step, like deferred assertions, and the

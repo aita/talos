@@ -1,0 +1,1 @@
+tests/sv/err_y23_ref_fork.sv:4: the reference argument r cannot be used in a fork-join_none (only a `ref static` argument can)

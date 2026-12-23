@@ -287,6 +287,42 @@ impl Lexer {
         Ok(())
     }
 
+    /// the declaration of the built-in class weak_reference (IEEE 1800-2023
+    /// 8.30), as the first item of the compilation unit of a source that
+    /// uses the name and does not declare it
+    pub fn add_weak_reference(&mut self) {
+        let is = |t: &Token, n: &str| matches!(&t.t, Tok::Id(x) if x == n);
+        let uses: Vec<usize> = (0..self.toks.len()).filter(|&i| is(&self.toks[i], "weak_reference") && !self.toks[i].v1364).collect();
+        let declared = |i: usize| i > 0 && (is(&self.toks[i - 1], "class") || matches!(&self.toks[i - 1].t, Tok::Kw("class")));
+        if uses.is_empty() || uses.iter().any(|&i| declared(i)) {
+            return;
+        }
+        let n = self.toks.len();
+        let at = (self.toks[uses[0]].line, self.toks[uses[0]].file);
+        self.kw_stack.clear();
+        self.file_std = Std::Sv2017;
+        if self.lex_source("weak_reference", WEAK_REFERENCE, None).is_err() {
+            return;
+        }
+        self.files.pop();
+        let user = self.toks.drain(..n).collect::<Vec<_>>();
+        for t in &mut self.toks {
+            (t.line, t.file) = at;
+        }
+        // (`std::weak_reference` is written without the package name)
+        let mut moved = Vec::with_capacity(n + 1);
+        let std = |i: usize| is(&user[i], "std") && matches!(user.get(i + 1).map(|t| &t.t), Some(Tok::Op("::"))) && user.get(i + 2).is_some_and(|t| is(t, "weak_reference"));
+        for (i, t) in user.iter().enumerate() {
+            moved.push(self.toks.len());
+            if !(std(i) || i > 0 && std(i - 1)) {
+                self.toks.push(t.clone());
+            }
+        }
+        moved.push(self.toks.len());
+        self.ts_marks.iter_mut().for_each(|m| m.0 = moved[m.0]);
+        self.ud_marks.iter_mut().for_each(|m| m.0 = moved[m.0]);
+    }
+
     pub fn finish(mut self) -> (Vec<Token>, Vec<String>) {
         let line = self.toks.last().map(|t| t.line).unwrap_or(1);
         let file = self.toks.last().map(|t| t.file).unwrap_or(0);
@@ -400,7 +436,11 @@ impl Lexer {
                 self.directive(st)?;
             } else if !st.active() {
                 // skip anything else inside an inactive conditional, but keep strings intact
-                if c == b'"' {
+                if st.starts("\"\"\"") {
+                    let e = skip_string(&st.src, st.i);
+                    st.line += st.src[st.i..e].iter().filter(|&&c| c == b'\n').count() as u32;
+                    st.i = e;
+                } else if c == b'"' {
                     st.i += 1;
                     while st.i < st.src.len() && st.src[st.i] != b'"' && st.src[st.i] != b'\n' {
                         if st.src[st.i] == b'\\' {
@@ -430,7 +470,11 @@ impl Lexer {
                             st.line += 1;
                             st.i += 1;
                         }
-                        b'"' => st.i = skip_string(&st.src, st.i),
+                        b'"' => {
+                            let e = skip_string(&st.src, st.i);
+                            st.line += st.src[st.i..e].iter().filter(|&&c| c == b'\n').count() as u32;
+                            st.i = e;
+                        }
                         _ => st.i += 1,
                     }
                 }
@@ -441,8 +485,10 @@ impl Lexer {
                 st.i += 2;
             } else if c == b'"' {
                 let mut buf = Vec::new();
-                st.i += 1;
-                while st.i < st.src.len() && st.src[st.i] != b'"' {
+                let triple = st.starts("\"\"\"");
+                let first = st.line;
+                st.i += if triple { 3 } else { 1 };
+                while st.i < st.src.len() && if triple { !st.starts("\"\"\"") } else { st.src[st.i] != b'"' } {
                     if st.src[st.i] == b'\\' && st.i + 1 < st.src.len() {
                         let e = st.src[st.i + 1];
                         match e {
@@ -484,7 +530,9 @@ impl Lexer {
                         }
                         st.i += 2;
                     } else {
-                        if st.src[st.i] == b'\n' {
+                        if st.src[st.i] == b'\n' && triple {
+                            st.line += 1;
+                        } else if st.src[st.i] == b'\n' {
                             // only an escaped newline continues a string
                             // literal on the next line (IEEE 1800-2017 5.9)
                             return Err(self.err(st, "unterminated string literal (a newline in a string must be escaped with \\)"));
@@ -494,9 +542,12 @@ impl Lexer {
                     }
                 }
                 if st.i >= st.src.len() {
+                    if triple {
+                        st.line = first;
+                    }
                     return Err(self.err(st, "unterminated string literal"));
                 }
-                st.i += 1;
+                st.i += if triple { 3 } else { 1 };
                 self.push(st, Tok::Str(String::from_utf8_lossy(&buf).into_owned()));
             } else if c == b'$' && st.i + 1 < st.src.len() && is_id_start(st.src[st.i + 1]) {
                 let j = st.ident_end(st.i + 1);
@@ -1134,8 +1185,30 @@ impl Scan {
     }
 }
 
+/// (the handle is kept as a number, which does not keep the object alive)
+const WEAK_REFERENCE: &str = "
+class weak_reference #(type T = int);
+  local longint unsigned id;
+  function new(T referent); id = $__weak_id(referent); endfunction
+  function T get(); T t; return $__weak_get(id, t); endfunction
+  function void clear(); id = 0; endfunction
+  static function longint get_id(T obj); return $__weak_id(obj); endfunction
+endclass
+";
+
+/// the quotes of a string literal that may hold newlines and quotes
+/// (IEEE 1800-2023 5.9)
+const TRIPLE: &[u8] = b"\"\"\"";
+
 /// end (exclusive) of the string literal starting at `p` (a `"`)
 fn skip_string(src: &[u8], mut p: usize) -> usize {
+    if src[p..].starts_with(TRIPLE) {
+        p += 3;
+        while p < src.len() && !src[p..].starts_with(TRIPLE) {
+            p += if src[p] == b'\\' { 2 } else { 1 };
+        }
+        return (p + 3).min(src.len());
+    }
     p += 1;
     while p < src.len() && src[p] != b'"' {
         if src[p] == b'\\' {
@@ -1278,6 +1351,15 @@ fn macro_body(st: &mut Scan) -> Option<String> {
         }
         if c == b'"' {
             let e = skip_string(src, i);
+            if src[i..].starts_with(TRIPLE) {
+                if e < i + 6 || !src[..e].ends_with(TRIPLE) {
+                    return None;
+                }
+                st.line += src[i..e].iter().filter(|&&c| c == b'\n').count() as u32;
+                body.extend_from_slice(&src[i..e]);
+                i = e;
+                continue;
+            }
             // a string literal ends on its line (a `\` line continuation aside)
             let mut k = i + 1;
             while k < e {

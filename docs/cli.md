@@ -79,7 +79,8 @@ Input:
                               `timescale (e.g. 1ns/1ps)
   --std VERSION               language version: 1364-1995, 1364-2001,
                               1364-2005, 1800-2005, 1800-2009, 1800-2012,
-                              1800-2017 (short forms such as 2005, sv2017)
+                              1800-2017, 1800-2023 (short forms such as 2005,
+                              sv2017)
   --std-v VERSION             language version of .v / .vh / .vlib files
   --max-errors N              report at most N errors of the source (default
                               20, 0: all)

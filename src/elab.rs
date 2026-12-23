@@ -599,6 +599,10 @@ pub struct Elab {
     /// elaborating the branches of a fork (of the current procedure or
     /// subroutine): the blocks there can run in several threads at once
     in_fork: u32,
+    /// formals passed by `ref` (true: `ref static`), and the ones of the
+    /// subroutine being elaborated that a fork-join_any / join_none may not use
+    ref_formals: HashMap<VarId, bool>,
+    fork_refs: Vec<VarId>,
     /// number of instances of an interface when a virtual interface access
     /// to it was first elaborated
     vif_used: HashMap<String, (usize, Loc)>,
@@ -952,6 +956,8 @@ impl Elab {
             nested_units: Default::default(),
             block_autos: Default::default(),
             in_fork: 0,
+            ref_formals: HashMap::new(),
+            fork_refs: Vec::new(),
             relaxed_order: false,
             late_header_ports: Vec::new(),
             bind_mods: HashMap::new(),
@@ -2245,7 +2251,7 @@ impl Elab {
                                 _ => return err(x.loc, format!("argument {} of {} must be an unpacked array", k + 1, func.name)),
                             }
                         }
-                        if def.args.get(k).is_some_and(|fa| fa.refk == 1) && func.refs.contains(v) {
+                        if def.args.get(k).is_some_and(|fa| fa.refk & 3 == 1) && func.refs.contains(v) {
                             alias = self.ref_region(&xs, &x, *v)?;
                         }
                         let bsc = new_scope(Some(&xs), &xs.borrow().path.clone());
@@ -2319,7 +2325,10 @@ impl Elab {
             }
             if def.args.get(k).is_some_and(|fa| fa.refk > 0) && !is_default {
                 if let Some((x, xs)) = &a {
-                    self.ref_actual(xs, x, *v, def.args[k].refk == 2)?;
+                    self.ref_actual(xs, x, *v, def.args[k].refk & 3 == 2)?;
+                    if def.args[k].refk & ast::REF_STATIC != 0 {
+                        self.static_actual(xs, x)?;
+                    }
                 }
             }
             if *dir == "output" || *dir == "inout" {
@@ -2403,6 +2412,42 @@ impl Elab {
         Ok(())
     }
 
+    /// `$stacktrace`: the scope and the line of the call (the callers are
+    /// not known at elaboration)
+    pub(super) fn stack_text(&self, sc: &ScopeRef, l: Loc) -> String {
+        let file = self.d.files.get(l.file as usize).cloned().unwrap_or_default();
+        format!("#0 {} ({}:{})", sc.borrow().path, file, l.line)
+    }
+
+    /// the actual of a `ref static` argument is a static variable
+    fn static_actual(&mut self, sc: &ScopeRef, x: &ast::Expr) -> R<()> {
+        let (lv, _) = self.lval(sc, x)?;
+        let mut rs = Vec::new();
+        self.lv_regions(&lv, &mut rs);
+        if rs.is_empty() || matches!(lv, LV::CElem(..) | LV::Prop(..)) || rs.iter().any(|(v, _)| self.d.vars[*v as usize].automatic && self.ref_formals.get(v) != Some(&true)) {
+            return err(x.loc, format!("{} is not a static variable: it cannot be passed to a ref static argument", show_name(x)));
+        }
+        Ok(())
+    }
+
+    /// `it.m` with `m` the name given to the index method of iterator `it`;
+    /// the default name `index` is one only where the objects iterated over
+    /// have no member of that name
+    fn named_index(&mut self, sc: &ScopeRef, it: &ast::Expr, m: &str) -> Option<Expr> {
+        let AK::Id(n) = &it.k else { return None };
+        let Some(Sym::Var(v)) = lookup(sc, &format!("{}.{}", n, m)) else { return None };
+        if m == "index" {
+            if let Some(Sym::Var(o)) = lookup(sc, n) {
+                let c = self.var_ty[o as usize].cls?;
+                self.class_members(c, it.loc).ok()?;
+                if self.classes[c as usize].builtin.is_some() || self.classes[c as usize].scope.borrow().tbl.contains_key(m) {
+                    return None;
+                }
+            }
+        }
+        Some(self.var_expr(v).0)
+    }
+
     fn func_sym(&mut self, sc: &ScopeRef, f: &ast::Expr) -> R<Rc<RefCell<FEntry>>> {
         let sym = match &f.k {
             AK::Id(n) => lookup_func(sc, n).or_else(|| self.upward_func(sc, n)),
@@ -2432,6 +2477,9 @@ impl Elab {
             if let Some(e) = self.cover_method(sc, obj, m, args, l)? {
                 return Ok(e);
             }
+            if let Some(x) = self.named_index(sc, obj, m).filter(|_| args.is_empty()) {
+                return Ok(x);
+            }
             if let Some(r) = self.class_method_call(sc, obj, m, args, false, l)? {
                 return match r {
                     elab_class::Inv::E(e) => Ok(e),
@@ -2440,8 +2488,8 @@ impl Elab {
             }
         }
         // `item.index` inside a with clause
-        if let (AK::Id(n), "index", true) = (&obj.k, m, args.is_empty()) {
-            if let Some(Sym::Var(v)) = lookup(sc, &format!("{}.index", n)) {
+        if let (AK::Id(n), true) = (&obj.k, args.is_empty()) {
+            if let Some(Sym::Var(v)) = lookup(sc, &format!("{}.{}", n, m)) {
                 return Ok(self.var_expr(v).0);
             }
         }
@@ -2515,7 +2563,12 @@ impl Elab {
             (None, []) => Some(None),
             (Some(_), []) => Some(Some("item")),
             (Some(_), [ast::Expr { k: AK::Id(n), .. }]) => Some(Some(n.as_str())),
+            (Some(_), [ast::Expr { k: AK::Id(n), .. }, ast::Expr { k: AK::Id(_), .. }]) => Some(Some(n.as_str())),
             _ => None,
+        };
+        let index = match args {
+            [_, ast::Expr { k: AK::Id(n), .. }] => n.as_str(),
+            _ => "index",
         };
         if let (Some(op), true, Some(iter), [(a, b)], Some(et)) = (op, in_obj, iter, t.dims.as_slice(), &t.elem) {
             if et.kind == VKind::Logic && et.cont.is_none() {
@@ -2532,8 +2585,8 @@ impl Elab {
                             let x = elab_sva::map_ast(w, &mut |n: &ast::Expr| {
                                 Ok(match &n.k {
                                     AK::Id(id) if id == it => Some(ix.clone()),
-                                    AK::MethodCall(o, mm, ma) if mm == "index" && ma.is_empty() && matches!(&o.k, AK::Id(id) if id == it) => Some(num.clone()),
-                                    AK::Member(o, mm) if mm == "index" && matches!(&o.k, AK::Id(id) if id == it) => Some(num.clone()),
+                                    AK::MethodCall(o, mm, ma) if mm == index && ma.is_empty() && matches!(&o.k, AK::Id(id) if id == it) => Some(num.clone()),
+                                    AK::Member(o, mm) if mm == index && matches!(&o.k, AK::Id(id) if id == it) => Some(num.clone()),
                                     _ => None,
                                 })
                             })?;
@@ -2856,6 +2909,39 @@ impl Elab {
                 })
             }
             "$cast" => return self.dyncast_expr(sc, args, l),
+            // the time unit / precision as a power of ten (IEEE 1800-2023 20.4)
+            "$timeunit" | "$timeprecision" => {
+                let ts = match args_e.first() {
+                    None => sc.borrow().ts,
+                    Some(x) if matches!(&x.k, AK::Id(n) | AK::SysCall(n, _) if n == "$root") => (self.prec, self.prec),
+                    Some(x) => match self.scope_of(sc, x)? {
+                        Some(s) => s.borrow().ts,
+                        None => match &x.k {
+                            // the enclosing module by its name
+                            AK::Id(n) if *n == self.cover.unit => sc.borrow().ts,
+                            _ => return err(l, format!("{}: {} is not a scope", name, show_name(x))),
+                        },
+                    },
+                };
+                Expr::int32(if name == "$timeunit" { ts.0 } else { ts.1 } as i64)
+            }
+            // the object behind a weak_reference (see lexer::WEAK_REFERENCE)
+            "$__weak_id" | "$__weak_get" => {
+                let v = a(self)?;
+                match (name, v.as_slice()) {
+                    ("$__weak_id", [o]) if o.cls.is_some() => Expr::new(EK::Sys(name.into(), vec![o.clone()]), 64, false),
+                    ("$__weak_get", [h, o]) if o.cls.is_some() => {
+                        let mut x = Expr::new(EK::Sys(name.into(), vec![h.clone()]), 64, false);
+                        x.cls = o.cls;
+                        x
+                    }
+                    _ => return err(l, "the parameter of weak_reference must be a class"),
+                }
+            }
+            "$stacktrace" => {
+                let s = self.stack_text(sc, l);
+                return self.expr(sc, &ast::mk(AK::Str(s), l));
+            }
             "$time" | "$stime" | "$realtime" => {
                 // scaled to the time unit of the scope: k = unit - global precision
                 let k = sc.borrow().ts.0 - self.prec;
@@ -3543,6 +3629,7 @@ impl Elab {
                     Ok((prop_expr(this, idx, &t), t))
                 }
                 Some(sym) => self.sym_value(sym, name, l),
+                None if name == ast::DEFAULT_ARGS => err(l, "`default` is only allowed as an argument of super.new in a constructor with a default argument"),
                 None => err(l, format!("undeclared identifier {}", name)),
             },
             AK::Scoped(p, n) => match self.scoped_lookup(sc, p, n, l)? {
@@ -3567,6 +3654,10 @@ impl Elab {
                 if let Some(x) = self.sva_seq_member(sc, b, f, l)? {
                     return Ok((x, Rc::new(Ty::bits(1, false, true))));
                 }
+                if let Some(x) = self.named_index(sc, b, f) {
+                    let t = Rc::new(Ty::bits(x.w, x.s, false));
+                    return Ok((x, t));
+                }
                 if let Some(r) = self.class_member_sel(sc, b, f, l)? {
                     return Ok(r);
                 }
@@ -3580,8 +3671,8 @@ impl Elab {
                         None => return err(l, format!("{} not found in {}", f, s.borrow().path)),
                     }
                 }
-                if let (AK::Id(n), "index") = (&b.k, f.as_str()) {
-                    if let Some(Sym::Var(v)) = lookup(sc, &format!("{}.index", n)) {
+                if let AK::Id(n) = &b.k {
+                    if let Some(Sym::Var(v)) = lookup(sc, &format!("{}.{}", n, f)) {
                         return Ok(self.var_expr(v));
                     }
                 }
@@ -3827,7 +3918,7 @@ impl Elab {
             Some(c) => format!("{}::{}", self.classes[c as usize].name, def.name),
             None => def.name.clone(),
         };
-        self.d.funcs.push(Func { name: fname, ret: None, args: vec![], locals: vec![], body: Stmt::Null, is_task: def.is_task, automatic: def.automatic, autos: vec![], refs: vec![], statics: vec![] });
+        self.d.funcs.push(Func { name: fname, ret: None, args: vec![], locals: vec![], body: Stmt::Null, is_task: def.is_task, automatic: def.automatic, autos: vec![], refs: vec![], static_refs: vec![], statics: vec![] });
         fe.borrow_mut().id = Some(id);
         fe.borrow_mut().body = Some(fsc.clone());
         if mcls.is_none() && self.dpi.import_of(&def).is_none() {
@@ -3875,12 +3966,16 @@ impl Elab {
         for a in &def.args {
             let (t, ud) = self.decl_type(&fscope, &a.dt, &a.udims, def.loc)?;
             let v = self.make_var(&fsc, &a.name, &t, ud, false, def.loc);
-            if a.refk == 2 {
+            if a.refk & 3 == 2 {
                 // a `const ref` argument is read only (IEEE 1800-2017 13.5.2)
                 self.const_vars.insert(v);
             }
             if a.refk > 0 && def.automatic {
                 self.d.funcs[id as usize].refs.push(v);
+                if a.refk & ast::REF_STATIC != 0 {
+                    self.d.funcs[id as usize].static_refs.push(v);
+                }
+                self.ref_formals.insert(v, a.refk & ast::REF_STATIC != 0);
             }
             self.declare(&fsc, &a.name, Sym::Var(v), def.loc)?;
             args.push((a.dir, v));
@@ -3947,8 +4042,11 @@ impl Elab {
             None
         };
         let in_fork = std::mem::replace(&mut self.in_fork, 0);
+        let plain = self.d.funcs[id as usize].refs.iter().copied().filter(|v| self.ref_formals.get(v) == Some(&false)).collect();
+        let fork_refs = std::mem::replace(&mut self.fork_refs, plain);
         let r = self.func_body(&fsc, def, inits);
         self.in_fork = in_fork;
+        self.fork_refs = fork_refs;
         let extra = std::mem::replace(&mut self.auto_locals, saved_auto).unwrap_or_default();
         let autos = std::mem::replace(&mut self.static_autos, saved_sauto).unwrap_or_default();
         self.d.funcs[id as usize].autos = autos;
@@ -5733,6 +5831,14 @@ impl Elab {
                     }
                 }
                 self.in_fork -= 1;
+                if *kind != "join" && !self.fork_refs.is_empty() {
+                    // IEEE 1800-2017 9.3.2: the processes may outlive the actual
+                    let used = crate::sim::fork_vars(&b, &self.d);
+                    if let Some(v) = self.fork_refs.iter().find(|v| used.contains(v)) {
+                        let n = self.d.vars[*v as usize].name.rsplit('.').next().unwrap_or("").to_string();
+                        return err(l, format!("the reference argument {} cannot be used in a fork-{} (only a `ref static` argument can)", n, kind));
+                    }
+                }
                 let k = match *kind {
                     "join" => ForkKind::All,
                     "join_any" => ForkKind::Any,
@@ -6018,6 +6124,11 @@ impl Elab {
         }
         if let Some(s) = self.cover_systask(sc, name, args, l)? {
             return Ok(s);
+        }
+        if name == "$stacktrace" {
+            let s = ast::mk(AK::Str(self.stack_text(sc, l)), l);
+            let f = ast::mk(AK::Str("%s".into()), l);
+            return self.systask(sc, "$display", &[Some(f), Some(s)], l);
         }
         if name == "$cast" {
             let e = self.dyncast_expr(sc, args, l)?;

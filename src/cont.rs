@@ -1348,6 +1348,8 @@ impl<'a, E: Env> Ev<'a, E> {
                     seq(seen.into_iter().map(|i| key_v(&items[i].0)).collect())
                 }
             }
+            CM::Map if bct.is_assoc() => AV::O(Obj::Map(items.iter().map(|(k, _)| k.clone()).zip(wv).collect(), None)),
+            CM::Map => seq(wv),
             CM::Sum | CM::Product | CM::And | CM::Or | CM::Xor => {
                 let w = e.w;
                 let vals: Vec<V> = if has_with {

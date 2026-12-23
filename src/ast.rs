@@ -170,6 +170,10 @@ pub struct ClassDecl {
     pub ifaces: Vec<DataType>,
     pub is_iface: bool,
     pub is_virtual: bool,
+    /// `class :final C` (IEEE 1800-2023 8.20)
+    pub is_final: bool,
+    /// methods and constraints (true) with override specifiers (OVER_*)
+    pub overs: Vec<(String, bool, u8, Loc)>,
     pub items: Vec<ClassItem>,
     pub loc: Loc,
 }
@@ -178,6 +182,15 @@ pub struct ClassDecl {
 pub const CONS_IMPLICIT: u8 = 0;
 pub const CONS_EXTERN: u8 = 1;
 pub const CONS_PURE: u8 = 2;
+
+/// override specifiers `:initial`, `:extends`, `:final` (IEEE 1800-2023 8.20)
+pub const OVER_INITIAL: u8 = 1;
+pub const OVER_EXTENDS: u8 = 2;
+pub const OVER_FINAL: u8 = 4;
+
+/// the name of the `default` argument of a constructor: the arguments of the
+/// constructor of the base class (IEEE 1800-2023 8.17)
+pub const DEFAULT_ARGS: &str = "default$args";
 
 /// member visibility: public, `protected` or `local`
 pub const VIS_PUBLIC: u8 = 0;
@@ -480,10 +493,14 @@ pub enum Conn {
     Empty,
 }
 
+/// flag of `FuncArg::refk`: the actual is a static variable
+pub const REF_STATIC: u8 = 4;
+
 #[derive(Debug, Clone)]
 pub struct FuncArg {
     pub dir: &'static str,
-    /// passed by reference: 1 `ref`, 2 `const ref` (dir is then inout / input)
+    /// passed by reference: 1 `ref`, 2 `const ref` (dir is then inout /
+    /// input), plus REF_STATIC for `ref static` (IEEE 1800-2023 13.5.2)
     pub refk: u8,
     pub dt: DataType,
     pub name: String,
@@ -895,6 +912,8 @@ pub struct Covergroup {
     pub opts: Vec<CgOption>,
     pub points: Vec<Coverpoint>,
     pub crosses: Vec<Cross>,
+    /// `covergroup extends NAME` (IEEE 1800-2023 19.4.1)
+    pub extends: bool,
     pub loc: Loc,
 }
 

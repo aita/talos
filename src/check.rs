@@ -892,6 +892,7 @@ impl<'a> Checker<'a> {
                 _ => None,
             })
             .collect();
+        self.override_specs(c)?;
         for it in &c.items {
             match it {
                 ClassItem::Prop(d, ..) => self.decl(d)?,
@@ -956,6 +957,62 @@ impl<'a> Checker<'a> {
         }
         if let Some((l, n)) = bad {
             return err(l, format!("non-static member {} used in static method {}::{}", n, c.name, f.name));
+        }
+        Ok(())
+    }
+
+    /// `:initial`, `:extends` and `:final` of methods, constraints and
+    /// classes (IEEE 1800-2023 8.20)
+    fn override_specs(&mut self, c: &ClassDecl) -> R {
+        // the base classes, nearest first, and whether all of them are known
+        let mut bases: Vec<&ClassDecl> = Vec::new();
+        let mut known = true;
+        let mut todo: Vec<&DataType> = c.extends.iter().chain(&c.ifaces).collect();
+        while let Some(t) = if todo.is_empty() { None } else { Some(todo.remove(0)) } {
+            match self.cls.of_type(t) {
+                Some(b) if bases.len() < 256 && b.name != c.name => {
+                    bases.push(b);
+                    todo.extend(b.extends.iter().chain(&b.ifaces));
+                }
+                _ => known = false,
+            }
+        }
+        if let Some(b) = c.extends.as_ref().and_then(|t| self.cls.of_type(t)).filter(|b| b.is_final) {
+            return err(c.loc, format!("class {} extends class {}, which is declared :final", c.name, b.name));
+        }
+        // the members `n` of class `b`: Some(virtual)
+        let member = |b: &ClassDecl, n: &str, cons: bool| {
+            b.items.iter().find_map(|it| match it {
+                ClassItem::Method(f, v, p, ..) if !cons && f.name == n => Some(*v || *p),
+                ClassItem::Constraint(m, ..) | ClassItem::ConsProto(m, ..) if cons && m == n => Some(true),
+                _ => None,
+            })
+        };
+        for it in &c.items {
+            let (n, cons, l) = match it {
+                ClassItem::Method(f, ..) if f.name != "new" => (&f.name, false, f.loc),
+                ClassItem::Constraint(n, ..) => (n, true, c.loc),
+                ClassItem::ConsProto(n, _, _, _, l) => (n, true, *l),
+                _ => continue,
+            };
+            let spec = |k: &ClassDecl| k.overs.iter().find(|o| o.0 == *n && o.1 == cons).map(|o| (o.2, o.3));
+            let (o, l) = spec(c).unwrap_or((0, l));
+            let what = if cons { "constraint" } else { "method" };
+            let overridden = bases.iter().find(|b| member(b, n, cons) == Some(true));
+            for b in &bases {
+                if member(b, n, cons).is_some() && spec(b).is_some_and(|s| s.0 & OVER_FINAL != 0) {
+                    return err(l, format!("{}::{} overrides {} {}::{}, which is declared :final", c.name, n, what, b.name, n));
+                }
+            }
+            if let (true, Some(b)) = (o & OVER_INITIAL != 0, overridden) {
+                return err(l, format!("{} {}::{} is declared :initial but overrides {}::{}", what, c.name, n, b.name, n));
+            }
+            if o & OVER_EXTENDS != 0 && known && overridden.is_none() {
+                return err(l, format!("{} {}::{} is declared :extends but overrides no {} of a base class", what, c.name, n, if cons { "constraint" } else { "virtual method" }));
+            }
+            if o != 0 && known && overridden.is_none() && member(c, n, cons) == Some(false) {
+                return err(l, format!("method {}::{} has an override specifier but is not virtual", c.name, n));
+            }
         }
         Ok(())
     }

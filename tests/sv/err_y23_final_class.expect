@@ -1,0 +1,1 @@
+tests/sv/err_y23_final_class.sv:4: class B extends class A, which is declared :final

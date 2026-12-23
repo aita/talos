@@ -671,6 +671,15 @@ impl Elab {
                         inits.push((d.name.clone(), e, d.loc));
                     }
                 }
+                ast::ClassItem::Covergroup(cg) if cg.extends => {
+                    // the merged covergroup takes the place of the inherited one
+                    let (all, idx, base) = self.cover_extend(&scope, cg, &decl.name)?;
+                    scope.borrow_mut().tbl.remove(&format!("{}$cg", cg.name));
+                    let t = self.cover_declare_class(&scope, &all, c)?;
+                    self.d.cover.derived.push((c, base, self.d.cover.types.len() - 1));
+                    scope.borrow_mut().tbl.insert(cg.name.clone(), Sym::Prop(idx, t));
+                    cgs.push(all);
+                }
                 ast::ClassItem::Covergroup(cg) => {
                     let t = self.cover_declare_class(&scope, cg, c)?;
                     let idx = fields.len() as u32;
@@ -784,7 +793,47 @@ impl Elab {
         let parent_ctor = parent.and_then(|p| self.classes[p as usize].methods.get("new").cloned());
         if ctor_def.is_some() || !inits.is_empty() || parent_ctor.is_some() || decl.ext_args.is_some() || builtin_parent {
             let mut def = ctor_def.unwrap_or(ast::Func { name: "new".into(), rtype: None, args: vec![], decls: vec![], body: vec![], is_task: false, automatic: true, loc: decl.loc, cls: None });
+            let is_default = |a: &ast::Expr| matches!(&a.k, AK::Id(n) if n == ast::DEFAULT_ARGS);
+            let ext_default = decl.ext_args.as_ref().is_some_and(|a| a.iter().flatten().any(is_default));
+            if ext_default && !def.args.iter().any(|a| a.name == ast::DEFAULT_ARGS) {
+                if !def.args.is_empty() || !def.body.is_empty() {
+                    return err(def.loc, format!("the constructor of class {} needs a default argument, as its base class is extended with (default)", decl.name));
+                }
+                def.args.push(ast::FuncArg { dir: "input", refk: 0, dt: ast::DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: def.loc }, name: ast::DEFAULT_ARGS.into(), udims: vec![], default: None });
+            }
+            // the arguments of the base class constructor in the place of
+            // `default`; their types are the ones they have there
+            let mut passed = Vec::new();
+            if let Some(k) = def.args.iter().position(|a| a.name == ast::DEFAULT_ARGS) {
+                let (pdef, pscope) = match &parent_ctor {
+                    Some(f) => (f.borrow().def.clone(), f.borrow().scope.clone()),
+                    None if decl.extends.is_some() && !builtin_parent => (Rc::new(ast::Func { args: vec![], ..def.clone() }), scope.clone()),
+                    None => return err(def.loc, format!("class {}: a default argument needs a base class with a constructor", decl.name)),
+                };
+                let mut args = Vec::new();
+                for (j, a) in pdef.args.iter().enumerate() {
+                    if def.args.iter().any(|x| x.name == a.name) {
+                        return err(def.loc, format!("the constructor of class {} has an argument {}, as the constructor of its base class", decl.name, a.name));
+                    }
+                    let mut a = a.clone();
+                    let t = self.resolve_type(&pscope, &a.dt)?;
+                    let tn = format!("default$type{}", j);
+                    scope.borrow_mut().tbl.insert(tn.clone(), Sym::Type(t));
+                    a.dt = ast::DataType { kind: TypeKind::Named(None, tn), signed: None, packed: vec![], loc: a.dt.loc };
+                    passed.push(ast::mk(AK::Id(a.name.clone()), def.loc));
+                    args.push(a);
+                }
+                def.args.splice(k..=k, args);
+            }
+            let spread = |v: Vec<ast::Expr>| if v.iter().any(is_default) { passed.clone() } else { v };
             let mut rest = std::mem::take(&mut def.body);
+            if let Some(s) = rest.first_mut().filter(|s| is_super_new(s)) {
+                match &mut s.s {
+                    SK::MethodCall(_, _, a) => *a = spread(std::mem::take(a)),
+                    SK::Call(_, a) if a.iter().flatten().any(is_default) => *a = passed.iter().cloned().map(Some).collect(),
+                    _ => {}
+                }
+            }
             let mut body = Vec::new();
             if rest.first().map(is_super_new).unwrap_or(false) {
                 if decl.ext_args.is_some() {
@@ -794,6 +843,7 @@ impl Elab {
             } else if parent_ctor.is_some() || decl.ext_args.is_some() || builtin_parent {
                 // `extends Base(args)`: the arguments of the implicit super.new()
                 let args: Vec<ast::Expr> = decl.ext_args.clone().unwrap_or_default().into_iter().flatten().collect();
+                let args = spread(args);
                 let sup = ast::mk(AK::Id("super".into()), def.loc);
                 body.push(ast::Stmt { s: SK::MethodCall(sup, "new".into(), args), loc: def.loc });
             }
@@ -1774,6 +1824,7 @@ impl Elab {
                     let mut v = Vec::new();
                     for (it, w, per) in ds {
                         let (lo, hi) = match &it.k {
+                            AK::Dollar => (sys(crate::rand::DIST_DEFAULT, vec![], 1, false), None),
                             AK::ValRange(a, b) => (self.cons_val(sc, a)?, Some(self.cons_val(sc, b)?)),
                             _ => (self.cons_val(sc, it)?, None),
                         };
