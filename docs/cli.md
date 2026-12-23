@@ -40,7 +40,7 @@ talos cov merge a.db b.db -o all.db && talos cov report all.db
 | code | meaning |
 |------|---------|
 | 0 | success |
-| 1 | syntax or elaboration error, run-time error, `$fatal`, a VPI module or DPI library that cannot be loaded, an output file that cannot be written (`$error` and failed assertions are reported but do not change the exit status) |
+| 1 | syntax or elaboration error, run-time error, `$fatal`, a VPI module or DPI library that cannot be loaded, an output file that cannot be written (`$error` and failed assertions are reported but change the exit status only with `--error-exit`) |
 | 2 | usage error: unknown command or option, missing or invalid option value, no input files |
 | 130, 143 | the simulation was stopped by SIGINT (Ctrl-C) or SIGTERM |
 
@@ -90,6 +90,9 @@ Simulation:
                               10000000, 0: no limit)
   --seed N                    random seed (same as +ntb_random_seed=N)
   +NAME[=VALUE]               plusarg for $test$plusargs / $value$plusargs
+  --error-exit                exit with status 1 if the simulation reported an
+                              error: $error, an assertion that failed, an
+                              illegal bin hit
   --stats                     print kernel statistics and an assertion summary
                               to stderr
 
@@ -192,6 +195,14 @@ Compatibility aliases (iverilog / vvp / Questa / Xcelium spellings):
                               hyphens)
 
 ```
+
+### Errors and the exit status
+
+The simulation goes on after `$error`, so by default only `$fatal` and
+run-time errors make the exit status 1. With `--error-exit` any message
+printed as `ERROR:` does, at the end of the run. An assertion with an `else`
+action of its own counts only if the action calls `$error` (or `$fatal`);
+UVM's `uvm_error` messages, printed with `$display`, do not count.
 
 ### Stopping a simulation, endless loops
 

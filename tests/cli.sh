@@ -228,6 +228,15 @@ expect "no input files: hint" 2 'usage: talos run \[OPTIONS\] FILES' $TALOS run
 expect "missing command file" 2 'nofile.f' $TALOS run -f nofile.f
 expect "missing source file" 1 '' $TALOS run nofile.sv
 expect "\$fatal exits 1" 1 'FATAL: .*stop here' $TALOS run fatal.sv
+printf 'module t; initial begin $error("bad"); $display("goes on"); end endmodule\n' > err_exit.sv
+printf 'module t; logic c = 0; assert property (@(posedge c) 0); initial #1 c = 1; endmodule\n' > sva.sv
+printf 'module t; initial assert (0) else $info("known"); endmodule\n' > info.sv
+for m in --jit --no-jit; do
+  expect "\$error exits 0 $m" 0 'goes on' $TALOS run $m err_exit.sv
+  expect "--error-exit: \$error $m" 1 'goes on' $TALOS run $m --error-exit err_exit.sv
+  expect "--error-exit: assertion $m" 1 'Assertion failed' $TALOS run $m --error-exit sva.sv
+  expect "--error-exit: \$info $m" 0 'known' $TALOS run $m --error-exit info.sv
+done
 if grep -q after out.txt; then bad "\$fatal did not stop"; else ok; fi
 expect "\$fatal exits 1 (--no-jit)" 1 'stop here' $TALOS run --no-jit fatal.sv
 expect "\$error exits 0" 0 'ERROR: .*reported' $TALOS run err.sv
@@ -372,6 +381,17 @@ pp "\`endif without \`ifdef" 2 '`endif without `ifdef' 'module m; endmodule
 pp "line count after a skipped string" 5 '`endif without `ifdef' '`ifdef A
 "skipped
 `endif
+module m; endmodule
+`endif'
+pp "bad \`ifdef expression" 3 "expected an operator or ')'" 'module m; endmodule
+`ifdef (A &&
+ B C)
+`endif'
+pp "\`ifdef without a name" 1 '`ifdef needs a macro name' '`ifdef
+module m; endmodule
+`endif'
+pp "line count after a multi-line \`ifdef expression" 4 '`endif without `ifdef' '`ifdef (A ||
+  B) `endif
 module m; endmodule
 `endif'
 pp "undefined macro" 1 'undefined macro `NOPE' 'module m; initial $display(`NOPE); endmodule'

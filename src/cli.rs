@@ -62,6 +62,8 @@ pub struct Opts {
     pub libexts: Vec<String>,
     pub libfiles: Vec<PathBuf>,
     pub stats: bool,
+    /// $error and failed assertions make the exit status 1
+    pub error_exit: bool,
     /// --jit / --no-jit; None: the default (the JIT)
     pub jit: Option<bool>,
     pub jit_report: bool,
@@ -115,6 +117,7 @@ impl Opts {
             libexts: vec![],
             libfiles: vec![],
             stats: false,
+            error_exit: false,
             jit: None,
             jit_report: false,
             coverage: false,
@@ -174,6 +177,7 @@ enum Act {
     MaxDeltas,
     Seed,
     Stats,
+    ErrorExit,
     Jit,
     NoJit,
     TwoState,
@@ -299,6 +303,8 @@ static SPECS: &[Spec] = &[
       "random seed (same as +ntb_random_seed=N)"),
     s(&[], false, Act::Doc, Grp::Sim, RUN, "+NAME[=VALUE]",
       "plusarg for $test$plusargs / $value$plusargs"),
+    s(&["--error-exit"], false, Act::ErrorExit, Grp::Sim, RUN, "--error-exit",
+      "exit with status 1 if the simulation reported an error: $error, an\nassertion that failed, an illegal bin hit"),
     s(&["--stats"], false, Act::Stats, Grp::Sim, RUN, "--stats",
       "print kernel statistics and an assertion summary to stderr"),
     // ------------------------------------------------------------ Engine
@@ -566,6 +572,7 @@ fn apply(o: &mut Opts, act: Act, opt: &str, v: String) -> Result<(), CliErr> {
             o.plusargs.push(format!("ntb_random_seed={}", n));
         }
         Act::Stats => o.stats = true,
+        Act::ErrorExit => o.error_exit = true,
         Act::Jit => o.jit = Some(true),
         Act::NoJit => o.jit = Some(false),
         Act::TwoState => o.two_state = true,
@@ -761,8 +768,8 @@ pub const EXIT_CODES: &str = "Exit status:
   0  success
   1  error: syntax or elaboration error, run-time error, $fatal, a VPI module
      or DPI library that cannot be loaded, an output file that cannot be
-     written ($error and failed assertions are reported but do not change
-     the exit status)
+     written ($error and failed assertions are reported but change the
+     exit status only with --error-exit)
   2  usage error: unknown command or option, missing or invalid option
      value, no input files
   130, 143  stopped by SIGINT (Ctrl-C) or SIGTERM

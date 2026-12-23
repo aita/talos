@@ -23,6 +23,7 @@ mod lexer;
 mod obj;
 mod rand;
 mod parser;
+mod pp_cond;
 mod scan;
 mod refwait;
 mod sdyn;
@@ -544,7 +545,7 @@ fn run(o: &Opts) -> Result<i32, String> {
     match r {
         // (as a shell reports a process that the signal ended)
         Ok(()) if k.interrupted.is_some() => Ok(128 + k.interrupted.as_ref().map_or(0, |x| x.0)),
-        Ok(()) => Ok(if k.fatal || write_failed { 1 } else { 0 }),
+        Ok(()) => Ok(if k.fatal || write_failed || (o.error_exit && k.errors > 0) { 1 } else { 0 }),
         Err(e) => {
             // name the file of a run-time error location
             let e = match e.find(" [at file ") {
