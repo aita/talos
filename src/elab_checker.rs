@@ -478,11 +478,11 @@ fn sample_e(e: &ast::Expr, own: &HashSet<String>) -> R<ast::Expr> {
         }
         let mut ids = Vec::new();
         ix.iter().for_each(|i| elab_sva::ast_ids(i, &mut ids));
-        if ids.iter().any(|i| own.contains(i)) {
-            // (selected by a variable of the procedure)
-            return Ok(Some(x.clone()));
-        }
-        Ok(Some(ast::mk(AK::SysCall("$sampled".into(), vec![Some(x.clone())]), x.loc)))
+        // (the indices read variables of the procedure as they are)
+        ids.retain(|i| own.contains(i));
+        ids.dedup();
+        let args = std::iter::once(x.clone()).chain(ids.iter().map(|i| id(i, x.loc))).map(Some).collect();
+        Ok(Some(ast::mk(AK::SysCall("$sampled".into(), args), x.loc)))
     })
 }
 

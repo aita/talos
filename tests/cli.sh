@@ -490,6 +490,92 @@ same "run ignores --lint" $TALOS run --lint-error std.v -- $TALOS run std.v
 expect "--lint-error without warnings" 0 '^ok' $TALOS check --lint-error std.v
 same "no --lint, no warnings" sh -c "$TALOS check rules.sv 2>&1 | grep -c warning" -- sh -c 'echo 0; exit 1'
 
+# --libmap and configurations (IEEE 1800-2017 clause 33)
+mkdir -p maps/rtl maps/gate/sub maps/tb
+cat > maps/tb/top.v <<'E'
+module top;
+  reg [7:0] a = 3, b = 4; wire [7:0] s1, s2, s3;
+  adder #(8) a1(a, b, s1);
+  mid m(a, b, s2);
+  adder #(8, 5) arr[1:0](a, b, s3);
+endmodule
+module mid(input [7:0] a, b, output [7:0] s);
+  adder #(.W(8)) a2(a, b, s);
+endmodule
+E
+cat > maps/rtl/adder.v <<'E'
+module adder #(parameter W = 4, D = 1) (input [W-1:0] a, b, output [W-1:0] s);
+  initial $display("%m %l W=%0d D=%0d", W, D);
+  leaf l();
+endmodule
+`include "leaf.vh"
+E
+echo 'module leaf; initial $display("%m %l"); endmodule' > maps/rtl/leaf.vh
+{ grep -v include maps/rtl/adder.v; cat maps/rtl/leaf.vh; grep -v 'include\|leaf' maps/rtl/adder.v | sed 's/adder/fast/'; } > maps/gate/sub/adder.v
+cat > maps/lib.map <<'E'
+/* the libraries */ library rtlLib rtl/*.v; // rtl
+library gateLib .../sub/;
+library tbLib "tb/top.v", tb/*.v;
+E
+cat > maps/cfg.v <<'E'
+config c_gate; design tbLib.top; default liblist gateLib tbLib; endconfig : c_gate
+config c_mix;
+  localparam D = 7;
+  design tbLib.top;
+  default liblist rtlLib tbLib;
+  instance top.m liblist gateLib tbLib;
+  instance top.arr[0] use gateLib.adder;
+  instance top.a1 use #(.D(D + 1));
+endconfig
+config c_cell;
+  design tbLib.top;
+  default liblist rtlLib tbLib;
+  cell adder use gateLib.fast #(.D());
+  cell rtlLib.leaf use gateLib.leaf;
+  instance top.a1 use rtlLib.adder #();
+endconfig
+config sub; design gateLib.adder; default liblist gateLib; instance adder.l use rtlLib.leaf; endconfig
+config c_hier; design tbLib.top; default liblist rtlLib tbLib; instance top.m.a2 use sub:config; endconfig
+E
+MAPF="maps/tb/top.v maps/rtl/adder.v maps/gate/sub/adder.v"
+# libs NAME TOP LINES: the bindings, `instance library.cell parameters`
+libs() {
+  $TALOS run --libmap maps/lib.map --top $2 maps/cfg.v $MAPF 2>&1 | sort > a.txt
+  printf "$3" | sort > b.txt
+  if diff a.txt b.txt > diff.txt; then ok; else bad "$1"; head -8 diff.txt; fi
+}
+libs "libraries without a configuration" top 'top.a1 rtlLib.adder W=8 D=1\ntop.a1.l rtlLib.leaf\ntop.m.a2 rtlLib.adder W=8 D=1\ntop.m.a2.l rtlLib.leaf\ntop.arr[0] rtlLib.adder W=8 D=5\ntop.arr[0].l rtlLib.leaf\ntop.arr[1] rtlLib.adder W=8 D=5\ntop.arr[1].l rtlLib.leaf\n'
+libs "config: default liblist" c_gate 'top.a1 gateLib.adder W=8 D=1\ntop.a1.l gateLib.leaf\ntop.m.a2 gateLib.adder W=8 D=1\ntop.m.a2.l gateLib.leaf\ntop.arr[0] gateLib.adder W=8 D=5\ntop.arr[0].l gateLib.leaf\ntop.arr[1] gateLib.adder W=8 D=5\ntop.arr[1].l gateLib.leaf\n'
+libs "config: instance clauses" c_mix 'top.a1 rtlLib.adder W=8 D=8\ntop.a1.l rtlLib.leaf\ntop.m.a2 gateLib.adder W=8 D=1\ntop.m.a2.l gateLib.leaf\ntop.arr[0] gateLib.adder W=8 D=5\ntop.arr[0].l rtlLib.leaf\ntop.arr[1] rtlLib.adder W=8 D=5\ntop.arr[1].l rtlLib.leaf\n'
+libs "config: cell clauses" c_cell 'top.a1 rtlLib.adder W=4 D=1\ntop.a1.l gateLib.leaf\ntop.m.a2 gateLib.fast W=8 D=1\ntop.arr[0] gateLib.fast W=8 D=1\ntop.arr[1] gateLib.fast W=8 D=1\n'
+libs "config: hierarchical" c_hier 'top.a1 rtlLib.adder W=8 D=1\ntop.a1.l rtlLib.leaf\ntop.m.a2 gateLib.adder W=8 D=1\ntop.m.a2.l rtlLib.leaf\ntop.arr[0] rtlLib.adder W=8 D=5\ntop.arr[0].l rtlLib.leaf\ntop.arr[1] rtlLib.adder W=8 D=5\ntop.arr[1].l rtlLib.leaf\n'
+printf 'include "maps/lib.map";\nconfig mc; design tbLib.top;\n default liblist gateLib tbLib; endconfig : mc\n' > m2.map
+expect "--libmap: include and a configuration" 0 '^top.a1 gateLib.adder' $TALOS run --libmap m2.map --top mc $MAPF
+expect "--libmap with -y" 0 '^top.a1 gateLib.adder' $TALOS run --libmap maps/lib.map -y maps/gate/sub --top c_gate maps/cfg.v maps/tb/top.v
+printf 'library a maps/rtl/*.v; library b maps/rtl/add*.v;\n' > m3.map
+expect "--libmap: a file in two libraries" 1 'in the libraries a and b' $TALOS run --libmap m3.map $MAPF
+printf 'library a maps/rtl/*.v\nlibrary b x;' > m4.map
+expect "--libmap: a syntax error" 1 "m4.map:2: expected ',' or ';'" $TALOS run --libmap m4.map $MAPF
+expect "--libmap: no such file" 1 'nofile.map: ' $TALOS run --libmap nofile.map $MAPF
+# cfgerr NAME PATTERN CLAUSES
+cfgerr() {
+  printf 'config c; %s endconfig\n' "$3" > cfgerr.v
+  expect "config: $1" 1 "$2" $TALOS run --libmap maps/lib.map --top c cfgerr.v $MAPF
+}
+cfgerr "cell not in the liblist" 'unknown module adder \(config c searches the libraries tbLib\)' 'design tbLib.top; default liblist tbLib;'
+cfgerr "design cell" 'config c: no cell top in library work' 'design top;'
+cfgerr "unknown library" 'config c: unknown library nolib' 'design tbLib.top; default liblist nolib;'
+cfgerr "path" 'config c: instance tap.a1 is not below a cell' 'design tbLib.top; instance tap.a1 liblist gateLib;'
+cfgerr "unknown cell" 'config c: no cell nocell in library gateLib' 'design tbLib.top; default liblist rtlLib tbLib; instance top.a1 use gateLib.nocell;'
+cfgerr "unknown parameter" 'unknown parameter QQ' 'design tbLib.top; default liblist rtlLib tbLib; instance top.a1 use #(.QQ(1));'
+cfgerr "unknown config" 'config c: unknown config foo' 'design tbLib.top; default liblist rtlLib tbLib; instance top.a1 use foo:config;'
+cfgerr "two defaults" 'more than one default clause' 'design tbLib.top; default liblist rtlLib; default liblist gateLib;'
+cfgerr "two clauses" 'more than one clause for instance top.a1' 'design tbLib.top; instance top.a1 liblist gateLib; instance top.a1 use gateLib.fast;'
+cfgerr "liblist of a library cell" 'which names its library' 'design tbLib.top; cell rtlLib.adder liblist gateLib;'
+cfgerr "no design" 'config c has no design statement' 'default liblist rtlLib;'
+printf 'config c; design tbLib.top; default liblist rtlLib tbLib; instance top.zz liblist gateLib; endconfig\n' > cfgerr.v
+expect "config: an instance that does not exist" 0 'instance top.zz is not an instance' $TALOS run --libmap maps/lib.map --top c cfgerr.v $MAPF
+
 # --uvm-dpi: UVM's dpi/uvm_dpi.cc must be found; the C++ compiler must run
 printf 'module m;\n  initial $display("ok");\nendmodule\n' > uvmd.sv
 expect "--uvm-dpi without UVM" 1 '^error: --uvm-dpi: cannot find UVM' env -u UVM_HOME $TALOS run --uvm-dpi uvmd.sv

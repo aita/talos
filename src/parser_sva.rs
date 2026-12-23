@@ -27,7 +27,7 @@ impl Parser {
         self.word_k(0, s)
     }
 
-    fn accept_word(&mut self, s: &str) -> bool {
+    pub(super) fn accept_word(&mut self, s: &str) -> bool {
         if self.word(s) {
             self.adv();
             true

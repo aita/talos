@@ -646,6 +646,52 @@ pub enum Item {
     Bind(String, Vec<String>, Vec<Item>, Loc),
     Checker(std::rc::Rc<CheckerDecl>),
     CheckerInst(std::rc::Rc<CheckerInst>),
+    Config(std::rc::Rc<ConfigDecl>),
+}
+
+/// a configuration (IEEE 1800-2017 33.4)
+#[derive(Debug, Clone)]
+pub struct ConfigDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    /// `design [library.]cell ...`
+    pub design: Vec<(Option<String>, String)>,
+    /// `default liblist ...`
+    pub default: Option<Vec<String>>,
+    pub rules: Vec<ConfigRule>,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfigRule {
+    pub target: ConfigTarget,
+    pub act: ConfigAct,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigTarget {
+    /// the components of an instance path
+    Inst(Vec<String>),
+    Cell(Option<String>, String),
+}
+
+impl std::fmt::Display for ConfigTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            ConfigTarget::Inst(p) => write!(f, "instance {}", p.join(".")),
+            ConfigTarget::Cell(Some(l), c) => write!(f, "cell {}.{}", l, c),
+            ConfigTarget::Cell(None, c) => write!(f, "cell {}", c),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ConfigAct {
+    Liblist(Vec<String>),
+    /// `use [cell] [#(...)] [:config]`; a parameter without a value gets
+    /// the default of the cell
+    Use { cell: Option<(Option<String>, String)>, params: Option<Vec<(String, Option<Expr>)>>, config: bool },
 }
 
 /// a checker declaration (IEEE 1800-2017 17.2)
@@ -961,6 +1007,8 @@ pub enum UnitKind {
     Program,
     /// the body of a checker (17)
     Checker,
+    /// a configuration (33.4): one `Item::Config`
+    Config,
 }
 
 /// a user-defined primitive

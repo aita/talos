@@ -1529,7 +1529,7 @@ impl<'a, E: Env> Ev<'a, E> {
                         match conv {
                             '%' => out.push('%'),
                             'm' | 'M' => out.push_str(scope),
-                            'l' | 'L' => out.push_str("work.top"),
+                            'l' | 'L' => out.push_str(&binding(scope)),
                             _ => {
                                 if i < args.len() {
                                     let x = &args[i];
@@ -2117,6 +2117,33 @@ impl<'a, E: Env> Ev<'a, E> {
 pub fn trace_calls() -> bool {
     thread_local!(static ON: bool = std::env::var_os("TALOS_TRACE_CALLS").is_some());
     ON.with(|x| *x)
+}
+
+thread_local! {
+    /// the library and cell of every instance, for `%l`
+    static BINDINGS: std::cell::RefCell<std::collections::HashMap<String, String>> = Default::default();
+}
+
+pub fn set_bindings(insts: &[crate::ir::InstInfo]) {
+    BINDINGS.with(|b| *b.borrow_mut() = insts.iter().map(|i| (i.path.clone(), format!("{}.{}", i.lib, i.def))).collect());
+}
+
+/// `%l`: the library binding of the instance `scope` is in (IEEE 1800-2017
+/// 21.2.1.1, 33.7)
+fn binding(scope: &str) -> String {
+    BINDINGS.with(|b| {
+        let b = b.borrow();
+        let mut p = scope;
+        loop {
+            if let Some(x) = b.get(p) {
+                return x.clone();
+            }
+            match p.rfind('.') {
+                Some(k) => p = &p[..k],
+                None => return "work.$unit".into(),
+            }
+        }
+    })
 }
 
 /// a value formatted with a conversion: a string with `%s` gives its

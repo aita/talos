@@ -793,6 +793,8 @@ pub struct ParamInfo {
 #[derive(Debug, Clone)]
 pub struct InstInfo {
     pub path: String,
+    /// the library of the module
+    pub lib: String,
     /// module (definition) name
     pub def: String,
     pub interface: bool,

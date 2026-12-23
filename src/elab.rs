@@ -42,6 +42,8 @@ mod elab_sevtask;
 mod elab_bind;
 #[path = "elab_checker.rs"]
 mod elab_checker;
+#[path = "elab_config.rs"]
+mod elab_config;
 #[path = "elab_class.rs"]
 mod elab_class;
 #[path = "elab_dpi.rs"]
@@ -605,6 +607,8 @@ pub struct Elab {
     /// elaborating the branches of a fork (of the current procedure or
     /// subroutine): the blocks there can run in several threads at once
     in_fork: u32,
+    /// libraries and configurations
+    pub libs: elab_config::Libs,
     chk: elab_checker::Checkers,
     /// formals passed by `ref` (true: `ref static`), and the ones of the
     /// subroutine being elaborated that a fork-join_any / join_none may not use
@@ -963,6 +967,7 @@ impl Elab {
             nested_units: Default::default(),
             block_autos: Default::default(),
             in_fork: 0,
+            libs: Default::default(),
             chk: Default::default(),
             ref_formals: HashMap::new(),
             fork_refs: Vec::new(),
@@ -6684,7 +6689,7 @@ impl Elab {
                 ps.push(ParamInfo { name: p.name.clone(), val: v.clone(), w: t.w, signed: t.s, real: t.kind == VKind::Real, string: t.kind == VKind::Str, local: p.local });
             }
         }
-        self.d.insts.push(InstInfo { path: sc.borrow().path.clone(), def: m.name.clone(), interface: m.kind == UnitKind::Interface, loc: m.loc, params: ps, ports: ports.to_vec() });
+        self.d.insts.push(InstInfo { lib: self.library_of(m), path: sc.borrow().path.clone(), def: m.name.clone(), interface: m.kind == UnitKind::Interface, loc: m.loc, params: ps, ports: ports.to_vec() });
     }
 
     /// declared type class and packed range of every variable, for VPI
@@ -7539,7 +7544,9 @@ impl Elab {
             return Ok(());
         }
         let split = self.inst_split.take();
-        let m = match self.modules.get(&i.mname) {
+        let bound = self.config_bind(sc, i)?;
+        let mname = bound.as_ref().map_or(&i.mname, |b| &b.key).clone();
+        let m = match self.modules.get(&mname) {
             Some(m) => m.clone(),
             None => return err(i.loc, format!("unknown module {}", i.mname)),
         };
@@ -7560,7 +7567,7 @@ impl Elab {
         let mut overrides = Vec::new();
         let mut pos = 0;
         for (n, e) in &i.params {
-            let arr = self.is_array_param(&i.mname, n, pos);
+            let arr = self.is_array_param(&mname, n, pos);
             if n.is_none() {
                 pos += 1;
             }
@@ -7577,6 +7584,25 @@ impl Elab {
                 }
             };
             overrides.push((n.clone(), v));
+        }
+        if let Some(ps) = bound.and_then(|b| b.params) {
+            // `use #(...)` of a configuration (33.4.3)
+            if ps.is_empty() {
+                overrides.clear();
+            }
+            // (the instance can give them by position)
+            let names: Vec<&ast::Param> = m.params.iter().chain(m.items.iter().filter_map(|i| if let Item::Param(p) = i { Some(p) } else { None })).filter(|p| !p.local).collect();
+            let mut pos = 0;
+            for o in overrides.iter_mut().filter(|o| o.0.is_none()) {
+                o.0 = names.get(pos).map(|p| p.name.clone());
+                pos += 1;
+            }
+            for (n, v) in ps {
+                overrides.retain(|o| o.0.as_ref() != Some(&n));
+                if let Some(v) = v {
+                    overrides.push((Some(n), v));
+                }
+            }
         }
         let chk = self.chk.scope.take();
         let parent = match &chk {
@@ -8035,6 +8061,7 @@ impl Elab {
                 }
             }
         }
+        self.register_cells(mods);
         // one simulation tick: the finest precision of all modules
         self.prec = mods.iter().map(|m| m.ts.unwrap_or((0, 0)).1).min().unwrap_or(0);
         self.d.precision = self.prec;
@@ -8108,20 +8135,10 @@ impl Elab {
             scan(&m.items, &mut instantiated);
         }
         let tops: Vec<Rc<Module>> = match top {
-            Some(t) => {
-                let names: Vec<&str> = t.split(',').collect();
-                let mut v = Vec::new();
-                for n in names {
-                    match self.modules.get(n) {
-                        Some(m) => v.push(m.clone()),
-                        None => return err(Loc::default(), format!("no module {}", n)),
-                    }
-                }
-                v
-            }
+            Some(t) => self.named_tops(t)?,
             None => mods
                 .iter()
-                .filter(|m| matches!(m.kind, UnitKind::Module | UnitKind::Program) && !instantiated.contains(&m.name) && !self.lib_files.contains(&(m.loc.file as usize)))
+                .filter(|m| matches!(m.kind, UnitKind::Module | UnitKind::Program) && !instantiated.contains(&m.name) && self.is_default_cell(m) && !self.lib_files.contains(&(m.loc.file as usize)))
                 .map(|m| self.modules[&m.name].clone())
                 .collect(),
         };
@@ -8189,6 +8206,7 @@ impl Elab {
             return err(Loc::default(), "");
         }
         self.binds_done()?;
+        self.configs_done();
         for k in self.defparams.keys() {
             if !self.used_defparams.contains(k) {
                 self.d.notes.push(format!("defparam {} does not name a parameter", k));

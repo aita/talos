@@ -17,7 +17,18 @@ All notable changes to Talos are documented here. The format follows
   the task were lost. Using a `ref` argument in a `fork ... join_any` or
   `join_none` is now the error it is in IEEE 1800-2017 9.3.2.
 
+- A process in a generate block could not name a clocking block of the
+  module (`@(cb)`, `cb.x`).
+- `$sampled(a[i])` with an automatic variable `i` (a loop variable) took the
+  sampled value of `i` too instead of its current one.
+- `%l` printed `work.top` for every instance; it is now the library and
+  module of the instance.
+
 ### Added
+- Checkers (IEEE 1800-2017 clause 17), with instances in modules, generate
+  blocks, procedures, other checkers and `bind`.
+- Configurations and library map files (IEEE 1800-2017 clause 33):
+  `--libmap FILE`, and `--top NAME` with the name of a `config`.
 - Features of IEEE 1800-2023: triple-quoted strings; the array method `map`
   and the name of the index method as second iterator argument; tolerance
   ranges `[a +/- b]` and `[a +%- b]`; `default :/ w` in `dist`; `ref static`
