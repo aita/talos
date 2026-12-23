@@ -13,6 +13,10 @@ All notable changes to Talos are documented here. The format follows
   a missing macro name is an error.
 
 ### Added
+- `--wave FILE`: write the waveform of the whole run (VCD or FST) without
+  `$dumpvars` in the design; `--wave-scope NAME` and `--wave-depth N` select
+  a part of the hierarchy.
+- After a run-time error the waveform holds the changes of the last time step.
 - Continuous integration (GitHub Actions): the quick regression tests on every
   push, the full ones nightly.
 - `--error-exit`: exit status 1 if `$error` was called or an assertion failed.

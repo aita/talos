@@ -507,6 +507,9 @@ fn run(o: &Opts) -> Result<i32, String> {
     }
     vpi::attach(&mut k);
     k.dump_fst = o.fst;
+    if let Some(f) = &o.wave {
+        k.dump_all(f, &o.wave_scopes, o.wave_depth.unwrap_or(0) as usize).map_err(|e| format!("error: {}", e))?;
+    }
     let t0 = std::time::Instant::now();
     interrupt::arm();
     let r = k.simulate();

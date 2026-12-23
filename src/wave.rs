@@ -41,6 +41,8 @@ pub(super) struct Wave {
 pub(super) struct DumpSel {
     /// variables named explicitly
     vars: Vec<VarId>,
+    /// names of variables (--wave-scope)
+    names: Vec<String>,
     /// scopes (None: all top-level scopes) and levels (0: all levels below)
     scopes: Vec<(Option<String>, usize)>,
 }
@@ -48,7 +50,7 @@ pub(super) struct DumpSel {
 impl DumpSel {
     /// is the hierarchical name selected
     fn has(&self, name: &str) -> bool {
-        self.scopes.iter().any(|(s, levels)| {
+        self.names.iter().any(|n| n == name) || self.scopes.iter().any(|(s, levels)| {
             let depth = match s {
                 None => Some(name.split('.').count() - 1),
                 Some(s) => name.strip_prefix(s.as_str()).and_then(|r| r.strip_prefix('.')).map(|r| r.split('.').count()),
@@ -200,6 +202,43 @@ impl Wave {
 }
 
 impl Kernel {
+    /// --wave FILE: dump from the start; `names`: scopes or variables (none:
+    /// all), `levels` as in $dumpvars
+    pub fn dump_all(&mut self, file: &str, names: &[String], levels: usize) -> Result<(), String> {
+        let d = self.d.clone();
+        let dumped = || d.vars.iter().filter(|v| dumpable(v)).map(|v| v.name.as_str()).chain(d.aliases.iter().filter(|(_, v)| dumpable(&d.vars[*v as usize])).map(|(n, _)| n.as_str()));
+        let mut sel = DumpSel::default();
+        if names.is_empty() {
+            sel.scopes.push((None, levels));
+        }
+        for n in names {
+            if d.scopes.iter().any(|(p, _)| p == n) {
+                sel.scopes.push((Some(n.clone()), levels));
+            } else if dumped().any(|x| x == n) {
+                sel.names.push(n.clone());
+            } else if d.vars.iter().any(|v| v.name == *n) {
+                return Err(format!("--wave-scope: {} cannot be dumped (an array or a dynamic variable)", n));
+            } else {
+                let hint = crate::cli::suggest(n, d.scopes.iter().map(|(p, _)| p.as_str()).chain(dumped()));
+                return Err(format!("--wave-scope: no scope or variable {}{}", n, hint.map_or(String::new(), |h| format!(" (did you mean {}?)", h))));
+            }
+        }
+        // a file that cannot be written ends the run before it starts
+        std::fs::File::create(file).map_err(|e| format!("--wave: {}: {}", file, e))?;
+        self.vcd_path = file.to_string();
+        self.dump_cli = Some(false);
+        self.dump_select(sel);
+        Ok(())
+    }
+
+    /// a $dump... task of the design under --wave
+    pub(super) fn dump_ignored(&mut self, name: &str) {
+        if self.dump_cli == Some(false) {
+            self.dump_cli = Some(true);
+            eprintln!("note: --wave: {} and the other $dump... calls of the design are ignored", name);
+        }
+    }
+
     /// $dumpvars(levels, scope_or_var, ...): selects variables; the dump starts
     /// at the end of the current time step
     pub(super) fn dumpvars(&mut self, args: &[SysArg]) -> Result<(), String> {
@@ -231,12 +270,16 @@ impl Kernel {
         if args.len() <= 1 {
             sel.scopes.push((None, levels));
         }
+        self.dump_select(sel);
+        Ok(())
+    }
+
+    fn dump_select(&mut self, sel: DumpSel) {
         self.dump_sel = Some(sel);
         // compiled code must report changes from now on
         for f in self.jit_flags.iter_mut() {
             *f |= 1;
         }
-        Ok(())
     }
 
     /// start the dump selected by $dumpvars: header and initial values
@@ -472,6 +515,8 @@ impl Kernel {
 
     /// end of simulation: final time stamp, close the file
     pub fn finish_dump(&mut self) {
+        // (after a run-time error: the changes of the last time step)
+        self.vcd_dump();
         if let Some(mut w) = self.vcd.take() {
             w.close(self.time);
         }

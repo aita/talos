@@ -55,6 +55,14 @@ keywords such as `logic` or `bit` are ordinary identifiers.
 `--fst` the waveform is written in the FST format instead (also chosen by a
 `.fst` file name).
 
+`--wave FILE` writes the waveform of the whole run without any `$dumpvars` in
+the design; `--wave-scope` and `--wave-depth` select a part of the hierarchy:
+
+```
+talos run --wave out.fst tb.sv
+talos run --wave out.fst --wave-scope top.dut --wave-depth 2 tb.sv
+```
+
 ### Functional coverage
 
 ```
