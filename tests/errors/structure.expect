@@ -1,0 +1,8 @@
+structure.sv:4: syntax error: expected identifier, got 'always_comb'
+structure.sv:5: syntax error: unexpected '=' in expression
+structure.sv:8: syntax error: expected ';', got 'wire'
+structure.sv:10: syntax error: expected ')', got 'begin'
+structure.sv:11: syntax error: unexpected ';' in expression
+structure.sv:12: syntax error: expected identifier, got 'endmodule'
+structure.sv:13: syntax error: unexpected ';' in expression
+7 errors

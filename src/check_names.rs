@@ -26,7 +26,7 @@
 use crate::ast::*;
 use std::collections::{HashMap, HashSet};
 
-use crate::check::{children, err, stmt_decl_names, R};
+use crate::check::{children, err, keep, stmt_decl_names, R};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum NK {
@@ -191,7 +191,7 @@ impl<'a> Names<'a> {
         let r = (|| {
             for (i, it) in items.iter().enumerate() {
                 self.scopes.last_mut().unwrap().pos = i;
-                self.item(it)?;
+                keep(self.item(it))?;
             }
             Ok(())
         })();
@@ -457,10 +457,10 @@ impl<'a> Names<'a> {
         match &s.s {
             StmtKind::Block(_, ds, ss) | StmtKind::Fork(_, _, ds, ss) => {
                 for d in ds {
-                    self.decl(d)?;
+                    keep(self.decl(d))?;
                 }
                 for x in ss {
-                    self.stmt(x)?;
+                    keep(self.stmt(x))?;
                 }
                 Ok(())
             }

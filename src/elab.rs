@@ -59,6 +59,8 @@ pub(crate) mod elab_str;
 use elab_str::{is_str, to_string};
 #[path = "elab_sdyn.rs"]
 mod elab_sdyn;
+#[path = "elab_recover.rs"]
+mod elab_recover;
 #[path = "elab_ref.rs"]
 mod elab_ref;
 use elab_class::prop_expr;
@@ -739,6 +741,8 @@ pub struct Elab {
     /// conditional predicates with patterns (by flag variable): the same
     /// condition as an expression and the values of its pattern variables
     pred_pure: HashMap<VarId, (Expr, Vec<(VarId, Expr)>)>,
+    /// names whose declaration failed (elab_recover.rs)
+    poison: elab_recover::Poison,
 }
 
 /// the part of a variable written by an assignment: the element (None:
@@ -1008,6 +1012,7 @@ impl Elab {
             stream_lv: false,
             tag_writes: Vec::new(),
             pred_pure: HashMap::new(),
+            poison: Default::default(),
             drivers: HashMap::new(),
             local_defparam: None,
             defparam_locs: HashMap::new(),
@@ -3967,7 +3972,7 @@ impl Elab {
             body.push(Stmt::Line(l, Box::new(Stmt::Assign(LV::Var(v), r))));
         }
         for s in &def.body {
-            body.push(self.stmt(&fsc, s)?);
+            body.push(self.stmt_or_skip(&fsc, s)?);
         }
         Ok(body)
     }
@@ -5166,7 +5171,7 @@ impl Elab {
                     }
                 }
                 for s in body {
-                    out.push(self.stmt(&bsc, s)?);
+                    out.push(self.stmt_or_skip(&bsc, s)?);
                 }
                 if !autos.is_empty() && (self.in_fork > 0 || out.iter().any(has_fork)) {
                     // threads forked inside the block keep the instances of
@@ -6704,141 +6709,148 @@ impl Elab {
         let mut late_params = Vec::new();
         let mut late_ports = Vec::new();
         for (pos, it) in items.iter().enumerate() {
-            match it {
-                Item::Param(p) if !p.udims.is_empty() && !p.is_type => {
-                    // a constant array: an initialized, read-only array variable
-                    if !sc.borrow().tbl.contains_key(&p.name) {
-                        let dt = p.dt.clone().unwrap_or(ast::DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: p.loc });
-                        let d = ast::Decl { kind: DKind::Var, dt, name: p.name.clone(), udims: p.udims.clone(), init: p.val.clone(), loc: p.loc, is_const: true, automatic: false, is_static: false, drive: Default::default() };
-                        self.elab_items(sc, &[Item::Decl(d)], ports, ov)?;
-                    }
-                }
-                Item::Param(p) => {
-                    if !sc.borrow().tbl.contains_key(&p.name) {
-                        let dp = self.defparam_for(sc, p)?;
-                        match self.param_value(sc, p, dp.as_ref().or(ov.get(&p.name))) {
-                            Ok(s) => self.declare(sc, &p.name, s, p.loc)?,
-                            // may name a later declaration (see elab_order)
-                            Err(_) if self.relaxed_order => late_params.push(p),
-                            Err(e) => return Err(e),
+            let st = self.recover_point();
+            let r: R<()> = (|| {
+                match it {
+                    Item::Param(p) if !p.udims.is_empty() && !p.is_type => {
+                        // a constant array: an initialized, read-only array variable
+                        if !sc.borrow().tbl.contains_key(&p.name) {
+                            let dt = p.dt.clone().unwrap_or(ast::DataType { kind: TypeKind::Implicit, signed: None, packed: vec![], loc: p.loc });
+                            let d = ast::Decl { kind: DKind::Var, dt, name: p.name.clone(), udims: p.udims.clone(), init: p.val.clone(), loc: p.loc, is_const: true, automatic: false, is_static: false, drive: Default::default() };
+                            self.elab_items(sc, &[Item::Decl(d)], ports, ov)?;
                         }
                     }
-                }
-                Item::Import(p, n, l) => self.import(sc, p, n.as_deref(), *l, Some(pos))?,
-                Item::Typedef(n, dt, ud) => {
-                    self.typedef(sc, n, dt, ud)?;
-                    self.note_decl_pos(sc, n, pos);
-                }
-                Item::Nettype(n, dt, with, l) => self.nettype_decl(sc, n, dt, with.as_ref(), *l)?,
-                Item::Let(d) => self.let_declare(sc, d)?,
-                Item::Port(p) => {
-                    if !sc.borrow().tbl.contains_key(&p.name) {
-                        let decl_here = items.iter().any(|i| matches!(i, Item::Decl(d) if d.name == p.name));
-                        if !decl_here {
-                            match self.declare_port(sc, p) {
-                                Ok(()) => {}
-                                // its type may name a later declaration (a
-                                // localparam of the body, say)
-                                Err(_) if self.relaxed_order => late_ports.push(p),
-                                Err(e) => return Err(self.port_order_err(items, e)),
+                    Item::Param(p) => {
+                        if !sc.borrow().tbl.contains_key(&p.name) {
+                            let dp = self.defparam_for(sc, p)?;
+                            match self.param_value(sc, p, dp.as_ref().or(ov.get(&p.name))) {
+                                Ok(s) => self.declare(sc, &p.name, s, p.loc)?,
+                                // may name a later declaration (see elab_order)
+                                Err(_) if self.relaxed_order => late_params.push(p),
+                                Err(e) => return Err(e),
                             }
                         }
                     }
-                }
-                Item::Covergroup(cg) => self.cover_declare(sc, cg)?,
-                Item::Decl(d) => {
-                    if self.cover_decl(sc, d)? {
-                        continue;
+                    Item::Import(p, n, l) => self.import(sc, p, n.as_deref(), *l, Some(pos))?,
+                    Item::Typedef(n, dt, ud) => {
+                        self.typedef(sc, n, dt, ud)?;
+                        self.note_decl_pos(sc, n, pos);
                     }
-                    // "output [7:0] q; reg q;": take packed dims from the port declaration
-                    let mut d = d.clone();
-                    if let Some(p) = ports.get(&d.name) {
-                        if d.dt.packed.is_empty() {
-                            if let Some(pd) = &p.dt {
-                                if !pd.packed.is_empty() {
-                                    d.dt.packed = pd.packed.clone();
-                                }
-                                if d.dt.signed.is_none() {
-                                    d.dt.signed = pd.signed;
+                    Item::Nettype(n, dt, with, l) => self.nettype_decl(sc, n, dt, with.as_ref(), *l)?,
+                    Item::Let(d) => self.let_declare(sc, d)?,
+                    Item::Port(p) => {
+                        if !sc.borrow().tbl.contains_key(&p.name) {
+                            let decl_here = items.iter().any(|i| matches!(i, Item::Decl(d) if d.name == p.name));
+                            if !decl_here {
+                                match self.declare_port(sc, p) {
+                                    Ok(()) => {}
+                                    // its type may name a later declaration (a
+                                    // localparam of the body, say)
+                                    Err(_) if self.relaxed_order => late_ports.push(p),
+                                    Err(e) => return Err(self.port_order_err(items, e)),
                                 }
                             }
                         }
                     }
-                    let v = self.declare_local(sc, &d)?;
-                    self.note_decl_pos(sc, &d.name, pos);
-                    self.note_net_kind(v, &d.dt);
-                    self.note_nettype_net(sc, v, &d.dt);
-                    if let (Some(e), true) = (&d.init, self.var_ty[v as usize].vif.is_some() && !self.d.vars[v as usize].is_array() && d.kind != DKind::Net) {
-                        // a virtual interface initialized with an interface
-                        // instance: elaborated after the instances (phase C)
-                        self.vif_inits.push((sc.clone(), v, e.clone(), d.loc));
-                        continue;
-                    }
-                    if let (Some(e), true) = (&d.init, d.kind != DKind::Net && !self.d.vars[v as usize].is_array()) {
-                        if elab_order::names_instance(items, e) {
-                            // `drv d = new(dut_if);`: an initializer naming an
-                            // instance of this scope (an interface passed to
-                            // a class constructor) waits for the instances
+                    Item::Covergroup(cg) => self.cover_declare(sc, cg)?,
+                    Item::Decl(d) => {
+                        if self.cover_decl(sc, d)? {
+                            return Ok(());
+                        }
+                        // "output [7:0] q; reg q;": take packed dims from the port declaration
+                        let mut d = d.clone();
+                        if let Some(p) = ports.get(&d.name) {
+                            if d.dt.packed.is_empty() {
+                                if let Some(pd) = &p.dt {
+                                    if !pd.packed.is_empty() {
+                                        d.dt.packed = pd.packed.clone();
+                                    }
+                                    if d.dt.signed.is_none() {
+                                        d.dt.signed = pd.signed;
+                                    }
+                                }
+                            }
+                        }
+                        let v = self.declare_local(sc, &d)?;
+                        self.note_decl_pos(sc, &d.name, pos);
+                        self.note_net_kind(v, &d.dt);
+                        self.note_nettype_net(sc, v, &d.dt);
+                        if let (Some(e), true) = (&d.init, self.var_ty[v as usize].vif.is_some() && !self.d.vars[v as usize].is_array() && d.kind != DKind::Net) {
+                            // a virtual interface initialized with an interface
+                            // instance: elaborated after the instances (phase C)
                             self.vif_inits.push((sc.clone(), v, e.clone(), d.loc));
-                            continue;
+                            return Ok(());
                         }
-                    }
-                    if let Some(e) = &d.init {
-                        if d.kind == DKind::Net {
-                            // a net declaration assignment: elaborated with
-                            // the continuous assignments (phase C), it may
-                            // refer to instances declared below
-                        } else if self.d.vars[v as usize].is_array() {
-                            // constant array initializer
-                            let s = self.array_assign(sc, v, e, false)?.unwrap();
-                            let mut vals = Vec::new();
-                            let mut ok = true;
-                            if let Stmt::Block(_, l) = &s {
-                                for x in l {
-                                    if let Stmt::Assign(_, r) = x {
-                                        match self.eval_const(r) {
-                                            Ok(c) => vals.push(c),
-                                            Err(_) => ok = false,
+                        if let (Some(e), true) = (&d.init, d.kind != DKind::Net && !self.d.vars[v as usize].is_array()) {
+                            if elab_order::names_instance(items, e) {
+                                // `drv d = new(dut_if);`: an initializer naming an
+                                // instance of this scope (an interface passed to
+                                // a class constructor) waits for the instances
+                                self.vif_inits.push((sc.clone(), v, e.clone(), d.loc));
+                                return Ok(());
+                            }
+                        }
+                        if let Some(e) = &d.init {
+                            if d.kind == DKind::Net {
+                                // a net declaration assignment: elaborated with
+                                // the continuous assignments (phase C), it may
+                                // refer to instances declared below
+                            } else if self.d.vars[v as usize].is_array() {
+                                // constant array initializer
+                                let s = self.array_assign(sc, v, e, false)?.unwrap();
+                                let mut vals = Vec::new();
+                                let mut ok = true;
+                                if let Stmt::Block(_, l) = &s {
+                                    for x in l {
+                                        if let Stmt::Assign(_, r) = x {
+                                            match self.eval_const(r) {
+                                                Ok(c) => vals.push(c),
+                                                Err(_) => ok = false,
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if ok {
-                                // stored by element offset
-                                let var = &self.d.vars[v as usize];
-                                let mut by_off = vec![var.init.clone(); vals.len()];
-                                for (k, x) in vals.into_iter().enumerate() {
-                                    if let Some(slot) = by_off.get_mut(crate::eval::decl_off(var, k)) {
-                                        *slot = x;
+                                if ok {
+                                    // stored by element offset
+                                    let var = &self.d.vars[v as usize];
+                                    let mut by_off = vec![var.init.clone(); vals.len()];
+                                    for (k, x) in vals.into_iter().enumerate() {
+                                        if let Some(slot) = by_off.get_mut(crate::eval::decl_off(var, k)) {
+                                            *slot = x;
+                                        }
                                     }
-                                }
-                                self.d.vars[v as usize].arr_init = Some(by_off);
-                            } else {
-                                let name = format!("{}.init", hname(sc, &d.name));
-                                self.d.static_init.push(self.d.procs.len() as u32);
-                                self.add_proc(Proc { kind: PK::Initial, body: s, name, loc: d.loc, sens: None, run_at_start: true });
-                            }
-                        } else {
-                            let t = self.var_ty[v as usize].clone();
-                            let r = self.assign_rhs(sc, &LV::Var(v), &t, e)?;
-                            let c = if pure(&r) { self.eval_const(&r).ok() } else { None };
-                            match c {
-                                Some(c) => self.d.vars[v as usize].init = c,
-                                _ => {
-                                    // non-constant initializer: runs once at time 0 before initial blocks
+                                    self.d.vars[v as usize].arr_init = Some(by_off);
+                                } else {
                                     let name = format!("{}.init", hname(sc, &d.name));
                                     self.d.static_init.push(self.d.procs.len() as u32);
-                                    self.add_proc(Proc { kind: PK::Initial, body: Stmt::Assign(LV::Var(v), r), name, loc: d.loc, sens: None, run_at_start: true });
+                                    self.add_proc(Proc { kind: PK::Initial, body: s, name, loc: d.loc, sens: None, run_at_start: true });
+                                }
+                            } else {
+                                let t = self.var_ty[v as usize].clone();
+                                let r = self.assign_rhs(sc, &LV::Var(v), &t, e)?;
+                                let c = if pure(&r) { self.eval_const(&r).ok() } else { None };
+                                match c {
+                                    Some(c) => self.d.vars[v as usize].init = c,
+                                    _ => {
+                                        // non-constant initializer: runs once at time 0 before initial blocks
+                                        let name = format!("{}.init", hname(sc, &d.name));
+                                        self.d.static_init.push(self.d.procs.len() as u32);
+                                        self.add_proc(Proc { kind: PK::Initial, body: Stmt::Assign(LV::Var(v), r), name, loc: d.loc, sens: None, run_at_start: true });
+                                    }
                                 }
                             }
                         }
                     }
+                    Item::DpiImport(di) => self.dpi_import_decl(sc, di)?,
+                    Item::PropDecl(pd) => self.sva_decl(sc, pd),
+                    Item::Clocking { name, ev, default, loc, body } => self.sva_clocking(sc, name, ev, *default, body.as_deref(), *loc)?,
+                    Item::DefaultDisable(e, _) => self.sva_default_disable(sc, e),
+                    _ => {}
                 }
-                Item::DpiImport(di) => self.dpi_import_decl(sc, di)?,
-                Item::PropDecl(pd) => self.sva_decl(sc, pd),
-                Item::Clocking { name, ev, default, loc, body } => self.sva_clocking(sc, name, ev, *default, body.as_deref(), *loc)?,
-                Item::DefaultDisable(e, _) => self.sva_default_disable(sc, e),
-                _ => {}
+                Ok(())
+            })();
+            if let Err(e) = r {
+                self.item_failed(it, e, st, true)?;
             }
         }
         self.late_params(sc, late_params, ov)?;
@@ -6890,65 +6902,75 @@ impl Elab {
     /// phases B and C of `elab_items`
     fn elab_items_bc(&mut self, sc: &ScopeRef, items: &[Item], set_cut: &dyn Fn(Option<usize>)) -> R<()> {
         for (pos, it) in items.iter().enumerate() {
-            set_cut(Some(pos));
-            match it {
-                Item::Inst(i) => self.instance(sc, i)?,
-                // a nested module that is not instantiated is instantiated
-                // once, under its own name (IEEE 1800-2017 23.4)
-                Item::Nested(m) if !items.iter().any(|x| matches!(x, Item::Inst(i) if i.mname == m.name)) => {
-                    let i = ast::Inst { mname: m.name.clone(), params: vec![], iname: m.name.clone(), range: None, conns: vec![], implicit: vec![], loc: m.loc };
-                    self.instance(sc, &i)?
-                }
-                Item::GenFor(g) => self.gen_for(sc, g)?,
-                Item::GenIf(c, t, e) => {
-                    let cv = self.const_int(sc, c)?;
-                    if cv != 0 {
-                        self.gen_block(sc, t)?;
-                    } else {
-                        match e {
-                            Some(e) => self.gen_block(sc, e)?,
-                            None => sc.borrow_mut().gen_count += 1,
+            let st = self.recover_point();
+            let r: R<()> = (|| {
+                set_cut(Some(pos));
+                match it {
+                    Item::Inst(i) => self.instance(sc, i)?,
+                    // a nested module that is not instantiated is instantiated
+                    // once, under its own name (IEEE 1800-2017 23.4)
+                    Item::Nested(m) if !items.iter().any(|x| matches!(x, Item::Inst(i) if i.mname == m.name)) => {
+                        let i = ast::Inst { mname: m.name.clone(), params: vec![], iname: m.name.clone(), range: None, conns: vec![], implicit: vec![], loc: m.loc };
+                        self.instance(sc, &i)?
+                    }
+                    Item::GenFor(g) => self.gen_for(sc, g)?,
+                    Item::GenIf(c, t, e) => {
+                        let cv = self.const_int(sc, c)?;
+                        if cv != 0 {
+                            self.gen_block(sc, t)?;
+                        } else {
+                            match e {
+                                Some(e) => self.gen_block(sc, e)?,
+                                None => sc.borrow_mut().gen_count += 1,
+                            }
                         }
                     }
-                }
-                Item::GenCase(e, items) => {
-                    let v = self_det(self.expr(sc, e)?);
-                    let vv = self.ceval(&v, e.loc)?;
-                    let mut chosen = None;
-                    'outer: for (labels, b) in items {
-                        if let Some(ls) = labels {
-                            for x in ls {
-                                let xe = self_det(self.expr(sc, x)?);
-                                let xv = self.ceval(&xe, x.loc)?;
-                                let w = xe.w.max(v.w);
-                                if val::ceq(w, &val::ext(&vv, v.w, w, v.s), &val::ext(&xv, xe.w, w, xe.s)) {
-                                    chosen = Some(b);
-                                    break 'outer;
+                    Item::GenCase(e, items) => {
+                        let v = self_det(self.expr(sc, e)?);
+                        let vv = self.ceval(&v, e.loc)?;
+                        let mut chosen = None;
+                        'outer: for (labels, b) in items {
+                            if let Some(ls) = labels {
+                                for x in ls {
+                                    let xe = self_det(self.expr(sc, x)?);
+                                    let xv = self.ceval(&xe, x.loc)?;
+                                    let w = xe.w.max(v.w);
+                                    if val::ceq(w, &val::ext(&vv, v.w, w, v.s), &val::ext(&xv, xe.w, w, xe.s)) {
+                                        chosen = Some(b);
+                                        break 'outer;
+                                    }
                                 }
                             }
                         }
-                    }
-                    if chosen.is_none() {
-                        chosen = items.iter().find(|(l, _)| l.is_none()).map(|(_, b)| b);
-                    }
-                    match chosen {
-                        Some(b) => self.gen_block(sc, b)?,
-                        None => sc.borrow_mut().gen_count += 1,
-                    }
-                }
-                Item::GenBlock(b) => {
-                    if b.name.as_deref() == Some("") {
-                        // multiple instances in one statement
-                        for x in &b.items {
-                            if let Item::Inst(i) = x {
-                                self.instance(sc, i)?;
-                            }
+                        if chosen.is_none() {
+                            chosen = items.iter().find(|(l, _)| l.is_none()).map(|(_, b)| b);
                         }
-                    } else {
-                        self.gen_block(sc, b)?
+                        match chosen {
+                            Some(b) => self.gen_block(sc, b)?,
+                            None => sc.borrow_mut().gen_count += 1,
+                        }
                     }
+                    Item::GenBlock(b) => {
+                        if b.name.as_deref() == Some("") {
+                            // multiple instances in one statement
+                            for x in &b.items {
+                                if let Item::Inst(i) = x {
+                                    let st = self.recover_point();
+                                    if let Err(e) = self.instance(sc, i) {
+                                        self.item_failed(x, e, st, false)?;
+                                    }
+                                }
+                            }
+                        } else {
+                            self.gen_block(sc, b)?
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+                Ok(())
+            })();
+            if let Err(e) = r {
+                self.item_failed(it, e, st, false)?;
             }
         }
         // initializers of virtual interfaces (see phase A)
@@ -6960,63 +6982,70 @@ impl Elab {
             self.clocking_blocks(sc, items)?;
         }
         for (pos, it) in items.iter().enumerate() {
-            set_cut(Some(pos));
-            match it {
-                Item::Decl(d) if d.kind == DKind::Net && d.init.is_some() => {
-                    let e = d.init.as_ref().unwrap();
-                    // (the scope is not kept borrowed: the expression can declare variables)
-                    let sym = sc.borrow().tbl.get(&d.name).cloned();
-                    if let Some(Sym::Var(v)) = sym {
-                        self.no_vif_member(sc, e)?;
-                        if self.d.vars[v as usize].is_array() {
-                            self.array_cont_assign(sc, v, e, d.loc, &d.drive)?;
-                        } else {
-                            let t = self.var_ty[v as usize].clone();
-                            let r = self.assign_rhs(sc, &LV::Var(v), &t, e)?;
-                            self.cont_assign_drive(sc, LV::Var(v), r, d.loc, &d.drive)?;
-                        }
-                    }
-                }
-                Item::ContAssign(lhs, rhs, l, drive) => {
-                    self.no_vif_member(sc, lhs)?;
-                    self.no_vif_member(sc, rhs)?;
-                    if let AK::Id(n) = &lhs.k {
-                        if let Some(Sym::Var(v)) = lookup(sc, n) {
+            let st = self.recover_point();
+            let r: R<()> = (|| {
+                set_cut(Some(pos));
+                match it {
+                    Item::Decl(d) if d.kind == DKind::Net && d.init.is_some() => {
+                        let e = d.init.as_ref().unwrap();
+                        // (the scope is not kept borrowed: the expression can declare variables)
+                        let sym = sc.borrow().tbl.get(&d.name).cloned();
+                        if let Some(Sym::Var(v)) = sym {
+                            self.no_vif_member(sc, e)?;
                             if self.d.vars[v as usize].is_array() {
-                                self.array_cont_assign(sc, v, rhs, *l, drive)?;
-                                continue;
+                                self.array_cont_assign(sc, v, e, d.loc, &d.drive)?;
+                            } else {
+                                let t = self.var_ty[v as usize].clone();
+                                let r = self.assign_rhs(sc, &LV::Var(v), &t, e)?;
+                                self.cont_assign_drive(sc, LV::Var(v), r, d.loc, &d.drive)?;
                             }
                         }
                     }
-                    let (lv, t) = self.lval_implicit(sc, lhs, *l)?;
-                    let r = self.assign_rhs(sc, &lv, &t, rhs)?;
-                    self.cont_assign_drive(sc, lv, r, *l, drive)?;
-                }
-                Item::Gate(kind, drive, insts, l) => self.gates(sc, kind, drive, insts, *l)?,
-                Item::Always(kind, body) => self.always(sc, kind, body)?,
-                Item::Initial(body) => {
-                    let b = self.stmt(sc, body)?;
-                    let name = format!("{}.initial", sc.borrow().path);
-                    if let Some(pg) = self.cur_program {
-                        self.d.prog_procs.insert(self.d.procs.len() as u32, pg);
+                    Item::ContAssign(lhs, rhs, l, drive) => {
+                        self.no_vif_member(sc, lhs)?;
+                        self.no_vif_member(sc, rhs)?;
+                        if let AK::Id(n) = &lhs.k {
+                            if let Some(Sym::Var(v)) = lookup(sc, n) {
+                                if self.d.vars[v as usize].is_array() {
+                                    self.array_cont_assign(sc, v, rhs, *l, drive)?;
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        let (lv, t) = self.lval_implicit(sc, lhs, *l)?;
+                        let r = self.assign_rhs(sc, &lv, &t, rhs)?;
+                        self.cont_assign_drive(sc, lv, r, *l, drive)?;
                     }
-                    self.add_proc(Proc { kind: PK::Initial, body: b, name, loc: body.loc, sens: None, run_at_start: true });
+                    Item::Gate(kind, drive, insts, l) => self.gates(sc, kind, drive, insts, *l)?,
+                    Item::Always(kind, body) => self.always(sc, kind, body)?,
+                    Item::Initial(body) => {
+                        let b = self.stmt(sc, body)?;
+                        let name = format!("{}.initial", sc.borrow().path);
+                        if let Some(pg) = self.cur_program {
+                            self.d.prog_procs.insert(self.d.procs.len() as u32, pg);
+                        }
+                        self.add_proc(Proc { kind: PK::Initial, body: b, name, loc: body.loc, sens: None, run_at_start: true });
+                    }
+                    Item::Final(body) => {
+                        let b = self.stmt(sc, body)?;
+                        let name = format!("{}.final", sc.borrow().path);
+                        self.add_proc(Proc { kind: PK::Final, body: b, name, loc: body.loc, sens: None, run_at_start: false });
+                    }
+                    Item::Ignored("forward class typedef" | "forward typedef", _) => {}
+                    Item::Ignored(what, l) => self.d.notes.push(format!("line {}: {} ignored", l.line, what)),
+                    Item::ElabTask(name, args, l) => self.elab_task(sc, name, args, *l)?,
+                    Item::Covergroup(cg) => self.cover_body(sc, cg)?,
+                    Item::Assertion(a) => match self.sva_assert(sc, a) {
+                        // unsupported assertion features: skip the assertion with a note
+                        Err(e) if e.msg.contains("not supported") => self.d.notes.push(format!("line {}: concurrent assertion ignored: {}", e.loc.line, e.msg)),
+                        r => r?,
+                    },
+                    _ => {}
                 }
-                Item::Final(body) => {
-                    let b = self.stmt(sc, body)?;
-                    let name = format!("{}.final", sc.borrow().path);
-                    self.add_proc(Proc { kind: PK::Final, body: b, name, loc: body.loc, sens: None, run_at_start: false });
-                }
-                Item::Ignored("forward class typedef" | "forward typedef", _) => {}
-                Item::Ignored(what, l) => self.d.notes.push(format!("line {}: {} ignored", l.line, what)),
-                Item::ElabTask(name, args, l) => self.elab_task(sc, name, args, *l)?,
-                Item::Covergroup(cg) => self.cover_body(sc, cg)?,
-                Item::Assertion(a) => match self.sva_assert(sc, a) {
-                    // unsupported assertion features: skip the assertion with a note
-                    Err(e) if e.msg.contains("not supported") => self.d.notes.push(format!("line {}: concurrent assertion ignored: {}", e.loc.line, e.msg)),
-                    r => r?,
-                },
-                _ => {}
+                Ok(())
+            })();
+            if let Err(e) = r {
+                self.item_failed(it, e, st, false)?;
             }
         }
         set_cut(None);
@@ -7801,9 +7830,9 @@ impl Elab {
 
     // ------------------------------------------------------------ top level
 
-    pub fn elaborate(&mut self, mods: Vec<Module>, top: Option<&str>, files: Vec<String>) -> R<()> {
+    pub fn elaborate(&mut self, mods: &[Module], top: Option<&str>, files: Vec<String>) -> R<()> {
         self.d.files = files;
-        self.forced_names = crate::check::forced_names(&mods);
+        self.forced_names = crate::check::forced_names(mods);
         {
             // pseudo variable standing for the heap (waits on class properties etc.)
             let hs = new_scope(None, "");
@@ -7813,7 +7842,7 @@ impl Elab {
             let ev = self.make_var(&hs, "$events", &t, vec![], false, Loc::default());
             self.d.ev_var = Some(ev);
         }
-        for m in &mods {
+        for m in mods {
             if m.kind != UnitKind::Package {
                 // a source-file module takes precedence over a library one
                 let from_lib = self.lib_files.contains(&(m.loc.file as usize));
@@ -7830,18 +7859,17 @@ impl Elab {
         self.d.precision = self.prec;
         self.d.specify.precision = self.prec;
         self.d.specify.enabled = self.specify;
-        self.sdf_prescan(&mods);
-        let mods: Vec<Module> = mods;
+        self.sdf_prescan(mods);
         // packages and the compilation-unit items ($unit, one module per run
         // of items between packages) in source order; the $unit scope exists
         // from the start so that every package sees it. An import in $unit
         // of a package not declared yet is resolved once all packages exist.
         let mut unit_imports = Vec::new();
-        self.unit_order_init(&mods);
+        self.unit_order_init(mods);
         if let Some(u) = mods.iter().find(|m| m.name == "$unit") {
             self.elab_package(&Module { items: vec![], ..u.clone() })?;
         }
-        for m in &mods {
+        for m in mods {
             if m.kind == UnitKind::Package {
                 if m.name == "$unit" {
                     let usc = self.unit.clone().unwrap();
@@ -7893,7 +7921,7 @@ impl Elab {
                 }
             }
         }
-        for m in &mods {
+        for m in mods {
             scan(&m.items, &mut instantiated);
         }
         let tops: Vec<Rc<Module>> = match top {
@@ -7967,8 +7995,15 @@ impl Elab {
             }
         }
         for (m, sc) in tops.iter().zip(scs.iter()) {
-            let ports = self.elab_module(m, sc, &[], HashMap::new(), m.loc)?;
+            let ports = match self.elab_module(m, sc, &[], HashMap::new(), m.loc) {
+                Err(e) if crate::diag::push(e.loc, &e.msg) => continue,
+                r => r?,
+            };
             let _ = ports;
+        }
+        if crate::diag::count() > 0 {
+            // (the checks below would see an incomplete design)
+            return err(Loc::default(), "");
         }
         self.binds_done()?;
         for k in self.defparams.keys() {

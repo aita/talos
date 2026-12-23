@@ -1,0 +1,15 @@
+syntax.sv:1: syntax error: expected ')', got 'b'
+syntax.sv:3: syntax error: expected ';', got 'logic'
+syntax.sv:4: syntax error: unexpected ';' in expression
+syntax.sv:7: syntax error: unexpected ';' in expression
+syntax.sv:10: syntax error: expected ';', got '2'
+syntax.sv:13: syntax error: expected ';', got '5'
+syntax.sv:16: syntax error: expected ';', got 'logic'
+syntax.sv:19: syntax error: unexpected ';' in expression
+syntax.sv:22: syntax error: unexpected ';' in expression
+syntax.sv:26: syntax error: expected ')', got ';'
+syntax.sv:32: syntax error: unexpected 'b'
+syntax.sv:34: syntax error: expected ';', got 'y'
+syntax.sv:35: syntax error: unexpected ';' in expression
+syntax.sv:38: syntax error: unexpected ';' in expression
+14 errors
