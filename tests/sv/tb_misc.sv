@@ -12,7 +12,7 @@ module t;
   dut u (.*);
   always #5 clk = ~clk;
   initial begin
-    $dumpfile("/dev/null");
+    $dumpfile("talos_tb_misc.vcd");
     $dumpvars(0, t);
     for (i = 0; i < 8; i = i + 1) mem[i] = 8'(i * 3 + 1);
     d = 0;
