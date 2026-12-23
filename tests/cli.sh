@@ -480,8 +480,9 @@ expect "--max-errors 3" 1 '^too many errors: only the first 3 are shown' $TALOS 
 same "run reports them too" $TALOS run elab.sv -- $TALOS check elab.sv
 
 # --lint: every rule (tests/lint/rules.sv has the cases that are fine too)
-cp "$ROOT/tests/lint/rules.sv" .
+cp "$ROOT"/tests/lint/{rules,calls}.sv .
 same "--lint" $TALOS check --lint rules.sv -- cat "$ROOT/tests/lint/rules.expect"
+same "--lint: calls, shifts, x and z" $TALOS check --lint calls.sv -- cat "$ROOT/tests/lint/calls.expect"
 expect "--no-lint" 0 '^12 warnings$' $TALOS check --no-lint latch rules.sv
 expect "--no-lint: an unknown rule" 1 'unknown rule latsh \(did you mean latch' $TALOS check --no-lint latsh rules.sv
 expect "--lint-error" 1 '^14 warnings$' $TALOS check --lint-error rules.sv

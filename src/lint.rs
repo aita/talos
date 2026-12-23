@@ -89,6 +89,17 @@ fn short(n: &str) -> &str {
     n.rsplit('.').next().unwrap_or(n)
 }
 
+/// the value and width of a constant, before its extension
+fn konst(mut e: &Expr) -> Option<(V, u32)> {
+    while let EK::Ext(a) = &e.k {
+        e = a;
+    }
+    match &e.k {
+        EK::Const(v) => Some((v.clone(), e.w)),
+        _ => None,
+    }
+}
+
 /// The bits a value needs: the width of `e` without the extension to its
 /// context. The carry of an addition and the width of an unsized literal
 /// or of an `int` do not count: `q <= q + 1` loses nothing the author
@@ -100,7 +111,10 @@ pub fn need(e: &Expr, d: &Design) -> u32 {
     match &e.k {
         EK::Const(v) => {
             if v.has_xz() {
-                return 0;
+                // (an x or z on top extends: 'bz fits everywhere)
+                let msb = v.bit(e.w - 1);
+                let top = (0..e.w).rev().find(|&i| v.bit(i) != msb).map_or(0, |i| i + 1);
+                return top + msb.1 as u32;
             }
             let bit = |i: u32| v.bit(i).0;
             // a negative number: up to its sign bit
@@ -131,11 +145,20 @@ pub fn need(e: &Expr, d: &Design) -> u32 {
                     (x, y) => x.min(y),
                 },
                 BOp::Div | BOp::Shl | BOp::Ashl => need(a, d),
-                // a right shift may be what brings the wanted bits down
-                BOp::Shr | BOp::Ashr | BOp::Mod | BOp::Pow => 0,
+                // a shift by a variable may be what brings the wanted bits down
+                BOp::Shr | BOp::Ashr => match (need(a, d), konst(b)) {
+                    (n, Some((k, _))) if n != 0 && !k.has_xz() => (n as u64).saturating_sub(k.lo()).max(1) as u32,
+                    _ => 0,
+                },
+                BOp::Mod => match (need(a, d), konst(b)) {
+                    (n, Some((k, _))) if n != 0 && !e.s && !k.has_xz() && k.lo() != 0 => n.min((64 - (k.lo() - 1).leading_zeros()).max(1)),
+                    _ => 0,
+                },
+                BOp::Pow => 0,
                 _ => 1,
             }
         }
+        EK::Call(..) if !(e.w == 32 && e.s) => e.w,
         EK::Cond(_, a, b) => match (need(a, d), need(b, d)) {
             (0, _) | (_, 0) => 0,
             (x, y) => x.max(y),
@@ -177,15 +200,6 @@ fn full_case(kind: CaseKind, sel: &Expr, items: &[(Vec<InsideItem>, Stmt)], d: &
         _ => return false,
     };
     // (value, bits that are compared)
-    let konst = |mut e: &'_ Expr| {
-        while let EK::Ext(a) = &e.k {
-            e = a;
-        }
-        match &e.k {
-            EK::Const(v) => Some((v.clone(), e.w)),
-            _ => None,
-        }
-    };
     let mut labels = Vec::new();
     for l in items.iter().flat_map(|(l, _)| l) {
         match l {
@@ -327,6 +341,53 @@ fn vars_in(t: &str, out: &mut HashSet<VarId>) {
     }
 }
 
+/// the text of the arguments that start at `t`, up to the closing parenthesis
+fn arguments(t: &str) -> &str {
+    let (mut depth, mut quoted, mut esc) = (0, false, false);
+    for (i, c) in t.char_indices() {
+        match c {
+            _ if esc => esc = false,
+            '\\' if quoted => esc = true,
+            '"' => quoted = !quoted,
+            '(' | '[' | '{' if !quoted => depth += 1,
+            ')' | ']' | '}' if !quoted => {
+                depth -= 1;
+                if depth < 0 {
+                    return &t[..i];
+                }
+            }
+            _ => {}
+        }
+    }
+    t
+}
+
+/// the variables that a call in the debugging text `t` may write through its
+/// arguments: those of system tasks ($readmemh, $sscanf ...), methods, $cast
+/// and randomize(), and those passed by reference (`stmt_writes` knows the
+/// output arguments of the others)
+fn by_argument(t: &str, d: &Design, out: &mut HashSet<VarId>) {
+    const READ_ONLY: &[&str] = &["__2state", "display", "write\"", "strobe", "monitor", "fdisplay", "fwrite", "fstrobe", "fmonitor", "time", "signed", "unsigned", "clog2", "error", "warning", "info", "fatal"];
+    for (i, _) in t.match_indices("Sys(\"$") {
+        if !READ_ONLY.iter().any(|p| t[i + 6..].starts_with(p)) {
+            vars_in(arguments(&t[i + 4..]), out);
+        }
+    }
+    for key in ["AssignE(", "DynCast(", "CCall(", "Randomize("] {
+        for (i, _) in t.match_indices(key) {
+            vars_in(arguments(&t[i + key.len()..]), out);
+        }
+    }
+    // Call, VCall, New; Task, VTask
+    for (i, k) in t.match_indices("Call(").chain(t.match_indices("Task(")) {
+        let a = arguments(&t[i + k.len()..]);
+        let f: Option<usize> = a.split(',').next().and_then(|n| n.trim().parse().ok());
+        if f.and_then(|f| d.funcs.get(f)).is_none_or(|f| !f.refs.is_empty()) {
+            vars_in(a, out);
+        }
+    }
+}
+
 /// the rules on the elaborated design
 pub fn design(d: &Design, mods: &[Module]) {
     // the declared variables of modules (not block locals nor helpers)
@@ -424,14 +485,7 @@ fn undriven(d: &Design, mods: &[Module], own: &HashSet<VarId>, reads: &[HashSet<
     let mut written: HashSet<VarId> = HashSet::new();
     for s in d.procs.iter().map(|p| &p.body).chain(d.funcs.iter().map(|f| &f.body)).chain(d.fn_forks.iter().flatten()).chain(d.deferred_actions.iter().map(|x| &x.1)) {
         stmt_writes(s, &mut w, d);
-        // a system task ($readmemh, $sscanf, $cast ...) or a call may write its arguments
-        let t = format!("{:?}", s);
-        for key in ["Sys(\"$", "AssignE(", "Cast(", "Call(", "Task(", "Randomize("] {
-            if t.contains(key) && !(key == "Sys(\"$" && t.match_indices(key).all(|(i, _)| ["__2state", "display", "write(", "write\"", "time", "signed", "unsigned", "clog2"].iter().any(|p| t[i + 6..].starts_with(p)))) {
-                vars_in(&t, &mut written);
-                break;
-            }
-        }
+        by_argument(&format!("{:?}", s), d, &mut written);
     }
     written.extend(w.iter().map(|x| x.var));
     vars_in(&format!("{:?} {:?} {:?} {:?}", d.forces, d.switches, d.specify, d.sva), &mut written);

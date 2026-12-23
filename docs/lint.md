@@ -46,8 +46,10 @@ A rule that cannot decide says nothing:
 
 - `width` counts the bits a value needs, not the width the standard gives the
   expression: `q <= q + 1` and `q <= 0` are fine for any `q`. Values of `int`
-  and `integer` variables, results of functions and right shifts are not
-  reported.
+  and `integer` variables, results of `int` functions and shifts to the right
+  by a variable are not reported.
+- `undriven` takes a signal passed by reference or to a system task that may
+  write it (`$readmemh`, `$sscanf` ...) as assigned.
 - `latch` takes a `unique` or `priority` case as complete, and a case over an
   enum variable as complete when every member has an item. An assignment of
   some bits of a variable counts as an assignment of it; arrays are not

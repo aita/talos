@@ -1,0 +1,11 @@
+calls.sv:8: warning: u1 is read but never assigned [undriven]
+calls.sv:8: warning: u2 is read but never assigned [undriven]
+calls.sv:8: warning: u3 is read but never assigned [undriven]
+calls.sv:9: warning: the value has 16 bits, bus only 8: upper bits are lost [width]
+calls.sv:11: warning: the value has 12 bits, a only 8: upper bits are lost [width]
+calls.sv:14: warning: the value has 10 bits, d only 8: upper bits are lost [width]
+calls.sv:15: warning: the value has 9 bits, e only 8: upper bits are lost [width]
+calls.sv:17: warning: the value has 16 bits, h only 8: upper bits are lost [width]
+calls.sv:21: warning: the value has 13 bits, n only 8: upper bits are lost [width]
+ok: 33 variables, 16 processes, 3 functions
+9 warnings
