@@ -1,0 +1,16 @@
+rules.sv:11: warning: never_used is declared but not used [unused]
+rules.sv:13: warning: floating is read but never assigned [undriven]
+rules.sv:15: warning: mem is read but never assigned [undriven]
+rules.sv:19: warning: typo is not declared: it becomes a 1-bit net [implicit-net]
+rules.sv:21: warning: input port en of u0 (sub) is not connected [port-unconnected]
+rules.sv:22: warning: port a of u1 (sub) has 4 bits, its connection 8: upper bits are lost [width]
+rules.sv:29: warning: the value has 8 bits, n only 4: upper bits are lost [width]
+rules.sv:31: warning: the value has 5 bits, n only 4: upper bits are lost [width]
+rules.sv:33: warning: the value has 6 bits, n only 4: upper bits are lost [width]
+rules.sv:41: warning: l1 is not assigned on every path of combinational logic: it keeps its old value (a latch) [latch]
+rules.sv:43: warning: l3 is not assigned on every path of combinational logic: it keeps its old value (a latch) [latch]
+rules.sv:52: warning: in is read but not in the event list (use always_comb or @*) [sensitivity]
+rules.sv:57: warning: blocking assignment to r1, which another process of the same clock edge reads: the order is undefined (use <=) [blocking-race]
+rules.sv:63: warning: nonblocking assignment to r5 in combinational logic (use =) [nonblocking-comb]
+ok: 46 variables, 29 processes, 0 functions
+14 warnings

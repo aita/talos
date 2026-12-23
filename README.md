@@ -28,6 +28,7 @@ talos run design.sv                  # 4-state, processes compiled to native cod
 talos run --no-jit -s top a.sv b.sv  # interpreter only, choose the top module
 talos run --two-state d.sv           # 2-state JIT (fastest; x/z become 0, like Verilator)
 talos check design.sv                # parse and elaborate only
+talos check --lint design.sv         # and warn about suspicious code (docs/lint.md)
 talos cov report all.db              # report of a coverage database
 talos preprocess -o out.sv design.sv # preprocessed source
 talos run --std-v 1364-2005 a.v b.sv # Verilog keyword set for .v files

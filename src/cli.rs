@@ -54,6 +54,10 @@ pub struct Opts {
     pub max_time: Option<u64>,
     /// 0: no limit
     pub max_deltas: u64,
+    /// --lint: warnings about legal but suspicious code (lint.rs)
+    pub lint: bool,
+    pub no_lint: Vec<String>,
+    pub lint_error: bool,
     /// errors of the source reported in one run (0: all)
     pub max_errors: u64,
     pub defines: Vec<(String, String)>,
@@ -116,6 +120,9 @@ impl Opts {
             max_time: None,
             max_deltas: 10_000_000,
             max_errors: 20,
+            lint: false,
+            no_lint: Vec::new(),
+            lint_error: false,
             defines: vec![],
             incdirs: vec![],
             plusargs: vec![],
@@ -186,6 +193,9 @@ enum Act {
     MaxTime,
     MaxDeltas,
     MaxErrors,
+    Lint,
+    NoLint,
+    LintError,
     Seed,
     Stats,
     ErrorExit,
@@ -310,6 +320,12 @@ static SPECS: &[Spec] = &[
       "language version of .v / .vh / .vlib files"),
     s(&["--max-errors"], true, Act::MaxErrors, Grp::Input, DESIGN, "--max-errors N",
       "report at most N errors of the source (default 20, 0: all)"),
+    s(&["--lint"], false, Act::Lint, Grp::Input, CHECK, "--lint",
+      "warn about legal code that is likely wrong (see docs/lint.md);\n`// talos lint_off RULE` on a line turns a rule off for it"),
+    s(&["--no-lint"], true, Act::NoLint, Grp::Input, CHECK, "--no-lint RULE,...",
+      "--lint without these rules"),
+    s(&["--lint-error"], false, Act::LintError, Grp::Input, CHECK, "--lint-error",
+      "--lint, with exit status 1 if there is a warning"),
     // -------------------------------------------------------- Simulation
     s(&["--max-time"], true, Act::MaxTime, Grp::Sim, RUN, "--max-time T",
       "stop after simulation time T (in steps of the global time precision)"),
@@ -588,6 +604,15 @@ fn apply(o: &mut Opts, act: Act, opt: &str, v: String) -> Result<(), CliErr> {
             if matches!(act, Act::Std) { o.std = Some(v) } else { o.std_v = Some(v) }
         }
         Act::MaxTime => o.max_time = Some(number(opt, &v)?),
+        Act::Lint => o.lint = true,
+        Act::NoLint => {
+            o.lint = true;
+            o.no_lint.extend(v.split(',').map(|x| x.to_string()));
+        }
+        Act::LintError => {
+            o.lint = true;
+            o.lint_error = true;
+        }
         Act::MaxErrors => o.max_errors = number(opt, &v)?,
         Act::MaxDeltas => o.max_deltas = number(opt, &v)?,
         Act::Seed => {
@@ -761,6 +786,8 @@ pub fn parse(cmd: Cmd, args: &[String]) -> Result<Opts, CliErr> {
     if o.libexts.is_empty() {
         o.libexts = vec![".v".into(), ".sv".into()];
     }
+    // (its extra elaboration is not for a simulation)
+    o.lint &= cmd == Cmd::Check;
     if o.wave.is_none() && (!o.wave_scopes.is_empty() || o.wave_depth.is_some()) {
         return Err("--wave-scope and --wave-depth need --wave FILE".to_string().into());
     }

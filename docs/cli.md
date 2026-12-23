@@ -81,6 +81,8 @@ Input:
                               1364-2005, 1800-2005, 1800-2009, 1800-2012,
                               1800-2017 (short forms such as 2005, sv2017)
   --std-v VERSION             language version of .v / .vh / .vlib files
+  --max-errors N              report at most N errors of the source (default
+                              20, 0: all)
 
 Simulation:
   --max-time T                stop after simulation time T (in steps of the
@@ -243,6 +245,20 @@ with Ctrl-C to see where they are.
 Parses and elaborates without simulating; prints `ok: N variables, ...` to
 stderr and exits 0, or reports the error and exits 1. Options that matter:
 the Input options, `--no-specify`, `--dpi-header FILE`.
+
+Options of `check` only:
+
+```
+  --lint                      warn about legal code that is likely wrong (see
+                              docs/lint.md); `// talos lint_off RULE` on a line
+                              turns a rule off for it
+  --no-lint RULE,...          --lint without these rules
+  --lint-error                --lint, with exit status 1 if there is a warning
+```
+
+A run with errors reports all it finds, up to `--max-errors`: the syntax
+errors, or without those the errors of the semantic checks, or of the
+elaboration. An error that likely follows from another one is left out.
 
 ## talos preprocess
 
