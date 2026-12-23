@@ -885,6 +885,8 @@ pub struct Kernel {
     dump_limit: Option<u64>,
     /// --fst: dump files are written in the FST format
     pub dump_fst: bool,
+    /// --wave: the $dump... tasks of the design are ignored (Some(true): said so)
+    dump_cli: Option<bool>,
     vcd_path: String,
     dirty: Vec<VarId>,
     dirty_mark: Vec<bool>,
@@ -1131,6 +1133,7 @@ impl Kernel {
             port_dumps: Vec::new(),
             dump_limit: None,
             dump_fst: false,
+            dump_cli: None,
             vcd_path: "dump.vcd".into(),
             dirty: Vec::new(),
             dirty_mark: vec![false; nvars],
@@ -4122,6 +4125,7 @@ impl Kernel {
                     let _ = f.flush();
                 }
             }
+            "$dumpfile" | "$dumpvars" | "$dumpon" | "$dumpoff" | "$dumpall" | "$dumplimit" | "$dumpflush" if self.dump_cli.is_some() => self.dump_ignored(name),
             "$dumpfile" => {
                 if let Some(SysArg::E(e)) = args.first() {
                     let mut ev = Ev::new(self);

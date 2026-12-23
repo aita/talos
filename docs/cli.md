@@ -106,10 +106,19 @@ Engine:
   --jit-report                list what was compiled and why not
 
 Waveforms:
+  --wave FILE                 write the waveform of the whole run to FILE,
+                              without $dumpvars in the design: FST for a .fst
+                              file name or with --fst, else VCD. The design's
+                              $dumpfile, $dumpvars, $dumpoff ... are ignored
+  --wave-scope NAME           with --wave: only this scope (and those below it)
+                              or variable, by its hierarchical name, as top.dut
+                              (repeatable)
+  --wave-depth N              with --wave: only N levels of scopes, 1: without
+                              those below (default 0: all levels)
   --fst                       write $dumpfile / $dumpvars waveforms as FST
                               instead of VCD (a .fst file name also selects
-                              FST); waveforms are written only when the design
-                              calls $dumpvars
+                              FST); without --wave, waveforms are written only
+                              when the design calls $dumpvars
 
 Timing:
   --specify                   apply specify blocks: module path delays, timing

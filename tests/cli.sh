@@ -452,6 +452,24 @@ expect "--std 1364-2005: end label" 1 '^stdlab.v:3: syntax error: a label after 
 printf 'module m;\n  reg [7:0] mem [4];\nendmodule\n' > stddim.v
 expect "--std 1364-2005: unpacked dimension size" 1 '^stddim.v:2: syntax error: an unpacked dimension given by its size' $TALOS run --std 1364-2005 stddim.v
 
+# --wave: the same dump as $dumpvars gives, without it in the design
+sed 's/^module top/module wtop/; s/\$dumpvars;//' "$ROOT/tests/fst/basic.sv" > wave.sv
+sed 's/^module top/module wtop/' "$ROOT/tests/fst/basic.sv" > wavedv.sv
+$TALOS run wavedv.sv > /dev/null 2>&1 && mv dump.vcd wave_ref.vcd
+same "--wave = \$dumpvars" sh -c "$TALOS run --wave w1.vcd wave.sv && cat w1.vcd" -- cat wave_ref.vcd
+same "--wave = \$dumpvars, --no-jit" sh -c "$TALOS run --no-jit --wave w1.vcd wave.sv && cat w1.vcd" -- cat wave_ref.vcd
+expect "--wave ignores \$dumpvars" 0 'note: --wave: \$dumpvars and the other' $TALOS run --wave w2.vcd wavedv.sv
+same "--wave with \$dumpvars" cat w2.vcd -- cat wave_ref.vcd
+same "--wave-scope" sh -c "$TALOS run --wave w3.vcd --wave-scope wtop.s wave.sv && grep -c '[\$]var' w3.vcd" -- echo 3
+same "--wave-scope: a variable and a port" sh -c "$TALOS run --wave w3.vcd --wave-scope wtop.w --wave-scope wtop.s.a wave.sv && grep -c '[\$]var' w3.vcd" -- echo 2
+same "--wave-depth" sh -c "$TALOS run --wave w3.vcd --wave-depth 1 wave.sv && grep -c '[\$]scope' w3.vcd" -- echo 1
+expect "--wave-scope: unknown" 1 '^error: --wave-scope: no scope or variable wtop.t \(did you mean wtop' $TALOS run --wave w4.vcd --wave-scope wtop.t wave.sv
+expect "--wave: unwritable file" 1 '^error: --wave: nodir/w.vcd: ' $TALOS run --wave nodir/w.vcd wave.sv
+expect "--wave-depth without --wave" 2 'need --wave FILE' $TALOS run --wave-depth 1 wave.sv
+printf 'module m;\n  reg [7:0] a = 0; int q[$];\n  initial begin #5 a = 7; while (a) ; end\nendmodule\n' > waveerr.sv
+expect "--wave: run-time error" 1 'endless loop' $TALOS run --wave w5.vcd waveerr.sv
+same "--wave: the last changes before a run-time error" sed -n '/^#5/,$p' w5.vcd -- printf '#5\nb111 !\n'
+
 # --uvm-dpi: UVM's dpi/uvm_dpi.cc must be found; the C++ compiler must run
 printf 'module m;\n  initial $display("ok");\nendmodule\n' > uvmd.sv
 expect "--uvm-dpi without UVM" 1 '^error: --uvm-dpi: cannot find UVM' env -u UVM_HOME $TALOS run --uvm-dpi uvmd.sv

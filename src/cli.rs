@@ -78,6 +78,10 @@ pub struct Opts {
     /// parameter overrides of the top-level modules (-P)
     pub params: Vec<(String, String)>,
     pub fst: bool,
+    /// --wave FILE: dump the waveform without $dumpvars
+    pub wave: Option<String>,
+    pub wave_scopes: Vec<String>,
+    pub wave_depth: Option<u64>,
     pub coverage_db: Option<String>,
     pub specify: bool,
     /// nets, variables and parameters may be used before their declaration
@@ -129,6 +133,9 @@ impl Opts {
             timescale: None,
             params: vec![],
             fst: false,
+            wave: None,
+            wave_scopes: Vec::new(),
+            wave_depth: None,
             coverage_db: None,
             specify: true,
             relaxed_order: false,
@@ -183,6 +190,9 @@ enum Act {
     TwoState,
     JitReport,
     Fst,
+    Wave,
+    WaveScope,
+    WaveDepth,
     Specify,
     NoSpecify,
     RelaxedOrder,
@@ -317,8 +327,14 @@ static SPECS: &[Spec] = &[
     s(&["--jit-report"], false, Act::JitReport, Grp::Engine, RUN, "--jit-report",
       "list what was compiled and why not"),
     // --------------------------------------------------------- Waveforms
+    s(&["--wave"], true, Act::Wave, Grp::Wave, RUN, "--wave FILE",
+      "write the waveform of the whole run to FILE, without $dumpvars in the\ndesign: FST for a .fst file name or with --fst, else VCD. The design's\n$dumpfile, $dumpvars, $dumpoff ... are ignored"),
+    s(&["--wave-scope"], true, Act::WaveScope, Grp::Wave, RUN, "--wave-scope NAME",
+      "with --wave: only this scope (and those below it) or variable, by its\nhierarchical name, as top.dut (repeatable)"),
+    s(&["--wave-depth"], true, Act::WaveDepth, Grp::Wave, RUN, "--wave-depth N",
+      "with --wave: only N levels of scopes, 1: without those below (default\n0: all levels)"),
     s(&["--fst", "-fst"], false, Act::Fst, Grp::Wave, RUN, "--fst",
-      "write $dumpfile / $dumpvars waveforms as FST instead of VCD (a .fst\nfile name also selects FST); waveforms are written only when the\ndesign calls $dumpvars"),
+      "write $dumpfile / $dumpvars waveforms as FST instead of VCD (a .fst\nfile name also selects FST); without --wave, waveforms are\nwritten only when the design calls $dumpvars"),
     // ------------------------------------------------------------ Timing
     s(&["--specify", "-gspecify"], false, Act::Specify, Grp::Timing, DESIGN, "--specify",
       "apply specify blocks: module path delays, timing checks and\n$sdf_annotate (the default)"),
@@ -578,6 +594,9 @@ fn apply(o: &mut Opts, act: Act, opt: &str, v: String) -> Result<(), CliErr> {
         Act::TwoState => o.two_state = true,
         Act::JitReport => o.jit_report = true,
         Act::Fst => o.fst = true,
+        Act::Wave => o.wave = Some(v),
+        Act::WaveScope => o.wave_scopes.push(v),
+        Act::WaveDepth => o.wave_depth = Some(number(opt, &v)?),
         Act::Specify => o.specify = true,
         Act::NoSpecify => o.specify = false,
         Act::RelaxedOrder => o.relaxed_order = true,
@@ -734,6 +753,9 @@ pub fn parse(cmd: Cmd, args: &[String]) -> Result<Opts, CliErr> {
     }
     if o.libexts.is_empty() {
         o.libexts = vec![".v".into(), ".sv".into()];
+    }
+    if o.wave.is_none() && (!o.wave_scopes.is_empty() || o.wave_depth.is_some()) {
+        return Err("--wave-scope and --wave-depth need --wave FILE".to_string().into());
     }
     if o.jit == Some(false) {
         if o.two_state {
