@@ -40,6 +40,8 @@ mod elab_aparam;
 mod elab_sevtask;
 #[path = "elab_bind.rs"]
 mod elab_bind;
+#[path = "elab_checker.rs"]
+mod elab_checker;
 #[path = "elab_class.rs"]
 mod elab_class;
 #[path = "elab_dpi.rs"]
@@ -317,6 +319,10 @@ enum Sym {
     Cons(String),
     /// a `let` declaration and the scope it is declared in
     Let(Rc<ast::LetDecl>, std::rc::Weak<RefCell<Scope>>),
+    /// a checker and the scope it is declared in
+    Checker(Rc<ast::CheckerDecl>, std::rc::Weak<RefCell<Scope>>),
+    /// an event argument of a checker and the scope of its names
+    Event(Rc<ast::EventSpec>, ScopeRef),
 }
 
 struct FEntry {
@@ -599,6 +605,7 @@ pub struct Elab {
     /// elaborating the branches of a fork (of the current procedure or
     /// subroutine): the blocks there can run in several threads at once
     in_fork: u32,
+    chk: elab_checker::Checkers,
     /// formals passed by `ref` (true: `ref static`), and the ones of the
     /// subroutine being elaborated that a fork-join_any / join_none may not use
     ref_formals: HashMap<VarId, bool>,
@@ -709,8 +716,8 @@ pub struct Elab {
     late_header_ports: Vec<ast::Port>,
     /// bind directives (23.11): instances added to every instance of a
     /// module, and to the scope of an instance path (see elab_bind)
-    bind_mods: HashMap<String, Vec<ast::Inst>>,
-    bind_paths: HashMap<String, Vec<ast::Inst>>,
+    bind_mods: HashMap<String, Vec<Item>>,
+    bind_paths: HashMap<String, Vec<Item>>,
     /// switch primitives other than plain `tran` between whole nets:
     /// kind, terminals (net, lsb, width), control
     switches: Vec<(crate::switch::SwKind, (VarId, u32), (VarId, u32), u32, Option<Expr>)>,
@@ -956,6 +963,7 @@ impl Elab {
             nested_units: Default::default(),
             block_autos: Default::default(),
             in_fork: 0,
+            chk: Default::default(),
             ref_formals: HashMap::new(),
             fork_refs: Vec::new(),
             relaxed_order: false,
@@ -3602,6 +3610,8 @@ impl Elab {
             Sym::Prop(..) => err(l, format!("property {} used outside an object context", name)),
             Sym::Cons(_) => err(l, format!("constraint {} used as a value", name)),
             Sym::Let(..) => err(l, format!("let {} used as a value with selects", name)),
+            Sym::Checker(..) => err(l, format!("checker {} used as a value", name)),
+            Sym::Event(..) => err(l, format!("event argument {} used as a value", name)),
         }
     }
 
@@ -5119,6 +5129,29 @@ impl Elab {
     fn ev_terms(&mut self, sc: &ScopeRef, evs: &[(ast::Edge, ast::Expr, Option<ast::Expr>)]) -> R<Vec<EvTerm>> {
         let mut out = Vec::new();
         for (edge, x, iff) in evs {
+            if let Some((ev, s)) = self.checker_event(sc, x) {
+                let ast::EventSpec::Events(l) = &*ev else { return err(x.loc, "@* as an argument of a checker") };
+                let iff = match iff {
+                    Some(c) => Some(self_det(self.expr(sc, c)?)),
+                    None => None,
+                };
+                for mut t in self.ev_terms(&s, l)? {
+                    if *edge != ast::Edge::Any {
+                        if t.edge != Edge::Any || matches!(&t.e.k, EK::Sys(n, _) if n == "$__ev_state") {
+                            return err(x.loc, format!("posedge / negedge of the event argument {}", show_name(x)));
+                        }
+                        t.edge = if *edge == ast::Edge::Pos { Edge::Pos } else { Edge::Neg };
+                    }
+                    if let Some(c) = &iff {
+                        t.iff = Some(match t.iff.take() {
+                            Some(a) => Expr::new(EK::Bin(BOp::LAnd, Box::new(a), Box::new(c.clone())), 1, false),
+                            None => c.clone(),
+                        });
+                    }
+                    out.push(t);
+                }
+                continue;
+            }
             // @(cb): the clocking block event (IEEE 1800-2017 14.13)
             let cb = match self.clocking_of(sc, x) {
                 Some(k) => Some(self.clocking_term(k)),
@@ -5928,6 +5961,7 @@ impl Elab {
                 };
                 Stmt::Trigger(x, *nb, d)
             }
+            SK::Checker(c) => self.checker_stmt(sc, c)?,
             SK::ConcAssert(a) if a.kind == "expect" => self.sva_expect(sc, a)?,
             SK::ConcAssert(a) => match self.sva_proc_assert(sc, a) {
                 Err(e) if e.msg.contains("not supported") => {
@@ -6852,6 +6886,7 @@ impl Elab {
                     }
                     Item::Nettype(n, dt, with, l) => self.nettype_decl(sc, n, dt, with.as_ref(), *l)?,
                     Item::Let(d) => self.let_declare(sc, d)?,
+                    Item::Checker(d) => self.declare(sc, &d.unit.name, Sym::Checker(d.clone(), Rc::downgrade(sc)), d.unit.loc)?,
                     Item::Port(p) => {
                         if !sc.borrow().tbl.contains_key(&p.name) {
                             let decl_here = items.iter().any(|i| matches!(i, Item::Decl(d) if d.name == p.name));
@@ -6993,6 +7028,9 @@ impl Elab {
                 self.defparams.insert(key, v);
             }
         }
+        if items.iter().any(|it| matches!(it, Item::Clocking { body: Some(_), .. })) && items.iter().any(|it| matches!(it, Item::GenFor(_) | Item::GenIf(..) | Item::GenCase(..) | Item::GenBlock(_))) {
+            self.clocking_blocks(sc, items, true)?;
+        }
         // phase B: hierarchy (instances and generate)
         let skey = sc.as_ptr() as usize;
         let ordered = !sc.borrow().wild_pos.is_empty() || !sc.borrow().exp_pos.is_empty() || !sc.borrow().decl_pos.is_empty();
@@ -7093,7 +7131,18 @@ impl Elab {
         }
         // phase C: behaviour (clocking blocks first: processes refer to them)
         if items.iter().any(|it| matches!(it, Item::Clocking { body: Some(_), .. } | Item::Clocking { default: true, ev: None, .. })) {
-            self.clocking_blocks(sc, items)?;
+            self.clocking_blocks(sc, items, false)?;
+        }
+        // (a clocking block can be an argument of a checker, and processes
+        // refer to what is in it)
+        for (pos, it) in items.iter().enumerate() {
+            if let Item::CheckerInst(c) = it {
+                set_cut(Some(pos));
+                let st = self.recover_point();
+                if let Err(e) = self.checker_inst(sc, c) {
+                    self.item_failed(it, e, st, false)?;
+                }
+            }
         }
         for (pos, it) in items.iter().enumerate() {
             let st = self.recover_point();
@@ -7150,7 +7199,7 @@ impl Elab {
                     Item::Ignored(what, l) => self.d.notes.push(format!("line {}: {} ignored", l.line, what)),
                     Item::ElabTask(name, args, l) => self.elab_task(sc, name, args, *l)?,
                     Item::Covergroup(cg) => self.cover_body(sc, cg)?,
-                    Item::Assertion(a) => match self.sva_assert(sc, a) {
+                    Item::Assertion(a) => match if self.chk.proc.is_some() { self.checker_assertion(sc, a) } else { self.sva_assert(sc, a) } {
                         // unsupported assertion features: skip the assertion with a note
                         Err(e) if e.msg.contains("not supported") => self.d.notes.push(format!("line {}: concurrent assertion ignored: {}", e.loc.line, e.msg)),
                         r => r?,
@@ -7529,7 +7578,15 @@ impl Elab {
             };
             overrides.push((n.clone(), v));
         }
-        let csc = new_scope(if self.nested_units.contains(&i.mname) { Some(sc) } else { None }, &hname(sc, &i.iname));
+        let chk = self.chk.scope.take();
+        let parent = match &chk {
+            Some(c) => Some(&c.parent),
+            None => self.nested_units.contains(&i.mname).then_some(sc),
+        };
+        let csc = new_scope(parent, &hname(sc, &i.iname));
+        if let Some(c) = chk {
+            csc.borrow_mut().tbl.extend(c.syms);
+        }
         sc.borrow_mut().tbl.insert(i.iname.clone(), Sym::Scope(csc.clone()));
         self.path_scopes.insert(csc.borrow().path.clone(), csc.clone());
         self.sdf_note_inst(sc, &csc, &i.iname);
@@ -8038,7 +8095,9 @@ impl Elab {
                     Item::GenBlock(b) => scan(&b.items, out),
                     Item::Bind(_, _, l, _) => {
                         for i in l {
-                            out.insert(i.mname.clone());
+                            if let Item::Inst(i) = i {
+                                out.insert(i.mname.clone());
+                            }
                         }
                     }
                     _ => {}

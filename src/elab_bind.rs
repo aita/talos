@@ -33,9 +33,9 @@ impl Elab {
     /// the instances bound into the scope with path `path`, an instance of
     /// module `mname`
     pub(super) fn bound_insts(&mut self, mname: &str, path: &str) -> Vec<Item> {
-        let mut out: Vec<Item> = self.bind_mods.get(mname).map(|v| v.iter().cloned().map(Item::Inst).collect()).unwrap_or_default();
+        let mut out: Vec<Item> = self.bind_mods.get(mname).map(|v| v.clone()).unwrap_or_default();
         if let Some(v) = self.bind_paths.remove(path) {
-            out.extend(v.into_iter().map(Item::Inst));
+            out.extend(v);
         }
         out
     }
@@ -43,7 +43,7 @@ impl Elab {
     /// check that every bind directive naming an instance path found it
     pub(super) fn binds_done(&self) -> R<()> {
         match self.bind_paths.iter().min_by(|a, b| a.0.cmp(b.0)) {
-            Some((p, v)) => err(v.first().map(|i| i.loc).unwrap_or_default(), format!("bind target {} is not an instance", p)),
+            Some((p, v)) => err(v.first().map(|i| match i { Item::Inst(i) => i.loc, Item::CheckerInst(c) => c.loc, _ => Loc::default() }).unwrap_or_default(), format!("bind target {} is not an instance", p)),
             None => Ok(()),
         }
     }

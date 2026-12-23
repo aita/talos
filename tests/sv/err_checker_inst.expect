@@ -1,0 +1,9 @@
+tests/sv/err_checker_inst.sv:7: argument e of checker c is not connected
+tests/sv/err_checker_inst.sv:8: too many arguments for checker c
+tests/sv/err_checker_inst.sv:9: checker c has no argument z
+tests/sv/err_checker_inst.sv:10: argument a of checker c is connected more than once
+tests/sv/err_checker_inst.sv:11: argument e of checker d: no clock to infer at the instance
+tests/sv/err_checker_inst.sv:12: the actual of argument a is an event expression
+tests/sv/err_checker_inst.sv:13: invalid assignment target
+tests/sv/err_checker_inst.sv:16: the automatic variable t.q as an argument of a checker is not supported
+8 errors

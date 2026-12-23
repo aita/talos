@@ -1,0 +1,11 @@
+15 top.h3: v=0000 not one-hot
+25 top.h3: v=0011 not one-hot
+35 top.h1: v=0011 not one-hot
+35 s matched d=4
+40 top.h2: v=0100 not one-hot
+45 top.h3: v=0101 not one-hot
+55 top.h3: v=0101 not one-hot
+55 p failed
+65 top.h3: v=0101 not one-hot
+65 s matched d=3
+cnt=4 odd=0

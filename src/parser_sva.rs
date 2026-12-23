@@ -45,7 +45,7 @@ impl Parser {
     }
 
     /// Glue SVA operator tokens in toks[from..to); returns the new end.
-    fn sva_glue(&mut self, from: usize, mut to: usize) -> usize {
+    pub(super) fn sva_glue(&mut self, from: usize, mut to: usize) -> usize {
         let pats: &[(&[&str], &'static str)] = &[
             (&["[", "+", "]"], "[+]"),
             (&["[", "->"], "[->"),
@@ -74,7 +74,7 @@ impl Parser {
     }
 
     /// index of the token after the parenthesized group starting at self.i
-    fn paren_end(&self) -> usize {
+    pub(super) fn paren_end(&self) -> usize {
         let mut depth = 0i32;
         let mut j = self.i;
         while j < self.toks.len() {
@@ -368,7 +368,7 @@ impl Parser {
     // ---------------------------------------------------------------- property expressions
 
     /// [clocking_event] [disable iff (e)] property_expr
-    fn prop_spec(&mut self) -> R<PExpr> {
+    pub(super) fn prop_spec(&mut self) -> R<PExpr> {
         if self.accept("@") {
             let ev = self.event_expr()?;
             let p = self.prop_spec()?;
@@ -385,7 +385,7 @@ impl Parser {
         self.p_prop()
     }
 
-    fn p_prop(&mut self) -> R<PExpr> {
+    pub(super) fn p_prop(&mut self) -> R<PExpr> {
         let lhs = self.p_until()?;
         for op in ["|->", "|=>", "#-#", "#=#"] {
             if self.accept(op) {

@@ -33,6 +33,7 @@ fn item_closers(k: &str) -> &'static [&'static str] {
         "task" => &["endtask"],
         "class" => &["endclass"],
         "covergroup" => &["endgroup"],
+        "checker" => &["endchecker"],
         "property" => &["endproperty"],
         "sequence" => &["endsequence"],
         "specify" => &["endspecify"],
@@ -48,13 +49,13 @@ fn item_closers(k: &str) -> &'static [&'static str] {
 
 const PREFIXES: &[&str] = &["virtual", "static", "automatic", "local", "protected"];
 const CLOSERS: &[&str] = &[
-    "end", "endcase", "join", "join_any", "join_none", "endfunction", "endtask", "endclass", "endgroup", "endproperty", "endsequence", "endspecify", "endgenerate",
+    "end", "endcase", "join", "join_any", "join_none", "endfunction", "endtask", "endclass", "endchecker", "endgroup", "endproperty", "endsequence", "endspecify", "endgenerate",
 ];
 /// never inside an item other than a module
 const UNIT_KWS: &[&str] = &["module", "macromodule", "package", "program", "primitive", "endmodule", "endinterface", "endpackage", "endprogram", "endprimitive"];
 /// never inside a statement
 const ITEM_KWS: &[&str] = &[
-    "always", "always_ff", "always_comb", "always_latch", "initial", "final", "function", "task", "endfunction", "endtask", "endclass", "generate", "endgenerate", "genvar", "input", "output",
+    "always", "always_ff", "always_comb", "always_latch", "initial", "final", "function", "task", "endfunction", "endtask", "endclass", "endchecker", "generate", "endgenerate", "genvar", "input", "output",
     "inout",
 ];
 /// start an item when first on their line

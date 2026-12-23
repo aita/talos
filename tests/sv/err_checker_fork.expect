@@ -1,0 +1,1 @@
+tests/sv/err_checker_fork.sv:5: a checker instance is not allowed in a fork-join block
