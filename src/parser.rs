@@ -24,6 +24,9 @@ mod specify;
 mod rand;
 #[path = "parser_std.rs"]
 mod std_check;
+#[path = "parser_recover.rs"]
+mod recover;
+use recover::Level;
 
 pub fn parse_number(loc: Loc, text: &str) -> R<Num> {
     let text: String = text.chars().filter(|c| *c != '_').collect();
@@ -163,6 +166,8 @@ pub struct Parser {
     type_uses: Vec<(usize, String)>,
     /// the first such redeclaration
     redecl: Option<ParseError>,
+    /// skipping the rest of a broken item (see parser_recover.rs)
+    lost: bool,
 }
 
 fn binprec(o: &str) -> i32 {
@@ -240,7 +245,13 @@ impl Parser {
             class_scopes: Default::default(),
             type_uses: Vec::new(),
             redecl: None,
+            lost: false,
         }
+    }
+
+    /// the tokens, to parse them again
+    pub fn into_toks(self) -> Vec<Token> {
+        self.toks
     }
 
     /// at `Name [#(...)] inst [dims] (`: an instance, even when Name is also
@@ -2102,9 +2113,9 @@ impl Parser {
                 let mut stmts = Vec::new();
                 while !(self.at("join") || self.at("join_any") || self.at("join_none")) {
                     if self.is_decl_start() && stmts.is_empty() {
-                        decls.extend(self.decl()?);
+                        decls.extend(self.decl_or_skip()?);
                     } else {
-                        stmts.push(self.stmt()?);
+                        stmts.push(self.stmt_or_skip()?);
                     }
                 }
                 let kind = match self.tok() {
@@ -2555,9 +2566,9 @@ impl Parser {
                 if name.is_none() {
                     self.sv_only("a declaration in an unnamed block");
                 }
-                decls.extend(self.decl()?);
+                decls.extend(self.decl_or_skip()?);
             } else {
-                stmts.push(self.stmt()?);
+                stmts.push(self.stmt_or_skip()?);
             }
         }
         self.expect("end")?;
@@ -2892,7 +2903,7 @@ impl Parser {
                 self.adv();
                 let mut items = Vec::new();
                 while !self.at("endgenerate") {
-                    items.extend(self.module_item()?);
+                    items.extend(self.item_or_skip()?);
                 }
                 self.adv();
                 Ok(items)
@@ -3486,9 +3497,9 @@ impl Parser {
                 Tok::Id(_) if self.id_kw(0, "let") && self.is_id(1) && stmts.is_empty() => decls.push(self.local_let()?),
                 _ => {
                     if self.is_decl_start() && stmts.is_empty() {
-                        decls.extend(self.decl()?);
+                        decls.extend(self.decl_or_skip()?);
                     } else {
-                        stmts.push(self.stmt()?);
+                        stmts.push(self.stmt_or_skip()?);
                     }
                 }
             }
@@ -3517,7 +3528,7 @@ impl Parser {
         let name = if self.accept(":") { Some(self.ident()?) } else { None };
         let mut items = Vec::new();
         while !self.at("end") {
-            items.extend(self.module_item()?);
+            items.extend(self.item_or_skip()?);
         }
         self.expect("end")?;
         self.end_label();
@@ -3949,35 +3960,13 @@ impl Parser {
         ud
     }
 
-    fn unit(&mut self, kind: UnitKind) -> R<Module> {
-        self.scoped(|p| p.unit_in(kind))
-    }
-
-    fn unit_in(&mut self, kind: UnitKind) -> R<Module> {
-        let l = self.loc();
-        let start = self.i;
-        self.adv();
-        let unit_automatic = self.accept("automatic");
-        let _ = unit_automatic || self.accept("static");
-        let name = self.ident()?;
-        let endkw = match kind {
-            UnitKind::Module => "endmodule",
-            UnitKind::Interface => "endinterface",
-            UnitKind::Package => "endpackage",
-            UnitKind::Primitive => "endprimitive",
-            UnitKind::Program => "endprogram",
-        };
-        if kind == UnitKind::Interface {
-            self.interfaces.insert(name.clone());
-        }
-        self.type_params.clear();
-        let mut items = Vec::new();
+    /// the imports, parameter ports and ports of a design unit
+    fn unit_header(&mut self, items: &mut Vec<Item>, params: &mut Vec<Param>, ports: &mut Vec<Port>, has_param_ports: &mut bool) -> R<()> {
         // package imports in the header
         while self.at("import") {
             items.extend(self.import()?);
         }
-        let mut params = Vec::new();
-        let has_param_ports = self.at("#");
+        *has_param_ports = self.at("#");
         if self.accept("#") {
             self.expect("(")?;
             if !self.at(")") {
@@ -4008,22 +3997,54 @@ impl Parser {
             }
             self.expect(")")?;
         }
-        let ports = if self.accept("(") {
+        *ports = if self.accept("(") {
             let ps = if self.at(")") { vec![] } else { self.port_list()? };
             self.expect(")")?;
             ps
         } else {
             vec![]
         };
-        self.expect(";")?;
+        self.expect(";")
+    }
+
+    fn unit(&mut self, kind: UnitKind) -> R<Module> {
+        self.scoped(|p| p.unit_in(kind))
+    }
+
+    fn unit_in(&mut self, kind: UnitKind) -> R<Module> {
+        let l = self.loc();
+        let start = self.i;
+        self.adv();
+        let unit_automatic = self.accept("automatic");
+        let _ = unit_automatic || self.accept("static");
+        let name = self.ident()?;
+        let endkw = match kind {
+            UnitKind::Module => "endmodule",
+            UnitKind::Interface => "endinterface",
+            UnitKind::Package => "endpackage",
+            UnitKind::Primitive => "endprimitive",
+            UnitKind::Program => "endprogram",
+        };
+        if kind == UnitKind::Interface {
+            self.interfaces.insert(name.clone());
+        }
+        self.type_params.clear();
+        let mut items = Vec::new();
+        let mut params = Vec::new();
+        let mut ports = Vec::new();
+        let mut has_param_ports = false;
+        if let Err(e) = self.unit_header(&mut items, &mut params, &mut ports, &mut has_param_ports) {
+            self.skip_header(e)?;
+        }
         if kind == UnitKind::Package {
             self.packages.insert(name.clone());
         }
         while !self.at(endkw) {
             if matches!(self.tok(), Tok::Eof) {
-                return self.err(format!("missing {}", endkw));
+                // (after another error, likely a consequence of it)
+                return self.err(if crate::diag::count() > 0 { String::new() } else { format!("missing {}", endkw) });
             }
-            items.extend(self.module_item()?);
+            items.extend(self.item_or_skip()?);
         }
         self.expect(endkw)?;
         self.end_label();
@@ -4074,6 +4095,18 @@ impl Parser {
         }
     }
 
+    /// one design unit or item of the compilation unit was not read
+    fn skip_unit(&mut self, start: usize, e: ParseError) -> R<()> {
+        self.scopes.truncate(1);
+        self.recover(start, e, Level::Unit)?;
+        // the end of a unit whose start was not understood
+        while matches!(self.tok(), Tok::Kw("endmodule" | "endinterface" | "endpackage" | "endprogram" | "endprimitive")) {
+            self.adv();
+            self.end_label();
+        }
+        Ok(())
+    }
+
     fn parse_units(&mut self) -> R<Vec<Module>> {
         let mut mods = Vec::new();
         let mut unit_items = Vec::new();
@@ -4103,39 +4136,46 @@ impl Parser {
         while !matches!(self.tok(), Tok::Eof) {
             let i0 = self.i;
             let design_unit = self.at("module") || self.word_k(0, "macromodule") || self.at("program") || (self.at("interface") && !self.word_k(1, "class"));
-            if self.at("module") || self.word_k(0, "macromodule") {
-                mods.push(Module { unit_pos: Some(unit_seen), ..self.unit(UnitKind::Module)? });
-            } else if self.at("interface") && !self.word_k(1, "class") {
-                mods.push(Module { unit_pos: Some(unit_seen), ..self.unit(UnitKind::Interface)? });
-            } else if self.at("package") {
-                // the compilation-unit items so far come before the package
-                // (one "$unit" module per run of items, in source order)
-                if !unit_items.is_empty() {
-                    let items = std::mem::take(&mut unit_items);
-                    mods.push(Module { kind: UnitKind::Package, name: "$unit".into(), params: vec![], ports: vec![], items, loc: l0, ts: self.ts_at(0), udp: None, pull: None, unit_pos: None });
-                }
-                let m = self.unit(UnitKind::Package)?;
-                // typedefs declared in a package are type names after pkg:: or import
-                mods.push(m);
-            } else if self.at("primitive") {
-                mods.push(self.primitive()?);
-            } else if self.at("program") {
-                mods.push(Module { unit_pos: Some(unit_seen), ..self.unit(UnitKind::Program)? });
-            } else {
-                let its = self.module_item()?;
-                static_lifetime_check(&its)?;
-                for it in &its {
-                    match it {
-                        Item::Decl(d) => drop(unit_names.insert(d.name.clone())),
-                        Item::Param(p) => drop(unit_names.insert(p.name.clone())),
-                        Item::Typedef(n, ..) => drop(unit_names.insert(n.clone())),
-                        Item::Class(c) => drop(unit_names.insert(c.name.clone())),
-                        Item::Func(f) => drop(unit_subs.insert(f.name.clone())),
-                        _ => {}
+            let r: R<()> = (|| {
+                if self.at("module") || self.word_k(0, "macromodule") {
+                    mods.push(Module { unit_pos: Some(unit_seen), ..self.unit(UnitKind::Module)? });
+                } else if self.at("interface") && !self.word_k(1, "class") {
+                    mods.push(Module { unit_pos: Some(unit_seen), ..self.unit(UnitKind::Interface)? });
+                } else if self.at("package") {
+                    // the compilation-unit items so far come before the package
+                    // (one "$unit" module per run of items, in source order)
+                    if !unit_items.is_empty() {
+                        let items = std::mem::take(&mut unit_items);
+                        mods.push(Module { kind: UnitKind::Package, name: "$unit".into(), params: vec![], ports: vec![], items, loc: l0, ts: self.ts_at(0), udp: None, pull: None, unit_pos: None });
                     }
+                    let m = self.unit(UnitKind::Package)?;
+                    // typedefs declared in a package are type names after pkg:: or import
+                    mods.push(m);
+                } else if self.at("primitive") {
+                    mods.push(self.primitive()?);
+                } else if self.at("program") {
+                    mods.push(Module { unit_pos: Some(unit_seen), ..self.unit(UnitKind::Program)? });
+                } else {
+                    let its = self.module_item()?;
+                    static_lifetime_check(&its)?;
+                    for it in &its {
+                        match it {
+                            Item::Decl(d) => drop(unit_names.insert(d.name.clone())),
+                            Item::Param(p) => drop(unit_names.insert(p.name.clone())),
+                            Item::Typedef(n, ..) => drop(unit_names.insert(n.clone())),
+                            Item::Class(c) => drop(unit_names.insert(c.name.clone())),
+                            Item::Func(f) => drop(unit_subs.insert(f.name.clone())),
+                            _ => {}
+                        }
+                    }
+                    unit_seen += its.len();
+                    unit_items.extend(its);
                 }
-                unit_seen += its.len();
-                unit_items.extend(its);
+                Ok(())
+            })();
+            if let Err(e) = r {
+                self.skip_unit(i0, e)?;
+                continue;
             }
             if design_unit {
                 for k in i0..self.i.saturating_sub(2) {
@@ -4148,6 +4188,10 @@ impl Parser {
                     }
                 }
             }
+        }
+        if crate::diag::count() > 0 {
+            // (the checks below would see an incomplete design)
+            return self.err("");
         }
         // IEEE 1800-2017 3.12.1 / 26.3: a compilation-unit item must be
         // declared before `$unit::name` refers to it (subroutines excepted:
@@ -4357,9 +4401,14 @@ impl Parser {
         let mut items = Vec::new();
         while !self.word_k(0, "endclass") {
             if matches!(self.tok(), Tok::Eof) {
-                return self.err("missing endclass");
+                return self.err(if crate::diag::count() > 0 { "" } else { "missing endclass" });
             }
-            items.extend(self.class_item()?);
+            let start = self.i;
+            match self.class_item() {
+                Ok(v) => items.extend(v),
+                Err(_) if crate::diag::count() > 0 && self.i == start && self.past_class() => return self.err(""),
+                Err(e) => self.recover(start, e, Level::Item)?,
+            }
         }
         self.adv();
         self.end_label();

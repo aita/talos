@@ -8,6 +8,7 @@ mod codecov;
 mod cont;
 mod dist;
 mod cover;
+mod diag;
 mod dpi;
 mod elab;
 mod endless;
@@ -97,6 +98,40 @@ fn lex_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<lexer::Token>, Vec<String
     Ok((toks, names, ts_marks, ud_marks))
 }
 
+/// The report of an error: `first`, the message a stage stopped at, then
+/// what `rerun`, the same stage collecting its errors, found besides it
+/// (see diag.rs).
+fn all_errors(o: &Opts, names: &[String], first: (ast::Loc, String), rerun: impl FnOnce()) -> String {
+    let at = |(l, m): &(ast::Loc, String)| format!("{}:{}: {}", names.get(l.file as usize).cloned().unwrap_or_default(), l.line, m);
+    let mut out = at(&first);
+    if o.max_errors == 1 {
+        return out;
+    }
+    let max = if o.max_errors == 0 { usize::MAX } else { o.max_errors as usize };
+    // the design is known to be wrong: whatever happens past its first
+    // error must not hide that one
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    // (one more than is printed, to know whether there are more)
+    diag::start(max.saturating_add(1));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(rerun));
+    std::panic::set_hook(hook);
+    let mut rest = diag::finish();
+    rest.retain(|e| *e != first);
+    let more = rest.len() + 1 > max;
+    rest.truncate(max - 1);
+    for e in &rest {
+        out.push('\n');
+        out.push_str(&at(e));
+    }
+    if more {
+        out.push_str(&format!("\ntoo many errors: only the first {} are shown (--max-errors)", max));
+    } else if !rest.is_empty() {
+        out.push_str(&format!("\n{} errors", rest.len() + 1));
+    }
+    out
+}
+
 fn parse_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<ast::Module>, Vec<String>), String> {
     let (toks, names, ts_marks, ud_marks) = lex_all(o, files)?;
     if std::env::var_os("TALOS_PP").is_some() {
@@ -117,15 +152,23 @@ fn parse_all(o: &Opts, files: &[PathBuf]) -> Result<(Vec<ast::Module>, Vec<Strin
         }
         eprintln!("{}", out);
     }
-    let mut p = parser::Parser::new(toks);
-    p.ts_marks = ts_marks;
-    p.ud_marks = ud_marks;
-    p.mtm = o.mtm;
-    if let Some(ts) = o.timescale {
-        // the default `timescale: in effect from the first token
-        p.ts_marks.insert(0, (0, Some(ts)));
-    }
-    let mods = p.parse().map_err(|e| format!("{}:{}: syntax error: {}", names.get(e.loc.file as usize).cloned().unwrap_or_default(), e.loc.line, e.msg))?;
+    let parser = |toks| {
+        let mut p = parser::Parser::new(toks);
+        p.ts_marks = ts_marks.clone();
+        p.ud_marks = ud_marks.clone();
+        p.mtm = o.mtm;
+        if let Some(ts) = o.timescale {
+            // the default `timescale: in effect from the first token
+            p.ts_marks.insert(0, (0, Some(ts)));
+        }
+        p
+    };
+    let mut p = parser(toks);
+    let mods = p.parse().map_err(|e| {
+        all_errors(o, &names, (e.loc, format!("syntax error: {}", e.msg)), || {
+            let _ = parser(p.into_toks()).parse();
+        })
+    })?;
     Ok((mods, names))
 }
 
@@ -163,19 +206,32 @@ fn load(o: &Opts) -> Result<ir::Design, String> {
     };
     files.clear();
     let lib_names: Vec<String> = libs.iter().map(|p| p.display().to_string()).collect();
-    check::check(&mods, o.relaxed_order).map_err(|e| format!("{}:{}: {}", names.get(e.loc.file as usize).cloned().unwrap_or_default(), e.loc.line, e.msg))?;
-    let mut el = elab::Elab::new();
-    el.cli_params = o.params.clone();
-    el.specify = o.specify;
-    el.relaxed_order = o.relaxed_order;
-    el.allow_no_top = o.cmd != cli::Cmd::Run;
-    for (k, n) in names.iter().enumerate() {
-        if lib_names.contains(n) {
-            el.lib_files.insert(k);
+    check::check(&mods, o.relaxed_order).map_err(|e| {
+        all_errors(o, &names, (e.loc, e.msg), || {
+            let _ = check::check(&mods, o.relaxed_order);
+        })
+    })?;
+    let elab = || {
+        let mut el = elab::Elab::new();
+        el.cli_params = o.params.clone();
+        el.specify = o.specify;
+        el.relaxed_order = o.relaxed_order;
+        el.allow_no_top = o.cmd != cli::Cmd::Run;
+        for (k, n) in names.iter().enumerate() {
+            if lib_names.contains(n) {
+                el.lib_files.insert(k);
+            }
         }
+        el
+    };
+    let mut el = elab();
+    if let Err(e) = el.elaborate(&mods, o.top.as_deref(), names.clone()) {
+        drop(el);
+        return Err(all_errors(o, &names, (e.loc, e.msg), || {
+            let _ = elab().elaborate(&mods, o.top.as_deref(), names.clone());
+        }));
     }
-    el.elaborate(mods, o.top.as_deref(), names.clone())
-        .map_err(|e| format!("{}:{}: {}", names.get(e.loc.file as usize).cloned().unwrap_or_default(), e.loc.line, e.msg))?;
+    drop(mods);
     el.d.specify.mtm = o.mtm as usize;
     Ok(el.d)
 }

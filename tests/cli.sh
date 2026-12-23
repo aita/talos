@@ -470,6 +470,15 @@ printf 'module m;\n  reg [7:0] a = 0; int q[$];\n  initial begin #5 a = 7; while
 expect "--wave: run-time error" 1 'endless loop' $TALOS run --wave w5.vcd waveerr.sv
 same "--wave: the last changes before a run-time error" sed -n '/^#5/,$p' w5.vcd -- printf '#5\nb111 !\n'
 
+# every error of a stage is reported, without those that follow from another
+for f in "$ROOT"/tests/errors/*.sv; do
+  n=$(basename "$f" .sv); cp "$f" .
+  same "errors: $n" $TALOS check "$n.sv" -- sh -c "cat '${f%.sv}.expect'; exit 1"
+done
+same "--max-errors 1" $TALOS check --max-errors 1 syntax.sv -- sh -c "head -1 '$ROOT/tests/errors/syntax.expect'; exit 1"
+expect "--max-errors 3" 1 '^too many errors: only the first 3 are shown' $TALOS check --max-errors 3 syntax.sv
+same "run reports them too" $TALOS run elab.sv -- $TALOS check elab.sv
+
 # --uvm-dpi: UVM's dpi/uvm_dpi.cc must be found; the C++ compiler must run
 printf 'module m;\n  initial $display("ok");\nendmodule\n' > uvmd.sv
 expect "--uvm-dpi without UVM" 1 '^error: --uvm-dpi: cannot find UVM' env -u UVM_HOME $TALOS run --uvm-dpi uvmd.sv

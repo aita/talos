@@ -1,0 +1,14 @@
+elab.sv:8: unknown parameter Z
+elab.sv:2: undeclared identifier aa
+elab.sv:2: undeclared identifier zz
+elab.sv:7: undeclared identifier undeclared1
+elab.sv:9: module sub has no port b
+elab.sv:10: unknown module nomod
+elab.sv:13: undeclared identifier und2
+elab.sv:15: undeclared identifier und3
+elab.sv:16: member access on a non-struct
+elab.sv:17: undeclared identifier s9
+elab.sv:19: unknown function or task fun
+elab.sv:20: undeclared identifier nn
+elab.sv:21: undeclared identifier kk
+13 errors

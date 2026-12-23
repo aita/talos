@@ -54,6 +54,8 @@ pub struct Opts {
     pub max_time: Option<u64>,
     /// 0: no limit
     pub max_deltas: u64,
+    /// errors of the source reported in one run (0: all)
+    pub max_errors: u64,
     pub defines: Vec<(String, String)>,
     pub incdirs: Vec<PathBuf>,
     pub plusargs: Vec<String>,
@@ -113,6 +115,7 @@ impl Opts {
             top: None,
             max_time: None,
             max_deltas: 10_000_000,
+            max_errors: 20,
             defines: vec![],
             incdirs: vec![],
             plusargs: vec![],
@@ -182,6 +185,7 @@ enum Act {
     StdV,
     MaxTime,
     MaxDeltas,
+    MaxErrors,
     Seed,
     Stats,
     ErrorExit,
@@ -304,6 +308,8 @@ static SPECS: &[Spec] = &[
       "language version: 1364-1995, 1364-2001, 1364-2005, 1800-2005,\n1800-2009, 1800-2012, 1800-2017 (short forms such as 2005, sv2017)"),
     s(&["--std-v"], true, Act::StdV, Grp::Input, ALL, "--std-v VERSION",
       "language version of .v / .vh / .vlib files"),
+    s(&["--max-errors"], true, Act::MaxErrors, Grp::Input, DESIGN, "--max-errors N",
+      "report at most N errors of the source (default 20, 0: all)"),
     // -------------------------------------------------------- Simulation
     s(&["--max-time"], true, Act::MaxTime, Grp::Sim, RUN, "--max-time T",
       "stop after simulation time T (in steps of the global time precision)"),
@@ -582,6 +588,7 @@ fn apply(o: &mut Opts, act: Act, opt: &str, v: String) -> Result<(), CliErr> {
             if matches!(act, Act::Std) { o.std = Some(v) } else { o.std_v = Some(v) }
         }
         Act::MaxTime => o.max_time = Some(number(opt, &v)?),
+        Act::MaxErrors => o.max_errors = number(opt, &v)?,
         Act::MaxDeltas => o.max_deltas = number(opt, &v)?,
         Act::Seed => {
             let n = number(opt, &v)?;

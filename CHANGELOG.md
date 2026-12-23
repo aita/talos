@@ -13,6 +13,10 @@ All notable changes to Talos are documented here. The format follows
   a missing macro name is an error.
 
 ### Added
+- All errors of the source are reported in one run instead of the first one
+  only: up to `--max-errors` (default 20) syntax errors, or errors of the
+  semantic checks, or of elaboration. Errors that likely follow from another
+  one are left out.
 - `--wave FILE`: write the waveform of the whole run (VCD or FST) without
   `$dumpvars` in the design; `--wave-scope NAME` and `--wave-depth N` select
   a part of the hierarchy.

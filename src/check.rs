@@ -21,6 +21,14 @@ pub(crate) fn err(loc: Loc, msg: impl Into<String>) -> R {
     Err(CheckError { loc, msg: msg.into() })
 }
 
+/// go on after an error while errors are collected (diag.rs)
+pub(crate) fn keep(r: R) -> R {
+    match r {
+        Err(e) if crate::diag::push(e.loc, &e.msg) => Ok(()),
+        r => r,
+    }
+}
+
 /// all classes of the design by name (None: the name is declared more than once)
 struct Classes<'a> {
     by_name: HashMap<&'a str, Option<&'a ClassDecl>>,
@@ -474,14 +482,14 @@ pub fn check(mods: &[Module], relaxed_order: bool) -> Result<(), CheckError> {
     let udps: HashSet<String> = mods.iter().filter(|m| m.kind == UnitKind::Primitive).map(|m| m.name.clone()).collect();
     for m in mods {
         if m.name != "$unit" && m.kind != UnitKind::Primitive {
-            crate::check_names::Names::module(m, &unit, &udps, relaxed_order)?;
+            keep(crate::check_names::Names::module(m, &unit, &udps, relaxed_order))?;
         }
     }
     let ifaces: HashMap<&str, &Module> = mods.iter().filter(|m| m.kind == UnitKind::Interface).map(|m| (m.name.as_str(), m)).collect();
     let by_name: HashMap<&str, &Module> = mods.iter().map(|m| (m.name.as_str(), m)).collect();
     for m in mods {
-        iface_ports(m, &ifaces, &by_name)?;
-        const_funcs(m, &by_name)?;
+        keep(iface_ports(m, &ifaces, &by_name))?;
+        keep(const_funcs(m, &by_name))?;
     }
     for m in mods {
         if m.kind == UnitKind::Interface {
@@ -493,10 +501,10 @@ pub fn check(mods: &[Module], relaxed_order: bool) -> Result<(), CheckError> {
                 return err(d.loc, format!("virtual interface {} cannot be declared as an item of interface {}", d.name, m.name));
             }
         }
-        ck.items(&m.items)?;
+        keep(ck.items(&m.items))?;
         for p in &m.ports {
             if let Some(dt) = &p.dt {
-                ck.dtype(dt)?;
+                keep(ck.dtype(dt))?;
             }
         }
     }
