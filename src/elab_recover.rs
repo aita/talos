@@ -47,6 +47,8 @@ fn declared(it: &Item, out: &mut std::collections::HashSet<String>) {
         Item::Typedef(n, ..) | Item::Nettype(n, ..) => add(n),
         Item::Port(p) => add(&p.name),
         Item::Let(d) => add(&d.name),
+        Item::Checker(d) => add(&d.unit.name),
+        Item::CheckerInst(c) => add(&c.iname),
         Item::Inst(i) => add(&i.iname),
         Item::Covergroup(c) => add(&c.name),
         Item::Clocking { name: Some(n), .. } => add(n),

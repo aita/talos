@@ -7,6 +7,7 @@
 //! matches are eliminated here (see `concat`), so the runtime never sees a
 //! sequence that can match without consuming a clock tick.
 
+use super::elab_checker::visible;
 use super::*;
 use crate::ast::{ConcAssert, EventSpec, PExpr, PRange, PropDecl, RangeHi, RepKind};
 use crate::sva::{AKind, AssertDef, CallDef, HistDef, MatchItem, PropE, SamplerDef, SeqE, INF, NOM};
@@ -15,7 +16,7 @@ use std::collections::{BTreeSet, HashSet};
 #[derive(Default)]
 pub struct SvaCtx {
     /// (scope path, name, declaration)
-    decls: Vec<(String, String, Rc<PropDecl>)>,
+    pub(super) decls: Vec<(String, String, Rc<PropDecl>)>,
     /// (scope path, name, event, default)
     clockings: Vec<(String, Option<String>, Option<EventSpec>, bool)>,
     /// default disable iff, per scope path
@@ -101,7 +102,7 @@ fn lv_user(n: &str) -> &str {
 }
 
 /// identifiers referenced in an expression
-fn ast_ids(e: &ast::Expr, out: &mut Vec<String>) {
+pub(super) fn ast_ids(e: &ast::Expr, out: &mut Vec<String>) {
     let _ = map_ast(e, &mut |x| {
         match &x.k {
             AK::Id(n) => out.push(n.clone()),
@@ -119,7 +120,7 @@ fn ast_ids(e: &ast::Expr, out: &mut Vec<String>) {
 }
 
 /// the variable at the root of an lvalue
-fn lv_root(e: &ast::Expr) -> Option<&str> {
+pub(super) fn lv_root(e: &ast::Expr) -> Option<&str> {
     match &e.k {
         AK::Id(n) => Some(n),
         AK::Index(b, _) | AK::Range(b, ..) | AK::IdxRange(b, ..) | AK::Member(b, _) => lv_root(b),
@@ -239,12 +240,12 @@ struct Flow2 {
 type SR = R<(Option<SeqE>, bool)>;
 
 /// is `inner` the same as or nested in scope `outer`
-fn in_scope(outer: &str, inner: &str) -> bool {
+pub(super) fn in_scope(outer: &str, inner: &str) -> bool {
     outer.is_empty() || inner == outer || (inner.starts_with(outer) && inner.as_bytes().get(outer.len()) == Some(&b'.'))
 }
 
 /// decode a clocking event argument encoded by the parser (`$__clock(...)`)
-fn event_arg(e: &ast::Expr) -> Option<EventSpec> {
+pub(super) fn event_arg(e: &ast::Expr) -> Option<EventSpec> {
     let terms = match &e.k {
         AK::SysCall(n, t) if n == "$__clock" => t,
         _ => return None,
@@ -379,7 +380,7 @@ fn subst_ev(ev: &EventSpec, m: &HashMap<String, PExpr>) -> R<EventSpec> {
     })
 }
 
-fn subst_p(p: &PExpr, m: &HashMap<String, PExpr>) -> R<PExpr> {
+pub(super) fn subst_p(p: &PExpr, m: &HashMap<String, PExpr>) -> R<PExpr> {
     let bx = |x: &PExpr| -> R<Box<PExpr>> { Ok(Box::new(subst_p(x, m)?)) };
     Ok(match p {
         PExpr::Bool(e) => {
@@ -494,6 +495,76 @@ fn lv_params(p: &PExpr, lvn: &HashSet<String>, own: &HashSet<String>, out: &mut 
     }
 }
 
+/// the identifiers of a property and the names of the functions it calls
+pub(super) fn p_ids(p: &PExpr, ids: &mut Vec<String>, funcs: &mut Vec<String>) {
+    let mut e = |x: &ast::Expr| {
+        ast_ids(x, ids);
+        let _ = map_ast(x, &mut |y| {
+            if let AK::Call(f, _) = &y.k {
+                if let AK::Id(n) = &f.k {
+                    funcs.push(n.clone());
+                }
+            }
+            Ok(None)
+        });
+    };
+    let range = |r: &PRange, e: &mut dyn FnMut(&ast::Expr)| {
+        e(&r.lo);
+        if let RangeHi::Val(h) = &r.hi {
+            e(h);
+        }
+    };
+    let mut subs: Vec<&PExpr> = Vec::new();
+    match p {
+        PExpr::Bool(x) => e(x),
+        PExpr::Inst(_, args, _) => subs.extend(args.iter().filter_map(|a| a.1.as_ref())),
+        PExpr::Clocked(ev, x) => {
+            if let EventSpec::Events(l) = ev {
+                for (_, a, c) in l {
+                    e(a);
+                    c.iter().for_each(&mut e);
+                }
+            }
+            subs.push(x);
+        }
+        PExpr::DisableIff(c, x) | PExpr::Abort(_, c, x) => {
+            e(c);
+            subs.push(x);
+        }
+        PExpr::Delay(a, r, x) => {
+            range(r, &mut e);
+            subs.extend(a.as_deref());
+            subs.push(x);
+        }
+        PExpr::Rep(x, _, r) => {
+            range(r, &mut e);
+            subs.push(x);
+        }
+        PExpr::Ranged(_, r, x) => {
+            if let Some(r) = r {
+                range(r, &mut e);
+            }
+            subs.push(x);
+        }
+        PExpr::Bin(_, a, b) => subs.extend([&**a, &**b]),
+        PExpr::Un(_, x) => subs.push(x),
+        PExpr::If(c, t, f) => {
+            e(c);
+            subs.push(t);
+            subs.extend(f.as_deref());
+        }
+        PExpr::Match(x, items) | PExpr::Init(items, x) => {
+            for i in items {
+                item_rw(i, &HashSet::new()).0.into_iter().for_each(|n| ids.push(n));
+            }
+            subs.push(x);
+        }
+    }
+    for s in subs {
+        p_ids(s, ids, funcs);
+    }
+}
+
 /// rename the sequence and property instances of a property (`f`: the new
 /// name of a declaration, if it is renamed)
 fn rename_p(p: &PExpr, f: &dyn Fn(&str) -> Option<String>) -> PExpr {
@@ -537,7 +608,7 @@ fn rename_e(e: &ast::Expr, f: &dyn Fn(&str) -> Option<String>) -> ast::Expr {
 
 /// a reference to a sequence or property declaration: its name (`cb.p` for
 /// one declared in clocking block cb) and arguments, if `e` has that form
-fn decl_ref(e: &ast::Expr) -> Option<(String, Option<&[Option<ast::Expr>]>, Vec<ast::Expr>)> {
+pub(super) fn decl_ref(e: &ast::Expr) -> Option<(String, Option<&[Option<ast::Expr>]>, Vec<ast::Expr>)> {
     let name = |x: &ast::Expr| match &x.k {
         AK::Id(n) => Some(n.clone()),
         AK::Member(b, m) => match &b.k {
@@ -622,8 +693,8 @@ impl Elab {
         self.sva.disables.push((path, e.clone()));
     }
 
-    fn find_decl(&self, path: &str, name: &str) -> Option<Rc<PropDecl>> {
-        let best = self.sva.decls.iter().filter(|d| d.1 == name && in_scope(&d.0, path)).max_by_key(|d| d.0.len());
+    pub(super) fn find_decl(&self, path: &str, name: &str) -> Option<Rc<PropDecl>> {
+        let best = self.sva.decls.iter().filter(|d| d.1 == name && in_scope(&d.0, path) && visible(&self.chk.bounds, path, &d.0)).max_by_key(|d| d.0.len());
         if let Some(d) = best {
             return Some(d.2.clone());
         }
@@ -635,12 +706,12 @@ impl Elab {
         }
     }
 
-    fn default_clock(&self, path: &str) -> Option<EventSpec> {
-        self.sva.clockings.iter().filter(|c| c.3 && in_scope(&c.0, path)).max_by_key(|c| c.0.len()).and_then(|c| c.2.clone())
+    pub(super) fn default_clock(&self, path: &str) -> Option<EventSpec> {
+        self.sva.clockings.iter().filter(|c| c.3 && in_scope(&c.0, path) && visible(&self.chk.bounds, path, &c.0)).max_by_key(|c| c.0.len()).and_then(|c| c.2.clone())
     }
 
-    fn default_disable(&self, path: &str) -> Option<ast::Expr> {
-        self.sva.disables.iter().filter(|c| in_scope(&c.0, path)).max_by_key(|c| c.0.len()).map(|c| c.1.clone())
+    pub(super) fn default_disable(&self, path: &str) -> Option<ast::Expr> {
+        self.sva.disables.iter().filter(|c| in_scope(&c.0, path) && visible(&self.chk.bounds, path, &c.0)).max_by_key(|c| c.0.len()).map(|c| c.1.clone())
     }
 
     /// clock id of an event (registering its tick process)
@@ -649,6 +720,12 @@ impl Elab {
             EventSpec::Events(e) => e,
             EventSpec::Star => return err(l, "@* is not a valid clocking event"),
         };
+        if let [(ast::Edge::Any, x, None)] = evs.as_slice() {
+            // an event argument of a checker
+            if let Some((ev, s)) = self.checker_event(sc, x) {
+                return self.sva_clock_id(&s, &ev, l);
+            }
+        }
         // the event of a clocking block (`@(cb)`) is its clocking event: the
         // same ticks, seen in the same Observed region as the other clocks
         // of a multiply-clocked assertion
@@ -691,6 +768,14 @@ impl Elab {
     }
 
     // ------------------------------------------------------------ instances
+
+    /// `p` with the sequences and properties it names expanded; true: some
+    /// of them have local variables
+    pub(super) fn sva_actual(&mut self, sc: &ScopeRef, p: &PExpr) -> R<(PExpr, bool)> {
+        let n = self.sva.lv.len();
+        let p = self.sva_expand(sc, p, 0)?;
+        Ok((p, self.sva.lv.len() != n))
+    }
 
     fn sva_expand(&mut self, sc: &ScopeRef, p: &PExpr, depth: u32) -> R<PExpr> {
         if depth > 64 {

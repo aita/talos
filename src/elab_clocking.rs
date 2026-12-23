@@ -56,6 +56,8 @@ pub(super) struct ClkCtx {
     defaults: Vec<(String, usize)>,
     /// unnamed clocking blocks (by the address of their declaration)
     unnamed: HashMap<usize, usize>,
+    /// clocking blocks made: scope and declaration (addresses)
+    made: std::collections::HashSet<(usize, usize)>,
 }
 
 fn path_in(scope: &str, path: &str) -> bool {
@@ -65,9 +67,23 @@ fn path_in(scope: &str, path: &str) -> bool {
 impl Elab {
     /// elaborate the clocking blocks among `items` (before the processes
     /// that use them), then the `default clocking` declarations
-    pub(super) fn clocking_blocks(&mut self, sc: &ScopeRef, items: &[Item]) -> R<()> {
+    ///
+    /// `early`: before the generate blocks, whose processes can refer to the
+    /// clocking blocks, those made of the variables of this scope only (the
+    /// others can refer to what is in the instances and generate blocks)
+    pub(super) fn clocking_blocks(&mut self, sc: &ScopeRef, items: &[Item], early: bool) -> R<()> {
+        let local = |evs: &[(ast::Edge, ast::Expr, Option<ast::Expr>)], body: &ClockingBody| {
+            let own = |e: &ast::Expr| matches!(&e.k, AK::Id(n) if matches!(lookup(sc, n), Some(Sym::Var(_))));
+            evs.iter().all(|(_, e, c)| own(e) && c.as_ref().is_none_or(own)) && body.vars.iter().all(|v| own(v.expr.as_ref().unwrap_or(&ast::mk(AK::Id(v.name.clone()), v.loc))))
+        };
+        let skey = sc.as_ptr() as usize;
         for it in items {
             if let Item::Clocking { name, ev: Some(EventSpec::Events(evs)), default, body: Some(body), loc } = it {
+                let key = (skey, Rc::as_ptr(body) as usize);
+                if self.clk.made.contains(&key) || (early && !local(evs, body)) {
+                    continue;
+                }
+                self.clk.made.insert(key);
                 let k = self.clocking_block(sc, name.as_deref(), evs, body, *loc)?;
                 if name.is_none() {
                     self.clk.unnamed.insert(Rc::as_ptr(body) as usize, k);
@@ -77,6 +93,9 @@ impl Elab {
                     self.clk.defaults.push((p, k));
                 }
             }
+        }
+        if early {
+            return Ok(());
         }
         for it in items {
             if let Item::Clocking { name: Some(n), ev: None, default: true, body: None, loc } = it {

@@ -385,6 +385,8 @@ pub enum StmtKind {
     Assert(Expr, Option<Box<Stmt>>, Option<Box<Stmt>>, &'static str, Option<String>),
     /// concurrent assertion in procedural code
     ConcAssert(Box<ConcAssert>),
+    /// a checker instance in procedural code (17.3)
+    Checker(std::rc::Rc<CheckerInst>),
     /// an if or case statement with a `unique`, `unique0` or `priority`
     /// qualifier (12.4.2, 12.5.3)
     Qualified(&'static str, Box<Stmt>),
@@ -641,7 +643,39 @@ pub enum Item {
     /// `bind target [: instance, ...] instantiation;` (23.11): target (a
     /// module name or an instance path), the instances of the target
     /// module it is limited to, the instances to add
-    Bind(String, Vec<String>, Vec<Inst>, Loc),
+    Bind(String, Vec<String>, Vec<Item>, Loc),
+    Checker(std::rc::Rc<CheckerDecl>),
+    CheckerInst(std::rc::Rc<CheckerInst>),
+}
+
+/// a checker declaration (IEEE 1800-2017 17.2)
+#[derive(Debug, Clone)]
+pub struct CheckerDecl {
+    pub ports: Vec<CheckerPort>,
+    /// free variables: name, `const`
+    pub free: Vec<(String, bool)>,
+    /// its name and items
+    pub unit: Module,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckerPort {
+    pub output: bool,
+    pub arg: PropArg,
+    pub udims: Vec<UDim>,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckerInst {
+    pub pkg: Option<String>,
+    pub name: String,
+    pub iname: String,
+    /// (named or positional) actual arguments
+    pub args: Vec<(Option<String>, Option<PExpr>)>,
+    /// `.*`
+    pub wild: bool,
+    pub loc: Loc,
 }
 
 // ------------------------------------------------------------------ specify blocks (IEEE 1800-2017 §30, §31)
@@ -925,6 +959,8 @@ pub enum UnitKind {
     Primitive,
     /// a program block (IEEE 1800-2017 §24)
     Program,
+    /// the body of a checker (17)
+    Checker,
 }
 
 /// a user-defined primitive

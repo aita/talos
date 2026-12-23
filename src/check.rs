@@ -743,7 +743,16 @@ impl<'a> Checker<'a> {
                 self.zero_time_body(std::slice::from_ref(s), None, "a final procedure")?;
                 self.stmt(s, SCtx::default())
             }
-            Item::Always(_, s) | Item::Initial(s) => self.stmt(s, SCtx::default()),
+            Item::Always(_, s) | Item::Initial(s) => {
+                checker_places(s)?;
+                self.stmt(s, SCtx::default())
+            }
+            Item::Checker(d) => {
+                let save = std::mem::replace(&mut self.in_gen, false);
+                let r = self.items(&d.unit.items);
+                self.in_gen = save;
+                r
+            }
             Item::Inst(i) => self.inst(i),
             Item::Func(f) => {
                 // an out-of-block method body is in the scope of its class
@@ -1285,6 +1294,9 @@ impl<'a> Checker<'a> {
     // ------------------------------------------------------------ functions and statements
 
     fn func(&mut self, f: &Func, cls: Option<&ClassDecl>) -> R {
+        if let Some(l) = f.body.iter().find_map(checker_in) {
+            return err(l, format!("a checker instance is not allowed in a subroutine ({})", f.name));
+        }
         // arguments by reference need an automatic subroutine (IEEE 1800-2017 13.5.2)
         if cls.is_none() && f.cls.is_none() && !f.automatic {
             if let Some(a) = f.args.iter().find(|a| a.refk > 0) {
@@ -1621,7 +1633,7 @@ fn udims_conflict(a: &[UDim], b: &[UDim]) -> bool {
 }
 
 /// a Debug rendering without source locations
-fn strip_locs(s: &str) -> String {
+pub(crate) fn strip_locs(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(i) = rest.find("Loc {") {
@@ -1721,6 +1733,7 @@ pub fn forced_names(mods: &[Module]) -> HashSet<String> {
                 }
                 Item::GenCase(_, arms) => arms.iter().for_each(|(_, b)| items(&b.items, out)),
                 Item::GenBlock(b) => items(&b.items, out),
+                Item::Checker(d) => items(&d.unit.items, out),
                 _ => {}
             }
         }
@@ -1730,6 +1743,63 @@ pub fn forced_names(mods: &[Module]) -> HashSet<String> {
         items(&m.items, &mut out);
     }
     out
+}
+
+/// the first checker instance in a statement
+fn checker_in(s: &Stmt) -> Option<Loc> {
+    let mut at = None;
+    visit_stmts(s, &mut |x| {
+        if let StmtKind::Checker(c) = &x.s {
+            at.get_or_insert(c.loc);
+        }
+    });
+    at
+}
+
+/// checker instances in a fork or a loop of a procedure (IEEE 1800-2017 17.3)
+fn checker_places(s: &Stmt) -> R {
+    let mut bad = None;
+    visit_stmts(s, &mut |x| {
+        let place = match &x.s {
+            StmtKind::Fork(..) => "a fork-join block",
+            StmtKind::For(..) | StmtKind::Foreach(..) | StmtKind::While(..) | StmtKind::DoWhile(..) | StmtKind::Repeat(..) | StmtKind::Forever(..) => "a procedural loop",
+            _ => return,
+        };
+        if let (None, Some(l)) = (&bad, checker_in(x)) {
+            bad = Some((l, place));
+        }
+    });
+    match bad {
+        Some((l, p)) => err(l, format!("a checker instance is not allowed in {}", p)),
+        None => Ok(()),
+    }
+}
+
+/// the variables a procedure assigns, except those it declares
+pub(crate) fn assigned_roots(s: &Stmt) -> Vec<(String, Loc)> {
+    let mut own = HashSet::new();
+    stmt_decl_names(s, &mut own);
+    let mut out = Vec::new();
+    visit_stmts(s, &mut |x| {
+        if let StmtKind::Assign(l, ..) | StmtKind::OpAssign(l, ..) | StmtKind::IncDec(l, _) = &x.s {
+            lv_roots(l, &mut |n| {
+                if !own.contains(n) {
+                    out.push((n.to_string(), x.loc));
+                }
+            });
+        }
+    });
+    out
+}
+
+/// the variables an assignment target names
+pub(crate) fn lv_roots(e: &Expr, f: &mut dyn FnMut(&str)) {
+    match &e.k {
+        ExprKind::Id(n) => f(n),
+        ExprKind::Index(b, _) | ExprKind::Range(b, ..) | ExprKind::IdxRange(b, ..) | ExprKind::Member(b, _) => lv_roots(b, f),
+        ExprKind::Concat(l) => l.iter().for_each(|x| lv_roots(x, f)),
+        _ => {}
+    }
 }
 
 /// calls `f` on `s` and every statement nested in it

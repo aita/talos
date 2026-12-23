@@ -16,6 +16,8 @@ type R<T> = Result<T, ParseError>;
 
 #[path = "parser_sva.rs"]
 mod sva;
+#[path = "parser_checker.rs"]
+mod checker;
 #[path = "parser_cover.rs"]
 mod cover;
 #[path = "parser_specify.rs"]
@@ -152,6 +154,7 @@ pub struct Parser {
     std_error: Option<(usize, ParseError)>,
     /// the class being read, and its members with override specifiers
     cur_class: Option<String>,
+    checkers: HashSet<String>,
     overs: Vec<(String, bool, u8, Loc)>,
     /// the forward type after the last `type` keyword of a type parameter
     type_restrict: Option<&'static str>,
@@ -244,6 +247,7 @@ impl Parser {
             mtm: 1,
             std_error: None,
             cur_class: None,
+            checkers: HashSet::new(),
             overs: Vec::new(),
             type_restrict: None,
             scopes: Vec::new(),
@@ -2126,6 +2130,10 @@ impl Parser {
                 other => Stmt { s: StmtKind::Block(Some(name), vec![], vec![Stmt { s: other, loc: s.loc }]), loc: l },
             });
         }
+        if self.at_checker_inst() {
+            let mut v: Vec<Stmt> = self.checker_inst()?.into_iter().map(|c| mks(StmtKind::Checker(std::rc::Rc::new(c)))).collect();
+            return Ok(if v.len() == 1 { v.pop().unwrap() } else { mks(StmtKind::Block(None, vec![], v)) });
+        }
         if (self.at("expect") || self.id_kw(0, "expect")) && self.at_k(1, "(") {
             return Ok(mks(StmtKind::ConcAssert(Box::new(self.sva_expect()?))));
         }
@@ -2809,6 +2817,8 @@ impl Parser {
                 Ok(out)
             }
             Tok::Kw("typedef") => Ok(vec![self.typedef()?]),
+            Tok::Id(_) if self.at_checker_decl() => Ok(vec![self.checker_decl()?]),
+            Tok::Id(_) if self.at_checker_inst() => Ok(self.checker_inst()?.into_iter().map(|c| Item::CheckerInst(std::rc::Rc::new(c))).collect()),
             Tok::Id(_) if self.id_kw(0, "bind") => {
                 // bind directive (IEEE 1800-2017 23.11)
                 self.adv();
@@ -2822,9 +2832,13 @@ impl Parser {
                         }
                     }
                 }
+                if self.at_checker_inst() {
+                    let insts = self.checker_inst()?.into_iter().map(|c| Item::CheckerInst(std::rc::Rc::new(c))).collect();
+                    return Ok(vec![Item::Bind(target, only, insts, l)]);
+                }
                 let insts = match self.instance()? {
-                    Item::Inst(i) => vec![i],
-                    Item::GenBlock(b) => b.items.into_iter().filter_map(|i| if let Item::Inst(i) = i { Some(i) } else { None }).collect(),
+                    i @ Item::Inst(_) => vec![i],
+                    Item::GenBlock(b) => b.items,
                     _ => return Err(ParseError { loc: l, msg: "bad bind instantiation".into() }),
                 };
                 Ok(vec![Item::Bind(target, only, insts, l)])
@@ -4112,6 +4126,7 @@ impl Parser {
             UnitKind::Package => "endpackage",
             UnitKind::Primitive => "endprimitive",
             UnitKind::Program => "endprogram",
+            UnitKind::Checker => "endchecker",
         };
         if kind == UnitKind::Interface {
             self.interfaces.insert(name.clone());
@@ -4210,6 +4225,7 @@ impl Parser {
         self.scopes = vec![Default::default()];
         self.type_uses.clear();
         self.check_1364_tokens();
+        self.find_checkers();
         // interface names, so that a port or instance can name an interface
         // declared later in the source (definitions are not ordered)
         for k in 0..self.toks.len().saturating_sub(2) {

@@ -1,0 +1,9 @@
+tests/sv/err_checker_items.sv:3: checker c1: an instance of a module is not allowed in a checker
+tests/sv/err_checker_items.sv:4: checker c2: a plain always procedure is not allowed in a checker
+tests/sv/err_checker_items.sv:5: a blocking assignment to a checker variable is not allowed in always_ff
+tests/sv/err_checker_items.sv:6: checker c4: a net declaration is not allowed in a checker
+tests/sv/err_checker_items.sv:7: checker c5: assumptions about the free variable r are not supported
+tests/sv/err_checker_items.sv:8: checker c6: the input argument a cannot be assigned
+tests/sv/err_checker_items.sv:9: redeclaration of a
+tests/sv/err_checker_items.sv:10: checker instances nested too deeply (does c8 instantiate itself?)
+8 errors

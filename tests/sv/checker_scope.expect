@@ -1,0 +1,11 @@
+1 t.g[1].genblk1.t
+1 t.w.x hello
+3 t.g[1].genblk1.t
+3 t.g[1].c
+3 t.u 7
+3 t.w.x hello
+5 t.g[1].genblk1.t
+5 t.g[1].c
+5 t.u 8
+5 t.w.x hello
+          2           8           8
