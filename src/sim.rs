@@ -889,6 +889,17 @@ pub struct Kernel {
     dirty: Vec<VarId>,
     dirty_mark: Vec<bool>,
     pub max_time: Option<u64>,
+    /// delta cycles allowed in one time step (0: any number)
+    max_deltas: u64,
+    /// rounds of running ready processes in this time step (see count_delta)
+    deltas: u64,
+    /// entries of `active` / of the combinational queues left in the round
+    active_left: usize,
+    comb_left: usize,
+    /// past max_deltas: the processes and threads run since, by name
+    loop_trace: Option<std::collections::BTreeSet<String>>,
+    /// a signal ended the simulation: the signal and where it was, for a message
+    pub interrupted: Option<(i32, String)>,
     pub stats: Stats,
     cur_thread: Option<ThreadId>,
     /// a thread is executing (its automatic variables are in the slab)
@@ -1011,6 +1022,7 @@ pub struct SimOptions {
     /// 2-state initialization: x/z initial values become 0 (--two-state)
     pub two_state: bool,
     pub max_time: Option<u64>,
+    pub max_deltas: u64,
     pub plusargs: Vec<String>,
 }
 
@@ -1123,6 +1135,12 @@ impl Kernel {
             dirty: Vec::new(),
             dirty_mark: vec![false; nvars],
             max_time: opts.max_time,
+            max_deltas: opts.max_deltas,
+            deltas: 0,
+            active_left: 0,
+            comb_left: 0,
+            loop_trace: None,
+            interrupted: None,
             stats: Stats::default(),
             cur_thread: None,
             running: false,
@@ -1328,6 +1346,20 @@ impl Kernel {
         }
     }
 
+    /// the simulation ends, in a call made by compiled code
+    fn jit_finish(&mut self) {
+        self.finished = true;
+        crate::interrupt::leave_compiled();
+    }
+
+    /// compiled code left a loop at `loc` (see interrupt.rs)
+    pub fn jit_left_loop(&mut self, loc: crate::ast::Loc) {
+        if crate::interrupt::raised() && self.jit_err.is_none() {
+            self.jit_err = Some(format!("{} [at file {} line {}]", crate::interrupt::ERR, loc.file, loc.line));
+            self.finished = true;
+        }
+    }
+
     /// run a statement of a compiled process with the interpreter
     pub fn jit_exec(&mut self, st: &Stmt) {
         // after a run-time error the rest of the compiled step has no effect
@@ -1337,13 +1369,13 @@ impl Kernel {
         }
         let mut ev = Ev::new(self);
         match ev.exec(st) {
-            Ok(Flow::Finish) => self.finished = true,
+            Ok(Flow::Finish) => self.jit_finish(),
             Ok(_) => {}
             Err(e) => {
                 if self.jit_err.is_none() {
                     self.jit_err = Some(e);
                 }
-                self.finished = true;
+                self.jit_finish();
             }
         }
     }
@@ -1364,7 +1396,7 @@ impl Kernel {
                 if self.jit_err.is_none() {
                     self.jit_err = Some(e);
                 }
-                self.finished = true;
+                self.jit_finish();
             }
         }
     }
@@ -1395,7 +1427,7 @@ impl Kernel {
                 self.jit_err = Some(m);
             }
         }
-        self.finished = true;
+        self.jit_finish();
     }
 
     /// run static process `p`, which is compiled but has no function yet, with
@@ -1411,13 +1443,13 @@ impl Kernel {
             ib.extend(self.nba.drain(n0..));
         }
         match r {
-            Ok(Flow::Finish) => self.finished = true,
+            Ok(Flow::Finish) => self.jit_finish(),
             Ok(_) => {}
             Err(e) => {
                 if self.jit_err.is_none() {
                     self.jit_err = Some(format!("{}: {}", d.procs[p as usize].name, e));
                 }
-                self.finished = true;
+                self.jit_finish();
             }
         }
     }
@@ -1900,6 +1932,11 @@ impl Kernel {
 
     /// run until no events remain, $finish, or the time limit
     pub fn run(&mut self) -> Result<(), String> {
+        let r = self.run_slots();
+        self.finish_run(r)
+    }
+
+    fn run_slots(&mut self) -> Result<(), String> {
         loop {
             self.run_slot()?;
             if self.finished {
@@ -1919,7 +1956,13 @@ impl Kernel {
                     break;
                 }
             }
+            if crate::interrupt::raised() {
+                return Err(crate::interrupt::ERR.into());
+            }
             let advanced = next != self.time;
+            if advanced {
+                self.deltas = 0;
+            }
             self.time = next;
             self.stats.time_slots += 1;
             if advanced && self.sva.is_some() {
@@ -1960,6 +2003,26 @@ impl Kernel {
             }
             self.future_pool.push(evs);
         }
+        Ok(())
+    }
+
+    /// The simulation ended (`r`: how the time steps ended): final blocks,
+    /// dump files. A signal ends it as $finish does.
+    fn finish_run(&mut self, r: Result<(), String>) -> Result<(), String> {
+        let r = match crate::interrupt::take() {
+            Some(sig) => {
+                let is_int = |e: &String| e.contains(crate::interrupt::ERR);
+                let e = self.jit_err.take_if(|e| is_int(e)).or_else(|| r.as_ref().err().filter(|e| is_int(e)).cloned());
+                self.interrupted = Some((sig, e.map_or(String::new(), |e| self.interrupted_at(&e))));
+                self.finished = true;
+                match r {
+                    Err(e) if !is_int(&e) => Err(e),
+                    _ => Ok(()),
+                }
+            }
+            None => r,
+        };
+        r?;
         crate::sva::finish(self)?;
         self.run_finals()?;
         if self.dump_sel.is_some() {
@@ -1973,6 +2036,120 @@ impl Kernel {
         Ok(())
     }
 
+    /// " in PROCESS (FILE:LINE)" of an interrupt::ERR error, as far as known
+    fn interrupted_at(&self, e: &str) -> String {
+        let (name, loc) = e.split_once(crate::interrupt::ERR).unwrap_or((e, ""));
+        let mut out = String::new();
+        let name = name.trim_end_matches(": ");
+        if !name.is_empty() {
+            out.push_str(&format!(" in {}", name));
+        }
+        // (" [at file F line L]")
+        let n: Vec<usize> = loc.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse().ok()).collect();
+        if let [f, l] = n[..] {
+            if let Some(file) = self.d.files.get(f).filter(|_| l > 0) {
+                out.push_str(&format!(" ({}:{})", file, l));
+            }
+        }
+        out
+    }
+
+    /// A round of running the processes that are ready starts. More than
+    /// max_deltas of them in one time step are a zero-delay loop: the
+    /// processes of some further rounds are recorded for the error message.
+    fn count_delta(&mut self) -> Result<(), String> {
+        const TRACED: u64 = 100;
+        self.deltas += 1;
+        if self.deltas <= self.max_deltas || self.max_deltas == 0 {
+            return Ok(());
+        }
+        if self.loop_trace.is_none() {
+            self.loop_trace = Some(Default::default());
+            // (from here on each process runs, and is recorded, by itself)
+            if self.jit.is_some() {
+                self.jit_deopt_all();
+            }
+        }
+        if self.deltas <= self.max_deltas.saturating_add(TRACED) {
+            return Ok(());
+        }
+        const SHOWN: usize = 10;
+        let l = self.loop_trace.take().unwrap_or_default();
+        let mut m = format!("zero-delay loop: no time advance after {} delta cycles (see --max-deltas)", self.max_deltas);
+        if !l.is_empty() {
+            m.push_str("; running:");
+        }
+        for x in l.iter().take(SHOWN) {
+            m.push_str("\n  ");
+            m.push_str(x);
+        }
+        if l.len() > SHOWN {
+            m.push_str(&format!("\n  and {} more", l.len() - SHOWN));
+        }
+        Err(m)
+    }
+
+    /// a process or thread is about to run
+    #[inline]
+    fn before_item(&mut self, it: &Item) -> Result<(), String> {
+        if crate::interrupt::raised() {
+            return Err(crate::interrupt::ERR.into());
+        }
+        if self.loop_trace.is_some() {
+            self.trace_item(it);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn trace_item(&mut self, it: &Item) {
+        let d = self.d.clone();
+        let at = |l: crate::ast::Loc| match d.files.get(l.file as usize) {
+            Some(f) if l.line > 0 => format!(" ({}:{})", f, l.line),
+            _ => String::new(),
+        };
+        let x = match it {
+            Item::Proc(p) => match d.procs.get(*p as usize) {
+                Some(p) => format!("{}{}", p.name, at(p.loc)),
+                None => return,
+            },
+            Item::Thread(t, g) => {
+                let t = &self.threads[*t as usize];
+                if t.gen != *g {
+                    return;
+                }
+                let loc = d.procs.iter().find(|p| *p.name == *t.name).map(|p| p.loc).unwrap_or_default();
+                format!("{}{}", t.name, at(loc))
+            }
+        };
+        if let Some(l) = &mut self.loop_trace {
+            l.insert(x);
+        }
+    }
+
+    /// the next entry of the active queue is taken
+    #[inline]
+    fn active_round(&mut self) -> Result<(), String> {
+        if self.active_left == 0 {
+            // (the entry taken is part of the round)
+            self.active_left = self.active.len() + 1;
+            self.count_delta()?;
+        }
+        self.active_left -= 1;
+        Ok(())
+    }
+
+    /// the next pending combinational process is taken
+    #[inline]
+    fn comb_round(&mut self) -> Result<(), String> {
+        if self.comb_left == 0 {
+            self.comb_left = self.comb_pending.max(1);
+            self.count_delta()?;
+        }
+        self.comb_left -= 1;
+        Ok(())
+    }
+
     /// time 0, before the procedures start: run the static initializers and
     /// the first evaluation of the continuous assignments (and what they
     /// wake) until the active and combinational queues are empty
@@ -1981,6 +2158,8 @@ impl Kernel {
         let mut woken = Vec::new();
         loop {
             if let Some(it) = self.active.pop_front() {
+                self.active_round()?;
+                self.before_item(&it)?;
                 match it {
                     Item::Proc(p) => {
                         self.proc_scheduled[p as usize] = false;
@@ -2000,7 +2179,9 @@ impl Kernel {
                 while self.comb_q[self.comb_min].is_empty() {
                     self.comb_min += 1;
                 }
+                self.comb_round()?;
                 let p = self.comb_q[self.comb_min].pop().unwrap();
+                self.before_item(&Item::Proc(p))?;
                 self.comb_pending -= 1;
                 if self.comb_pending == 0 {
                     self.comb_min = usize::MAX;
@@ -2051,6 +2232,8 @@ impl Kernel {
     fn run_slot(&mut self) -> Result<(), String> {
         loop {
             while let Some(it) = self.active.pop_front() {
+                self.active_round()?;
+                self.before_item(&it)?;
                 match it {
                     Item::Proc(p) => {
                         self.proc_scheduled[p as usize] = false;
@@ -2079,7 +2262,9 @@ impl Kernel {
                 while self.comb_q[self.comb_min].is_empty() {
                     self.comb_min += 1;
                 }
+                self.comb_round()?;
                 let p = self.comb_q[self.comb_min].pop().unwrap();
+                self.before_item(&Item::Proc(p))?;
                 self.comb_pending -= 1;
                 if self.comb_pending == 0 {
                     self.comb_min = usize::MAX;
@@ -2169,6 +2354,7 @@ impl Kernel {
             }
             // VPI: zero-delay timed callbacks and cbReadWriteSynch
             if self.vpi_on && crate::vpi::read_write(self) {
+                self.count_delta()?;
                 if !self.to_check.is_empty() {
                     self.check_waits();
                 }
@@ -2192,7 +2378,9 @@ impl Kernel {
             }
             // clocking blocks sample their inputs and trigger their events
             if !self.observed_q.is_empty() {
+                self.count_delta()?;
                 for (t, g) in std::mem::take(&mut self.observed_q) {
+                    self.before_item(&Item::Thread(t, g))?;
                     if self.threads[t as usize].alive && self.threads[t as usize].gen == g {
                         self.run_thread(t)?;
                     }
@@ -2232,7 +2420,14 @@ impl Kernel {
     /// Reactive, Re-Inactive and Re-NBA regions, iterated until all are empty
     fn run_reactive(&mut self) -> Result<(), String> {
         loop {
+            let mut left = 0;
             while let Some(it) = self.reactive_q.pop_front() {
+                if left == 0 {
+                    left = self.reactive_q.len() + 1;
+                    self.count_delta()?;
+                }
+                left -= 1;
+                self.before_item(&it)?;
                 match it {
                     Item::Proc(p) => {
                         self.proc_scheduled[p as usize] = false;
@@ -2873,6 +3068,9 @@ impl Kernel {
             steps += 1;
             // safe point: between statements no handle is held by a temporary
             self.safe_point();
+            if crate::interrupt::raised() {
+                return Err(format!("{}: {}", self.threads[tid as usize].name, crate::interrupt::ERR));
+            }
             if steps > 50_000_000 {
                 return Err(format!("{}: zero-delay loop (no time advance)", self.threads[tid as usize].name));
             }
@@ -3798,6 +3996,11 @@ impl Kernel {
                     Some(pg) => self.program_ended(pg),
                     None => return Ok(Flow::Finish),
                 }
+            }
+            crate::endless::TASK => {
+                // (with its location: compiled code calls the task directly)
+                let m = "endless loop: its condition stays true and nothing in the loop changes it or lets time advance";
+                return Err(if loc.line > 0 { format!("{} [at file {} line {}]", m, loc.file, loc.line) } else { m.into() });
             }
             "$info" | "$warning" | "$error" | "$fatal" => {
                 let skip = if name == "$fatal" && matches!(args.first(), Some(SysArg::E(e)) if !e.st) { 1 } else { 0 };
@@ -5595,7 +5798,7 @@ impl Kernel {
                     self.run()
                 }
             }
-            Err(e) => Err(e),
+            Err(e) => self.finish_run(Err(e)),
         };
         if self.vpi_on {
             crate::vpi::end_of_simulation(self);

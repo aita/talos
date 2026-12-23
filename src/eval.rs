@@ -1779,9 +1779,13 @@ impl<'a, E: Env> Ev<'a, E> {
     /// a loop iteration starts: the temporaries pushed on the GC shadow stack
     /// by the previous one (above `mark`, the depth when the loop started) are dead
     #[inline]
-    fn next_iter(&mut self, mark: usize) {
+    fn next_iter(&mut self, mark: usize) -> R<()> {
         self.env.heap().gc.temps.truncate(mark);
         self.env.safe_point();
+        if crate::interrupt::raised() {
+            return Err(crate::interrupt::ERR.into());
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1890,7 +1894,7 @@ impl<'a, E: Env> Ev<'a, E> {
                             break;
                         }
                     }
-                    self.next_iter(mark);
+                    self.next_iter(mark)?;
                     match self.exec(body)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
@@ -1903,7 +1907,7 @@ impl<'a, E: Env> Ev<'a, E> {
             Stmt::While(c, body) => {
                 let mark = self.temps_mark();
                 while self.truth(c)? == Some(true) {
-                    self.next_iter(mark);
+                    self.next_iter(mark)?;
                     match self.exec(body)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
@@ -1915,7 +1919,7 @@ impl<'a, E: Env> Ev<'a, E> {
             Stmt::DoWhile(body, c) => {
                 let mark = self.temps_mark();
                 loop {
-                    self.next_iter(mark);
+                    self.next_iter(mark)?;
                     match self.exec(body)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
@@ -1932,7 +1936,7 @@ impl<'a, E: Env> Ev<'a, E> {
                 let n = to_i64(&n, c.w, c.s).unwrap_or(0);
                 let mark = self.temps_mark();
                 for _ in 0..n.max(0) {
-                    self.next_iter(mark);
+                    self.next_iter(mark)?;
                     match self.exec(body)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
@@ -1944,7 +1948,7 @@ impl<'a, E: Env> Ev<'a, E> {
             Stmt::Forever(body) => {
                 let mark = self.temps_mark();
                 loop {
-                    self.next_iter(mark);
+                    self.next_iter(mark)?;
                     match self.exec(body)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => return Ok(Flow::Normal),
